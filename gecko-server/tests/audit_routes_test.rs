@@ -5,10 +5,10 @@ mod common;
 
 use axum::http::Method;
 use chrono::{SecondsFormat, Utc};
-use common::{created, runtime, send, state};
+use common::{belief, created, runtime, send, state};
 use gecko_runtime::{
-    ActorName, ContestOpts, Database, DerivationMethod, DeriveOpts, ProvenanceSource, RetractOpts,
-    SupersedeMode, SupersedeOpts,
+    ActorName, BeliefDraft, ContestOpts, Database, EndOpts, Method as BeliefMethod,
+    ProvenanceSource, Surface,
 };
 use gecko_server::config::ServerConfig;
 use serde_json::Value;
@@ -31,36 +31,32 @@ fn tool(name: &str) -> ProvenanceSource {
     ProvenanceSource::Tool { name: name.into() }
 }
 
-/// A private belief `alice` derives; its id.
-async fn derive(db: &str, text: &str) -> String {
-    alice(db)
-        .mem_session()
-        .derive(DeriveOpts {
-            visibility: None,
-            text: text.into(),
-            evidence: vec![],
-            method: DerivationMethod::HumanAssertion,
-            confidence: Some(0.5),
-            valid_from: None,
-            valid_to: None,
-            source: tool("derive"),
-        })
-        .await
-        .expect("derive")
-        .id
+/// A private belief of `alice`; its id.
+async fn stated(db: &str, text: &str) -> String {
+    belief(&alice(db), text).await.0
 }
 
-async fn retract(db: &str, id: &str) {
-    alice(db)
-        .mem_session()
-        .retract(RetractOpts {
+/// Ends alice's belief `id`, for `successor` when there is one; the ending's edge id
+/// and the new belief's id.
+async fn end(db: &str, id: &str, successor: Option<&str>) -> (String, Option<String>) {
+    let out = alice(db)
+        .mem_session(Surface::Http)
+        .end(EndOpts {
             id: id.into(),
             reason: Some("wrong".into()),
+            effective_at: None,
+            successor: successor.map(|text| BeliefDraft {
+                text: text.into(),
+                method: Some(BeliefMethod::HumanAssertion),
+                ..BeliefDraft::default()
+            }),
+            same_claim: false,
             max_entrenchment: None,
-            source: tool("retract"),
+            source: tool("end"),
         })
         .await
-        .expect("retract");
+        .expect("end");
+    (out.edge_id, out.successor)
 }
 
 /// RFC 3339 with nanoseconds, safe in a query string as written.
@@ -72,32 +68,16 @@ fn stamp(t: chrono::DateTime<Utc>) -> String {
 async fn audit_routes_serve_and_accept_view_as() {
     let guard = created().await;
     let db = &guard.0;
-    let old = derive(db, "the office is in Leeds").await;
-    let left = derive(db, "the cache is warm").await;
-    let right = derive(db, "the cache is cold").await;
+    let old = stated(db, "the office is in Leeds").await;
+    let left = stated(db, "the cache is warm").await;
+    let right = stated(db, "the cache is cold").await;
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     let from = Utc::now();
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    let new = alice(db)
-        .mem_session()
-        .supersede(SupersedeOpts {
-            visibility: None,
-            same_claim: false,
-            old: old.clone(),
-            text: "the office is in York".into(),
-            reason: Some("moved".into()),
-            confidence: Some(0.5),
-            valid_from: None,
-            valid_to: None,
-            mode: SupersedeMode::Correction,
-            tier: gecko_runtime::SupersedeTier::Inherit,
-            source: tool("supersede"),
-        })
-        .await
-        .expect("supersede")
-        .id;
+    let (edge, new) = end(db, &old, Some("the office is in York")).await;
+    let new = new.expect("a successor");
     let anomaly = alice(db)
-        .mem_session()
+        .mem_session(Surface::Http)
         .contest(ContestOpts {
             claims: vec![left.clone(), right.clone()],
             source: tool("contest"),
@@ -109,17 +89,18 @@ async fn audit_routes_serve_and_accept_view_as() {
     let to = Utc::now();
     let window = format!("from={}&to={}", stamp(from), stamp(to));
 
-    // alice sees her supersede, the change it made and her anomaly.
+    // alice sees her ending, the change it made and her anomaly.
     let (status, body) = get(&format!("/api/v1/db/{db}/memory/timeline?view_as=alice")).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["database"], db.as_str(), "{body}");
     assert_eq!(body["actor"], "alice", "{body}");
     assert_eq!(body["events"].as_array().unwrap().len(), 1, "{body}");
     let event = &body["events"][0];
-    assert_eq!(event["kind"], "supersede", "{body}");
-    assert_eq!(event["superseded"], old.as_str(), "{body}");
-    assert_eq!(event["superseding"], new.as_str(), "{body}");
-    assert_eq!(event["effect"]["mode"], "correction", "{body}");
+    assert_eq!(event["kind"], "end", "{body}");
+    assert_eq!(event["edge_id"], edge.as_str(), "{body}");
+    assert_eq!(event["belief"], old.as_str(), "{body}");
+    assert_eq!(event["successor"], new.as_str(), "{body}");
+    assert_eq!(event["effective_at"], Value::Null, "{body}");
     assert_eq!(body["has_more"], false, "{body}");
     assert_eq!(body["next_cursor"], Value::Null, "{body}");
 
@@ -219,8 +200,8 @@ async fn cursors_page_over_http() {
     let db = &guard.0;
     let mut gone = Vec::new();
     for i in 0..3 {
-        let id = derive(db, &format!("mistake {i}")).await;
-        retract(db, &id).await;
+        let id = stated(db, &format!("mistake {i}")).await;
+        end(db, &id, None).await;
         gone.push(id);
     }
     // One server state, so every request shares one cursor seal.
@@ -232,7 +213,7 @@ async fn cursors_page_over_http() {
     loop {
         let (status, body) = send(st.clone(), Method::GET, &path, None).await;
         assert_eq!(status, 200, "{body}");
-        assert_eq!(body["events"][0]["kind"], "retract", "{body}");
+        assert_eq!(body["events"][0]["kind"], "end", "{body}");
         seen.push(body["events"][0]["belief"].as_str().unwrap().to_string());
         match body["next_cursor"].as_str() {
             Some(c) => {

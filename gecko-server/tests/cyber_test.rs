@@ -313,7 +313,7 @@ async fn precision_refuses_a_bad_window() {
 
 /// The visibility of belief `id`, read as the configured actor through the belief list.
 async fn visibility_of(name: &str, id: &str) -> String {
-    for visibility in ["private", "team", "shared"] {
+    for visibility in ["private", "team"] {
         let (status, page) = send(
             state_with(cyber_runtime(), ServerConfig::default()),
             Method::GET,
@@ -468,14 +468,14 @@ async fn team_claims_and_verdicts_round_trip() {
         "disposition",
         Some(
             json!({ "logic_id": "detections/encoded_powershell", "verdict": "true-positive",
-                     "method": "external-tool", "visibility": "shared" }),
+                     "method": "external-tool", "visibility": "team" }),
         ),
     )
     .await;
     assert_eq!(status, 200, "{verdict}");
     assert_eq!(
         visibility_of(&db.0, verdict["belief_id"].as_str().unwrap()).await,
-        "shared"
+        "team"
     );
 }
 
@@ -893,6 +893,19 @@ async fn claim_by(db: &str, method: &str) -> String {
     claim["belief_id"].as_str().expect("belief id").to_string()
 }
 
+/// The ending of belief `id`, from its card.
+async fn ending_of(db: &str, id: &str) -> Value {
+    let (status, card) = send(
+        state_with(cyber_runtime(), ServerConfig::default()),
+        Method::GET,
+        &format!("/api/v1/db/{db}/memory/belief?id={id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{card}");
+    card["ending"].clone()
+}
+
 fn promote_body(belief_id: &str, method: &str) -> Value {
     json!({
         "belief_id": belief_id,
@@ -914,7 +927,12 @@ async fn promote_claim_route_round_trip() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["superseded"], old, "{body}");
+    assert_eq!(body["replaced"], old, "{body}");
+    assert_eq!(
+        ending_of(&db.0, &old).await["edge_id"],
+        body["edge_id"],
+        "{body}"
+    );
     assert_eq!(body["logic_id"], PROMOTE_LOGIC, "{body}");
     assert_eq!(body["technique_id"], "T1059.001", "{body}");
     assert_ne!(body["belief_id"], old, "{body}");
@@ -949,14 +967,18 @@ async fn revise_disposition_route_round_trip() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["superseded"], old, "{body}");
+    assert_eq!(body["replaced"], old, "{body}");
+    assert_eq!(
+        ending_of(&db.0, old).await["edge_id"],
+        body["edge_id"],
+        "{body}"
+    );
     assert_eq!(body["verdict"], "true-positive", "{body}");
     assert_eq!(body["logic_id"], PROMOTE_LOGIC, "{body}");
-    assert_eq!(body["mode"], "correction", "{body}");
     assert_ne!(body["belief_id"], old, "{body}");
 }
 
-/// Each revision of a verdict that rests on a mapping rests on it too, so retracting
+/// Each revision of a verdict that rests on a mapping rests on it too, so ending
 /// the mapping still flags the verdict that holds.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_revised_verdict_stays_in_its_mappings_blast_radius() {
@@ -1020,10 +1042,10 @@ async fn a_revised_verdict_stays_in_its_mappings_blast_radius() {
     }
 }
 
-/// A verdict that rests on a claim is undermined by withdrawing the claim's promotion.
+/// A verdict that rests on a claim is undermined by ending the claim's promotion.
 /// catches: the mark lost on the write path of a belief that carries a domain edge.
 #[tokio::test(flavor = "multi_thread")]
-async fn retracting_a_promoted_claim_flags_its_verdict() {
+async fn ending_a_promoted_claim_flags_its_verdict() {
     let db = seeded().await;
     let claim = claim_by(&db.0, "external-tool").await;
     let (status, verdict) = cyber(
@@ -1074,13 +1096,12 @@ async fn retracting_a_promoted_claim_flags_its_verdict() {
         .map(|d| &d["id"])
         .collect();
     assert_eq!(dependents, [verdict], "{preview}");
-    let out = memory(
-        Method::POST,
-        format!("retract?id={promoted}"),
-        Some(json!({})),
-    )
-    .await;
-    assert_eq!(out["blast_radius"], json!([verdict]), "{out}");
+    let out = memory(Method::POST, format!("end?id={promoted}"), Some(json!({}))).await;
+    assert_eq!(
+        out["undermined"],
+        json!([{"id": verdict, "undermined": "refuted"}]),
+        "{out}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1121,18 +1142,22 @@ async fn promote_claim_downgrade_is_entrenchment_violation() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn plain_supersede_route_refuses_a_claim() {
+async fn a_plain_end_gives_a_claim_no_successor() {
     let db = seeded().await;
     let old = claim_by(&db.0, "external-tool").await;
     let (status, body) = send(
         state_with(cyber_runtime(), ServerConfig::default()),
         Method::POST,
-        &format!("/api/v1/db/{}/memory/supersede?id={old}", db.0),
-        Some(json!({"text": "rewritten", "mode": "correction", "reason": "x"})),
+        &format!("/api/v1/db/{}/memory/end?id={old}", db.0),
+        Some(json!({
+            "successor": {"text": "rewritten", "method": "human-assertion"},
+            "reason": "x",
+        })),
     )
     .await;
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["error"]["code"], "INVALID_INPUT", "{body}");
+    assert_eq!(body["error"]["field"], "id", "{body}");
 }
 
 /// Regression test: a cyber route on a database without the cyber schema answers

@@ -39,10 +39,7 @@ async fn plain(PlainDb(db): PlainDb) -> ApiResult<Value> {
 }
 
 async fn write(WriteDb(db): WriteDb) -> ApiResult<Value> {
-    Ok(ApiJson(json!({
-        "database": db.name(),
-        "policy": format!("{:?}", db.write_policy()),
-    })))
+    Ok(ApiJson(json!({ "database": db.name() })))
 }
 
 async fn target(TargetDb(name): TargetDb) -> ApiResult<Value> {
@@ -116,8 +113,8 @@ async fn existing_database_is_served() {
     );
     let (status, body) = get_json(&format!("/write/{}", db.0)).await;
     assert_eq!(
-        (status, body["policy"].as_str()),
-        (200, Some("Unrestricted"))
+        (status, body["database"].as_str()),
+        (200, Some(db.0.as_str()))
     );
 }
 

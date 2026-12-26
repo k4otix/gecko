@@ -12,15 +12,12 @@ use gecko_runtime::MAX_RUN_ARGS_LEN;
 use gecko_runtime::policy::AllowedRoots;
 use serde_json::{Value, json};
 
-use common::{Throwaway, runtime, send, state, throwaway_name};
+use common::{END, Throwaway, cancel, finished, runtime, send, state, throwaway_name};
 use gecko_runtime::RuntimeEventView;
 use gecko_server::config::{DEFAULT_MAX_CONCURRENT_RUNS, ServerConfig};
 use gecko_server::jobs::{JobFrame, JobId, JobRecord, JobResult, JobState, SubscribeOutcome};
 use gecko_server::locks::{HoldKind, Holder};
 use gecko_server::state::AppState;
-
-/// How long a job may take to finish; generous, since it only bounds a hang.
-const END: Duration = Duration::from_secs(60);
 
 /// A playbook that answers with the argument `k` it was given.
 const ECHO: &str = "---\ntype: playbook\ntitle: echo\nengine: quickjs\n---\n\n# echo\n\n\
@@ -31,14 +28,21 @@ const FAIL: &str = "---\ntype: playbook\ntitle: fail\nengine: quickjs\n---\n\n# 
                     ```javascript\nthrow new Error(\"boom\");\n```\n";
 
 /// A playbook that logs, writes one episode, then spins until it is stopped.
-const REMEMBER_THEN_LOOP: &str = "---\ntype: playbook\ntitle: remember_then_loop\nengine: quickjs\n\
-                                  scopes: [mem:remember]\ntimeout-ms: 60000\n---\n\n\
-                                  # remember_then_loop\n\n```javascript\n\
-                                  console.log(\"looping\"); mem.remember(\"before the cancel\"); \
+const OBSERVE_THEN_LOOP: &str = "---\ntype: playbook\ntitle: observe_then_loop\nengine: quickjs\n\
+                                  scopes: [mem:observe]\ntimeout-ms: 60000\n---\n\n\
+                                  # observe_then_loop\n\n```javascript\n\
+                                  console.log(\"looping\"); mem.observe(\"before the cancel\"); \
                                   while (true) {}\n```\n";
 
-/// A throwaway database holding the `playbooks/echo`, `playbooks/fail` and
-/// `playbooks/remember_then_loop` playbooks.
+/// A playbook that states a belief as a person, and concludes it as an agent when it is
+/// refused a person's authority.
+const STATE: &str = "---\ntype: playbook\ntitle: state\nengine: quickjs\nscopes: [mem:assert]\n\
+                     ---\n\n# state\n\n```javascript\nlet out;\ntry { \
+                     out = mem.assert(\"it holds\", [], { method: \"human-assertion\" }); } \
+                     catch (e) { out = mem.assert(\"it holds\", []); }\nout\n```\n";
+
+/// A throwaway database holding the `playbooks/echo`, `playbooks/fail`,
+/// `playbooks/state` and `playbooks/observe_then_loop` playbooks.
 async fn synced() -> Throwaway {
     let guard = Throwaway(throwaway_name());
     let dir = tempfile::tempdir().unwrap();
@@ -51,9 +55,10 @@ async fn synced() -> Throwaway {
     .unwrap();
     std::fs::write(okf.join("playbooks/echo.md"), ECHO).unwrap();
     std::fs::write(okf.join("playbooks/fail.md"), FAIL).unwrap();
+    std::fs::write(okf.join("playbooks/state.md"), STATE).unwrap();
     std::fs::write(
-        okf.join("playbooks/remember_then_loop.md"),
-        REMEMBER_THEN_LOOP,
+        okf.join("playbooks/observe_then_loop.md"),
+        OBSERVE_THEN_LOOP,
     )
     .unwrap();
     runtime()
@@ -76,42 +81,7 @@ async fn run(state: &AppState, db: &str, id: &str, body: Value) -> (u16, Value) 
 
 /// The job a `202` answered with.
 fn accepted(status: u16, body: &Value) -> JobId {
-    assert_eq!(status, 202, "{body}");
-    assert_eq!(body["kind"], "playbook_run", "{body}");
-    body["id"]
-        .as_str()
-        .expect("a job id")
-        .parse()
-        .expect("a uuid")
-}
-
-/// Waits for job `id` to finish and returns its final record.
-async fn finished(state: &AppState, id: JobId) -> JobRecord {
-    let wait = async {
-        let mut rx = {
-            let sub = state
-                .jobs
-                .subscribe(&id, None)
-                .expect("the job exists")
-                .into_stream()
-                .expect("a stream");
-            if sub.backlog.last().is_some_and(|e| e.is_terminal()) {
-                return state.jobs.get(&id).expect("the job exists");
-            }
-            sub.live.expect("the job is active")
-        };
-        loop {
-            match rx.recv().await {
-                Ok(event) if event.is_terminal() => break,
-                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                Err(e) => panic!("the job's events closed early: {e}"),
-            }
-        }
-        state.jobs.get(&id).expect("the job exists")
-    };
-    tokio::time::timeout(END, wait)
-        .await
-        .expect("the job finishes")
+    common::accepted(status, body, "playbook_run")
 }
 
 /// The run outcome of a job that must have succeeded.
@@ -161,6 +131,30 @@ async fn a_failing_program_is_a_succeeded_job() {
 
     let outcome = run_outcome(finished(&state, id).await);
     assert!(!outcome.execution.success(), "{:?}", outcome.execution);
+}
+
+/// catches: a run that takes a person's authority without being told to, or one that was
+/// told to and does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_writes_as_a_person_only_when_asked() {
+    let db = synced().await;
+    let state = state(ServerConfig::default());
+    for (body, class, tier) in [
+        (json!({}), "agent", "llm"),
+        (json!({ "as_human": false }), "agent", "llm"),
+        (json!({ "as_human": true }), "human", "user-stated"),
+    ] {
+        let (status, answer) = run(&state, &db.0, "playbooks/state", body.clone()).await;
+        let outcome = run_outcome(finished(&state, accepted(status, &answer)).await);
+        assert!(outcome.execution.success(), "{:?}", outcome.execution);
+        let path = format!("/api/v1/db/{}/runs/{}", db.0, outcome.run_id);
+        let (status, page) = send(state.clone(), Method::GET, &path, None).await;
+        assert_eq!(status, 200, "{body}: {page}");
+        assert_eq!(page["run"]["actor_class"], class, "{body}: {page}");
+        let beliefs = &page["run"]["beliefs"]["items"];
+        assert_eq!(beliefs[0]["entrenchment"], tier, "{body}: {page}");
+        assert_eq!(beliefs[0]["owners"], json!(["system"]), "{body}: {page}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -317,10 +311,10 @@ async fn episodes(db: &str) -> usize {
     }
 }
 
-/// Starts `remember_then_loop` on `db` and waits until it has written its episode,
+/// Starts `observe_then_loop` on `db` and waits until it has written its episode,
 /// so it is inside the sandbox.
 async fn running_loop(state: &AppState, db: &str) -> JobId {
-    let (status, body) = run(state, db, "playbooks/remember_then_loop", json!({})).await;
+    let (status, body) = run(state, db, "playbooks/observe_then_loop", json!({})).await;
     let id = accepted(status, &body);
     let marked = async {
         while episodes(db).await == 0 {
@@ -331,16 +325,6 @@ async fn running_loop(state: &AppState, db: &str) -> JobId {
         .await
         .expect("the playbook wrote its marker episode");
     id
-}
-
-async fn cancel(state: &AppState, id: JobId) -> (u16, Value) {
-    send(
-        state.clone(),
-        Method::POST,
-        &format!("/api/v1/jobs/{id}/cancel"),
-        None,
-    )
-    .await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -496,7 +480,7 @@ async fn a_running_playbooks_log_reaches_its_stream_before_it_ends() {
 
     let db = synced().await;
     let state = state(ServerConfig::default());
-    let (status, body) = run(&state, &db.0, "playbooks/remember_then_loop", json!({})).await;
+    let (status, body) = run(&state, &db.0, "playbooks/observe_then_loop", json!({})).await;
     let id = accepted(status, &body);
 
     let req = Request::builder()

@@ -4,8 +4,8 @@
 mod common;
 
 use axum::http::Method;
-use common::{created, runtime, send, state};
-use gecko_runtime::{ActorName, DerivationMethod, DeriveOpts, ProvenanceSource};
+use common::{belief, created, runtime, send, state};
+use gecko_runtime::ActorName;
 use gecko_server::config::ServerConfig;
 use serde_json::Value;
 
@@ -13,27 +13,12 @@ async fn get(path: &str) -> (u16, Value) {
     send(state(ServerConfig::default()), Method::GET, path, None).await
 }
 
-/// A run in which `actor` derived one private belief; its id.
+/// A run in which `actor` wrote one private belief; its id.
 async fn private_run(db: &str, actor: &str) -> String {
-    runtime()
+    let db = runtime()
         .database(db.to_string())
-        .with_actor(ActorName::try_from(actor.to_string()).unwrap())
-        .mem_session()
-        .derive(DeriveOpts {
-            visibility: None,
-            text: format!("{actor}'s view"),
-            evidence: vec![],
-            method: DerivationMethod::HumanAssertion,
-            confidence: Some(0.5),
-            valid_from: None,
-            valid_to: None,
-            source: ProvenanceSource::Tool {
-                name: "derive".into(),
-            },
-        })
-        .await
-        .expect("derive")
-        .run_id
+        .with_actor(ActorName::try_from(actor.to_string()).unwrap());
+    belief(&db, &format!("{actor}'s view")).await.1
 }
 
 fn field(body: &Value) -> &str {
@@ -50,6 +35,7 @@ async fn runs_routes_serve_and_accept_view_as() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["actor"], "alice", "{body}");
     assert_eq!(body["runs"][0]["run_id"], run.as_str(), "{body}");
+    assert_eq!(body["runs"][0]["actor_class"], "human", "{body}");
     assert_eq!(body["runs"][0]["counts"]["beliefs"], 1, "{body}");
     assert_eq!(body["has_more"], false, "{body}");
     assert_eq!(body["next_cursor"], Value::Null, "{body}");
@@ -66,7 +52,7 @@ async fn runs_routes_serve_and_accept_view_as() {
     assert_eq!(body["run"]["actor"], "alice", "{body}");
     assert_eq!(
         body["run"]["tools"],
-        serde_json::json!(["derive"]),
+        serde_json::json!(["assert"]),
         "{body}"
     );
     assert_eq!(body["run"]["beliefs"]["items"].as_array().unwrap().len(), 1);

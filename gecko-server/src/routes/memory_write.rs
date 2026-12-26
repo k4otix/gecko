@@ -1,15 +1,14 @@
 //! The direct memory writes. Each runs as the configured actor with a `manual`
-//! source, in a fresh memory session of its own, under a shared hold on the
-//! database; the bodies carry no actor or source, so neither can be chosen by a
-//! client.
+//! source and a person's authority, in a fresh memory session of its own, under a
+//! shared hold on the database; the bodies carry no actor, source or run, so none can
+//! be chosen by a client.
 
 use axum::extract::State;
 use chrono::{DateTime, Utc};
 use gecko_runtime::{
-    ContestOpts, ContestOutcome, DerivationMethod, DeriveOpts, DeriveOutcome, Entrenchment,
-    KebabDerivationMethod, KebabEntrenchment, KebabVisibility, ProvenanceSource, RememberOpts,
-    RememberOutcome, RestsOnOpts, RestsOnOutcome, RetractOpts, RetractOutcome, SupersedeMode,
-    SupersedeOpts, SupersedeOutcome, Visibility, kebab,
+    AssertOpts, AssertOutcome, Audience, BeliefDraft, ContestOpts, ContestOutcome, EndOpts,
+    EndOutcome, KebabAudience, KebabMethod, KebabTier, Method, ObserveOpts, ObserveOutcome,
+    ProvenanceSource, RestsOnOpts, RestsOnOutcome, Tier, WithdrawOpts, WithdrawOutcome, kebab,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -25,25 +24,12 @@ use crate::state::AppState;
 const TAG: &str = "memory";
 
 /// Errors an episode write, which names no id, can answer with.
-const EPISODE_WRITE_ERRORS: [&str; 9] = [
+const EPISODE_WRITE_ERRORS: [&str; 10] = [
     "INVALID_INPUT",
     "INVALID_JSON",
     "DATABASE_NOT_FOUND",
     "CONFLICT",
-    "CONFIG_ERROR",
-    "SCHEMA_MISSING",
-    "STORAGE_ERROR",
-    "TYPEDB_AUTH_FAILED",
-    "TYPEDB_CONNECTION_CONFIG",
-];
-
-/// Errors a write through the semantic index that names ids can answer with.
-const INDEXED_WRITE_ERRORS: [&str; 10] = [
-    "INVALID_INPUT",
-    "INVALID_JSON",
-    "NOT_FOUND",
-    "DATABASE_NOT_FOUND",
-    "CONFLICT",
+    "LEDGER_CONTENDED",
     "CONFIG_ERROR",
     "SCHEMA_MISSING",
     "STORAGE_ERROR",
@@ -53,12 +39,13 @@ const INDEXED_WRITE_ERRORS: [&str; 10] = [
 
 /// Errors a write through the semantic index that checks a belief's entrenchment
 /// tier can answer with.
-const TIERED_WRITE_ERRORS: [&str; 11] = [
+const TIERED_WRITE_ERRORS: [&str; 12] = [
     "INVALID_INPUT",
     "INVALID_JSON",
     "NOT_FOUND",
     "DATABASE_NOT_FOUND",
     "CONFLICT",
+    "LEDGER_CONTENDED",
     "ENTRENCHMENT_VIOLATION",
     "CONFIG_ERROR",
     "SCHEMA_MISSING",
@@ -67,20 +54,37 @@ const TIERED_WRITE_ERRORS: [&str; 11] = [
     "TYPEDB_CONNECTION_CONFIG",
 ];
 
-/// Errors a write that never touches the semantic index can answer with.
-const GRAPH_WRITE_ERRORS: [&str; 9] = [
+/// Errors a contest, which never touches the semantic index, can answer with.
+const CONTEST_ERRORS: [&str; 10] = [
     "INVALID_INPUT",
     "INVALID_JSON",
     "NOT_FOUND",
     "DATABASE_NOT_FOUND",
     "CONFLICT",
+    "LEDGER_CONTENDED",
     "SCHEMA_MISSING",
     "STORAGE_ERROR",
     "TYPEDB_AUTH_FAILED",
     "TYPEDB_CONNECTION_CONFIG",
 ];
 
-/// An episode to remember.
+/// Errors a rests-on can answer with: a contest's, and the refusal of a resting belief
+/// above the caller's tier.
+const RESTS_ON_ERRORS: [&str; 11] = [
+    "INVALID_INPUT",
+    "INVALID_JSON",
+    "NOT_FOUND",
+    "DATABASE_NOT_FOUND",
+    "CONFLICT",
+    "LEDGER_CONTENDED",
+    "ENTRENCHMENT_VIOLATION",
+    "SCHEMA_MISSING",
+    "STORAGE_ERROR",
+    "TYPEDB_AUTH_FAILED",
+    "TYPEDB_CONNECTION_CONFIG",
+];
+
+/// An episode to record.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EpisodeBody {
@@ -90,20 +94,21 @@ pub struct EpisodeBody {
     pub event_time: Option<DateTime<Utc>>,
 }
 
-/// A belief to derive.
+/// A belief to assert.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BeliefBody {
     /// The belief.
     pub text: String,
-    /// The memory ids it is derived from, each named once; empty when absent.
+    /// How it came about; it sets the belief's entrenchment tier.
+    #[serde(with = "kebab")]
+    #[schemars(with = "KebabMethod")]
+    pub method: Method,
+    /// The memory ids it is derived from, observations included, each named once; empty
+    /// when absent.
     #[serde(default)]
     pub evidence: Vec<String>,
-    /// How it was derived; it sets the belief's entrenchment tier.
-    #[serde(with = "kebab")]
-    #[schemars(with = "KebabDerivationMethod")]
-    pub method: DerivationMethod,
-    /// How sure the writer is, in `[0, 1]`.
+    /// How sure the writer is, in `[0, 1]`, and below 1 for `llm-synthesis`.
     pub confidence: Option<f64>,
     /// When it starts to hold, RFC 3339; the time of the request when absent.
     pub valid_from: Option<DateTime<Utc>>,
@@ -111,55 +116,77 @@ pub struct BeliefBody {
     pub valid_to: Option<DateTime<Utc>>,
     /// Who may see it; private when absent.
     #[serde(default, with = "kebab::option")]
-    #[schemars(with = "Option<KebabVisibility>")]
-    pub visibility: Option<Visibility>,
+    #[schemars(with = "Option<KebabAudience>")]
+    pub visibility: Option<Audience>,
+    /// Write it also beside a belief that says nearly the same. False when absent. Not
+    /// together with `replaces`.
+    #[serde(default)]
+    pub proceed: bool,
+    /// The belief this one corrects, which ends with this one as its successor.
+    pub replaces: Option<String>,
 }
 
-/// A belief replacing the one named by `?id=`.
+/// A new belief that succeeds an ended one.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct SupersedeBody {
+pub struct SuccessorBody {
     /// The new belief.
     pub text: String,
-    /// Why the old belief is replaced.
-    pub reason: Option<String>,
-    /// How sure the writer is, in `[0, 1]`.
+    /// How it came about; it sets its tier, which is never below the ended belief's.
+    #[serde(with = "kebab")]
+    #[schemars(with = "KebabMethod")]
+    pub method: Method,
+    /// How sure the writer is, in `[0, 1]`, and below 1 for `llm-synthesis`.
     pub confidence: Option<f64>,
-    /// When the new belief starts to hold, RFC 3339.
-    pub valid_from: Option<DateTime<Utc>>,
-    /// When it stops holding, RFC 3339.
-    pub valid_to: Option<DateTime<Utc>>,
-    /// `world-change`: the old belief held until the new one starts; `correction`:
-    /// the old belief never held.
-    pub mode: SupersedeMode,
-    /// The new belief's tier, never below the old one's; the old one's when absent.
-    #[serde(default, with = "kebab::option")]
-    #[schemars(with = "Option<KebabEntrenchment>")]
-    pub entrenchment: Option<Entrenchment>,
-    /// Who may see the new belief; the old one's when absent. A team or shared
-    /// belief cannot be replaced by a private one: retract it instead.
-    #[serde(default, with = "kebab::option")]
-    #[schemars(with = "Option<KebabVisibility>")]
-    pub visibility: Option<Visibility>,
-    /// The new belief makes the same claim as the old one, for example at a higher tier. It
-    /// then rests on each assumption of the old one that the caller can see, and retracting
-    /// it reports what depends on the old one. Requires mode `correction`. The server takes
-    /// the caller's word: it does not compare the texts. False when absent.
+    /// The memory ids it is derived from, observations included, each named once; empty
+    /// when absent.
     #[serde(default)]
-    pub same_claim: bool,
+    pub evidence: Vec<String>,
+    /// When it starts to hold, RFC 3339; with `effective_at` it must equal that. When
+    /// both bounds are absent, the successor holds from `effective_at` on, or without
+    /// one for the ended belief's own window.
+    pub valid_from: Option<DateTime<Utc>>,
+    /// When it stops holding, RFC 3339. Given alone, the window starts at
+    /// `effective_at`, or at the time of the request without one.
+    pub valid_to: Option<DateTime<Utc>>,
+    /// Who may see it; the ended belief's when absent. A team belief has no private
+    /// successor.
+    #[serde(default, with = "kebab::option")]
+    #[schemars(with = "Option<KebabAudience>")]
+    pub visibility: Option<Audience>,
 }
 
-/// The retraction of the belief named by `?id=`.
+/// The ending of the belief named by `?id=`.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct RetractBody {
+pub struct EndBody {
+    /// Why it ends.
+    pub reason: Option<String>,
+    /// Until when it holds, RFC 3339. When absent, the belief is ended as never having
+    /// held.
+    pub effective_at: Option<DateTime<Utc>>,
+    /// A new belief to replace it: a correction, or with `effective_at` what holds from
+    /// then on.
+    pub successor: Option<SuccessorBody>,
+    /// The successor makes the same claim as the ended belief, for example at a higher
+    /// tier. It then rests on each assumption of the ended one that the caller can see.
+    /// Requires `successor` and no `effective_at`. The server takes the caller's word: it
+    /// does not compare the texts. False when absent.
+    #[serde(default)]
+    pub same_claim: bool,
+    /// The most entrenched tier to end; a belief above it is refused with nothing
+    /// written. No cap when absent.
+    #[serde(default, with = "kebab::option")]
+    #[schemars(with = "Option<KebabTier>")]
+    pub max_entrenchment: Option<Tier>,
+}
+
+/// The withdrawal of the edge or anomaly named by `?id=`.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WithdrawBody {
     /// Why it is withdrawn.
     pub reason: Option<String>,
-    /// The most entrenched tier to retract; a belief above it is refused with
-    /// nothing written. No cap when absent.
-    #[serde(default, with = "kebab::option")]
-    #[schemars(with = "Option<KebabEntrenchment>")]
-    pub max_entrenchment: Option<Entrenchment>,
 }
 
 /// Claims that cannot all hold.
@@ -185,42 +212,45 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
     r.post(
         "/api/v1/db/{db}/memory/episodes",
         Op {
-            id: "rememberEpisode",
+            id: "observe",
             summary: "Record an episode",
             tag: TAG,
             errors: &EPISODE_WRITE_ERRORS,
         },
-        remember,
+        observe,
     )
     .post(
         "/api/v1/db/{db}/memory/beliefs",
         Op {
-            id: "deriveBelief",
-            summary: "Derive a belief from evidence",
-            tag: TAG,
-            errors: &INDEXED_WRITE_ERRORS,
-        },
-        derive,
-    )
-    .post(
-        "/api/v1/db/{db}/memory/supersede",
-        Op {
-            id: "supersedeBelief",
-            summary: "Replace a belief with a new one",
+            id: "assertBelief",
+            summary: "Write a belief, or answer with the beliefs that already say nearly \
+                      the same",
             tag: TAG,
             errors: &TIERED_WRITE_ERRORS,
         },
-        supersede,
+        assert,
     )
     .post(
-        "/api/v1/db/{db}/memory/retract",
+        "/api/v1/db/{db}/memory/end",
         Op {
-            id: "retractBelief",
-            summary: "Withdraw a belief and list the current beliefs resting on it",
+            id: "endBelief",
+            summary: "End a belief, with or without a successor, and list the beliefs \
+                      that directly depended on it",
             tag: TAG,
             errors: &TIERED_WRITE_ERRORS,
         },
-        retract,
+        end,
+    )
+    .post(
+        "/api/v1/db/{db}/memory/withdraw",
+        Op {
+            id: "withdraw",
+            summary: "Make an ending, a rests-on or a contradiction stop counting, by its \
+                      edge id or its anomaly",
+            tag: TAG,
+            errors: &TIERED_WRITE_ERRORS,
+        },
+        withdraw,
     )
     .post(
         "/api/v1/db/{db}/memory/anomalies",
@@ -228,7 +258,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
             id: "contestBeliefs",
             summary: "Open an anomaly over beliefs that cannot all hold",
             tag: TAG,
-            errors: &GRAPH_WRITE_ERRORS,
+            errors: &CONTEST_ERRORS,
         },
         contest,
     )
@@ -238,7 +268,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
             id: "restsOn",
             summary: "Record the assumptions a belief rests on",
             tag: TAG,
-            errors: &GRAPH_WRITE_ERRORS,
+            errors: &RESTS_ON_ERRORS,
         },
         rests_on,
     )
@@ -252,92 +282,89 @@ fn hold(state: &AppState, db: &WriteDb) -> Result<HoldGuard, ApiError> {
         .map_err(ApiError::from)
 }
 
-async fn remember(
+async fn observe(
     State(state): State<AppState>,
     db: WriteDb,
     ApiJson(body): ApiJson<EpisodeBody>,
-) -> ApiResult<RememberOutcome> {
+) -> ApiResult<ObserveOutcome> {
     let guard = hold(&state, &db)?;
-    let opts = RememberOpts {
+    let opts = ObserveOpts {
         text: body.text,
         event_time: body.event_time,
         source: ProvenanceSource::Manual,
     };
-    let session = db.0.mem_session();
-    run_held(guard, async move { session.remember(opts).await }).await
+    let session = db.session();
+    run_held(guard, async move { session.observe(opts).await }).await
 }
 
-async fn derive(
+async fn assert(
     State(state): State<AppState>,
     db: WriteDb,
     ApiJson(body): ApiJson<BeliefBody>,
-) -> ApiResult<DeriveOutcome> {
+) -> ApiResult<AssertOutcome> {
     let guard = hold(&state, &db)?;
-    let opts = DeriveOpts {
-        text: body.text,
-        evidence: body.evidence,
-        method: body.method,
-        confidence: body.confidence,
-        valid_from: body.valid_from,
-        valid_to: body.valid_to,
-        visibility: body.visibility,
+    let opts = AssertOpts {
+        draft: BeliefDraft {
+            text: body.text,
+            method: Some(body.method),
+            evidence: body.evidence,
+            confidence: body.confidence,
+            valid_from: body.valid_from,
+            valid_to: body.valid_to,
+            visibility: body.visibility,
+        },
+        proceed: body.proceed,
+        replaces: body.replaces,
         source: ProvenanceSource::Manual,
     };
-    let session = db.0.mem_session();
-    run_held(guard, async move { session.derive(opts).await }).await
+    let session = db.session();
+    run_held(guard, async move { session.assert(opts).await }).await
 }
 
-async fn supersede(
+async fn end(
     State(state): State<AppState>,
     db: WriteDb,
     ApiQuery(q): ApiQuery<IdQuery>,
-    ApiJson(body): ApiJson<SupersedeBody>,
-) -> ApiResult<SupersedeOutcome> {
-    let old = required_id(&q.id)?.to_string();
-    let guard = hold(&state, &db)?;
-    let opts = SupersedeOpts {
-        old,
-        text: body.text,
-        reason: body.reason,
-        confidence: body.confidence,
-        valid_from: body.valid_from,
-        valid_to: body.valid_to,
-        mode: body.mode,
-        tier: body.entrenchment.map_or(
-            gecko_runtime::SupersedeTier::Inherit,
-            gecko_runtime::SupersedeTier::Entrenchment,
-        ),
-        visibility: body.visibility,
-        same_claim: body.same_claim,
-        source: ProvenanceSource::Manual,
-    };
-    let session = db.0.mem_session();
-    run_held(guard, async move {
-        // The route names the old belief `id`.
-        session
-            .supersede(opts)
-            .await
-            .map_err(|e| e.with_field_renamed("old", "id"))
-    })
-    .await
-}
-
-async fn retract(
-    State(state): State<AppState>,
-    db: WriteDb,
-    ApiQuery(q): ApiQuery<IdQuery>,
-    ApiJson(body): ApiJson<RetractBody>,
-) -> ApiResult<RetractOutcome> {
+    ApiJson(body): ApiJson<EndBody>,
+) -> ApiResult<EndOutcome> {
     let id = required_id(&q.id)?.to_string();
     let guard = hold(&state, &db)?;
-    let opts = RetractOpts {
+    let opts = EndOpts {
         id,
         reason: body.reason,
+        effective_at: body.effective_at,
+        successor: body.successor.map(|s| BeliefDraft {
+            text: s.text,
+            method: Some(s.method),
+            evidence: s.evidence,
+            confidence: s.confidence,
+            valid_from: s.valid_from,
+            valid_to: s.valid_to,
+            visibility: s.visibility,
+        }),
+        same_claim: body.same_claim,
         max_entrenchment: body.max_entrenchment,
         source: ProvenanceSource::Manual,
     };
-    let session = db.0.mem_session();
-    run_held(guard, async move { session.retract(opts).await }).await
+    let session = db.session();
+    run_held(guard, async move { session.end(opts).await }).await
+}
+
+async fn withdraw(
+    State(state): State<AppState>,
+    db: WriteDb,
+    ApiQuery(q): ApiQuery<IdQuery>,
+    ApiJson(body): ApiJson<WithdrawBody>,
+) -> ApiResult<WithdrawOutcome> {
+    let id = required_id(&q.id)?.to_string();
+    let guard = hold(&state, &db)?;
+    let opts = WithdrawOpts {
+        id,
+        reason: body.reason,
+        source: ProvenanceSource::Manual,
+    };
+    let session = db.session();
+    run_held(guard, async move { session.withdraw(opts).await }).await
 }
 
 async fn contest(
@@ -350,7 +377,7 @@ async fn contest(
         claims: body.claims,
         source: ProvenanceSource::Manual,
     };
-    let session = db.0.mem_session();
+    let session = db.session();
     run_held(guard, async move { session.contest(opts).await }).await
 }
 
@@ -365,7 +392,7 @@ async fn rests_on(
         assumptions: body.assumptions,
         source: ProvenanceSource::Manual,
     };
-    let session = db.0.mem_session();
+    let session = db.session();
     run_held(guard, async move { session.rests_on(opts).await }).await
 }
 
@@ -382,8 +409,8 @@ mod tests {
         for (path, body) in [
             ("/api/v1/db/{db}/memory/episodes", "EpisodeBody"),
             ("/api/v1/db/{db}/memory/beliefs", "BeliefBody"),
-            ("/api/v1/db/{db}/memory/supersede", "SupersedeBody"),
-            ("/api/v1/db/{db}/memory/retract", "RetractBody"),
+            ("/api/v1/db/{db}/memory/end", "EndBody"),
+            ("/api/v1/db/{db}/memory/withdraw", "WithdrawBody"),
             ("/api/v1/db/{db}/memory/anomalies", "AnomalyBody"),
             ("/api/v1/db/{db}/memory/rests-on", "RestsOnBody"),
         ] {
@@ -400,8 +427,8 @@ mod tests {
             );
         }
         for path in [
-            "/api/v1/db/{db}/memory/supersede",
-            "/api/v1/db/{db}/memory/retract",
+            "/api/v1/db/{db}/memory/end",
+            "/api/v1/db/{db}/memory/withdraw",
         ] {
             let write = op(path);
             let id = write["parameters"]
@@ -412,6 +439,27 @@ mod tests {
                 .unwrap_or_else(|| panic!("{path}: {write}"));
             assert_eq!(id["required"], true, "{path}");
         }
+    }
+
+    /// catches: a write route, now or later, that does not tell its clients to expect a
+    /// lost race for the ledger.
+    #[test]
+    fn every_memory_and_cyber_write_documents_contention() {
+        let doc = crate::openapi().as_json().clone();
+        let mut writes = Vec::new();
+        for (path, item) in doc["paths"].as_object().unwrap() {
+            let ledger = path.contains("/memory/") || path.contains("/cyber/");
+            let answers = &item["post"]["responses"];
+            // A recall and the sync jobs do not change what is believed.
+            if !ledger || answers["200"].is_null() || path.ends_with("/recall") {
+                continue;
+            }
+            let conflict = answers["409"]["description"].as_str().unwrap_or_default();
+            assert!(conflict.contains("LEDGER_CONTENDED"), "{path}: {conflict}");
+            writes.push(path);
+        }
+        let cyber = if cfg!(feature = "cyber") { 4 } else { 0 };
+        assert_eq!(writes.len(), 6 + cyber, "{writes:?}");
     }
 
     #[test]
@@ -427,28 +475,17 @@ mod tests {
             "{method}"
         );
         assert_eq!(schemas["BeliefBody"]["required"], json!(["text", "method"]));
-        for (body, field) in [
-            ("RetractBody", "max_entrenchment"),
-            ("SupersedeBody", "entrenchment"),
-        ] {
-            let tiers = &schemas[body]["properties"][field]["enum"];
-            assert!(
-                tiers.as_array().unwrap().contains(&json!("user-stated")),
-                "{body}: {tiers}"
-            );
-        }
-        let modes: Vec<&Value> = schemas["SupersedeMode"]["oneOf"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|m| &m["const"])
-            .collect();
-        assert_eq!(modes, [&json!("world-change"), &json!("correction")]);
+        let tiers = &schemas["EndBody"]["properties"]["max_entrenchment"]["enum"];
+        assert!(
+            tiers.as_array().unwrap().contains(&json!("user-stated")),
+            "{tiers}"
+        );
         for body in [
             "EpisodeBody",
             "BeliefBody",
-            "SupersedeBody",
-            "RetractBody",
+            "SuccessorBody",
+            "EndBody",
+            "WithdrawBody",
             "AnomalyBody",
             "RestsOnBody",
         ] {

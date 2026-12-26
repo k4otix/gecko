@@ -1,21 +1,21 @@
 //! The cyber detection routes. Reads count only the claims and verdicts the actor
-//! may see, as the configured actor or as `view_as`; the two writes run as the
-//! configured actor with a `manual` source in a fresh memory session, under a shared
-//! hold on the database, and write the visibility the body names (`private` when it
-//! names none). Every route is `403 FEATURE_DISABLED` unless the config enables the
-//! cyber extension.
+//! may see, as the configured actor or as `view_as`; the writes run as the configured
+//! actor with a `manual` source and a person's authority, in a fresh memory session
+//! under a shared hold on the database, and write the visibility the body names
+//! (`private` when it names none). Every route is `403 FEATURE_DISABLED` unless the
+//! config enables the cyber extension.
 
 use axum::extract::{FromRequestParts, State};
 use axum::http::request::Parts;
 use chrono::{DateTime, Utc};
 use gecko_runtime::{
-    BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DerivationMethod, DetectionOpts,
+    Audience, BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DetectionOpts,
     DetectionOutcome, DetectionVerdict, DetectionsOutcome, DispositionOpts, DispositionOutcome,
-    KebabDerivationMethod, KebabVisibility, MatrixOpts, MatrixOutcome, NavigatorLayer,
+    KebabAudience, KebabMethod, MatrixOpts, MatrixOutcome, Method, NavigatorLayer,
     NeighborhoodOpts, NeighborhoodOutcome, PrecisionOpts, PrecisionOutcome, PrecisionWindow,
     PromoteClaimOpts, PromoteClaimOutcome, ProvenanceSource, ReviseDispositionOpts,
     ReviseDispositionOutcome, SensorsOutcome, SourceRecommendationOutcome, StixCatalogOpts,
-    StixCatalogOutcome, Visibility, kebab,
+    StixCatalogOutcome, kebab,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -58,7 +58,7 @@ const JUDGED_READ_ERRORS: [&str; 9] = [
 ];
 
 /// Errors a cyber write can answer with.
-const WRITE_ERRORS: [&str; 13] = [
+const WRITE_ERRORS: [&str; 14] = [
     "INVALID_INPUT",
     "INVALID_JSON",
     "ENTRENCHMENT_VIOLATION",
@@ -66,6 +66,7 @@ const WRITE_ERRORS: [&str; 13] = [
     "FEATURE_DISABLED",
     "CONFIG_ERROR",
     "CONFLICT",
+    "LEDGER_CONTENDED",
     "NOT_FOUND",
     "SCHEMA_ERROR",
     "SCHEMA_MISSING",
@@ -218,8 +219,8 @@ pub struct ClaimBody {
     pub technique_id: String,
     /// How the claim was established.
     #[serde(with = "kebab")]
-    #[schemars(with = "KebabDerivationMethod")]
-    pub method: DerivationMethod,
+    #[schemars(with = "KebabMethod")]
+    pub method: Method,
     /// How sure the writer is, in `[0, 1]`.
     pub confidence: f64,
     /// The memory ids the claim is derived from, each named once; empty when absent.
@@ -227,8 +228,8 @@ pub struct ClaimBody {
     pub evidence: Vec<String>,
     /// Who may see the claim; `private` when absent.
     #[serde(default, with = "kebab::option")]
-    #[schemars(with = "Option<KebabVisibility>")]
-    pub visibility: Option<Visibility>,
+    #[schemars(with = "Option<KebabAudience>")]
+    pub visibility: Option<Audience>,
 }
 
 /// A verdict on a detection's alert.
@@ -241,15 +242,15 @@ pub struct DispositionBody {
     pub verdict: DetectionVerdict,
     /// How the verdict was reached.
     #[serde(with = "kebab")]
-    #[schemars(with = "KebabDerivationMethod")]
-    pub method: DerivationMethod,
+    #[schemars(with = "KebabMethod")]
+    pub method: Method,
     /// The memory ids the verdict is derived from, each named once; empty when absent.
     #[serde(default)]
     pub evidence: Vec<String>,
     /// Who may see the verdict; `private` when absent.
     #[serde(default, with = "kebab::option")]
-    #[schemars(with = "Option<KebabVisibility>")]
-    pub visibility: Option<Visibility>,
+    #[schemars(with = "Option<KebabAudience>")]
+    pub visibility: Option<Audience>,
 }
 
 /// A claim to replace by a revised one.
@@ -260,8 +261,8 @@ pub struct PromoteClaimBody {
     pub belief_id: String,
     /// How the revised claim was established.
     #[serde(with = "kebab")]
-    #[schemars(with = "KebabDerivationMethod")]
-    pub method: DerivationMethod,
+    #[schemars(with = "KebabMethod")]
+    pub method: Method,
     /// How sure the writer is, in `[0, 1]`.
     pub confidence: f64,
     /// The memory ids the revised claim is derived from, each named once; empty when absent.
@@ -269,8 +270,8 @@ pub struct PromoteClaimBody {
     pub evidence: Vec<String>,
     /// Who may see the revised claim; the replaced claim's visibility when absent.
     #[serde(default, with = "kebab::option")]
-    #[schemars(with = "Option<KebabVisibility>")]
-    pub visibility: Option<Visibility>,
+    #[schemars(with = "Option<KebabAudience>")]
+    pub visibility: Option<Audience>,
     /// Why the claim is replaced; required and not blank.
     pub reason: String,
 }
@@ -285,15 +286,15 @@ pub struct ReviseDispositionBody {
     pub verdict: DetectionVerdict,
     /// How the revised verdict was reached.
     #[serde(with = "kebab")]
-    #[schemars(with = "KebabDerivationMethod")]
-    pub method: DerivationMethod,
+    #[schemars(with = "KebabMethod")]
+    pub method: Method,
     /// The memory ids the revised verdict is derived from, each named once; empty when absent.
     #[serde(default)]
     pub evidence: Vec<String>,
     /// Who may see the revised verdict; the replaced verdict's visibility when absent.
     #[serde(default, with = "kebab::option")]
-    #[schemars(with = "Option<KebabVisibility>")]
-    pub visibility: Option<Visibility>,
+    #[schemars(with = "Option<KebabAudience>")]
+    pub visibility: Option<Audience>,
     /// Why the verdict is replaced; required and not blank.
     pub reason: String,
 }
@@ -603,13 +604,13 @@ async fn claim(
     let opts = ClaimOpts {
         logic_id: body.logic_id,
         technique_id: body.technique_id,
-        method: body.method,
+        method: Some(body.method),
         confidence: body.confidence,
         evidence: body.evidence,
-        visibility: body.visibility.unwrap_or(Visibility::Private),
+        visibility: body.visibility.unwrap_or(Audience::Private),
         source: ProvenanceSource::Manual,
     };
-    let session = db.0.mem_session();
+    let session = db.session();
     run_held(guard, async move { session.claim(opts).await }).await
 }
 
@@ -623,12 +624,12 @@ async fn disposition(
     let opts = DispositionOpts {
         logic_id: body.logic_id,
         verdict: body.verdict,
-        method: body.method,
+        method: Some(body.method),
         evidence: body.evidence,
-        visibility: body.visibility.unwrap_or(Visibility::Private),
+        visibility: body.visibility.unwrap_or(Audience::Private),
         source: ProvenanceSource::Manual,
     };
-    let session = db.0.mem_session();
+    let session = db.session();
     run_held(guard, async move { session.disposition(opts).await }).await
 }
 
@@ -641,14 +642,14 @@ async fn promote_claim(
     let guard = hold(&state, &db)?;
     let opts = PromoteClaimOpts {
         belief_id: body.belief_id,
-        method: body.method,
+        method: Some(body.method),
         confidence: body.confidence,
         evidence: body.evidence,
         visibility: body.visibility,
         reason: body.reason,
         source: ProvenanceSource::Manual,
     };
-    let session = db.0.mem_session();
+    let session = db.session();
     run_held(guard, async move { session.promote_claim(opts).await }).await
 }
 
@@ -662,12 +663,12 @@ async fn revise_disposition(
     let opts = ReviseDispositionOpts {
         belief_id: body.belief_id,
         verdict: body.verdict,
-        method: body.method,
+        method: Some(body.method),
         evidence: body.evidence,
         visibility: body.visibility,
         reason: body.reason,
         source: ProvenanceSource::Manual,
     };
-    let session = db.0.mem_session();
+    let session = db.session();
     run_held(guard, async move { session.revise_disposition(opts).await }).await
 }

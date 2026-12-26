@@ -1,5 +1,5 @@
-//! The audit reads: the timeline of supersedes and retracts, the belief diff between
-//! two recorded times, and the anomaly queue, each read as `view_as` when given.
+//! The audit reads: the timeline of endings and withdrawals, the belief diff
+//! between two recorded times, and the anomaly queue, each read as `view_as` when given.
 
 use std::num::NonZeroUsize;
 
@@ -61,7 +61,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         "/api/v1/db/{db}/memory/timeline",
         Op {
             id: "memoryTimeline",
-            summary: "One page of the supersedes and retracts the actor can see, newest \
+            summary: "One page of the endings and withdrawals the actor can see, newest \
                       first by recorded time",
             tag: TAG,
             errors: &GRAPH_READ_ERRORS,
@@ -84,7 +84,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         Op {
             id: "listAnomalies",
             summary: "One page of the anomalies with at least two claims the actor can \
-                      see, newest first, each active or resolved",
+                      see, newest first, each active, resolved or dismissed",
             tag: TAG,
             errors: &GRAPH_READ_ERRORS,
         },

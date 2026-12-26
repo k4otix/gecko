@@ -15,37 +15,21 @@
             ]
           },
           "entrenchment": {
-            "default": null,
             "enum": [
-              "axiom",
-              "user-stated",
-              "tool-derived",
-              "inferred",
               "llm",
-              null
+              "tool-derived",
+              "user-stated"
             ],
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "method": {
-            "default": null,
-            "description": "How it was derived; `None` for a claim with no evidence.",
+            "description": "How it came about.",
             "enum": [
-              "type-join",
-              "cardinality",
-              "functional-dependency",
-              "type-db-function",
-              "external-tool",
               "human-assertion",
-              "llm-synthesis",
-              null
+              "external-tool",
+              "llm-synthesis"
             ],
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "owners": {
             "description": "Its owners' agent ids, sorted.",
@@ -64,15 +48,14 @@
             "$ref": "#/components/schemas/TechniqueRef"
           },
           "valid_from": {
-            "description": "The start of its interval holding at the point.",
+            "description": "The start of its window.",
             "format": "date-time",
             "type": "string"
           },
           "visibility": {
             "enum": [
               "private",
-              "team",
-              "shared"
+              "team"
             ],
             "type": "string"
           }
@@ -91,7 +74,7 @@
         "type": "object"
       },
       "AddedBelief": {
-        "description": "A belief held at `to` but not at `from`.",
+        "description": "A belief that held at `to` but not at `from`.",
         "properties": {
           "cause": {
             "$ref": "#/components/schemas/AddedCause"
@@ -104,29 +87,31 @@
             ]
           },
           "contested": {
-            "description": "Whether a contradiction over it has another claim visible to the actor.",
+            "description": "Whether a contradiction in force has another claim the reader can see.",
             "type": "boolean"
           },
           "entrenchment": {
-            "default": null,
+            "description": "The tier of its method.",
             "enum": [
-              "axiom",
-              "user-stated",
-              "tool-derived",
-              "inferred",
               "llm",
-              null
+              "tool-derived",
+              "user-stated"
             ],
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "holds_now": {
-            "description": "Whether a currently believed interval holds at the scope's time.",
+            "description": "Whether it holds at the scope's time.",
             "type": "boolean"
           },
           "id": {
+            "type": "string"
+          },
+          "method": {
+            "enum": [
+              "human-assertion",
+              "external-tool",
+              "llm-synthesis"
+            ],
             "type": "string"
           },
           "owners": {
@@ -136,7 +121,7 @@
             "type": "array"
           },
           "recorded_from": {
-            "description": "The earliest `recorded-from` across all its intervals; `None` only for a\nbelief stored without one, which the schema forbids.",
+            "description": "When it was written. The ledger's schema requires it.",
             "format": "date-time",
             "type": [
               "string",
@@ -144,6 +129,7 @@
             ]
           },
           "state": {
+            "description": "By its ending in force, also one whose effective time is still to come: superseded\nwhen that has a successor, whether or not the reader sees it, and retracted when not.",
             "enum": [
               "asserted",
               "retracted",
@@ -152,7 +138,7 @@
             "type": "string"
           },
           "text": {
-            "description": "The belief's `title`.",
+            "description": "The claim. The ledger's schema requires one.",
             "type": [
               "string",
               "null"
@@ -161,8 +147,7 @@
           "visibility": {
             "enum": [
               "private",
-              "team",
-              "shared"
+              "team"
             ],
             "type": "string"
           }
@@ -170,29 +155,35 @@
         "required": [
           "id",
           "text",
-          "state",
-          "holds_now",
-          "confidence",
+          "method",
           "entrenchment",
+          "confidence",
           "visibility",
           "owners",
-          "contested",
           "recorded_from",
+          "state",
+          "holds_now",
+          "contested",
           "cause"
         ],
         "type": "object"
       },
       "AddedCause": {
-        "description": "Why a belief was added.",
+        "description": "Why a belief came to hold.",
         "oneOf": [
           {
             "const": "learned",
-            "description": "It was first recorded after `from`.",
+            "description": "It was written after `from`.",
+            "type": "string"
+          },
+          {
+            "const": "restored",
+            "description": "An ending that was in force at `from` was withdrawn.",
             "type": "string"
           },
           {
             "const": "became-effective",
-            "description": "It was recorded by `from`; its world window opened inside the window.",
+            "description": "Its window opened.",
             "type": "string"
           }
         ]
@@ -282,31 +273,41 @@
         "type": "object"
       },
       "AnomalyRow": {
-        "description": "One anomaly in the queue. Its claim rows are present state: with `known_at` in\nthe past, an anomaly `active` then can show claims that no longer hold.",
+        "description": "One anomaly in the queue.",
         "properties": {
+          "blast_radius_size": {
+            "description": "How many distinct beliefs the reader can see in the blast radii of the visible\nclaims. It is of the present, so a queue as of a past time leaves it out.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "claims": {
-            "description": "The visible claims, sorted by id.",
+            "description": "The visible claims, by id. Their rows are of the present, `contested` excepted: with\na past `known_at`, an anomaly active then can show claims that hold no more.",
             "items": {
               "$ref": "#/components/schemas/BeliefRow"
             },
             "type": "array"
           },
           "condition": {
+            "description": "Always `None`: a contradiction in the ledger records no condition.",
             "type": [
               "string",
               "null"
             ]
           },
           "created_at": {
-            "description": "The earliest `created-at` among the counted contradictions with a visible\nclaim.",
             "format": "date-time",
+            "type": "string"
+          },
+          "edge_id": {
+            "description": "The contradiction, which the anomaly's id withdraws as well.",
             "type": "string"
           },
           "id": {
             "type": "string"
           },
           "run_id": {
-            "description": "The least run the anomaly is sourced from, when it has one.",
+            "description": "The run that filed it. The ledger's schema requires one.",
             "type": [
               "string",
               "null"
@@ -318,11 +319,12 @@
         },
         "required": [
           "id",
+          "edge_id",
+          "status",
           "condition",
           "created_at",
-          "status",
-          "claims",
-          "run_id"
+          "run_id",
+          "claims"
         ],
         "type": "object"
       },
@@ -331,12 +333,17 @@
         "oneOf": [
           {
             "const": "active",
-            "description": "At least two visible claims hold.",
+            "description": "The contradiction is in force, and at least two visible claims hold.",
             "type": "string"
           },
           {
             "const": "resolved",
-            "description": "Fewer than two visible claims hold.",
+            "description": "It is in force, and fewer than two visible claims hold.",
+            "type": "string"
+          },
+          {
+            "const": "dismissed",
+            "description": "It is withdrawn.",
             "type": "string"
           }
         ]
@@ -387,12 +394,132 @@
         ],
         "type": "object"
       },
+      "AssertOutcome": {
+        "description": "What an `assert` did.",
+        "oneOf": [
+          {
+            "description": "It wrote the belief.",
+            "properties": {
+              "actor": {
+                "description": "The actor the write ran as.",
+                "type": "string"
+              },
+              "database": {
+                "description": "The database written.",
+                "type": "string"
+              },
+              "id": {
+                "description": "The new belief.",
+                "type": "string"
+              },
+              "outcome": {
+                "const": "written",
+                "type": "string"
+              },
+              "replaced": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Replaced"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The belief it replaced, when the call named one."
+              },
+              "run_id": {
+                "description": "The run the write is stamped with.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcome",
+              "database",
+              "actor",
+              "run_id",
+              "id",
+              "replaced"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "It wrote nothing, because beliefs that hold say nearly the same.",
+            "properties": {
+              "actor": {
+                "description": "The actor the call ran as.",
+                "type": "string"
+              },
+              "database": {
+                "description": "The database asked.",
+                "type": "string"
+              },
+              "near_duplicates": {
+                "description": "Those beliefs, the most similar first.",
+                "items": {
+                  "$ref": "#/components/schemas/NearDuplicateRow"
+                },
+                "type": "array"
+              },
+              "near_duplicates_more": {
+                "description": "Whether there are more than the ones listed.",
+                "type": "boolean"
+              },
+              "outcome": {
+                "const": "near-duplicate",
+                "type": "string"
+              },
+              "run_id": {
+                "description": "The session's run.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcome",
+              "database",
+              "actor",
+              "run_id",
+              "near_duplicates",
+              "near_duplicates_more"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "AssumptionView": {
+        "description": "An item the belief rests on.",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "declarer": {
+            "description": "The actor that declared it. The ledger's schema requires one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "edge_id": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "edge_id",
+          "id",
+          "declarer",
+          "created_at"
+        ],
+        "type": "object"
+      },
       "BeliefBody": {
         "additionalProperties": false,
-        "description": "A belief to derive.",
+        "description": "A belief to assert.",
         "properties": {
           "confidence": {
-            "description": "How sure the writer is, in `[0, 1]`.",
+            "description": "How sure the writer is, in `[0, 1]`, and below 1 for `llm-synthesis`.",
             "format": "double",
             "type": [
               "number",
@@ -400,24 +527,31 @@
             ]
           },
           "evidence": {
-            "description": "The memory ids it is derived from, each named once; empty when absent.",
+            "description": "The memory ids it is derived from, observations included, each named once; empty\nwhen absent.",
             "items": {
               "type": "string"
             },
             "type": "array"
           },
           "method": {
-            "description": "How it was derived; it sets the belief's entrenchment tier.",
+            "description": "How it came about; it sets the belief's entrenchment tier.",
             "enum": [
-              "type-join",
-              "cardinality",
-              "functional-dependency",
-              "type-db-function",
-              "external-tool",
               "human-assertion",
+              "external-tool",
               "llm-synthesis"
             ],
             "type": "string"
+          },
+          "proceed": {
+            "description": "Write it also beside a belief that says nearly the same. False when absent. Not\ntogether with `replaces`.",
+            "type": "boolean"
+          },
+          "replaces": {
+            "description": "The belief this one corrects, which ends with this one as its successor.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "text": {
             "description": "The belief.",
@@ -444,7 +578,6 @@
             "enum": [
               "private",
               "team",
-              "shared",
               null
             ],
             "type": [
@@ -473,11 +606,11 @@
             ]
           },
           "contested": {
-            "description": "Whether a contradiction over it has another claim visible to the actor.",
+            "description": "Whether a contradiction in force has another claim the reader can see.",
             "type": "boolean"
           },
           "contradictions": {
-            "description": "The contradictions over it with at least one other visible claim.",
+            "description": "The contradictions with at least one other claim the reader can see, oldest first.",
             "items": {
               "$ref": "#/components/schemas/ContradictionView"
             },
@@ -492,34 +625,46 @@
             },
             "type": "array"
           },
-          "entrenchment": {
-            "default": null,
-            "enum": [
-              "axiom",
-              "user-stated",
-              "tool-derived",
-              "inferred",
-              "llm",
-              null
-            ],
-            "type": [
-              "string",
-              "null"
+          "ending": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EndingView"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
+          "entrenchment": {
+            "description": "The tier of its method.",
+            "enum": [
+              "llm",
+              "tool-derived",
+              "user-stated"
+            ],
+            "type": "string"
+          },
           "holds_now": {
-            "description": "Whether a currently believed interval holds at the scope's time.",
+            "description": "Whether it holds at the scope's time.",
             "type": "boolean"
           },
           "id": {
             "type": "string"
           },
           "intervals": {
-            "description": "Every `belief-validity` row, by `(recorded_from, valid_from)`.",
+            "description": "What it held over and while which was recorded, in recorded order.",
             "items": {
               "$ref": "#/components/schemas/IntervalView"
             },
             "type": "array"
+          },
+          "method": {
+            "enum": [
+              "human-assertion",
+              "external-tool",
+              "llm-synthesis"
+            ],
+            "type": "string"
           },
           "owners": {
             "items": {
@@ -528,38 +673,36 @@
             "type": "array"
           },
           "recorded_from": {
-            "description": "The earliest `recorded-from` across all its intervals; `None` only for a\nbelief stored without one, which the schema forbids.",
+            "description": "When it was written. The ledger's schema requires it.",
             "format": "date-time",
             "type": [
               "string",
               "null"
             ]
           },
-          "rests_on": {
-            "description": "The memory items it rests on.",
+          "replaces": {
+            "description": "The endings that name it as successor, by the id of the ended belief.",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/ReplacedView"
             },
             "type": "array"
           },
-          "retraction": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/RetractionView"
-              },
-              {
-                "type": "null"
-              }
-            ]
+          "rests_on": {
+            "description": "Its assumptions, by id.",
+            "items": {
+              "$ref": "#/components/schemas/AssumptionView"
+            },
+            "type": "array"
           },
           "retrieval_provenance": {
-            "description": "The write-once summary of how retrieval informed it.",
+            "description": "How the recalls it drew on found their beliefs: their distinct methods in order,\n`none` when it drew on no recall, and `None` when none of them recorded its method.",
             "type": [
               "string",
               "null"
             ]
           },
           "state": {
+            "description": "By its ending in force, also one whose effective time is still to come: superseded\nwhen that has a successor, whether or not the reader sees it, and retracted when not.",
             "enum": [
               "asserted",
               "retracted",
@@ -567,26 +710,28 @@
             ],
             "type": "string"
           },
-          "superseded_by": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/SupersessionLink"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "The belief that replaced it."
-          },
-          "supersedes": {
-            "description": "The beliefs it replaced.",
-            "items": {
-              "$ref": "#/components/schemas/SupersessionLink"
-            },
-            "type": "array"
+          "supported": {
+            "description": "Whether it cites a call that succeeded; `None` unless its method claims that.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "text": {
-            "description": "The belief's `title`.",
+            "description": "The claim. The ledger's schema requires one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "undermined": {
+            "default": null,
+            "description": "What became of the supports the reader can see; `None` when all are intact.",
+            "enum": [
+              "refuted",
+              "expired",
+              null
+            ],
             "type": [
               "string",
               "null"
@@ -595,8 +740,7 @@
           "visibility": {
             "enum": [
               "private",
-              "team",
-              "shared"
+              "team"
             ],
             "type": "string"
           }
@@ -606,21 +750,23 @@
           "actor",
           "id",
           "text",
-          "state",
-          "holds_now",
-          "confidence",
+          "method",
           "entrenchment",
+          "confidence",
           "visibility",
           "owners",
-          "contested",
           "recorded_from",
-          "retrieval_provenance",
+          "state",
+          "holds_now",
+          "contested",
+          "supported",
+          "undermined",
           "intervals",
-          "supersedes",
-          "superseded_by",
+          "ending",
+          "replaces",
           "rests_on",
           "contradictions",
-          "retraction",
+          "retrieval_provenance",
           "domain_edges"
         ],
         "type": "object"
@@ -633,7 +779,7 @@
           },
           "beliefs": {
             "items": {
-              "$ref": "#/components/schemas/BeliefRow"
+              "$ref": "#/components/schemas/BeliefListRow"
             },
             "type": "array"
           },
@@ -660,8 +806,8 @@
         ],
         "type": "object"
       },
-      "BeliefRow": {
-        "description": "One belief in a list.",
+      "BeliefListRow": {
+        "description": "One belief with what its direct supports say of it, as the list and the card show it.",
         "properties": {
           "confidence": {
             "format": "double",
@@ -671,29 +817,31 @@
             ]
           },
           "contested": {
-            "description": "Whether a contradiction over it has another claim visible to the actor.",
+            "description": "Whether a contradiction in force has another claim the reader can see.",
             "type": "boolean"
           },
           "entrenchment": {
-            "default": null,
+            "description": "The tier of its method.",
             "enum": [
-              "axiom",
-              "user-stated",
-              "tool-derived",
-              "inferred",
               "llm",
-              null
+              "tool-derived",
+              "user-stated"
             ],
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "holds_now": {
-            "description": "Whether a currently believed interval holds at the scope's time.",
+            "description": "Whether it holds at the scope's time.",
             "type": "boolean"
           },
           "id": {
+            "type": "string"
+          },
+          "method": {
+            "enum": [
+              "human-assertion",
+              "external-tool",
+              "llm-synthesis"
+            ],
             "type": "string"
           },
           "owners": {
@@ -703,7 +851,7 @@
             "type": "array"
           },
           "recorded_from": {
-            "description": "The earliest `recorded-from` across all its intervals; `None` only for a\nbelief stored without one, which the schema forbids.",
+            "description": "When it was written. The ledger's schema requires it.",
             "format": "date-time",
             "type": [
               "string",
@@ -711,6 +859,7 @@
             ]
           },
           "state": {
+            "description": "By its ending in force, also one whose effective time is still to come: superseded\nwhen that has a successor, whether or not the reader sees it, and retracted when not.",
             "enum": [
               "asserted",
               "retracted",
@@ -718,8 +867,28 @@
             ],
             "type": "string"
           },
+          "supported": {
+            "description": "Whether it cites a call that succeeded; `None` unless its method claims that.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "text": {
-            "description": "The belief's `title`.",
+            "description": "The claim. The ledger's schema requires one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "undermined": {
+            "default": null,
+            "description": "What became of the supports the reader can see; `None` when all are intact.",
+            "enum": [
+              "refuted",
+              "expired",
+              null
+            ],
             "type": [
               "string",
               "null"
@@ -728,8 +897,7 @@
           "visibility": {
             "enum": [
               "private",
-              "team",
-              "shared"
+              "team"
             ],
             "type": "string"
           }
@@ -737,36 +905,131 @@
         "required": [
           "id",
           "text",
-          "state",
-          "holds_now",
-          "confidence",
+          "method",
           "entrenchment",
+          "confidence",
           "visibility",
           "owners",
+          "recorded_from",
+          "state",
+          "holds_now",
           "contested",
-          "recorded_from"
+          "supported",
+          "undermined"
         ],
         "type": "object"
       },
-      "BlastDependent": {
-        "description": "A belief the retraction would undermine.",
+      "BeliefRow": {
+        "description": "One belief, as every list of beliefs shows it.",
         "properties": {
+          "confidence": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "contested": {
+            "description": "Whether a contradiction in force has another claim the reader can see.",
+            "type": "boolean"
+          },
           "entrenchment": {
-            "default": null,
+            "description": "The tier of its method.",
             "enum": [
-              "axiom",
-              "user-stated",
-              "tool-derived",
-              "inferred",
               "llm",
-              null
+              "tool-derived",
+              "user-stated"
             ],
+            "type": "string"
+          },
+          "holds_now": {
+            "description": "Whether it holds at the scope's time.",
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "method": {
+            "enum": [
+              "human-assertion",
+              "external-tool",
+              "llm-synthesis"
+            ],
+            "type": "string"
+          },
+          "owners": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "recorded_from": {
+            "description": "When it was written. The ledger's schema requires it.",
+            "format": "date-time",
             "type": [
               "string",
               "null"
             ]
           },
+          "state": {
+            "description": "By its ending in force, also one whose effective time is still to come: superseded\nwhen that has a successor, whether or not the reader sees it, and retracted when not.",
+            "enum": [
+              "asserted",
+              "retracted",
+              "superseded"
+            ],
+            "type": "string"
+          },
+          "text": {
+            "description": "The claim. The ledger's schema requires one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "visibility": {
+            "enum": [
+              "private",
+              "team"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "text",
+          "method",
+          "entrenchment",
+          "confidence",
+          "visibility",
+          "owners",
+          "recorded_from",
+          "state",
+          "holds_now",
+          "contested"
+        ],
+        "type": "object"
+      },
+      "BlastDependent": {
+        "description": "A belief that depends on the target, directly or through others.",
+        "properties": {
+          "entrenchment": {
+            "enum": [
+              "llm",
+              "tool-derived",
+              "user-stated"
+            ],
+            "type": "string"
+          },
           "id": {
+            "type": "string"
+          },
+          "method": {
+            "enum": [
+              "human-assertion",
+              "external-tool",
+              "llm-synthesis"
+            ],
             "type": "string"
           },
           "owners": {
@@ -784,8 +1047,7 @@
           "visibility": {
             "enum": [
               "private",
-              "team",
-              "shared"
+              "team"
             ],
             "type": "string"
           }
@@ -793,14 +1055,15 @@
         "required": [
           "id",
           "text",
+          "method",
           "entrenchment",
-          "visibility",
-          "owners"
+          "owners",
+          "visibility"
         ],
         "type": "object"
       },
       "BlastRadiusPreview": {
-        "description": "What retracting a belief would undermine.",
+        "description": "What ending a belief would undermine.",
         "properties": {
           "actor": {
             "type": "string"
@@ -809,46 +1072,59 @@
             "type": "string"
           },
           "dependents": {
-            "description": "Sorted by id.",
+            "description": "The beliefs in its blast radius, by id, cut to [`PREVIEW_CAP`].",
             "items": {
               "$ref": "#/components/schemas/BlastDependent"
             },
             "type": "array"
           },
+          "dependents_total": {
+            "description": "How many there are, before the cut.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "target": {
             "$ref": "#/components/schemas/BlastTarget"
+          },
+          "truncated": {
+            "description": "Whether the list was cut.",
+            "type": "boolean"
           }
         },
         "required": [
           "database",
           "actor",
           "target",
-          "dependents"
+          "dependents",
+          "dependents_total",
+          "truncated"
         ],
         "type": "object"
       },
       "BlastTarget": {
-        "description": "The belief the preview is for; its state says whether `retract` would refuse.",
+        "description": "The belief the preview is for. Its state says whether it can still be ended.",
         "properties": {
           "entrenchment": {
-            "default": null,
             "enum": [
-              "axiom",
-              "user-stated",
-              "tool-derived",
-              "inferred",
               "llm",
-              null
+              "tool-derived",
+              "user-stated"
             ],
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "holds_now": {
             "type": "boolean"
           },
           "id": {
+            "type": "string"
+          },
+          "method": {
+            "enum": [
+              "human-assertion",
+              "external-tool",
+              "llm-synthesis"
+            ],
             "type": "string"
           },
           "state": {
@@ -862,9 +1138,10 @@
         },
         "required": [
           "id",
-          "state",
+          "method",
+          "entrenchment",
           "holds_now",
-          "entrenchment"
+          "state"
         ],
         "type": "object"
       },
@@ -1224,12 +1501,8 @@
           "method": {
             "description": "How the claim was established.",
             "enum": [
-              "type-join",
-              "cardinality",
-              "functional-dependency",
-              "type-db-function",
-              "external-tool",
               "human-assertion",
+              "external-tool",
               "llm-synthesis"
             ],
             "type": "string"
@@ -1243,7 +1516,6 @@
             "enum": [
               "private",
               "team",
-              "shared",
               null
             ],
             "type": [
@@ -1274,19 +1546,12 @@
             ]
           },
           "entrenchment": {
-            "default": null,
             "enum": [
-              "axiom",
-              "user-stated",
-              "tool-derived",
-              "inferred",
               "llm",
-              null
+              "tool-derived",
+              "user-stated"
             ],
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "logic_id": {
             "type": "string"
@@ -2091,6 +2356,10 @@
             "description": "The database written.",
             "type": "string"
           },
+          "edge_id": {
+            "description": "The contradiction. Either id withdraws it.",
+            "type": "string"
+          },
           "run_id": {
             "description": "The run the write is stamped with.",
             "type": "string"
@@ -2100,15 +2369,22 @@
           "database",
           "actor",
           "run_id",
-          "anomaly"
+          "anomaly",
+          "edge_id"
         ],
         "type": "object"
       },
       "ContradictionView": {
-        "description": "A contradiction over the belief, by its visible other claims.",
+        "description": "A contradiction over the belief, by its other claims that the reader can see.",
         "properties": {
+          "anomaly": {
+            "type": "string"
+          },
           "created_at": {
             "format": "date-time",
+            "type": "string"
+          },
+          "edge_id": {
             "type": "string"
           },
           "peers": {
@@ -2119,8 +2395,10 @@
           }
         },
         "required": [
-          "peers",
-          "created_at"
+          "anomaly",
+          "edge_id",
+          "created_at",
+          "peers"
         ],
         "type": "object"
       },
@@ -2174,6 +2452,7 @@
         "description": "One derivation: `derived` drew on `sources` (those the actor can see).",
         "properties": {
           "confidence": {
+            "description": "The confidence of the derived belief.",
             "format": "double",
             "type": [
               "number",
@@ -2184,13 +2463,10 @@
             "type": "string"
           },
           "method": {
+            "description": "The method of the derived belief.",
             "enum": [
-              "type-join",
-              "cardinality",
-              "functional-dependency",
-              "type-db-function",
-              "external-tool",
               "human-assertion",
+              "external-tool",
               "llm-synthesis"
             ],
             "type": "string"
@@ -2207,34 +2483,6 @@
           "sources",
           "method",
           "confidence"
-        ],
-        "type": "object"
-      },
-      "DeriveOutcome": {
-        "description": "What a `derive` wrote.",
-        "properties": {
-          "actor": {
-            "description": "The actor the write ran as.",
-            "type": "string"
-          },
-          "database": {
-            "description": "The database written.",
-            "type": "string"
-          },
-          "id": {
-            "description": "The new belief.",
-            "type": "string"
-          },
-          "run_id": {
-            "description": "The run the write is stamped with.",
-            "type": "string"
-          }
-        },
-        "required": [
-          "database",
-          "actor",
-          "run_id",
-          "id"
         ],
         "type": "object"
       },
@@ -2425,7 +2673,7 @@
             "type": "boolean"
           },
           "human_verified": {
-            "description": "Whether a holding claim is `user-stated` or `axiom`.",
+            "description": "Whether a holding claim is `user-stated`.",
             "type": "boolean"
           },
           "is_stale": {
@@ -2630,7 +2878,7 @@
         "description": "A verdict on the rule holding in the window.",
         "properties": {
           "at": {
-            "description": "The start of its holding interval: when it was recorded.",
+            "description": "The start of its window.",
             "format": "date-time",
             "type": "string"
           },
@@ -2638,19 +2886,12 @@
             "type": "string"
           },
           "entrenchment": {
-            "default": null,
             "enum": [
-              "axiom",
-              "user-stated",
-              "tool-derived",
-              "inferred",
               "llm",
-              null
+              "tool-derived",
+              "user-stated"
             ],
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "owners": {
             "description": "Its owners' agent ids, sorted.",
@@ -2678,8 +2919,7 @@
           "visibility": {
             "enum": [
               "private",
-              "team",
-              "shared"
+              "team"
             ],
             "type": "string"
           }
@@ -2714,12 +2954,8 @@
           "method": {
             "description": "How the verdict was reached.",
             "enum": [
-              "type-join",
-              "cardinality",
-              "functional-dependency",
-              "type-db-function",
-              "external-tool",
               "human-assertion",
+              "external-tool",
               "llm-synthesis"
             ],
             "type": "string"
@@ -2733,7 +2969,6 @@
             "enum": [
               "private",
               "team",
-              "shared",
               null
             ],
             "type": [
@@ -2932,25 +3167,138 @@
             ]
           },
           "entrenchment": {
-            "default": null,
             "enum": [
-              "axiom",
-              "user-stated",
-              "tool-derived",
-              "inferred",
               "llm",
-              null
+              "tool-derived",
+              "user-stated"
             ],
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           }
         },
         "required": [
           "belief_id",
           "entrenchment",
           "confidence"
+        ],
+        "type": "object"
+      },
+      "EndBody": {
+        "additionalProperties": false,
+        "description": "The ending of the belief named by `?id=`.",
+        "properties": {
+          "effective_at": {
+            "description": "Until when it holds, RFC 3339. When absent, the belief is ended as never having\nheld.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_entrenchment": {
+            "description": "The most entrenched tier to end; a belief above it is refused with nothing\nwritten. No cap when absent.",
+            "enum": [
+              "llm",
+              "tool-derived",
+              "user-stated",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Why it ends.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "same_claim": {
+            "description": "The successor makes the same claim as the ended belief, for example at a higher\ntier. It then rests on each assumption of the ended one that the caller can see.\nRequires `successor` and no `effective_at`. The server takes the caller's word: it\ndoes not compare the texts. False when absent.",
+            "type": "boolean"
+          },
+          "successor": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SuccessorBody"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A new belief to replace it: a correction, or with `effective_at` what holds from\nthen on."
+          }
+        },
+        "type": "object"
+      },
+      "EndOutcome": {
+        "description": "What an `end` wrote. The ending committed whenever this is returned.",
+        "properties": {
+          "actor": {
+            "description": "The actor the write ran as.",
+            "type": "string"
+          },
+          "database": {
+            "description": "The database written.",
+            "type": "string"
+          },
+          "edge_id": {
+            "description": "The ending, by which it can be withdrawn.",
+            "type": "string"
+          },
+          "effective_at": {
+            "description": "The effective time as stored: `null` also when the one asked for was the start of\nthe belief's window, since it then never held.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "The belief that ended.",
+            "type": "string"
+          },
+          "run_id": {
+            "description": "The run the write is stamped with.",
+            "type": "string"
+          },
+          "successor": {
+            "description": "The new belief that replaced it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "undermined": {
+            "description": "The visible beliefs that directly cite or assume what ended; `null` when they could\nnot be read.",
+            "items": {
+              "$ref": "#/components/schemas/UndermineRef"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "undermined_error": {
+            "description": "Why they could not be read.",
+            "type": "string"
+          },
+          "undermined_more": {
+            "description": "Whether there are more than the ones listed.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "run_id",
+          "id",
+          "edge_id",
+          "successor",
+          "effective_at",
+          "undermined",
+          "undermined_more"
         ],
         "type": "object"
       },
@@ -2984,8 +3332,15 @@
               "null"
             ]
           },
+          "edge_id": {
+            "description": "The ending in force, which a withdrawal would name to restore the claim; `None`\nwhen it expired.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "ended_recorded_at": {
-            "description": "When the retraction or supersession was recorded; `None` when it expired.",
+            "description": "When the ending was recorded; `None` when it expired.",
             "format": "date-time",
             "type": [
               "string",
@@ -2993,19 +3348,12 @@
             ]
           },
           "entrenchment": {
-            "default": null,
             "enum": [
-              "axiom",
-              "user-stated",
-              "tool-derived",
-              "inferred",
               "llm",
-              null
+              "tool-derived",
+              "user-stated"
             ],
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "owners": {
             "description": "Its owners' agent ids, sorted.",
@@ -3027,12 +3375,12 @@
             "$ref": "#/components/schemas/TechniqueRef"
           },
           "valid_from": {
-            "description": "The world-time start of its reference interval.",
+            "description": "The start of its window.",
             "format": "date-time",
             "type": "string"
           },
           "valid_to": {
-            "description": "The world-time end of its reference interval, if it has one.",
+            "description": "Until when it held: the effective time of its ending, else the end of its window,\nif it has one.",
             "format": "date-time",
             "type": [
               "string",
@@ -3042,8 +3390,7 @@
           "visibility": {
             "enum": [
               "private",
-              "team",
-              "shared"
+              "team"
             ],
             "type": "string"
           }
@@ -3059,13 +3406,86 @@
           "valid_from",
           "valid_to",
           "reason",
+          "edge_id",
           "ended_recorded_at"
+        ],
+        "type": "object"
+      },
+      "EndedSuccessor": {
+        "description": "The successor that ended with a withdrawn ending.",
+        "properties": {
+          "edge_id": {
+            "description": "Its new ending.",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "edge_id"
+        ],
+        "type": "object"
+      },
+      "EndingView": {
+        "description": "How the belief ended.",
+        "properties": {
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "edge_id": {
+            "type": "string"
+          },
+          "effective_at": {
+            "description": "Until when it holds; `None` says that it never held.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ender": {
+            "description": "The actor that ended it.",
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "same_claim": {
+            "description": "Whether the successor restates the same claim.",
+            "type": "boolean"
+          },
+          "successor": {
+            "description": "The belief that replaced it. When the state is superseded, `None` says that the\nreader cannot see which.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "edge_id",
+          "ender",
+          "at",
+          "run_id",
+          "reason",
+          "effective_at",
+          "successor",
+          "same_claim"
         ],
         "type": "object"
       },
       "EpisodeBody": {
         "additionalProperties": false,
-        "description": "An episode to remember.",
+        "description": "An episode to record.",
         "properties": {
           "event_time": {
             "description": "When it happened, RFC 3339; the time of the request when absent.",
@@ -3237,7 +3657,7 @@
                 "type": "integer"
               },
               "human_verified": {
-                "description": "Any of the claims is `user-stated` or `axiom`.",
+                "description": "Any of the claims is `user-stated`.",
                 "type": "boolean"
               },
               "kind": {
@@ -3501,7 +3921,7 @@
         "type": "object"
       },
       "IntervalView": {
-        "description": "One interval of a belief's bitemporal history.",
+        "description": "A window of world time, and the stretch of recorded time over which it was the belief's.",
         "properties": {
           "recorded_from": {
             "format": "date-time",
@@ -4000,29 +4420,31 @@
             ]
           },
           "contested": {
-            "description": "Whether a contradiction over it has another claim visible to the actor.",
+            "description": "Whether a contradiction in force has another claim the reader can see.",
             "type": "boolean"
           },
           "entrenchment": {
-            "default": null,
+            "description": "The tier of its method.",
             "enum": [
-              "axiom",
-              "user-stated",
-              "tool-derived",
-              "inferred",
               "llm",
-              null
+              "tool-derived",
+              "user-stated"
             ],
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "holds_now": {
-            "description": "Whether a currently believed interval holds at the scope's time.",
+            "description": "Whether it holds at the scope's time.",
             "type": "boolean"
           },
           "id": {
+            "type": "string"
+          },
+          "method": {
+            "enum": [
+              "human-assertion",
+              "external-tool",
+              "llm-synthesis"
+            ],
             "type": "string"
           },
           "owners": {
@@ -4032,7 +4454,7 @@
             "type": "array"
           },
           "recorded_from": {
-            "description": "The earliest `recorded-from` across all its intervals; `None` only for a\nbelief stored without one, which the schema forbids.",
+            "description": "When it was written. The ledger's schema requires it.",
             "format": "date-time",
             "type": [
               "string",
@@ -4047,6 +4469,7 @@
             "type": "array"
           },
           "state": {
+            "description": "By its ending in force, also one whose effective time is still to come: superseded\nwhen that has a successor, whether or not the reader sees it, and retracted when not.",
             "enum": [
               "asserted",
               "retracted",
@@ -4055,7 +4478,7 @@
             "type": "string"
           },
           "text": {
-            "description": "The belief's `title`.",
+            "description": "The claim. The ledger's schema requires one.",
             "type": [
               "string",
               "null"
@@ -4064,8 +4487,7 @@
           "visibility": {
             "enum": [
               "private",
-              "team",
-              "shared"
+              "team"
             ],
             "type": "string"
           }
@@ -4073,14 +4495,15 @@
         "required": [
           "id",
           "text",
-          "state",
-          "holds_now",
-          "confidence",
+          "method",
           "entrenchment",
+          "confidence",
           "visibility",
           "owners",
-          "contested",
           "recorded_from",
+          "state",
+          "holds_now",
+          "contested",
           "relations"
         ],
         "type": "object"
@@ -4148,7 +4571,7 @@
             "type": "string"
           },
           "human_verified": {
-            "description": "Whether any claim is user-stated or an axiom.",
+            "description": "Whether any claim is user-stated.",
             "type": "boolean"
           },
           "name": {
@@ -4677,6 +5100,103 @@
         ],
         "type": "object"
       },
+      "NearDuplicateRow": {
+        "description": "A belief that says nearly the same as the one asserted.",
+        "properties": {
+          "confidence": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "contested": {
+            "description": "Whether a contradiction in force has another claim the reader can see.",
+            "type": "boolean"
+          },
+          "entrenchment": {
+            "description": "The tier of its method.",
+            "enum": [
+              "llm",
+              "tool-derived",
+              "user-stated"
+            ],
+            "type": "string"
+          },
+          "holds_now": {
+            "description": "Whether it holds at the scope's time.",
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "method": {
+            "enum": [
+              "human-assertion",
+              "external-tool",
+              "llm-synthesis"
+            ],
+            "type": "string"
+          },
+          "owners": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "recorded_from": {
+            "description": "When it was written. The ledger's schema requires it.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "similarity": {
+            "description": "The cosine similarity of the two texts' embeddings.",
+            "format": "double",
+            "type": "number"
+          },
+          "state": {
+            "description": "By its ending in force, also one whose effective time is still to come: superseded\nwhen that has a successor, whether or not the reader sees it, and retracted when not.",
+            "enum": [
+              "asserted",
+              "retracted",
+              "superseded"
+            ],
+            "type": "string"
+          },
+          "text": {
+            "description": "The claim. The ledger's schema requires one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "visibility": {
+            "enum": [
+              "private",
+              "team"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "text",
+          "method",
+          "entrenchment",
+          "confidence",
+          "visibility",
+          "owners",
+          "recorded_from",
+          "state",
+          "holds_now",
+          "contested",
+          "similarity"
+        ],
+        "type": "object"
+      },
       "NeighborhoodBasis": {
         "description": "What each part of a neighborhood was read at: the claims move in time, while\nATT&CK and the rule documents are always as currently synced.",
         "properties": {
@@ -4776,9 +5296,184 @@
         "enum": [
           "belief",
           "episode",
-          "anomaly"
+          "observation"
         ],
         "type": "string"
+      },
+      "ObservationDetail": {
+        "description": "One observation and what cites it.",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "cited_by": {
+            "description": "The beliefs the reader can see that cite it, by id.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "database": {
+            "type": "string"
+          },
+          "observation": {
+            "$ref": "#/components/schemas/ObservationSummary"
+          },
+          "output_tail": {
+            "description": "The end of the output of the command it ran; only its owner gets it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "observation",
+          "cited_by"
+        ],
+        "type": "object"
+      },
+      "ObservationListOutcome": {
+        "description": "One page of the actor's own observations.",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "next_cursor": {
+            "description": "The cursor for the next page, when there is one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "observations": {
+            "items": {
+              "$ref": "#/components/schemas/ObservationSummary"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "observations",
+          "has_more",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
+      "ObservationSummary": {
+        "description": "A recorded call, without the output of the command it ran.",
+        "properties": {
+          "args_digest": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "extension": {
+            "type": "string"
+          },
+          "function": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "outcome": {
+            "enum": [
+              "ok",
+              "error"
+            ],
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
+          },
+          "result_digest": {
+            "type": "string"
+          },
+          "result_size": {
+            "description": "The size of the whole result in bytes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "summary": {
+            "description": "A few typed facts about the result."
+          }
+        },
+        "required": [
+          "id",
+          "extension",
+          "function",
+          "outcome",
+          "args_digest",
+          "result_digest",
+          "result_size",
+          "summary",
+          "owner",
+          "run_id",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "ObservationSummarySection": {
+        "description": "One section of a run page.",
+        "properties": {
+          "has_more": {
+            "description": "More items are visible than the section holds.",
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ObservationSummary"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items",
+          "has_more"
+        ],
+        "type": "object"
+      },
+      "ObserveOutcome": {
+        "description": "The episode an `observe` recorded.",
+        "properties": {
+          "actor": {
+            "description": "The actor the write ran as.",
+            "type": "string"
+          },
+          "database": {
+            "description": "The database written.",
+            "type": "string"
+          },
+          "id": {
+            "description": "The new episode.",
+            "type": "string"
+          },
+          "run_id": {
+            "description": "The run the write is stamped with.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "run_id",
+          "id"
+        ],
+        "type": "object"
       },
       "OkfSyncBody": {
         "additionalProperties": false,
@@ -5239,7 +5934,7 @@
             "type": "integer"
           },
           "by_entrenchment": {
-            "description": "The tiers holding a verdict, strongest first, untiered (`null`) last.",
+            "description": "The tiers holding a verdict, strongest first.",
             "items": {
               "$ref": "#/components/schemas/TierCounts"
             },
@@ -5261,7 +5956,7 @@
           },
           "not_human_verified": {
             "$ref": "#/components/schemas/VerdictCounts",
-            "description": "Every verdict not human-verified, untiered ones included."
+            "description": "Every verdict not human-verified."
           },
           "precision": {
             "description": "`None` when there is no true or false positive.",
@@ -5320,12 +6015,8 @@
           "method": {
             "description": "How the revised claim was established.",
             "enum": [
-              "type-join",
-              "cardinality",
-              "functional-dependency",
-              "type-db-function",
-              "external-tool",
               "human-assertion",
+              "external-tool",
               "llm-synthesis"
             ],
             "type": "string"
@@ -5339,7 +6030,6 @@
             "enum": [
               "private",
               "team",
-              "shared",
               null
             ],
             "type": [
@@ -5369,17 +6059,18 @@
           "database": {
             "type": "string"
           },
+          "edge_id": {
+            "description": "The ending that replaced it.",
+            "type": "string"
+          },
           "logic_id": {
             "type": "string"
           },
-          "mode": {
-            "$ref": "#/components/schemas/SupersedeMode"
-          },
-          "run_id": {
+          "replaced": {
+            "description": "The replaced claim.",
             "type": "string"
           },
-          "superseded": {
-            "description": "The replaced claim.",
+          "run_id": {
             "type": "string"
           },
           "technique_id": {
@@ -5392,10 +6083,10 @@
           "actor",
           "run_id",
           "belief_id",
-          "superseded",
+          "replaced",
+          "edge_id",
           "logic_id",
-          "technique_id",
-          "mode"
+          "technique_id"
         ],
         "type": "object"
       },
@@ -5413,6 +6104,10 @@
           },
           "kind": {
             "$ref": "#/components/schemas/NodeKind"
+          },
+          "observation": {
+            "$ref": "#/components/schemas/ObservationSummary",
+            "description": "The call, on an observation node."
           },
           "state": {
             "default": null,
@@ -5595,7 +6290,7 @@
       },
       "RecallBody": {
         "additionalProperties": false,
-        "description": "What to recall. With neither `as_of` nor `known_at` it is a present-state\nrecall, which needs `text`, records its retrieval and refuses `view_as`; with\neither it is a temporal recall, which reads the beliefs held at that time and\nignores `text`.",
+        "description": "What to recall. With neither `as_of` nor `known_at` it is a present-state\nrecall, which needs `text`, records its retrieval and refuses `view_as`; with\neither it is a temporal recall, which reads the beliefs held at that time and\nignores `text`. The filters combine with AND.",
         "properties": {
           "as_of": {
             "description": "World time, RFC 3339: recall what held then.",
@@ -5604,6 +6299,17 @@
               "string",
               "null"
             ]
+          },
+          "edge_kind": {
+            "description": "Only beliefs with an edge of this relation, which an extension defines.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "exclude_contested": {
+            "description": "Leaves out a belief that is contested as the actor sees it. False when absent.",
+            "type": "boolean"
           },
           "known_at": {
             "description": "Recorded time, RFC 3339: recall what the system believed then.",
@@ -5619,6 +6325,19 @@
             "minimum": 1,
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "min_tier": {
+            "description": "Only beliefs of this entrenchment tier or a higher one.",
+            "enum": [
+              "llm",
+              "tool-derived",
+              "user-stated",
+              null
+            ],
+            "type": [
+              "string",
               "null"
             ]
           },
@@ -5679,7 +6398,7 @@
             "description": "How the chunks were chosen: [`RecallRanking::Time`] for a temporal recall,\nand only [`RecallRanking::Similarity`] reads the text."
           },
           "run_id": {
-            "description": "The run id the recall was stamped with. A `doc-run` with this id exists only\nwhen the recall recorded its retrieval: a similarity recall with recording\non and at least one hit.",
+            "description": "The run the recall was recorded in.",
             "type": "string"
           }
         },
@@ -5697,17 +6416,17 @@
         "oneOf": [
           {
             "const": "similarity",
-            "description": "By similarity to the recall's text, through TypeDB's vector search; salience\nand recency decide only between close matches.",
+            "description": "By similarity to the recall's text, through TypeDB's vector search; confidence\nand recency decide only between close matches.",
             "type": "string"
           },
           {
             "const": "salience",
-            "description": "By recency and salience, without reading the text: semantic recall is\ndisabled.",
+            "description": "By confidence and recency, without reading the text: semantic recall is\ndisabled.",
             "type": "string"
           },
           {
             "const": "time",
-            "description": "The beliefs held at the recall's time, newest interval first; the text is\nnot read.",
+            "description": "The beliefs held at the recall's time, the latest start first; the text is\nnot read.",
             "type": "string"
           }
         ]
@@ -5722,36 +6441,8 @@
           }
         ]
       },
-      "RememberOutcome": {
-        "description": "What a `remember` wrote.",
-        "properties": {
-          "actor": {
-            "description": "The actor the write ran as.",
-            "type": "string"
-          },
-          "database": {
-            "description": "The database written.",
-            "type": "string"
-          },
-          "id": {
-            "description": "The new episode.",
-            "type": "string"
-          },
-          "run_id": {
-            "description": "The run the write is stamped with.",
-            "type": "string"
-          }
-        },
-        "required": [
-          "database",
-          "actor",
-          "run_id",
-          "id"
-        ],
-        "type": "object"
-      },
       "RemovedBelief": {
-        "description": "A belief held at `from` but not at `to`.",
+        "description": "A belief that held at `from` but not at `to`.",
         "properties": {
           "cause": {
             "$ref": "#/components/schemas/RemovedCause"
@@ -5764,29 +6455,31 @@
             ]
           },
           "contested": {
-            "description": "Whether a contradiction over it has another claim visible to the actor.",
+            "description": "Whether a contradiction in force has another claim the reader can see.",
             "type": "boolean"
           },
           "entrenchment": {
-            "default": null,
+            "description": "The tier of its method.",
             "enum": [
-              "axiom",
-              "user-stated",
-              "tool-derived",
-              "inferred",
               "llm",
-              null
+              "tool-derived",
+              "user-stated"
             ],
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "holds_now": {
-            "description": "Whether a currently believed interval holds at the scope's time.",
+            "description": "Whether it holds at the scope's time.",
             "type": "boolean"
           },
           "id": {
+            "type": "string"
+          },
+          "method": {
+            "enum": [
+              "human-assertion",
+              "external-tool",
+              "llm-synthesis"
+            ],
             "type": "string"
           },
           "owners": {
@@ -5796,7 +6489,7 @@
             "type": "array"
           },
           "recorded_from": {
-            "description": "The earliest `recorded-from` across all its intervals; `None` only for a\nbelief stored without one, which the schema forbids.",
+            "description": "When it was written. The ledger's schema requires it.",
             "format": "date-time",
             "type": [
               "string",
@@ -5804,6 +6497,7 @@
             ]
           },
           "state": {
+            "description": "By its ending in force, also one whose effective time is still to come: superseded\nwhen that has a successor, whether or not the reader sees it, and retracted when not.",
             "enum": [
               "asserted",
               "retracted",
@@ -5812,7 +6506,7 @@
             "type": "string"
           },
           "text": {
-            "description": "The belief's `title`.",
+            "description": "The claim. The ledger's schema requires one.",
             "type": [
               "string",
               "null"
@@ -5821,8 +6515,7 @@
           "visibility": {
             "enum": [
               "private",
-              "team",
-              "shared"
+              "team"
             ],
             "type": "string"
           }
@@ -5830,37 +6523,116 @@
         "required": [
           "id",
           "text",
-          "state",
-          "holds_now",
-          "confidence",
+          "method",
           "entrenchment",
+          "confidence",
           "visibility",
           "owners",
-          "contested",
           "recorded_from",
+          "state",
+          "holds_now",
+          "contested",
           "cause"
         ],
         "type": "object"
       },
       "RemovedCause": {
-        "description": "Why a belief was removed.",
+        "description": "Why a belief stopped holding.",
         "oneOf": [
           {
             "const": "superseded",
-            "description": "A supersession recorded by `to` ended it.",
+            "description": "An ending with a successor is in force at `to`.",
             "type": "string"
           },
           {
             "const": "retracted",
-            "description": "A retraction recorded by `to` ended it.",
+            "description": "An ending without one is.",
             "type": "string"
           },
           {
             "const": "expired",
-            "description": "Its world window closed; no ending edge was recorded by `to`.",
+            "description": "Its window closed, and no ending is in force.",
             "type": "string"
           }
         ]
+      },
+      "Replaced": {
+        "description": "The belief an `assert` replaced.",
+        "properties": {
+          "edge_id": {
+            "description": "Its ending, by which it can be withdrawn.",
+            "type": "string"
+          },
+          "id": {
+            "description": "The belief that ended.",
+            "type": "string"
+          },
+          "undermined": {
+            "description": "The visible beliefs that directly cite or assume what ended; `null` when they could\nnot be read.",
+            "items": {
+              "$ref": "#/components/schemas/UndermineRef"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "undermined_error": {
+            "description": "Why they could not be read.",
+            "type": "string"
+          },
+          "undermined_more": {
+            "description": "Whether there are more than the ones listed.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "edge_id",
+          "undermined",
+          "undermined_more"
+        ],
+        "type": "object"
+      },
+      "ReplacedView": {
+        "description": "A belief that this one replaced.",
+        "properties": {
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "edge_id": {
+            "type": "string"
+          },
+          "effective_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "same_claim": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "edge_id",
+          "id",
+          "at",
+          "reason",
+          "effective_at",
+          "same_claim"
+        ],
+        "type": "object"
       },
       "RequirementMet": {
         "description": "How a requirement is met on a platform, naming the sensors that meet it.",
@@ -5983,6 +6755,23 @@
         ],
         "type": "object"
       },
+      "RestsOnEdge": {
+        "description": "One assumption, with its edge in force.",
+        "properties": {
+          "assumption": {
+            "type": "string"
+          },
+          "edge_id": {
+            "description": "The edge, new, or the one there was already.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "edge_id",
+          "assumption"
+        ],
+        "type": "object"
+      },
       "RestsOnOutcome": {
         "description": "What a `rests_on` wrote.",
         "properties": {
@@ -5990,16 +6779,16 @@
             "description": "The actor the write ran as.",
             "type": "string"
           },
-          "assumptions": {
-            "description": "What it rests on.",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
           "database": {
             "description": "The database written.",
             "type": "string"
+          },
+          "edges": {
+            "description": "What it rests on, in the order given.",
+            "items": {
+              "$ref": "#/components/schemas/RestsOnEdge"
+            },
+            "type": "array"
           },
           "resting": {
             "description": "The belief that rests.",
@@ -6015,7 +6804,7 @@
           "actor",
           "run_id",
           "resting",
-          "assumptions"
+          "edges"
         ],
         "type": "object"
       },
@@ -6043,106 +6832,6 @@
           "logic_id",
           "technique_concept_id",
           "retired_attack_id"
-        ],
-        "type": "object"
-      },
-      "RetractBody": {
-        "additionalProperties": false,
-        "description": "The retraction of the belief named by `?id=`.",
-        "properties": {
-          "max_entrenchment": {
-            "description": "The most entrenched tier to retract; a belief above it is refused with\nnothing written. No cap when absent.",
-            "enum": [
-              "axiom",
-              "user-stated",
-              "tool-derived",
-              "inferred",
-              "llm",
-              null
-            ],
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "reason": {
-            "description": "Why it is withdrawn.",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "type": "object"
-      },
-      "RetractOutcome": {
-        "description": "What a `retract` did. The retraction committed whenever this is returned.",
-        "properties": {
-          "actor": {
-            "description": "The actor the write ran as.",
-            "type": "string"
-          },
-          "blast_radius": {
-            "description": "The visible current beliefs resting on it, or on a belief it replaced as the same\nclaim, or `null` when they could not be read after the retraction committed.",
-            "items": {
-              "type": "string"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "blast_radius_error": {
-            "description": "Why the blast radius could not be read.",
-            "type": "string"
-          },
-          "database": {
-            "description": "The database written.",
-            "type": "string"
-          },
-          "id": {
-            "description": "The belief retracted.",
-            "type": "string"
-          },
-          "run_id": {
-            "description": "The run the write is stamped with.",
-            "type": "string"
-          }
-        },
-        "required": [
-          "database",
-          "actor",
-          "run_id",
-          "id",
-          "blast_radius"
-        ],
-        "type": "object"
-      },
-      "RetractionView": {
-        "description": "Who withdrew the belief, when, why and in which run.",
-        "properties": {
-          "at": {
-            "format": "date-time",
-            "type": "string"
-          },
-          "reason": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "retractor": {
-            "type": "string"
-          },
-          "run_id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "at",
-          "reason",
-          "retractor",
-          "run_id"
         ],
         "type": "object"
       },
@@ -6199,12 +6888,8 @@
           "method": {
             "description": "How the revised verdict was reached.",
             "enum": [
-              "type-join",
-              "cardinality",
-              "functional-dependency",
-              "type-db-function",
-              "external-tool",
               "human-assertion",
+              "external-tool",
               "llm-synthesis"
             ],
             "type": "string"
@@ -6222,7 +6907,6 @@
             "enum": [
               "private",
               "team",
-              "shared",
               null
             ],
             "type": [
@@ -6252,17 +6936,18 @@
           "database": {
             "type": "string"
           },
+          "edge_id": {
+            "description": "The ending that replaced it.",
+            "type": "string"
+          },
           "logic_id": {
             "type": "string"
           },
-          "mode": {
-            "$ref": "#/components/schemas/SupersedeMode"
-          },
-          "run_id": {
+          "replaced": {
+            "description": "The replaced verdict.",
             "type": "string"
           },
-          "superseded": {
-            "description": "The replaced verdict.",
+          "run_id": {
             "type": "string"
           },
           "verdict": {
@@ -6274,10 +6959,10 @@
           "actor",
           "run_id",
           "belief_id",
-          "superseded",
+          "replaced",
+          "edge_id",
           "logic_id",
-          "verdict",
-          "mode"
+          "verdict"
         ],
         "type": "object"
       },
@@ -6295,19 +6980,12 @@
             ]
           },
           "entrenchment": {
-            "default": null,
             "enum": [
-              "axiom",
-              "user-stated",
-              "tool-derived",
-              "inferred",
               "llm",
-              null
+              "tool-derived",
+              "user-stated"
             ],
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "technique": {
             "description": "The technique's concept id.",
@@ -6323,7 +7001,7 @@
         "type": "object"
       },
       "RulePrecision": {
-        "description": "A rule's verdict counts over the window: the totals, split once into human-verified\n(`user-stated` or `axiom`) and every other verdict, and again by entrenchment tier.\nEach split sums to the totals.",
+        "description": "A rule's verdict counts over the window: the totals, split once into human-verified\n(`user-stated`) and every other verdict, and again by entrenchment tier.\nEach split sums to the totals.",
         "properties": {
           "benign_true": {
             "format": "uint64",
@@ -6331,7 +7009,7 @@
             "type": "integer"
           },
           "by_entrenchment": {
-            "description": "The tiers holding a verdict, strongest first, untiered (`null`) last.",
+            "description": "The tiers holding a verdict, strongest first.",
             "items": {
               "$ref": "#/components/schemas/TierCounts"
             },
@@ -6347,7 +7025,7 @@
           },
           "not_human_verified": {
             "$ref": "#/components/schemas/VerdictCounts",
-            "description": "Every verdict not human-verified, untiered ones included."
+            "description": "Every verdict not human-verified."
           },
           "precision": {
             "description": "`None` when there is no true or false positive.",
@@ -6403,7 +7081,7 @@
             ]
           },
           "contested": {
-            "description": "Whether a contradiction over it has another claim visible to the actor.",
+            "description": "Whether a contradiction in force has another claim the reader can see.",
             "type": "boolean"
           },
           "domain_edges": {
@@ -6413,25 +7091,27 @@
             "type": "array"
           },
           "entrenchment": {
-            "default": null,
+            "description": "The tier of its method.",
             "enum": [
-              "axiom",
-              "user-stated",
-              "tool-derived",
-              "inferred",
               "llm",
-              null
+              "tool-derived",
+              "user-stated"
             ],
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "holds_now": {
-            "description": "Whether a currently believed interval holds at the scope's time.",
+            "description": "Whether it holds at the scope's time.",
             "type": "boolean"
           },
           "id": {
+            "type": "string"
+          },
+          "method": {
+            "enum": [
+              "human-assertion",
+              "external-tool",
+              "llm-synthesis"
+            ],
             "type": "string"
           },
           "owners": {
@@ -6441,7 +7121,7 @@
             "type": "array"
           },
           "recorded_from": {
-            "description": "The earliest `recorded-from` across all its intervals; `None` only for a\nbelief stored without one, which the schema forbids.",
+            "description": "When it was written. The ledger's schema requires it.",
             "format": "date-time",
             "type": [
               "string",
@@ -6449,6 +7129,7 @@
             ]
           },
           "state": {
+            "description": "By its ending in force, also one whose effective time is still to come: superseded\nwhen that has a successor, whether or not the reader sees it, and retracted when not.",
             "enum": [
               "asserted",
               "retracted",
@@ -6457,7 +7138,7 @@
             "type": "string"
           },
           "text": {
-            "description": "The belief's `title`.",
+            "description": "The claim. The ledger's schema requires one.",
             "type": [
               "string",
               "null"
@@ -6466,8 +7147,7 @@
           "visibility": {
             "enum": [
               "private",
-              "team",
-              "shared"
+              "team"
             ],
             "type": "string"
           }
@@ -6475,14 +7155,15 @@
         "required": [
           "id",
           "text",
-          "state",
-          "holds_now",
-          "confidence",
+          "method",
           "entrenchment",
+          "confidence",
           "visibility",
           "owners",
-          "contested",
           "recorded_from",
+          "state",
+          "holds_now",
+          "contested",
           "domain_edges"
         ],
         "type": "object"
@@ -6518,6 +7199,10 @@
               "object",
               "null"
             ]
+          },
+          "as_human": {
+            "description": "Gives the playbook's memory writes the caller's authority as a person. False when\nabsent: they are then an agent's, which cannot name a method, or end a belief\nabove `tool-derived`.",
+            "type": "boolean"
           }
         },
         "type": "object"
@@ -6546,7 +7231,7 @@
         "type": "object"
       },
       "RunContradiction": {
-        "description": "A contradiction the run raised.",
+        "description": "A contradiction the run filed.",
         "properties": {
           "anomaly": {
             "type": "string"
@@ -6559,6 +7244,7 @@
             "type": "array"
           },
           "condition": {
+            "description": "The ledger records none.",
             "type": [
               "string",
               "null"
@@ -6567,12 +7253,16 @@
           "created_at": {
             "format": "date-time",
             "type": "string"
+          },
+          "edge_id": {
+            "type": "string"
           }
         },
         "required": [
           "anomaly",
-          "condition",
+          "edge_id",
           "claims",
+          "condition",
           "created_at"
         ],
         "type": "object"
@@ -6610,7 +7300,17 @@
             "minimum": 0,
             "type": "integer"
           },
+          "ended": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "episodes": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "observations": {
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -6620,17 +7320,12 @@
             "minimum": 0,
             "type": "integer"
           },
-          "retracted": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
           "retrievals": {
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
-          "superseded": {
+          "withdrawals": {
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -6639,11 +7334,12 @@
         "required": [
           "beliefs",
           "episodes",
-          "retrievals",
-          "superseded",
-          "retracted",
+          "observations",
+          "contradictions",
           "rests_on",
-          "contradictions"
+          "ended",
+          "withdrawals",
+          "retrievals"
         ],
         "type": "object"
       },
@@ -6668,6 +7364,79 @@
         ],
         "type": "object"
       },
+      "RunEnding": {
+        "description": "An ending the run wrote.",
+        "properties": {
+          "belief": {
+            "$ref": "#/components/schemas/BeliefRow"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "edge_id": {
+            "type": "string"
+          },
+          "effective_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ender": {
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "successor": {
+            "description": "The belief that replaced it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "withdrawn": {
+            "description": "Whether it has since been withdrawn, and no longer counts.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "edge_id",
+          "belief",
+          "successor",
+          "effective_at",
+          "reason",
+          "ender",
+          "created_at",
+          "withdrawn"
+        ],
+        "type": "object"
+      },
+      "RunEndingSection": {
+        "description": "One section of a run page.",
+        "properties": {
+          "has_more": {
+            "description": "More items are visible than the section holds.",
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RunEnding"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items",
+          "has_more"
+        ],
+        "type": "object"
+      },
       "RunEpisode": {
         "description": "An episode the run observed.",
         "properties": {
@@ -6682,6 +7451,7 @@
             "type": "string"
           },
           "ingest_time": {
+            "description": "When it was recorded.",
             "format": "date-time",
             "type": [
               "string",
@@ -6802,14 +7572,10 @@
         "type": "object"
       },
       "RunRestsOn": {
-        "description": "A dependency the run declared.",
+        "description": "An assumption the run declared, one for each edge.",
         "properties": {
-          "assumptions": {
-            "description": "The visible assumptions, sorted.",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
+          "assumption": {
+            "type": "string"
           },
           "created_at": {
             "format": "date-time",
@@ -6821,13 +7587,17 @@
               "null"
             ]
           },
+          "edge_id": {
+            "type": "string"
+          },
           "resting": {
             "type": "string"
           }
         },
         "required": [
+          "edge_id",
           "resting",
-          "assumptions",
+          "assumption",
           "declarer",
           "created_at"
         ],
@@ -6843,57 +7613,6 @@
           "items": {
             "items": {
               "$ref": "#/components/schemas/RunRestsOn"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "items",
-          "has_more"
-        ],
-        "type": "object"
-      },
-      "RunRetraction": {
-        "description": "A belief the run retracted.",
-        "properties": {
-          "belief": {
-            "$ref": "#/components/schemas/BeliefRow"
-          },
-          "created_at": {
-            "format": "date-time",
-            "type": "string"
-          },
-          "reason": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "retractor": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "belief",
-          "reason",
-          "retractor",
-          "created_at"
-        ],
-        "type": "object"
-      },
-      "RunRetractionSection": {
-        "description": "One section of a run page.",
-        "properties": {
-          "has_more": {
-            "description": "More items are visible than the section holds.",
-            "type": "boolean"
-          },
-          "items": {
-            "items": {
-              "$ref": "#/components/schemas/RunRetraction"
             },
             "type": "array"
           }
@@ -6936,7 +7655,7 @@
             ]
           },
           "surfaced": {
-            "description": "The visible items it surfaced, sorted by id.",
+            "description": "The visible beliefs it surfaced, sorted by id.",
             "items": {
               "$ref": "#/components/schemas/SurfacedView"
             },
@@ -6976,6 +7695,20 @@
         "description": "One run in the list.",
         "properties": {
           "actor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "actor_class": {
+            "default": null,
+            "description": "Whose authority the run carried.",
+            "enum": [
+              "human",
+              "agent",
+              "host",
+              null
+            ],
             "type": [
               "string",
               "null"
@@ -7021,6 +7754,7 @@
           "run_id",
           "started_at",
           "actor",
+          "actor_class",
           "kind",
           "concept_id",
           "tools",
@@ -7028,59 +7762,24 @@
         ],
         "type": "object"
       },
-      "RunSupersession": {
-        "description": "A belief one of the run's beliefs superseded.",
+      "RunView": {
+        "description": "One run and everything it wrote that the reader can see.",
         "properties": {
-          "created_at": {
-            "format": "date-time",
-            "type": "string"
-          },
-          "reason": {
+          "actor": {
             "type": [
               "string",
               "null"
             ]
           },
-          "superseded": {
-            "$ref": "#/components/schemas/BeliefRow"
-          },
-          "superseded_by": {
-            "description": "The run's belief that replaced it.",
-            "type": "string"
-          }
-        },
-        "required": [
-          "superseded",
-          "superseded_by",
-          "reason",
-          "created_at"
-        ],
-        "type": "object"
-      },
-      "RunSupersessionSection": {
-        "description": "One section of a run page.",
-        "properties": {
-          "has_more": {
-            "description": "More items are visible than the section holds.",
-            "type": "boolean"
-          },
-          "items": {
-            "items": {
-              "$ref": "#/components/schemas/RunSupersession"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "items",
-          "has_more"
-        ],
-        "type": "object"
-      },
-      "RunView": {
-        "description": "One run and everything it wrote that the reader can see.",
-        "properties": {
-          "actor": {
+          "actor_class": {
+            "default": null,
+            "description": "Whose authority the run carried.",
+            "enum": [
+              "human",
+              "agent",
+              "host",
+              null
+            ],
             "type": [
               "string",
               "null"
@@ -7102,6 +7801,9 @@
           "contradictions": {
             "$ref": "#/components/schemas/RunContradictionSection"
           },
+          "ended": {
+            "$ref": "#/components/schemas/RunEndingSection"
+          },
           "episodes": {
             "$ref": "#/components/schemas/RunEpisodeSection"
           },
@@ -7112,11 +7814,11 @@
               "null"
             ]
           },
+          "observations": {
+            "$ref": "#/components/schemas/ObservationSummarySection"
+          },
           "rests_on": {
             "$ref": "#/components/schemas/RunRestsOnSection"
-          },
-          "retracted": {
-            "$ref": "#/components/schemas/RunRetractionSection"
           },
           "retrievals": {
             "$ref": "#/components/schemas/RunRetrievalSection"
@@ -7132,31 +7834,99 @@
               "null"
             ]
           },
-          "superseded": {
-            "$ref": "#/components/schemas/RunSupersessionSection"
-          },
           "tools": {
             "description": "The tools an MCP session called, sorted.",
             "items": {
               "type": "string"
             },
             "type": "array"
+          },
+          "withdrawals": {
+            "$ref": "#/components/schemas/RunWithdrawalSection"
           }
         },
         "required": [
           "run_id",
           "started_at",
           "actor",
+          "actor_class",
           "kind",
           "concept_id",
           "tools",
           "beliefs",
           "episodes",
-          "retrievals",
-          "superseded",
-          "retracted",
+          "observations",
+          "contradictions",
           "rests_on",
-          "contradictions"
+          "ended",
+          "withdrawals",
+          "retrievals"
+        ],
+        "type": "object"
+      },
+      "RunWithdrawal": {
+        "description": "A withdrawal the run wrote.",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "beliefs": {
+            "description": "The visible items the edge touches, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "edge_id": {
+            "description": "The edge withdrawn.",
+            "type": "string"
+          },
+          "edge_kind": {
+            "enum": [
+              "ending",
+              "rests-on",
+              "contradiction"
+            ],
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "edge_id",
+          "edge_kind",
+          "beliefs",
+          "reason",
+          "actor",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "RunWithdrawalSection": {
+        "description": "One section of a run page.",
+        "properties": {
+          "has_more": {
+            "description": "More items are visible than the section holds.",
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RunWithdrawal"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items",
+          "has_more"
         ],
         "type": "object"
       },
@@ -8079,54 +8849,40 @@
         ],
         "type": "object"
       },
-      "SupersedeBody": {
+      "SuccessorBody": {
         "additionalProperties": false,
-        "description": "A belief replacing the one named by `?id=`.",
+        "description": "A new belief that succeeds an ended one.",
         "properties": {
           "confidence": {
-            "description": "How sure the writer is, in `[0, 1]`.",
+            "description": "How sure the writer is, in `[0, 1]`, and below 1 for `llm-synthesis`.",
             "format": "double",
             "type": [
               "number",
               "null"
             ]
           },
-          "entrenchment": {
-            "description": "The new belief's tier, never below the old one's; the old one's when absent.",
+          "evidence": {
+            "description": "The memory ids it is derived from, observations included, each named once; empty\nwhen absent.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "method": {
+            "description": "How it came about; it sets its tier, which is never below the ended belief's.",
             "enum": [
-              "axiom",
-              "user-stated",
-              "tool-derived",
-              "inferred",
-              "llm",
-              null
+              "human-assertion",
+              "external-tool",
+              "llm-synthesis"
             ],
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "mode": {
-            "$ref": "#/components/schemas/SupersedeMode",
-            "description": "`world-change`: the old belief held until the new one starts; `correction`:\nthe old belief never held."
-          },
-          "reason": {
-            "description": "Why the old belief is replaced.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "same_claim": {
-            "description": "The new belief makes the same claim as the old one, for example at a higher tier. It\nthen rests on each assumption of the old one that the caller can see, and retracting\nit reports what depends on the old one. Requires mode `correction`. The server takes\nthe caller's word: it does not compare the texts. False when absent.",
-            "type": "boolean"
+            "type": "string"
           },
           "text": {
             "description": "The new belief.",
             "type": "string"
           },
           "valid_from": {
-            "description": "When the new belief starts to hold, RFC 3339.",
+            "description": "When it starts to hold, RFC 3339; with `effective_at` it must equal that. When\nboth bounds are absent, the successor holds from `effective_at` on, or without\none for the ended belief's own window.",
             "format": "date-time",
             "type": [
               "string",
@@ -8134,7 +8890,7 @@
             ]
           },
           "valid_to": {
-            "description": "When it stops holding, RFC 3339.",
+            "description": "When it stops holding, RFC 3339. Given alone, the window starts at\n`effective_at`, or at the time of the request without one.",
             "format": "date-time",
             "type": [
               "string",
@@ -8142,11 +8898,10 @@
             ]
           },
           "visibility": {
-            "description": "Who may see the new belief; the old one's when absent. A team or shared\nbelief cannot be replaced by a private one: retract it instead.",
+            "description": "Who may see it; the ended belief's when absent. A team belief has no private\nsuccessor.",
             "enum": [
               "private",
               "team",
-              "shared",
               null
             ],
             "type": [
@@ -8157,120 +8912,12 @@
         },
         "required": [
           "text",
-          "mode"
-        ],
-        "type": "object"
-      },
-      "SupersedeEffect": {
-        "description": "What a supersede did to the world, as its supersession records it.",
-        "oneOf": [
-          {
-            "description": "The fact changed in the world at `effective_at`.",
-            "properties": {
-              "effective_at": {
-                "format": "date-time",
-                "type": "string"
-              },
-              "mode": {
-                "const": "world-change",
-                "type": "string"
-              }
-            },
-            "required": [
-              "mode",
-              "effective_at"
-            ],
-            "type": "object"
-          },
-          {
-            "description": "The earlier record was wrong; nothing changed in the world.",
-            "properties": {
-              "mode": {
-                "const": "correction",
-                "type": "string"
-              }
-            },
-            "required": [
-              "mode"
-            ],
-            "type": "object"
-          }
-        ]
-      },
-      "SupersedeMode": {
-        "description": "How a supersede relates the new belief to the old one.",
-        "oneOf": [
-          {
-            "const": "world-change",
-            "description": "The world changed at the new belief's `valid_from` (default `occurred_at`):\nthe old belief keeps holding up to that instant.",
-            "type": "string"
-          },
-          {
-            "const": "correction",
-            "description": "The old belief was wrong for its whole window; the new belief replaces it.",
-            "type": "string"
-          }
-        ]
-      },
-      "SupersedeOutcome": {
-        "description": "What a `supersede` wrote.",
-        "properties": {
-          "actor": {
-            "description": "The actor the write ran as.",
-            "type": "string"
-          },
-          "database": {
-            "description": "The database written.",
-            "type": "string"
-          },
-          "id": {
-            "description": "The new belief.",
-            "type": "string"
-          },
-          "mode": {
-            "$ref": "#/components/schemas/SupersedeMode",
-            "description": "The mode applied: `world-change` or `correction`."
-          },
-          "run_id": {
-            "description": "The run the write is stamped with.",
-            "type": "string"
-          }
-        },
-        "required": [
-          "database",
-          "actor",
-          "run_id",
-          "id",
-          "mode"
-        ],
-        "type": "object"
-      },
-      "SupersessionLink": {
-        "description": "The other side of a supersession.",
-        "properties": {
-          "created_at": {
-            "format": "date-time",
-            "type": "string"
-          },
-          "id": {
-            "type": "string"
-          },
-          "reason": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "id",
-          "reason",
-          "created_at"
+          "method"
         ],
         "type": "object"
       },
       "SurfacedView": {
-        "description": "One visible item a recall surfaced.",
+        "description": "One visible belief a recall surfaced.",
         "properties": {
           "id": {
             "type": "string"
@@ -8283,10 +8930,8 @@
             ]
           },
           "was_used": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "description": "Whether a belief the reader can see, which drew on this recall, cites it.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -8612,20 +9257,12 @@
             "type": "integer"
           },
           "entrenchment": {
-            "default": null,
-            "description": "`None` for a verdict belief with no entrenchment.",
             "enum": [
-              "axiom",
-              "user-stated",
-              "tool-derived",
-              "inferred",
               "llm",
-              null
+              "tool-derived",
+              "user-stated"
             ],
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "false_positives": {
             "format": "uint64",
@@ -8659,53 +9296,11 @@
         "description": "One event on the timeline.",
         "oneOf": [
           {
-            "description": "`superseding` replaced `superseded`.",
+            "description": "`belief` ended. The event stays when its ending is withdrawn.",
             "properties": {
-              "created_at": {
-                "format": "date-time",
+              "actor": {
                 "type": "string"
               },
-              "effect": {
-                "$ref": "#/components/schemas/SupersedeEffect"
-              },
-              "kind": {
-                "const": "supersede",
-                "type": "string"
-              },
-              "reason": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "run_id": {
-                "description": "The least run the superseding belief is sourced from, when it has one.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "superseded": {
-                "type": "string"
-              },
-              "superseding": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "created_at",
-              "superseded",
-              "superseding",
-              "effect",
-              "reason",
-              "run_id"
-            ],
-            "type": "object"
-          },
-          {
-            "description": "`retractor` withdrew `belief` in run `run_id`.",
-            "properties": {
               "belief": {
                 "type": "string"
               },
@@ -8713,8 +9308,19 @@
                 "format": "date-time",
                 "type": "string"
               },
+              "edge_id": {
+                "type": "string"
+              },
+              "effective_at": {
+                "description": "Until when it holds; `None` says that it never held.",
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "kind": {
-                "const": "retract",
+                "const": "end",
                 "type": "string"
               },
               "reason": {
@@ -8723,20 +9329,95 @@
                   "null"
                 ]
               },
-              "retractor": {
-                "type": "string"
-              },
               "run_id": {
-                "type": "string"
+                "description": "The ledger's schema requires one.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "same_claim": {
+                "description": "Whether the successor restates the same claim.",
+                "type": "boolean"
+              },
+              "successor": {
+                "description": "The belief that replaced it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [
               "kind",
-              "created_at",
+              "edge_id",
               "belief",
-              "retractor",
+              "successor",
+              "effective_at",
+              "same_claim",
               "reason",
-              "run_id"
+              "actor",
+              "run_id",
+              "created_at"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The edge `edge_id` was withdrawn.",
+            "properties": {
+              "actor": {
+                "type": "string"
+              },
+              "beliefs": {
+                "description": "The items the edge links that the reader can see, by id. All are beliefs, except\nthat a rests-on can assume an episode or an observation.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "edge_id": {
+                "description": "The edge withdrawn. A withdrawal has no id of its own.",
+                "type": "string"
+              },
+              "edge_kind": {
+                "enum": [
+                  "ending",
+                  "rests-on",
+                  "contradiction"
+                ],
+                "type": "string"
+              },
+              "kind": {
+                "const": "withdrawal",
+                "type": "string"
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "run_id": {
+                "description": "The ledger's schema requires one.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "edge_id",
+              "edge_kind",
+              "beliefs",
+              "reason",
+              "actor",
+              "run_id",
+              "created_at"
             ],
             "type": "object"
           }
@@ -8762,7 +9443,7 @@
             "type": "boolean"
           },
           "next_cursor": {
-            "description": "The encoded key of the page's last event, when more follow.",
+            "description": "The encoded [`TimelineKey`] of the page's last event, when more follow.",
             "type": [
               "string",
               "null"
@@ -8848,6 +9529,27 @@
             "type": "string"
           }
         ]
+      },
+      "UndermineRef": {
+        "description": "A belief that a write left without intact support.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "undermined": {
+            "description": "What became of its support.",
+            "enum": [
+              "refuted",
+              "expired"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "undermined"
+        ],
+        "type": "object"
       },
       "UndetectedTechnique": {
         "description": "A live technique with no claim holding now.",
@@ -9047,6 +9749,98 @@
         "required": [
           "database",
           "token"
+        ],
+        "type": "object"
+      },
+      "WithdrawBody": {
+        "additionalProperties": false,
+        "description": "The withdrawal of the edge or anomaly named by `?id=`.",
+        "properties": {
+          "reason": {
+            "description": "Why it is withdrawn.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "WithdrawOutcome": {
+        "description": "What a `withdraw` wrote. The withdrawal committed whenever this is returned.",
+        "properties": {
+          "actor": {
+            "description": "The actor the write ran as.",
+            "type": "string"
+          },
+          "database": {
+            "description": "The database written.",
+            "type": "string"
+          },
+          "edge_id": {
+            "description": "The edge that stopped counting, also when the call named its anomaly.",
+            "type": "string"
+          },
+          "ended_successor": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EndedSuccessor"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The successor that ended with it."
+          },
+          "kind": {
+            "description": "What that edge was.",
+            "enum": [
+              "ending",
+              "rests-on",
+              "contradiction"
+            ],
+            "type": "string"
+          },
+          "restored": {
+            "description": "The belief whose ending was withdrawn.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "description": "The run the write is stamped with.",
+            "type": "string"
+          },
+          "undermined": {
+            "description": "The visible beliefs that directly cite or assume what ended; `null` when they could\nnot be read.",
+            "items": {
+              "$ref": "#/components/schemas/UndermineRef"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "undermined_error": {
+            "description": "Why they could not be read.",
+            "type": "string"
+          },
+          "undermined_more": {
+            "description": "Whether there are more than the ones listed.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "run_id",
+          "edge_id",
+          "kind",
+          "restored",
+          "ended_successor",
+          "undermined",
+          "undermined_more"
         ],
         "type": "object"
       }
@@ -10042,7 +10836,7 @@
                 }
               }
             },
-            "description": "CONFLICT, ENTRENCHMENT_VIOLATION, SCHEMA_MISSING"
+            "description": "CONFLICT, ENTRENCHMENT_VIOLATION, LEDGER_CONTENDED, SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -10173,7 +10967,7 @@
                 }
               }
             },
-            "description": "CONFLICT, ENTRENCHMENT_VIOLATION, SCHEMA_MISSING"
+            "description": "CONFLICT, ENTRENCHMENT_VIOLATION, LEDGER_CONTENDED, SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -10765,7 +11559,7 @@
                 }
               }
             },
-            "description": "CONFLICT, ENTRENCHMENT_VIOLATION, SCHEMA_MISSING"
+            "description": "CONFLICT, ENTRENCHMENT_VIOLATION, LEDGER_CONTENDED, SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -10896,7 +11690,7 @@
                 }
               }
             },
-            "description": "CONFLICT, ENTRENCHMENT_VIOLATION, SCHEMA_MISSING"
+            "description": "CONFLICT, ENTRENCHMENT_VIOLATION, LEDGER_CONTENDED, SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -12504,7 +13298,7 @@
             "description": "TYPEDB_UNREACHABLE"
           }
         },
-        "summary": "One page of the anomalies with at least two claims the actor can see, newest first, each active or resolved",
+        "summary": "One page of the anomalies with at least two claims the actor can see, newest first, each active, resolved or dismissed",
         "tags": [
           "memory"
         ]
@@ -12590,7 +13384,7 @@
                 }
               }
             },
-            "description": "CONFLICT, SCHEMA_MISSING"
+            "description": "CONFLICT, LEDGER_CONTENDED, SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -12772,7 +13566,7 @@
             "description": "TYPEDB_UNREACHABLE"
           }
         },
-        "summary": "One belief's card: its row, validity intervals, supersessions and support",
+        "summary": "One belief's card: its row, validity intervals, ending, what it replaced and its support",
         "tags": [
           "memory"
         ]
@@ -12828,17 +13622,24 @@
             }
           },
           {
-            "description": "The belief's entrenchment tier.",
+            "description": "Beliefs with an edge of this relation, which an extension defines\n(`technique-detection`, for example); one the database lacks matches nothing.",
+            "in": "query",
+            "name": "edge_kind",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Exactly this entrenchment tier.",
             "in": "query",
             "name": "entrenchment",
             "required": false,
             "schema": {
               "enum": [
-                "axiom",
-                "user-stated",
+                "llm",
                 "tool-derived",
-                "inferred",
-                "llm"
+                "user-stated"
               ],
               "type": "string"
             }
@@ -12865,6 +13666,20 @@
             }
           },
           {
+            "description": "This entrenchment tier or a higher one.",
+            "in": "query",
+            "name": "min_tier",
+            "required": false,
+            "schema": {
+              "enum": [
+                "llm",
+                "tool-derived",
+                "user-stated"
+              ],
+              "type": "string"
+            }
+          },
+          {
             "description": "Beliefs this actor owns; visibility still applies.",
             "in": "query",
             "name": "owner",
@@ -12874,7 +13689,7 @@
             }
           },
           {
-            "description": "The belief's lineage state.",
+            "description": "The belief's state, by the ending in force.",
             "in": "query",
             "name": "state",
             "required": false,
@@ -12888,15 +13703,14 @@
             }
           },
           {
-            "description": "The belief's visibility; `private` also matches a belief with none recorded.",
+            "description": "The belief's visibility.",
             "in": "query",
             "name": "visibility",
             "required": false,
             "schema": {
               "enum": [
                 "private",
-                "team",
-                "shared"
+                "team"
               ],
               "type": "string"
             }
@@ -13010,7 +13824,7 @@
         ]
       },
       "post": {
-        "operationId": "deriveBelief",
+        "operationId": "assertBelief",
         "parameters": [
           {
             "in": "path",
@@ -13036,7 +13850,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeriveOutcome"
+                  "$ref": "#/components/schemas/AssertOutcome"
                 }
               }
             },
@@ -13090,7 +13904,7 @@
                 }
               }
             },
-            "description": "CONFLICT, SCHEMA_MISSING"
+            "description": "CONFLICT, ENTRENCHMENT_VIOLATION, LEDGER_CONTENDED, SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -13133,7 +13947,7 @@
             "description": "TYPEDB_UNREACHABLE"
           }
         },
-        "summary": "Derive a belief from evidence",
+        "summary": "Write a belief, or answer with the beliefs that already say nearly the same",
         "tags": [
           "memory"
         ]
@@ -13272,7 +14086,7 @@
             "description": "TYPEDB_UNREACHABLE"
           }
         },
-        "summary": "What retracting a belief would undermine, without retracting it",
+        "summary": "What ending a belief would undermine, directly or through others, without ending it",
         "tags": [
           "memory"
         ]
@@ -13438,9 +14252,149 @@
         ]
       }
     },
+    "/api/v1/db/{db}/memory/end": {
+      "post": {
+        "operationId": "endBelief",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The record's identifier.",
+            "in": "query",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EndBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EndOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT, INVALID_JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFLICT, ENTRENCHMENT_VIOLATION, LEDGER_CONTENDED, SCHEMA_MISSING"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "End a belief, with or without a successor, and list the beliefs that directly depended on it",
+        "tags": [
+          "memory"
+        ]
+      }
+    },
     "/api/v1/db/{db}/memory/episodes": {
       "post": {
-        "operationId": "rememberEpisode",
+        "operationId": "observe",
         "parameters": [
           {
             "in": "path",
@@ -13466,7 +14420,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/RememberOutcome"
+                  "$ref": "#/components/schemas/ObserveOutcome"
                 }
               }
             },
@@ -13520,7 +14474,7 @@
                 }
               }
             },
-            "description": "CONFLICT, SCHEMA_MISSING"
+            "description": "CONFLICT, LEDGER_CONTENDED, SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -13564,6 +14518,304 @@
           }
         },
         "summary": "Record an episode",
+        "tags": [
+          "memory"
+        ]
+      }
+    },
+    "/api/v1/db/{db}/memory/observation": {
+      "get": {
+        "operationId": "getObservation",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The record's identifier.",
+            "in": "query",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ObservationDetail"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "One observation, for its owner or an actor who sees a belief that cites it; only the owner gets what a check printed",
+        "tags": [
+          "memory"
+        ]
+      }
+    },
+    "/api/v1/db/{db}/memory/observations": {
+      "get": {
+        "operationId": "listObservations",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The `next_cursor` of the previous page.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The page size, at most 100; the runtime's default when absent.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "uint",
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Only the observations recorded in this run.",
+            "in": "query",
+            "name": "run_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ObservationListOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "One page of the actor's own observations, newest first",
         "tags": [
           "memory"
         ]
@@ -13952,7 +15204,7 @@
                 }
               }
             },
-            "description": "CONFLICT, SCHEMA_MISSING"
+            "description": "CONFLICT, ENTRENCHMENT_VIOLATION, LEDGER_CONTENDED, SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -13996,286 +15248,6 @@
           }
         },
         "summary": "Record the assumptions a belief rests on",
-        "tags": [
-          "memory"
-        ]
-      }
-    },
-    "/api/v1/db/{db}/memory/retract": {
-      "post": {
-        "operationId": "retractBelief",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "db",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "The record's identifier.",
-            "in": "query",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/RetractBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RetractOutcome"
-                }
-              }
-            },
-            "description": "OK"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiErrorBody"
-                }
-              }
-            },
-            "description": "INVALID_INPUT, INVALID_JSON"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiErrorBody"
-                }
-              }
-            },
-            "description": "UNAUTHORIZED"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiErrorBody"
-                }
-              }
-            },
-            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiErrorBody"
-                }
-              }
-            },
-            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiErrorBody"
-                }
-              }
-            },
-            "description": "CONFLICT, ENTRENCHMENT_VIOLATION, SCHEMA_MISSING"
-          },
-          "413": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiErrorBody"
-                }
-              }
-            },
-            "description": "PAYLOAD_TOO_LARGE"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiErrorBody"
-                }
-              }
-            },
-            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
-          },
-          "502": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiErrorBody"
-                }
-              }
-            },
-            "description": "TYPEDB_AUTH_FAILED"
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiErrorBody"
-                }
-              }
-            },
-            "description": "TYPEDB_UNREACHABLE"
-          }
-        },
-        "summary": "Withdraw a belief and list the current beliefs resting on it",
-        "tags": [
-          "memory"
-        ]
-      }
-    },
-    "/api/v1/db/{db}/memory/supersede": {
-      "post": {
-        "operationId": "supersedeBelief",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "db",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "The record's identifier.",
-            "in": "query",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SupersedeBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SupersedeOutcome"
-                }
-              }
-            },
-            "description": "OK"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiErrorBody"
-                }
-              }
-            },
-            "description": "INVALID_INPUT, INVALID_JSON"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiErrorBody"
-                }
-              }
-            },
-            "description": "UNAUTHORIZED"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiErrorBody"
-                }
-              }
-            },
-            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiErrorBody"
-                }
-              }
-            },
-            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiErrorBody"
-                }
-              }
-            },
-            "description": "CONFLICT, ENTRENCHMENT_VIOLATION, SCHEMA_MISSING"
-          },
-          "413": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiErrorBody"
-                }
-              }
-            },
-            "description": "PAYLOAD_TOO_LARGE"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiErrorBody"
-                }
-              }
-            },
-            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
-          },
-          "502": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiErrorBody"
-                }
-              }
-            },
-            "description": "TYPEDB_AUTH_FAILED"
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiErrorBody"
-                }
-              }
-            },
-            "description": "TYPEDB_UNREACHABLE"
-          }
-        },
-        "summary": "Replace a belief with a new one",
         "tags": [
           "memory"
         ]
@@ -14425,7 +15397,147 @@
             "description": "TYPEDB_UNREACHABLE"
           }
         },
-        "summary": "One page of the supersedes and retracts the actor can see, newest first by recorded time",
+        "summary": "One page of the endings and withdrawals the actor can see, newest first by recorded time",
+        "tags": [
+          "memory"
+        ]
+      }
+    },
+    "/api/v1/db/{db}/memory/withdraw": {
+      "post": {
+        "operationId": "withdraw",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The record's identifier.",
+            "in": "query",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WithdrawBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WithdrawOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT, INVALID_JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFLICT, ENTRENCHMENT_VIOLATION, LEDGER_CONTENDED, SCHEMA_MISSING"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Make an ending, a rests-on or a contradiction stop counting, by its edge id or its anomaly",
         "tags": [
           "memory"
         ]

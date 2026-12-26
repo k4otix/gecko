@@ -204,6 +204,16 @@ mod tests {
         );
     }
 
+    /// catches: a write that lost every race for the ledger answered as a server fault,
+    /// which a client would not send again.
+    #[tokio::test]
+    async fn a_contended_write_is_a_conflict() {
+        let message = "another write came first".to_string();
+        let (status, body) = render(RuntimeError::LedgerContended { message }.into()).await;
+        assert_eq!(status, 409);
+        assert_eq!(body["error"]["code"], "LEDGER_CONTENDED", "{body}");
+    }
+
     #[tokio::test]
     async fn absent_optionals_are_omitted() {
         let (_, body) = render(ApiError::server(ServerErrorCode::Unauthorized, "no")).await;

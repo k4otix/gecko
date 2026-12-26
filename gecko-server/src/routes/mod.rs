@@ -21,6 +21,7 @@ pub mod lifecycle;
 pub mod memory_audit;
 pub mod memory_read;
 pub mod memory_write;
+pub mod observations;
 pub mod playbooks;
 pub mod query;
 pub mod run;
@@ -68,6 +69,7 @@ pub fn api() -> ApiRouter {
     let r = memory_read::routes(r);
     let r = memory_audit::routes(r);
     let r = memory_write::routes(r);
+    let r = observations::routes(r);
     let r = jobs::routes(r);
     let r = lifecycle::routes(r);
     let r = sync::routes(r);

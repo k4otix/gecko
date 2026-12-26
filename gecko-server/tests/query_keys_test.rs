@@ -147,8 +147,8 @@ async fn empty_key_has_no_field() {
 #[tokio::test]
 async fn post_with_an_id_query_refuses_a_stray_key() {
     for path in [
-        format!("/api/v1/db/{DB}/memory/retract?id=x&bogus=1"),
-        format!("/api/v1/db/{DB}/memory/supersede?id=x&bogus=1"),
+        format!("/api/v1/db/{DB}/memory/end?id=x&bogus=1"),
+        format!("/api/v1/db/{DB}/memory/withdraw?id=x&bogus=1"),
         format!("/api/v1/db/{DB}/playbooks/run?id=x&bogus=1"),
     ] {
         let (status, body) = send(
