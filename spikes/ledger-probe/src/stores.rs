@@ -39,6 +39,8 @@ const OTHER: &str = "human:other";
 
 /// How many beliefs one run writes.
 const RUN: usize = 10;
+/// The recall whose floor no belief reaches.
+const NO_MATCH: &str = "recall, no belief above the floor";
 /// The beliefs one recall returns.
 const RECALLED: usize = 20;
 /// A floor that no belief reaches, which leaves the search alone to be timed. At one that some
@@ -467,11 +469,7 @@ async fn timed(old_db: &ProbeDb, new_db: &ProbeDb) -> anyhow::Result<()> {
             &old_embedded,
             &new_embedded,
         ),
-        (
-            "recall, no belief above the floor",
-            &old_floored,
-            &new_floored,
-        ),
+        (NO_MATCH, &old_floored, &new_floored),
     ] {
         let kept = compare(
             name,
@@ -492,7 +490,7 @@ async fn timed(old_db: &ProbeDb, new_db: &ProbeDb) -> anyhow::Result<()> {
         .await?;
         // The ledger compares the query with every embedded belief, which the index does not,
         // so that it misses none. That may cost more.
-        within &= kept || name != "recall, no embeddings";
+        within &= kept || name == NO_MATCH;
     }
     ensure!(within, "a read costs more than {LIMIT} times the old one");
     Ok(())
