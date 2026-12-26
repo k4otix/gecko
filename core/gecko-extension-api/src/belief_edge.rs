@@ -1,12 +1,6 @@
-//! Declarations and the write trait for extension-owned relations that attach to a belief.
+//! Declarations of the extension-owned relations that attach to a belief.
 
-use async_trait::async_trait;
-
-use crate::epistemic::{BeliefDraft, DerivationMethod, SupersedeMode, Superseded};
-use crate::error::EpistemicError;
 use crate::graph::GraphValue;
-use crate::ids::MemId;
-use crate::provenance::RunContext;
 
 /// The TypeDB value type of an attribute an edge relation owns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,8 +66,8 @@ pub struct AttrDecl {
 
 /// Where a belief that carries an edge appears without being asked for by the edge's kind.
 ///
-/// The run ledger stores it with the graph, so that a read applies it whether or not the
-/// extension is loaded. mem-gecko's reads do not apply it.
+/// The ledger stores it with the graph, so that a read applies it whether or not the
+/// extension is loaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EdgeScope {
     /// Whether a default recall returns the belief.
@@ -120,54 +114,6 @@ pub struct BeliefEdge {
     pub players: Vec<(String, GraphValue)>,
     /// Attribute label and value for the relation's owned attributes.
     pub attrs: Vec<(String, GraphValue)>,
-}
-
-/// What a supersede keeps of the belief it replaces. The default keeps nothing.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Carry {
-    /// The `rests-on` assumptions of the replaced belief that the actor may see, copied to
-    /// the successor.
-    pub assumptions: bool,
-    /// What depends on the replaced belief: the supersession is marked as the same claim,
-    /// so the successor's blast radius reaches it. Only a correction can be marked.
-    pub same_claim: bool,
-}
-
-/// Writes a belief and its declared edges in one atomic transaction.
-#[async_trait]
-pub trait BeliefEdgeWriter: Send + Sync {
-    /// Asserts a belief backed by `evidence` and writes `edges` with it, all or nothing.
-    async fn assert_belief_with_edges(
-        &self,
-        ctx: &RunContext,
-        draft: BeliefDraft,
-        evidence: &[MemId],
-        method: DerivationMethod,
-        edges: &[BeliefEdge],
-    ) -> Result<MemId, EpistemicError>;
-
-    /// Supersedes `old` with a belief backed by `evidence` and written with `edges`, all
-    /// or nothing, recording the lineage and `reason`. Each relation in `dropped` ends with
-    /// `old` and is not carried to the successor. Refused when `old` carries a domain edge
-    /// whose relation is in neither `edges` nor `dropped`. What `carry` names is kept in
-    /// the same transaction; `old` keeps its own links.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the primitive's inputs are each a distinct part of the supersede"
-    )]
-    async fn supersede_belief_with_edges(
-        &self,
-        ctx: &RunContext,
-        old: MemId,
-        draft: BeliefDraft,
-        reason: &str,
-        mode: SupersedeMode,
-        method: DerivationMethod,
-        evidence: &[MemId],
-        edges: &[BeliefEdge],
-        dropped: &[&str],
-        carry: Carry,
-    ) -> Result<Superseded, EpistemicError>;
 }
 
 #[cfg(test)]

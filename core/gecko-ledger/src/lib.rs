@@ -5,8 +5,8 @@
 //! numbers are cited here as `SPEC n`.
 //!
 //! The crate owns its schema and its TypeQL and reaches the graph only through the
-//! [`Store`] seam. [`SCHEMA`] is applied over the engine's core schema, in place of
-//! mem-gecko's, and [`Ledger::init`] then writes the head every other batch needs.
+//! [`Store`] seam. [`SCHEMA`] is applied over the engine's core schema, and
+//! [`Ledger::init`] then writes the head every other batch needs.
 
 use std::sync::Arc;
 

@@ -1,5 +1,4 @@
-//! The embedder contract, vector validation, and the belief enums the mem schema's
-//! `@values(...)` sets mirror.
+//! The embedder contract, vector validation, and the state of a belief.
 
 use serde::{Deserialize, Serialize};
 
@@ -8,7 +7,7 @@ use crate::error::EpistemicError;
 // Module-local alias so the trait signatures read exactly like the plan.
 type Result<T> = std::result::Result<T, EpistemicError>;
 
-/// Kebab-cased, round-trippable enum mirroring a schema `@values(...)` set.
+/// A round-trippable enum of kebab-case strings.
 macro_rules! kebab_enum {
     ($(#[$meta:meta])* $name:ident { $( $(#[$vmeta:meta])* $variant:ident => $s:literal ),+ $(,)? }) => {
         $(#[$meta])*
@@ -22,8 +21,7 @@ macro_rules! kebab_enum {
             /// Every variant, in declaration order.
             pub const ALL: [Self; [$($s),+].len()] = [$(Self::$variant),+];
 
-            /// The canonical kebab-case string — this is the contract the mem
-            /// schema's `@values(...)` mirrors.
+            /// The canonical kebab-case string.
             pub fn as_str(&self) -> &'static str {
                 match self {
                     $( Self::$variant => $s ),+
@@ -46,63 +44,11 @@ macro_rules! kebab_enum {
 pub(crate) use kebab_enum;
 
 kebab_enum! {
-    /// Visibility scope of a belief (mirrors the schema `visibility @values`).
-    Visibility {
-        Private => "private",
-        Team => "team",
-        Shared => "shared",
-    }
-}
-
-kebab_enum! {
-    /// Lifecycle state of a belief (mirrors the schema `belief-state @values`).
+    /// The lifecycle state of a belief, as reads report it.
     BeliefState {
         Asserted => "asserted",
         Retracted => "retracted",
         Superseded => "superseded",
-    }
-}
-
-kebab_enum! {
-    /// How entrenched (defeasible) a belief is (mirrors the schema
-    /// `entrenchment @values`, highest→lowest: axiom > user-stated > tool-derived >
-    /// inferred > llm). Governs invariant 7: a lower-entrenchment belief is
-    /// structurally forbidden from superseding a higher-entrenchment one.
-    Entrenchment {
-        Axiom => "axiom",
-        UserStated => "user-stated",
-        ToolDerived => "tool-derived",
-        Inferred => "inferred",
-        Llm => "llm",
-    }
-}
-
-impl Entrenchment {
-    /// The tier a fresh belief derived by `method` takes.
-    pub fn for_method(method: crate::DerivationMethod) -> Entrenchment {
-        use crate::DerivationMethod as M;
-        match method {
-            M::HumanAssertion => Self::UserStated,
-            M::LlmSynthesis => Self::Llm,
-            M::TypeJoin
-            | M::Cardinality
-            | M::FunctionalDependency
-            | M::TypeDbFunction
-            | M::ExternalTool => Self::ToolDerived,
-        }
-    }
-
-    /// Entrenchment strength: **higher is more entrenched** (`axiom` = 4 … `llm` = 0),
-    /// the @values order. A supersede is forbidden when the new belief's strength is
-    /// *below* the old belief's (invariant 7).
-    pub fn strength(&self) -> u8 {
-        match self {
-            Self::Axiom => 4,
-            Self::UserStated => 3,
-            Self::ToolDerived => 2,
-            Self::Inferred => 1,
-            Self::Llm => 0,
-        }
     }
 }
 
@@ -262,32 +208,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn for_method_maps_every_method() {
-        use crate::DerivationMethod as M;
-        let expect = [
-            (M::TypeJoin, Entrenchment::ToolDerived),
-            (M::Cardinality, Entrenchment::ToolDerived),
-            (M::FunctionalDependency, Entrenchment::ToolDerived),
-            (M::TypeDbFunction, Entrenchment::ToolDerived),
-            (M::ExternalTool, Entrenchment::ToolDerived),
-            (M::HumanAssertion, Entrenchment::UserStated),
-            (M::LlmSynthesis, Entrenchment::Llm),
-        ];
-        assert_eq!(expect.len(), M::ALL.len());
-        for (m, e) in expect {
-            assert_eq!(Entrenchment::for_method(m), e, "{}", m.as_str());
-        }
-    }
-
-    #[test]
-    fn visibility_roundtrips() {
-        for v in [Visibility::Private, Visibility::Team, Visibility::Shared] {
-            assert_eq!(Visibility::from_str(v.as_str()), Some(v));
-        }
-        assert_eq!(Visibility::from_str("nonsense"), None);
-    }
-
-    #[test]
     fn belief_state_roundtrips() {
         for s in [
             BeliefState::Asserted,
@@ -300,8 +220,7 @@ mod tests {
     }
 
     #[test]
-    fn belief_state_strings_are_the_schema_contract() {
+    fn belief_state_strings_are_kebab_case() {
         assert_eq!(BeliefState::Superseded.as_str(), "superseded");
-        assert_eq!(Visibility::Private.as_str(), "private");
     }
 }

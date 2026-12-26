@@ -1,4 +1,4 @@
-//! Reads of a database of the mem-gecko schema. They name as few of its types as they can, so
+//! Reads of a database of the earlier schema. They name as few of its types as they can, so
 //! that whatever the memory layer holds is found.
 
 use gecko_extension_api::{DateTime, GraphValue};

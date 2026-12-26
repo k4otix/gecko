@@ -1,13 +1,6 @@
 # ledger-probe
 
-Probes of TypeDB behaviour. `schema` defines `schema/candidate.tql` in a fresh database;
-`reads` writes one history of 10,000 beliefs to the shipped memory schema and to the candidate
-one, checks that both answer alike, and times the reads they share; build it with `--release`.
-`stores` writes one
-history of 10,000 beliefs through the operations of `mem-gecko` and `gecko-ledger`, embeds it
-with the stub (eight to ten minutes in all) and times their public reads turn by turn; it needs
-`--release` too, and fails when a read costs more than 1.5 times the old one,
-except a recall that no belief is similar enough for.
+Probes of TypeDB behaviour. `schema` defines `schema/candidate.tql` in a fresh database.
 `recursion` checks blast-radius functions that step only over edges in force against ids
 computed here, to depth 500 and round a cycle. `head` races two writers on the ledger head and
 counts which commits TypeDB refuses.
@@ -17,7 +10,13 @@ when it ends; a run that is killed leaves its database behind.
 
 ## What the reads cost
 
-`stores` on an Apple silicon laptop with a load average of 2 to 5, medians of 15 calls:
+These timings compare the ledger with the memory store it replaced, the old column, on one
+history of 10,000 beliefs written through the operations of both and embedded with the stub.
+That store is no longer in the tree, and neither are the subcommands that wrote and timed the
+histories (`reads` and `stores`): check out commit `d0b3cd1` to reproduce the numbers with
+`stores`, built with `--release` (eight to ten minutes in all).
+
+Measured on an Apple silicon laptop with a load average of 2 to 5, medians of 15 calls:
 
 | read | old, ms | new, ms | new / old |
 |---|---|---|---|
@@ -44,7 +43,8 @@ when it ends; a run that is killed leaves its database behind.
 Recall over embeddings compares the query with every one, because the vector index leaves out
 matches without saying so. The last row is that comparison alone. It is a floor under every
 recall, so one that few beliefs are similar enough for costs more than 1.5 times the old one;
-the probe reports that row without failing on it.
+`stores` reports that row without failing on it, and fails when any other read costs more than
+1.5 times the old one.
 
 ## A throwaway server
 

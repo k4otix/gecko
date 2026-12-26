@@ -1,0 +1,427 @@
+# The schema of the memory store that preceded the run ledger, as it was applied to
+# databases: its types, then its functions, in one `define`. Databases that hold it are read by
+# `gecko-ledger-import` and refused by every other surface, so the tests that need one apply
+# this file. It is frozen: it describes databases that exist, and nothing here changes with the
+# ledger's schema.
+define
+
+  attribute belief-state value string @values("asserted", "retracted", "superseded");
+  attribute derivation-method value string @values("type-join", "cardinality", "functional-dependency", "type-db-function", "external-tool", "human-assertion", "llm-synthesis");
+  attribute entrenchment value string @values("axiom", "user-stated", "tool-derived", "inferred", "llm");
+  attribute visibility value string @values("private", "team", "shared");
+
+  attribute event-time value datetime;
+  attribute ingest-time value datetime;
+  attribute valid-from value datetime;
+  attribute valid-to value datetime;
+  attribute recorded-from value datetime;
+  attribute recorded-to value datetime;
+  attribute salience value double;
+  attribute base-activation value double;
+  attribute access-count value integer;
+  attribute last-access value datetime;
+  attribute half-life-hours value double;
+
+  attribute belief-embedding @doc("The unit-length embedding of a belief's text that semantic recall searches by cosine similarity."), value vector(1024, "float32") @index(hnsw:cosine);
+  attribute embedding-model @doc("The id of the embedding model that produced a belief's embedding."), value string;
+
+  attribute confidence value double;
+  attribute supersession-reason value string;
+  attribute supersession-mode @doc("How a supersede changed the old belief: world-change or correction."), value string @values("world-change", "correction");
+  attribute same-claim @doc("True on a correction whose new belief makes the same claim as the old one; absent on every other supersession."), value boolean;
+  attribute effective-at @doc("When a world-change supersede's change took effect in the world."), value datetime;
+  attribute retraction-reason value string;
+  attribute created-at value datetime;
+  attribute condition value string;
+  attribute agent-id value string;
+  attribute origin-kind value string;
+  attribute run-id value string;
+  attribute run-actor @doc("The actor a run wrote memory as."), value string;
+  attribute run-kind @doc("The kind of run, as origin-kind names it: executable-doc, sync, tool or manual, an open set."), value string;
+  attribute run-concept @doc("The id of the concept a playbook run executed, kept as text so it outlives the concept."), value string;
+  attribute run-tool @doc("A tool an MCP session called during the run."), value string;
+  attribute pivot-method value string;
+  attribute calibration-score value double;
+  attribute predicted-probability value double;
+  attribute outcome value string;
+
+  attribute retrieval-method value string @values("semantic", "typed", "hybrid");
+  attribute retrieval-provenance value string @values("semantic", "typed", "hybrid", "none");
+  attribute similarity-score value double;
+  attribute was-used value boolean;
+  attribute candidate-count value integer;
+
+  entity memory-item @abstract, sub okf-concept @doc("Abstract supertype of the substrate's memory: episodes, beliefs and anomalies, linked by derivation, supersession, assumption and provenance edges."),
+      owns salience @card(0..1),
+      owns base-activation @card(0..1),
+      owns access-count @card(0..1) @range(0..),
+      owns last-access @card(0..1),
+      plays derivation:derived,
+      plays derivation:source,
+      plays supersession:superseded,
+      plays supersession:superseding,
+      plays source-link:memory @card(1..),
+      plays ownership:owned @card(1),
+      plays rests-on:resting,
+      plays rests-on:assumption,
+      plays pivot:from-state,
+      plays pivot:to-state,
+      plays surfaced:item;
+
+  entity episode sub memory-item @doc("A time-stamped episodic memory of something that happened, carrying its event-time, ingest-time, and an optional decay half-life."),
+      owns event-time @card(1),
+      owns ingest-time @card(1),
+      owns half-life-hours @card(0..1),
+      plays prediction-resolution:resolving-episode;
+
+  entity belief sub memory-item @doc("A bitemporal proposition the system holds, with a lifecycle state, optional confidence and entrenchment, the salience, activation and last access recall ranks it by, and belief-validity intervals that record when it held in world time and when the system believed so."),
+      owns belief-state @card(1),
+      owns confidence @card(0..1) @range(0.0..1.0),
+      owns entrenchment @card(0..1),
+      owns retrieval-provenance @card(0..1),
+      owns belief-embedding @card(0..1),
+      owns embedding-model @card(0..1),
+      plays contradiction:claim,
+      plays retraction:retracted @card(0..1),
+      plays prediction-resolution:predicted-belief,
+      plays informs-synthesis:synthesized;
+
+  belief owns salience @card(1);
+  belief owns base-activation @card(1);
+  belief owns last-access @card(1);
+  belief plays belief-validity:subject @card(1..);
+  belief plays supersession:superseded @card(0..1);
+
+  relation belief-validity @doc("One interval of a belief's bitemporal history: the belief held over world time [valid-from, valid-to) according to what the system recorded over [recorded-from, recorded-to); a committed interval is never changed except to close recorded-to."),
+      relates subject @card(1) @doc("The belief this interval belongs to."),
+      owns valid-from @card(1),
+      owns valid-to @card(0..1),
+      owns recorded-from @card(1),
+      owns recorded-to @card(0..1);
+
+  entity execution-episode sub episode @doc("An episode representing a step of an execution run; the episodic tier from which retrievals inform belief synthesis."),
+      plays informs-synthesis:retrieval;
+
+  relation derivation @doc("Records that one memory item was derived from one or more source items by a named derivation method, with optional confidence."),
+      relates derived @card(1) @doc("The memory item produced by the derivation."),
+      relates source @card(1..) @doc("A memory item the derivation drew on."),
+      owns derivation-method @card(1),
+      owns confidence @card(0..1) @range(0.0..1.0);
+
+  entity anomaly sub memory-item @doc("A contradiction hub: a memory node linking a set of claims that cannot all hold, with the condition under which they conflict."),
+      owns condition @card(0..1),
+      plays contradiction:hub;
+
+  relation contradiction @doc("Groups two or more mutually inconsistent claims under an anomaly hub, with the system time it was recorded at."),
+      relates hub @card(1) @doc("The anomaly node collecting the conflicting claims."),
+      relates claim @card(2..) @doc("A memory item that conflicts with the other claims."),
+      owns created-at @card(1);
+
+  relation supersession @doc("Records that one memory item supersedes (deprecates) another, with a reason and the time it happened."),
+      relates superseded @card(1) @doc("The memory item being deprecated."),
+      relates superseding @card(1) @doc("The memory item that replaces it."),
+      owns supersession-reason @card(0..1),
+      owns supersession-mode @card(1),
+      owns same-claim @card(0..1),
+      owns effective-at @card(0..1),
+      owns created-at @card(1);
+
+  relation retraction @doc("Records that an agent withdrew a belief during a run, with an optional reason and the time it happened."),
+      relates retracted @card(1) @doc("The belief being withdrawn."),
+      relates retractor @card(1) @doc("The agent that withdrew the belief."),
+      relates run @card(1) @doc("The run during which the belief was withdrawn."),
+      owns retraction-reason @card(0..1),
+      owns created-at @card(1);
+
+  relation source-link @doc("Links a memory item to the origin(s) it was produced from — a concept, code block, or doc-run — tagged by origin kind."),
+      relates memory @card(1) @doc("The memory item that was produced."),
+      relates origin @card(1..) @doc("A source the memory item came from (a concept, external resource, or doc-run)."),
+      owns origin-kind @card(0..1);
+
+  entity agent @doc("An actor that owns memory and makes investigative moves; keyed by agent-id and used as the subject of visibility scoping."),
+      owns agent-id @key,
+      plays ownership:owner,
+      plays retraction:retractor,
+      plays rests-on:declarer,
+      plays pivot:pivoting-agent;
+
+  relation ownership @doc("Assigns a memory item to its owning agent(s) and carries the visibility scope that gates who can recall it."),
+      relates owned @card(1) @doc("The memory item being owned."),
+      relates owner @card(1..) @doc("An agent that owns the memory item."),
+      owns visibility @card(0..1);
+
+  relation rests-on @doc("Records the assumptions a memory item depends on; retracting an assumption propagates through this edge to everything resting on it."),
+      relates resting @card(1) @doc("The memory item that depends on the assumptions."),
+      relates assumption @card(1..) @doc("A memory item taken as an assumption by the resting item."),
+      relates declarer @card(1) @doc("The agent that declared the dependency."),
+      relates run @card(1) @doc("The run during which the dependency was declared."),
+      owns created-at @card(1);
+
+  relation pivot @doc("A reified investigative move by an agent from one memory state to another, capturing the method and a calibration score."),
+      relates pivoting-agent @doc("The agent that made the move."),
+      relates from-state @doc("The memory state pivoted from."),
+      relates to-state @doc("The memory state pivoted to."),
+      owns pivot-method @card(0..1),
+      owns calibration-score @card(0..1);
+
+  relation prediction-resolution @doc("Ties a predicted belief to the episode that resolved it, recording the predicted probability and the observed outcome."),
+      relates predicted-belief @doc("The belief whose prediction is being resolved."),
+      relates resolving-episode @doc("The episode that resolved the prediction."),
+      owns predicted-probability @card(0..1) @range(0.0..1.0),
+      owns outcome @card(0..1);
+
+  entity doc-run @doc("One run that wrote memory (a playbook execution, an MCP session or a manual write), keyed by run-id, with the actor, kind, concept and tools it recorded."),
+      owns run-id @key,
+      owns event-time @card(0..1),
+      owns run-actor @card(0..1),
+      owns run-kind @card(0..1),
+      owns run-concept @card(0..1),
+      owns run-tool @card(0..),
+      plays source-link:origin,
+      plays retraction:run,
+      plays rests-on:run;
+
+  entity resolution sub belief @doc("A reified identity belief asserting that two source records denote the same entity, carrying the full belief provenance, state, and supersession."),
+      plays resolves:resolution-belief;
+
+  relation resolves @doc("Asserts, via a resolution belief, that two source records refer to the same entity."),
+      relates resolution-belief @card(1) @doc("The identity belief backing the resolution."),
+      relates record-a @card(1) @doc("One of the two records being resolved together."),
+      relates record-b @card(1) @doc("The other record being resolved together.");
+
+  relation surfaced @doc("Reified record of what a retrieval surfaced, and the search signal behind it — similarity score and whether the item was actually used."),
+      relates surfacer @card(1) @doc("The retrieval event that surfaced the item."),
+      relates item @card(1) @doc("A memory item (typically a belief) surfaced by the retrieval."),
+      owns similarity-score @card(0..1) @range(-1.0..1.0),
+      owns was-used @card(0..1);
+
+  relation informs-synthesis @doc("Ties a synthesized belief to the retrieval that informed it; episodic provenance kept firewalled from the logical derivation chain."),
+      relates retrieval @card(1) @doc("The retrieval event that fed the synthesis."),
+      relates synthesized @card(1) @doc("The belief synthesized from the retrieval.");
+
+  entity retrieval-event sub execution-episode @doc("An episodic record that a recall happened: the retrieval method used and how many candidates it considered."),
+      owns retrieval-method @card(0..1),
+      owns candidate-count @card(0..1) @range(0..),
+      plays surfaced:surfacer;
+
+  concept plays source-link:origin,
+      plays resolves:record-a,
+      plays resolves:record-b;
+
+  external-resource plays source-link:origin;
+
+  fun is-superseded($b: memory-item) -> boolean @doc("True if the memory item has been superseded or retracted — either a supersession edge points at it, or its belief-state is 'superseded'/'retracted'."):
+      match
+          {
+              supersession (superseded: $b, superseding: $newer);
+          } or {
+              $b has belief-state "superseded";
+          } or {
+              $b has belief-state "retracted";
+          };
+      return check;
+
+  fun believed-at($t: datetime) -> { belief } @doc("The beliefs currently believed to hold at world time $t; belief-state is not read."):
+      match
+          $b isa belief;
+          $v isa belief-validity, links (subject: $b), has valid-from $vf;
+          $vf <= $t;
+          not { $v has valid-to $vto; $vto <= $t; };
+          not { $v has recorded-to $rt; };
+      return { $b };
+
+  fun derivation-chain($b: memory-item) -> { memory-item } @doc("Recursive transitive closure of the sources $b was derived from, following derivation edges to their roots."):
+      match
+          {
+              derivation (derived: $b, source: $m);
+          } or {
+              derivation (derived: $b, source: $mid);
+              let $m in derivation-chain($mid);
+          };
+      return { $m };
+
+  fun retrieval-score($m: memory-item, $now: datetime) -> double @doc("The static activation component of a memory item's recall score (base-activation + salience); continuous half-life recency decay is applied host-side."):
+      match
+          $m has base-activation $ba, has salience $s, has last-access $la;
+          $la <= $now;
+          let $score = $ba + $s;
+      return first $score;
+
+  fun contradicts($b1: belief, $b2: belief) -> boolean @doc("True if two distinct beliefs are both claims of the same contradiction."):
+      match
+          $c isa contradiction, links (claim: $b1, claim: $b2);
+          not { $b1 is $b2; };
+      return check;
+
+  fun blast-radius($r: memory-item) -> { memory-item } @doc("Recursive closure of everything that would be undermined by retracting $r — all memory items reachable through rests-on assumptions and derivation sources, crossing supersessions marked as the same claim."):
+      match
+          { let $m in blast-hop($r); }
+          or { let $mid in blast-radius($r); let $m in blast-hop($mid); };
+      return { $m };
+
+  fun blast-hop($r: memory-item) -> { memory-item } @doc("The memory items retracting $r undermines directly, counting what depends on an earlier version of $r and the later versions of each dependent."):
+      match
+          { let $m in blast-step($r); }
+          or { let $o in earlier-versions($r); let $m in blast-step($o); }
+          or { let $d in blast-step($r); let $m in later-versions($d); }
+          or { let $o2 in earlier-versions($r); let $d2 in blast-step($o2); let $m in later-versions($d2); };
+      return { $m };
+
+  fun earlier-versions($n: memory-item) -> { memory-item } @doc("The memory items $n replaced, directly or through others, by supersessions marked as the same claim."):
+      match
+          { $s isa supersession, links (superseding: $n, superseded: $m), has same-claim true; }
+          or { let $mid in earlier-versions($n);
+               $s2 isa supersession, links (superseding: $mid, superseded: $m), has same-claim true; };
+      return { $m };
+
+  fun later-versions($n: memory-item) -> { memory-item } @doc("The memory items that replaced $n, directly or through others, by supersessions marked as the same claim."):
+      match
+          { $s isa supersession, links (superseded: $n, superseding: $m), has same-claim true; }
+          or { let $mid in later-versions($n);
+               $s2 isa supersession, links (superseded: $mid, superseding: $m), has same-claim true; };
+      return { $m };
+
+  fun blast-step($r: memory-item) -> { memory-item } @doc("The memory items one edge from $r that retracting $r undermines directly: those resting on it as an assumption and those derived from it as a source."):
+      match
+          {
+              rests-on (assumption: $r, resting: $m);
+          } or {
+              derivation (source: $r, derived: $m);
+          };
+      return { $m };
+
+  fun visible-to($n: memory-item, $aid: string) -> boolean @doc("True iff memory item $n is in the scope of the actor whose agent-id is $aid: its ownership visibility is team or shared, or that actor owns it."):
+      match
+          {
+              $own isa ownership, links (owned: $n), has visibility $vis;
+              { $vis == "team"; } or { $vis == "shared"; };
+          } or {
+              $own2 isa ownership, links (owned: $n, owner: $ag);
+              $ag isa agent, has agent-id $ai;
+              $ai == $aid;
+          };
+      return check;
+
+  fun gate($n: belief, $aid: string, $now: datetime) -> boolean @doc("Access predicate for present-state recall: true iff belief $n is currently believed to hold at $now and is visible to the actor whose agent-id is $aid."):
+      match
+          $n isa belief;
+          true == holds-at($n, $now);
+          true == visible-to($n, $aid);
+      return check;
+
+  fun select-for-context($aid: string, $now: datetime) -> { belief, double } @doc("Returns each belief that passes gate for the actor whose agent-id is $aid at $now, paired with its retrieval score; the gated, scored candidate set for context assembly."):
+      match
+          $b isa belief;
+          true == gate($b, $aid, $now);
+          let $score in retrieval-score($b, $now);
+      return { $b, $score };
+
+  fun retrieval-provenance-of($b: belief) -> { retrieval-event } @doc("The retrieval events that informed the synthesis of belief $b; walks informs-synthesis and never crosses into the logical derivation chain."):
+      match
+          $r isa retrieval-event;
+          informs-synthesis (retrieval: $r, synthesized: $b);
+      return { $r };
+
+  fun provably-derived($res: resolution) -> boolean @doc("True iff resolution belief $res is derived by a provable method: type-join, cardinality or functional-dependency."):
+      match
+          derivation (derived: $res, source: $src), has derivation-method $dm;
+          { $dm == "type-join"; } or { $dm == "cardinality"; } or { $dm == "functional-dependency"; };
+      return check;
+
+  fun canonical-entity-at($rec: concept, $t: datetime) -> { concept } @doc("Transitive closure of source records resolved to the same entity as $rec as of time $t, following provable resolution beliefs currently believed to hold at world time $t."):
+      match
+          { let $other in canonical-step-at($rec, $t); }
+          or { let $mid in canonical-step-at($rec, $t); let $other in canonical-entity-at($mid, $t); };
+      return { $other };
+
+  fun canonical-step-at($rec: concept, $t: datetime) -> { concept } @doc("The source records a provable resolution belief currently believed to hold at world time $t resolves $rec directly to, in either record role."):
+      match
+          $res isa resolution;
+          true == holds-at($res, $t);
+          true == provably-derived($res);
+          { resolves (resolution-belief: $res, record-a: $rec, record-b: $other); }
+          or { resolves (resolution-belief: $res, record-a: $other, record-b: $rec); };
+      return { $other };
+
+  fun canonical-step-as-of($rec: concept, $vt: datetime, $tt: datetime) -> { concept } @doc("The source records a provable resolution belief that, as recorded at system time $tt, held at world time $vt resolves $rec directly to, in either record role."):
+      match
+          $res isa resolution;
+          true == held-as-of($res, $vt, $tt);
+          true == provably-derived($res);
+          { resolves (resolution-belief: $res, record-a: $rec, record-b: $other); }
+          or { resolves (resolution-belief: $res, record-a: $other, record-b: $rec); };
+      return { $other };
+
+  fun canonical-entity-as-of($rec: concept, $vt: datetime, $tt: datetime) -> { concept } @doc("Transitive closure of source records resolved to the same entity as $rec, following provable resolution beliefs that, as recorded at system time $tt, held at world time $vt."):
+      match
+          { let $other in canonical-step-as-of($rec, $vt, $tt); }
+          or { let $mid in canonical-step-as-of($rec, $vt, $tt); let $other in canonical-entity-as-of($mid, $vt, $tt); };
+      return { $other };
+
+  fun holds-at($b: belief, $vt: datetime) -> boolean @doc("True iff belief $b has a currently believed interval whose half-open world-time window [valid-from, valid-to) contains $vt."):
+      match
+          $v isa belief-validity, links (subject: $b), has valid-from $vf;
+          $vf <= $vt;
+          not { $v has valid-to $vto; $vto <= $vt; };
+          not { $v has recorded-to $rt; };
+      return check;
+
+  fun held-as-of($b: belief, $vt: datetime, $tt: datetime) -> boolean @doc("True iff, as recorded at system time $tt, belief $b held at world time $vt: an interval of $b contains $vt in [valid-from, valid-to) and $tt in [recorded-from, recorded-to)."):
+      match
+          $v isa belief-validity, links (subject: $b), has valid-from $vf, has recorded-from $rf;
+          $vf <= $vt;
+          not { $v has valid-to $vto; $vto <= $vt; };
+          $rf <= $tt;
+          not { $v has recorded-to $rt; $rt <= $tt; };
+      return check;
+
+  fun believed-as-of($vt: datetime, $tt: datetime) -> { belief } @doc("The beliefs that, as recorded at system time $tt, held at world time $vt; belief-state is not read."):
+      match
+          $b isa belief;
+          $v isa belief-validity, links (subject: $b), has valid-from $vf, has recorded-from $rf;
+          $vf <= $vt;
+          not { $v has valid-to $vto; $vto <= $vt; };
+          $rf <= $tt;
+          not { $v has recorded-to $rt; $rt <= $tt; };
+      return { $b };
+
+  fun held-since($b: belief, $vt: datetime) -> datetime @doc("The valid-from of belief $b's currently believed interval that contains world time $vt."):
+      match
+          $v isa belief-validity, links (subject: $b), has valid-from $vf;
+          $vf <= $vt;
+          not { $v has valid-to $vto; $vto <= $vt; };
+          not { $v has recorded-to $rt; };
+          let $start = $vf;
+          sort $start asc;
+      return first $start;
+
+  fun held-since-as-of($b: belief, $vt: datetime, $tt: datetime) -> datetime @doc("The valid-from of the interval of belief $b that, as recorded at system time $tt, contains world time $vt."):
+      match
+          $v isa belief-validity, links (subject: $b), has valid-from $vf, has recorded-from $rf;
+          $vf <= $vt;
+          not { $v has valid-to $vto; $vto <= $vt; };
+          $rf <= $tt;
+          not { $v has recorded-to $rt; $rt <= $tt; };
+          let $start = $vf;
+          sort $start asc;
+      return first $start;
+
+  fun knowledge-diff($vt: datetime, $tt: datetime) -> { belief, string } @doc("The beliefs whose holding at world time $vt differs between what was recorded at system time $tt and what is believed now: 'dropped' if believed then but not now (retracted or corrected), 'added' if believed now but not then (learned late)."):
+      match
+          $b isa belief;
+          {
+              true == held-as-of($b, $vt, $tt);
+              not { true == holds-at($b, $vt); };
+              let $change = "dropped";
+          } or {
+              true == holds-at($b, $vt);
+              not { true == held-as-of($b, $vt, $tt); };
+              let $change = "added";
+          };
+      return { $b, $change };
+
+  fun contested-as-of($b: belief, $tt: datetime) -> boolean @doc("True iff belief $b was a claim of a contradiction recorded at or before system time $tt."):
+      match
+          $c isa contradiction, links (claim: $b), has created-at $ca;
+          $ca <= $tt;
+      return check;

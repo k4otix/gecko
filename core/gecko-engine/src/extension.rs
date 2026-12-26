@@ -8,12 +8,3 @@
 //! [`gecko-extension-api`]: gecko_extension_api
 
 pub use gecko_extension_api::GeckoExtension;
-
-// The additive epistemic-substrate contract also lives in `gecko-extension-api`.
-// Re-exported here for engine-internal plumbing — sandbox host-fn injection and
-// domain extensions — alongside the `GeckoExtension` re-export.
-pub use gecko_extension_api::{
-    ActorId, AnomalyId, BeliefDraft, BeliefState, Chunk, ConceptId, ContextBudget, DateTime,
-    DerivationMethod, Embedder, EpisodeDraft, EpistemicError, EpistemicReader, EpistemicWriter,
-    MemId, Outcome, ProvenanceSource, RecallQuery, RunContext, RunId, Visibility,
-};

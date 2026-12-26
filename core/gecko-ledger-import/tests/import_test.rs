@@ -1,20 +1,17 @@
-//! Histories written by the old store's own writer, exported, imported and compared: what
+//! Histories of the earlier memory, written by query, exported, imported and compared: what
 //! each actor believes, by each database's own reads, at every instant something changes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::slice::from_ref;
 
 use gecko_extension_api::ledger::{ActorClass, EndRequest};
-use gecko_extension_api::{
-    BeliefDraft, BeliefEdge, Carry, ContextBudget, DateTime, DerivationMethod, Entrenchment,
-    EpisodeDraft, EpistemicError, EpistemicReader, EpistemicWriter, GraphValue, MemId, Outcome,
-    RecallQuery, SupersedeMode, Visibility,
-};
+use gecko_extension_api::{DateTime, EpistemicError, MemId};
 use gecko_ledger_import::{Error, Export, Source, Verification, file, import, verify};
 use serde_json::json;
 
 mod common;
-use common::{Db, at, draft, manual, tool, with_databases};
+use common::old::{Belief, Edge, Mode, belief};
+use common::{Db, at, manual, tool, with_databases};
 
 const ACTORS: [&str; 4] = ["ann", "bob", "bot", "nobody"];
 
@@ -40,19 +37,19 @@ async fn instants(old: &Db) -> Vec<DateTime> {
 /// Asserts that each actor believes the same in both databases at every pair of instants, and
 /// returns how many beliefs that compared.
 async fn assert_believed_alike(old: &Db, new: &Db) -> usize {
-    let (was, is) = (old.old_writer(), new.ledger());
+    let is = new.ledger();
     let instants = instants(old).await;
     let ids = |ids: Vec<MemId>| ids.into_iter().map(|id| id.0).collect::<BTreeSet<_>>();
     let mut compared = 0;
     for actor in ACTORS {
         let ctx = manual(actor);
         for &t in &instants {
-            let before = ids(was.believed_at(&ctx, t).await.unwrap());
+            let before = ids(old.believed(actor, t, None).await);
             let after = ids(is.believed_at(&ctx, t).await.unwrap());
             assert_eq!(after, before, "{actor} at {t}");
             compared += before.len();
             for &c in &instants {
-                let before = ids(was.believed_as_of(&ctx, t, c).await.unwrap());
+                let before = ids(old.believed(actor, t, Some(c)).await);
                 let after = ids(is.believed_as_of(&ctx, t, c).await.unwrap());
                 assert_eq!(after, before, "{actor} at {t} as recorded by {c}");
                 compared += before.len();
@@ -74,219 +71,167 @@ async fn verified(old: &Db, new: &Db, points: usize) -> Verification {
         .unwrap()
 }
 
-fn edge(relation: &str, players: &[(&str, &str)], attrs: &[(&str, &str)]) -> BeliefEdge {
-    let owned = |pairs: &[(&str, &str)]| {
-        let pairs = pairs.iter();
-        pairs
-            .map(|(k, v)| (k.to_string(), GraphValue::from(*v)))
-            .collect()
-    };
-    BeliefEdge {
-        relation: relation.into(),
-        players: owned(players),
-        attrs: owned(attrs),
-    }
-}
-
-/// Everything the old writer can do, by three actors. Returns the items by name.
+/// Every kind of row the earlier memory records, by three actors. Returns the items by name.
 async fn write_history(old: &Db) -> BTreeMap<&'static str, MemId> {
-    use DerivationMethod as M;
-    let w = old.old_writer();
     let mut ids = BTreeMap::new();
     let (ann, bot, bob) = (manual("ann"), tool("bot"), manual("bob"));
-    let observed = |text: &str| EpisodeDraft {
-        text: text.into(),
-        event_time: at("2026-01-05T06:07:08.123456789Z"),
-        ingest_time: at("2026-01-06T00:00:00Z"),
-    };
-    let seen = w.observe(&ann, observed("seen")).await.unwrap();
-    let log = w.observe(&bot, observed("a log")).await.unwrap();
-    let team = |text: &str| BeliefDraft {
-        visibility: Some(Visibility::Team),
-        ..draft(text)
+    let (event, ingest) = ("2026-01-05T06:07:08.123456789Z", "2026-01-06T00:00:00Z");
+    let seen = old.observe(&ann, "seen", event, ingest).await;
+    let log = old.observe(&bot, "a log", event, ingest).await;
+    let team = |text| Belief {
+        visibility: Some("team"),
+        ..belief(text)
     };
 
     // Each method, tier and visibility, with and without a window.
-    let private = w
-        .assert_belief(&ann, draft("private"), from_ref(&seen), M::HumanAssertion)
-        .await
-        .unwrap();
-    let axiom = BeliefDraft {
-        entrenchment: Some(Entrenchment::Axiom),
+    let private = old
+        .assert_belief(&ann, belief("private"), from_ref(&seen), "human-assertion")
+        .await;
+    let axiom = Belief {
+        tier: Some("axiom"),
         ..team("axiom")
     };
-    let axiom = w
-        .assert_belief(&ann, axiom, from_ref(&seen), M::HumanAssertion)
-        .await
-        .unwrap();
-    let dated = BeliefDraft {
+    let axiom = old
+        .assert_belief(&ann, axiom, from_ref(&seen), "human-assertion")
+        .await;
+    let dated = Belief {
         confidence: Some(0.1 + 0.2),
-        valid_from: Some(at("2026-02-01T00:00:00Z")),
-        valid_to: Some(at("2026-06-01T00:00:00Z")),
+        from: Some(at("2026-02-01T00:00:00Z")),
+        to: Some(at("2026-06-01T00:00:00Z")),
         ..team("dated")
     };
     let evidence = [log.clone()];
-    let dated = w
-        .assert_belief(&bot, dated, &evidence, M::ExternalTool)
-        .await
-        .unwrap();
-    let shared = BeliefDraft {
+    let dated = old
+        .assert_belief(&bot, dated, &evidence, "external-tool")
+        .await;
+    let shared = Belief {
         confidence: Some(0.7),
-        visibility: Some(Visibility::Shared),
-        ..draft("shared")
+        visibility: Some("shared"),
+        ..belief("shared")
     };
     let evidence = [dated.clone(), log.clone()];
-    let shared = w
-        .assert_belief(&bot, shared, &evidence, M::LlmSynthesis)
-        .await
-        .unwrap();
+    let shared = old
+        .assert_belief(&bot, shared, &evidence, "llm-synthesis")
+        .await;
     let mut proven = Vec::new();
     for method in [
-        M::TypeJoin,
-        M::Cardinality,
-        M::FunctionalDependency,
-        M::TypeDbFunction,
+        "type-join",
+        "cardinality",
+        "functional-dependency",
+        "type-db-function",
     ] {
-        let draft = team(method.as_str());
-        proven.push(
-            w.assert_belief(&bot, draft, from_ref(&log), method)
-                .await
-                .unwrap(),
-        );
+        let new = team(method);
+        proven.push(old.assert_belief(&bot, new, from_ref(&log), method).await);
     }
 
     // What rests on what, a pair declared twice, and a mark that follows a correction.
     let assumed = [dated.clone(), axiom.clone(), log.clone()];
-    w.rests_on(&bot, shared.clone(), &assumed).await.unwrap();
-    w.rests_on(&bob, shared.clone(), from_ref(&axiom))
-        .await
-        .unwrap();
-    let carry = Carry {
-        assumptions: true,
-        same_claim: true,
-    };
-    let corrected = w
-        .supersede_with(
+    assert!(old.rests_on(&bot, &shared, &assumed).await);
+    assert!(old.rests_on(&bob, &shared, from_ref(&axiom)).await);
+    let corrected = old
+        .supersede(
             &bot,
-            shared.clone(),
-            draft("shared, corrected"),
+            &shared,
+            belief("shared, corrected"),
             "typo",
-            SupersedeMode::Correction,
-            None,
-            carry,
+            Mode::SameClaim,
         )
         .await
-        .unwrap()
-        .id;
+        .unwrap();
     // A world change, and one of its successor that takes effect in the future.
-    let later = |text: &str, from: &str| BeliefDraft {
-        valid_from: Some(at(from)),
-        ..draft(text)
+    let later = |text, from| Belief {
+        from: Some(at(from)),
+        ..belief(text)
     };
-    let changed = w
+    let changed = old
         .supersede(
             &tool("bot"),
-            dated.clone(),
+            &dated,
             later("dated, changed", "2026-04-01T00:00:00Z"),
             "moved",
-            SupersedeMode::WorldChange,
+            Mode::WorldChange,
         )
-        .await
-        .unwrap()
-        .id;
-    let future = w
-        .supersede(
-            &bob,
-            changed.clone(),
-            later("to come", "2030-01-01T00:00:00Z"),
-            "planned",
-            SupersedeMode::WorldChange,
-        )
-        .await
-        .unwrap()
-        .id;
-
-    // Retractions, of a belief others rest on too.
-    w.retract(&ann, axiom.clone(), Some("no longer sure"))
         .await
         .unwrap();
-    w.retract(&bot, proven[0].clone(), None).await.unwrap();
+    let future = old
+        .supersede(
+            &bob,
+            &changed,
+            later("to come", "2030-01-01T00:00:00Z"),
+            "planned",
+            Mode::WorldChange,
+        )
+        .await
+        .unwrap();
 
-    w.contest(
+    // Retractions, of a belief others rest on too.
+    assert!(old.retract(&ann, &axiom, Some("no longer sure")).await);
+    assert!(old.retract(&bot, &proven[0], None).await);
+
+    old.contest(
         &bob,
         &[corrected.clone(), proven[1].clone(), future.clone()],
     )
-    .await
-    .unwrap();
-    w.record_prediction(&bot, proven[2].clone(), 0.8)
-        .await
-        .unwrap();
-    w.resolve_prediction(&bot, proven[2].clone(), Outcome::Confirmed)
-        .await
-        .unwrap();
+    .await;
+    old.confirmed_prediction(&bot, &proven[2], 0.8).await;
 
     // A belief derived from what its run recalled.
     let recalling = tool("bot");
-    let query = RecallQuery::now("shared, corrected");
-    let budget = ContextBudget { max_chunks: 5 };
-    w.recall(&recalling, query, budget).await.unwrap();
+    // The belief it asked for, and three that share no word with the question.
+    let surfaced = [
+        (&corrected, 0.471_404_522_657_394_4),
+        (&proven[1], 0.0),
+        (&proven[2], 0.0),
+        (&proven[3], 0.0),
+    ];
+    let retrieval = old.recall(&recalling, &surfaced).await;
     let evidence = [corrected.clone()];
-    let recalled = w
-        .assert_belief(&recalling, team("recalled"), &evidence, M::LlmSynthesis)
-        .await
-        .unwrap();
+    let recalled = old
+        .assert_recalling(
+            &recalling,
+            team("recalled"),
+            &evidence,
+            "llm-synthesis",
+            &retrieval,
+        )
+        .await;
 
     // A claim and a verdict, and a promotion that carries the claim's edge.
-    let cyber = w.edge_writer_for("cyber-gecko").unwrap();
-    let covers = [edge(
-        "technique-detection",
-        &[
-            ("detecting-logic", "rules/a"),
-            ("detected-technique", "T1059"),
-        ],
-        &[],
-    )];
-    let claim = cyber
-        .assert_belief_with_edges(
+    let covers = [Edge::Detects {
+        logic: "rules/a",
+        technique: "T1059",
+    }];
+    let claim = old
+        .claim(
             &bot,
             team("covers"),
             from_ref(&log),
-            M::LlmSynthesis,
+            "llm-synthesis",
             &covers,
         )
-        .await
-        .unwrap();
-    let judged = [edge(
-        "alert-disposition",
-        &[("dispositioned-logic", "rules/a")],
-        &[("detection-verdict", "false-positive")],
-    )];
-    cyber
-        .assert_belief_with_edges(
+        .await;
+    let judged = [Edge::Disposes {
+        logic: "rules/a",
+        verdict: "false-positive",
+    }];
+    old.claim(
+        &ann,
+        team("noise"),
+        from_ref(&seen),
+        "human-assertion",
+        &judged,
+    )
+    .await;
+    let promoted = old
+        .promote(
             &ann,
-            team("noise"),
-            from_ref(&seen),
-            M::HumanAssertion,
-            &judged,
-        )
-        .await
-        .unwrap();
-    let promoted = cyber
-        .supersede_belief_with_edges(
-            &ann,
-            claim.clone(),
-            draft("covers, reviewed"),
+            &claim,
+            belief("covers, reviewed"),
             "reviewed",
-            SupersedeMode::Correction,
-            M::HumanAssertion,
             from_ref(&seen),
             &covers,
-            &[],
-            Carry::default(),
         )
-        .await
-        .unwrap()
-        .id;
+        .await;
     ids.extend([
         ("seen", seen),
         ("log", log),
@@ -304,10 +249,10 @@ async fn write_history(old: &Db) -> BTreeMap<&'static str, MemId> {
     ids
 }
 
-/// catches: any kind of row lost, bent or dated otherwise on its way from the old writer to
+/// catches: any kind of row lost, bent or dated otherwise on its way from the old database to
 /// the new reads; an old database written to.
 #[tokio::test(flavor = "multi_thread")]
-async fn everything_the_old_writer_records_is_believed_alike_after_an_import() {
+async fn everything_the_old_memory_records_is_believed_alike_after_an_import() {
     with_databases(async |old, new| {
         let ids = write_history(old).await;
         let export = exported(old).await;
@@ -489,13 +434,8 @@ async fn a_missing_player_stops_the_import_and_is_named() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_target_that_is_not_an_empty_ledger_is_refused() {
     with_databases(async |old, new| {
-        let w = old.old_writer();
-        let seen = EpisodeDraft {
-            text: "seen".into(),
-            event_time: at("2026-01-05T00:00:00Z"),
-            ingest_time: at("2026-01-06T00:00:00Z"),
-        };
-        w.observe(&manual("ann"), seen).await.unwrap();
+        let (event, ingest) = ("2026-01-05T00:00:00Z", "2026-01-06T00:00:00Z");
+        old.observe(&manual("ann"), "seen", event, ingest).await;
         let export = exported(old).await;
         let refused = async |target: &Db, why: &str| match import(&*target.store, &export).await {
             Err(Error::Target(message)) => assert!(message.contains(why), "{why}: {message}"),
@@ -532,12 +472,10 @@ async fn a_comparison_names_each_difference_and_its_cause() {
             new.write(&change).await;
         }
         // The old one gains a belief after the export.
-        let late = old.old_writer();
         let evidence = [ids["seen"].clone()];
-        let late = late
-            .assert_belief(&manual("ann"), draft("late"), &evidence, DerivationMethod::HumanAssertion)
-            .await
-            .unwrap();
+        let late = old
+            .assert_belief(&manual("ann"), belief("late"), &evidence, "human-assertion")
+            .await;
         // With no instant but now, only what is recorded shows some of them.
         for points in [100, 0] {
             let found = verified(old, new, points).await;
@@ -580,9 +518,8 @@ async fn a_random_history_is_believed_alike_after_an_import() {
     }
 }
 
-/// Sixty random operations. One that the old writer refuses leaves the history as it was.
+/// Sixty random operations. One whose guard does not hold leaves the history as it was.
 async fn write_random_history(old: &Db, seed: u64) {
-    let w = old.old_writer();
     let mut state = seed;
     // SplitMix64.
     let mut random = move |n: usize| {
@@ -592,15 +529,11 @@ async fn write_random_history(old: &Db, seed: u64) {
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         usize::try_from((z ^ (z >> 31)) % n as u64).unwrap()
     };
-    let seen = EpisodeDraft {
-        text: "seen".into(),
-        event_time: at("2026-01-05T00:00:00Z"),
-        ingest_time: at("2026-01-06T00:00:00Z"),
-    };
     let mut beliefs: Vec<MemId> = Vec::new();
     let mut episodes = BTreeMap::new();
     for actor in ["ann", "bob", "bot"] {
-        let episode = w.observe(&manual(actor), seen.clone()).await.unwrap();
+        let (event, ingest) = ("2026-01-05T00:00:00Z", "2026-01-06T00:00:00Z");
+        let episode = old.observe(&manual(actor), "seen", event, ingest).await;
         episodes.insert(actor, episode);
     }
     let mut done = [0; 5];
@@ -615,36 +548,40 @@ async fn write_random_history(old: &Db, seed: u64) {
         let from = (random(2) == 0).then(|| random(8));
         let op = if beliefs.len() < 5 { 0 } else { random(5) };
         // A successor keeps the audience of what it replaces.
-        let audiences = [Visibility::Private, Visibility::Team, Visibility::Shared];
+        let audiences = ["private", "team", "shared"];
         let visibility = (op == 0).then(|| audiences[random(3)]);
-        let new = BeliefDraft {
+        let text = format!("belief {n}");
+        let new = Belief {
             visibility,
-            valid_from: from.map(month),
-            valid_to: (random(3) == 0).then(|| month(from.unwrap_or(3) + 1 + random(3))),
-            ..draft(&format!("belief {n}"))
+            from: from.map(month),
+            to: (random(3) == 0).then(|| month(from.unwrap_or(3) + 1 + random(3))),
+            ..belief(&text)
         };
         let any = |n: usize| -> MemId { beliefs[n % beliefs.len()].clone() };
         let kept = match op {
             0 => {
-                let method = [
-                    DerivationMethod::HumanAssertion,
-                    DerivationMethod::ExternalTool,
-                    DerivationMethod::LlmSynthesis,
-                ][random(3)];
+                let method = ["human-assertion", "external-tool", "llm-synthesis"][random(3)];
                 let evidence = [episodes[actor].clone()];
-                let id = w.assert_belief(&ctx, new, &evidence, method).await;
-                id.map(|id| beliefs.push(id)).is_ok()
+                // A window that ends before it starts is no write.
+                let start = new.from.unwrap_or(ctx.occurred_at);
+                if new.to.is_some_and(|to| to <= start) {
+                    false
+                } else {
+                    let id = old.assert_belief(&ctx, new, &evidence, method).await;
+                    beliefs.push(id);
+                    true
+                }
             }
             1 | 2 => {
-                let mode = [SupersedeMode::WorldChange, SupersedeMode::Correction][op - 1];
-                let old = any(random(100));
-                let superseded = w.supersede(&ctx, old, new, "revised", mode).await;
-                superseded.map(|s| beliefs.insert(0, s.id)).is_ok()
+                let mode = [Mode::WorldChange, Mode::Correction][op - 1];
+                let ended = any(random(100));
+                let superseded = old.supersede(&ctx, &ended, new, "revised", mode).await;
+                superseded.map(|id| beliefs.insert(0, id)).is_some()
             }
-            3 => w.retract(&ctx, any(random(100)), None).await.is_ok(),
+            3 => old.retract(&ctx, &any(random(100)), None).await,
             _ => {
                 let assumed = [any(random(100))];
-                w.rests_on(&ctx, any(random(100)), &assumed).await.is_ok()
+                old.rests_on(&ctx, &any(random(100)), &assumed).await
             }
         };
         done[op] += usize::from(kept);

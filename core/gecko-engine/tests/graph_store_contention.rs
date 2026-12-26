@@ -206,3 +206,32 @@ async fn a_batch_refused_for_itself_is_not_contended() {
     })
     .await;
 }
+
+/// catches: a writer let in before the one ahead of it has committed, so that writers
+/// sharing a store conflict instead of queueing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writers_sharing_a_store_queue_and_all_commit() {
+    with_box(|database| async move {
+        let store = Arc::new(store(&database));
+        let writes: Vec<_> = (0..12)
+            .map(|_| {
+                let store = store.clone();
+                tokio::spawn(async move { store.write(&[stamp_box()]).await })
+            })
+            .collect();
+        let mut stamps = Vec::new();
+        for write in writes {
+            let stamp = write.await.expect("the writer joins");
+            stamps.push(stamp.expect("the write commits").expect("a stamp"));
+        }
+        stamps.sort();
+        assert!(stamps.is_sorted_by(|a, b| a < b), "{stamps:?}");
+
+        let last = stamps.last().unwrap().format("%Y-%m-%dT%H:%M:%S%.9f");
+        assert_eq!(
+            stored_stamps(&database).await,
+            [serde_json::json!({ "at": last.to_string() })]
+        );
+    })
+    .await;
+}

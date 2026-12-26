@@ -1,5 +1,4 @@
-//! The crate error type for the async epistemic traits and the (sync) embedder
-//! trait.
+//! The crate error type for the ledger's traits, the graph store and the embedder.
 //!
 //! A concrete crate error (`EpistemicError`) is used over `Box<dyn Error>` so
 //! callers can match on the failure mode.
@@ -8,7 +7,7 @@ use thiserror::Error;
 
 use crate::ids::{EdgeId, MemId};
 
-/// Errors surfaced by the epistemic write/read path and the embedder.
+/// Errors surfaced by the write and read paths and by the embedder.
 #[derive(Debug, Error)]
 pub enum EpistemicError {
     /// The authoritative graph write failed.
@@ -64,10 +63,6 @@ pub enum EpistemicError {
     #[error("contended: {0}")]
     Contended(String),
 
-    /// An id or enum string could not be parsed against the schema contract.
-    #[error("parse error: {0}")]
-    Parse(String),
-
     /// The graph's schema lacks a type the operation needs, or defines it other than
     /// declared. `label` names the type when known; `message` says what failed.
     #[error("the database schema does not match {}: {message}", the_type(label.as_deref()))]
@@ -119,7 +114,7 @@ impl MissingIds {
 pub struct EndedBelief {
     pub id: MemId,
     pub state: EndedState,
-    /// The ending by which it stopped, from a store whose endings can be withdrawn.
+    /// The ending by which it stopped, the one to withdraw to undo it.
     pub edge: Option<EdgeId>,
 }
 
@@ -127,9 +122,8 @@ pub struct EndedBelief {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EndedState {
     Retracted,
-    /// Replaced. `successor` is a belief the caller can see: in the run ledger the one its
-    /// ending names, in mem-gecko the latest visible one of the chain. It is `None` when
-    /// there is none to show.
+    /// Replaced. `successor` is the belief its ending names; `None` when the caller cannot
+    /// see it.
     Superseded {
         successor: Option<MemId>,
     },

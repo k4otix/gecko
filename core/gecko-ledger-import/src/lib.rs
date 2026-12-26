@@ -1,4 +1,4 @@
-//! Moves the memory of a database of the mem-gecko schema into a new run-ledger database.
+//! Moves the memory of a database of the earlier schema into a new run-ledger database.
 //!
 //! [`export()`] reads everything an old database remembers into an [`Export`], which
 //! [`file`](mod@file) writes to a file and reads back. [`import()`] writes one to a new

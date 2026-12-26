@@ -2,11 +2,8 @@
 //! traits a ledger implements.
 //!
 //! `verification/ledger/SPEC.md` defines the behaviour; its section numbers are cited
-//! here as `SPEC n`. The ledger's [`Method`], [`Tier`] and [`Audience`] are the three,
-//! three and two values it distinguishes, so they are types of their own beside
-//! [`DerivationMethod`](crate::DerivationMethod), [`Entrenchment`](crate::Entrenchment)
-//! and [`Visibility`](crate::Visibility), which carry more. Refer to them through this
-//! module: `ledger::Method`, `ledger::Tier`.
+//! here as `SPEC n`. Refer to [`Method`], [`Tier`] and [`Audience`] through this module:
+//! `ledger::Method`, `ledger::Tier`.
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
