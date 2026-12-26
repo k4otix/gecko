@@ -24,7 +24,7 @@
 //! MUST NOT embed anything or write a belief embedding. A
 //! documentation sync is drag-free: it mints zero provenance/derivation apparatus
 //! and zero embeddings. The belief tier — reified, run-id-stamped,
-//! revisable — is populated exclusively by the epistemic writer in `mem-gecko`,
+//! revisable — is populated exclusively by the ledger (`gecko-ledger`),
 //! never here. The test `syncer_stays_on_the_record_path` enforces that this
 //! module names none of those belief/embedding types.
 //!

@@ -115,7 +115,7 @@ pub enum ProvenanceSource {
 /// binding [`run_id`](RunContext::run_id) to the exec-doc concept + run — and
 /// injects it into host-function calls. Sandbox code supplies only the payload
 /// args; it cannot forge or omit the `run_id`, `actor`, or `source`. This is what
-/// makes [`EpistemicWriter`](crate::EpistemicWriter) the *exclusive*,
+/// makes [`LedgerWriter`](crate::ledger::LedgerWriter) the *exclusive*,
 /// attributable belief-write path.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunContext {

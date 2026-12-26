@@ -457,7 +457,7 @@ endpoint = "localhost:1729"
 mode = "orchestrated"
 
 # Who the runtime acts as. The actor is stamped on every belief it writes, and a
-# belief with `private` visibility is `visible-to` that actor alone, so changing the
+# belief with `private` visibility is visible to that actor alone, so changing the
 # actor hides the previous actor's private beliefs from later runs.
 # [identity]
 # actor = "system"
@@ -475,7 +475,7 @@ mode = "orchestrated"
 # The `gecko-mcp` server's tool policy. Absent, only `status`, `run`, `recall` and the belief
 # reads `beliefs`, `belief`, `provenance`, `blast_radius` and `observations` are listed.
 # [mcp]
-# allow_query = false        # true lists `query`, which reads every actor's beliefs (bypasses `visible-to`)
+# allow_query = false        # true lists `query`, which reads every actor's beliefs, whatever their visibility
 # allow_writes = false       # true lists observe, assert, end, withdraw, contest, rests_on, check when a [check.<name>] is configured, and the cyber writes when cyber is enabled; not run, sync or recall
 # sync_roots = []            # absolute folders; non-empty lists `sync` for bundle directories inside one
 # max_concurrent_runs = 4    # runs beyond this wait for a permit

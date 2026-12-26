@@ -1,8 +1,8 @@
 //! The neutral graph read/write seam.
 //!
-//! mem-gecko must execute TypeQL against TypeDB, but it must **not** take a hard
-//! production dependency on the whole engine: mem depends only on
-//! `gecko-extension-api` at build time. This module is that firewall: a small
+//! The memory store must execute TypeQL against TypeDB, but it must **not** take a hard
+//! production dependency on the whole engine: it depends on
+//! `gecko-extension-api` instead. This module is that firewall: a small
 //! capability trait whose signatures use **only neutral types** — `&str` query
 //! text, typed [`GraphValue`] params, and `serde_json::Value` row-shaped results.
 //! No `typedb-driver` type ever appears here.
@@ -270,7 +270,7 @@ pub fn validate_read_rows(vars: &[String], rows: &[Vec<GraphValue>]) -> Result<(
 
 /// The neutral graph capability: parameterized reads + atomic batched writes.
 ///
-/// This is the **only** production coupling mem-gecko has to a graph backend. The
+/// This is the **only** production coupling the memory store has to a graph backend. The
 /// engine implements it over the real driver; tests implement it in-memory.
 #[async_trait]
 pub trait GraphStore: GraphReader {

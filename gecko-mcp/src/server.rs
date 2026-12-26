@@ -1115,8 +1115,8 @@ impl GeckoMcp {
         )
     }
 
-    /// Runs a TypeQL read query. It reads every actor's beliefs, bypassing
-    /// `visible-to`.
+    /// Runs a TypeQL read query. It reads every actor's beliefs, whatever their
+    /// visibility.
     #[tool(
         input_schema = schema_for_type::<QueryInput>(),
         annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)

@@ -2,7 +2,7 @@
 //!
 //! The **extension contract** for the GECKO framework — and nothing else.
 //!
-//! Domain extensions (`cyber-gecko`) and the always-on substrate (`mem-gecko`)
+//! Domain extensions (`cyber-gecko`) and the always-on `mem` substrate
 //! implement [`GeckoExtension`] to contribute a TypeQL schema and host-imported
 //! functions. This crate isolates that contract from the rest of the engine
 //! (parser, sandbox, syncer, router), so an extension needs only this thin
@@ -16,8 +16,8 @@
 //! The host mediates every capability. **Registration is the gate**: an
 //! extension that `gecko-bin` registers gets its [`host_imports`] loaded and its
 //! write-paths opened; an unregistered one gets neither. Extensions never expose
-//! a write-path that bypasses host mediation. The host hands no extension mem's
-//! [`EpistemicWriter`]: `gecko-bin` binds it to mem's own sandbox bridge alone.
+//! a write-path that bypasses host mediation. The host hands no extension the memory's
+//! [`LedgerWriter`](ledger::LedgerWriter): the runtime binds it to mem's own sandbox bridge alone.
 //!
 //! [`host_imports`]: GeckoExtension::host_imports
 
@@ -25,9 +25,9 @@ use serde::{Deserialize, Serialize};
 
 // ── Epistemic substrate contract ──────────────────────────────────────────────
 //
-// `RunContext`/`EpistemicWriter`/`EpistemicReader`/`Embedder` live
-// alongside `GeckoExtension`/`HostImportDef` in this same crate. mem-gecko
-// implements them; `gecko-engine` re-exports them for the sandbox host bridge.
+// `RunContext`, the ledger's traits and `Embedder` live alongside
+// `GeckoExtension`/`HostImportDef` in this same crate. `gecko-ledger` implements the
+// traits; `gecko-engine` uses them for the sandbox host bridge.
 pub mod belief_edge;
 pub mod bitemporal;
 pub mod clock;
@@ -103,7 +103,7 @@ pub type ExtensionCallback = std::sync::Arc<
 /// an IP address, an asset, or a SIEM, the interface is abstracted here,
 /// and the logic is implemented in the extension.
 pub trait GeckoExtension: Send + Sync {
-    /// Extension name (e.g., "cyber-gecko", "mem-gecko").
+    /// Extension name (e.g., "cyber-gecko").
     fn name(&self) -> &str;
 
     /// TypeQL schema to apply additively on top of the core schema.
