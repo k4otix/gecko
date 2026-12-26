@@ -2405,9 +2405,17 @@ async fn a_carry_copies_each_visible_assumption_once() {
     let before = assumptions_of(&fx, &old).await;
 
     let revising = ctx_as("agent-2");
-    let new = supersede_carrying(&w, &revising, &old, Carry { assumptions: true })
-        .await
-        .expect("the supersede commits");
+    let new = supersede_carrying(
+        &w,
+        &revising,
+        &old,
+        Carry {
+            assumptions: true,
+            ..Carry::default()
+        },
+    )
+    .await
+    .expect("the supersede commits");
 
     let lineage = fx
         .raw_fetch(&format!(
@@ -2443,9 +2451,17 @@ async fn a_carry_with_no_visible_assumption_commits() {
         .await
         .expect("agent-1 links");
 
-    let new = supersede_carrying(&w, &ctx_as("agent-2"), &old, Carry { assumptions: true })
-        .await
-        .expect("the supersede commits");
+    let new = supersede_carrying(
+        &w,
+        &ctx_as("agent-2"),
+        &old,
+        Carry {
+            assumptions: true,
+            ..Carry::default()
+        },
+    )
+    .await
+    .expect("the supersede commits");
 
     assert_eq!(states_of(&fx, &new).await, ["asserted"]);
     assert!(assumptions_of(&fx, &new).await.is_empty());

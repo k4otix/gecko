@@ -35,9 +35,9 @@ use std::sync::Arc;
 
 use gecko_extension_api::validation;
 use gecko_extension_api::{
-    ActorId, BeliefDraft, ContextBudget, DateTime, DerivationMethod, Entrenchment, EpisodeDraft,
-    EpistemicError, EpistemicReader, EpistemicWriter, MemId, ProvenanceSource, RecallQuery,
-    RunContext, RunId, SupersedeMode, SupersedeTier, Visibility, shown, whole_number,
+    ActorId, BeliefDraft, Carry, ContextBudget, DateTime, DerivationMethod, Entrenchment,
+    EpisodeDraft, EpistemicError, EpistemicReader, EpistemicWriter, MemId, ProvenanceSource,
+    RecallQuery, RunContext, RunId, SupersedeMode, SupersedeTier, Visibility, shown, whole_number,
 };
 use serde_json::{Value, json};
 
@@ -297,12 +297,15 @@ pub struct SupersedeRequest {
     mode: SupersedeMode,
     tier: SupersedeTier,
     visibility: Option<Visibility>,
+    same_claim: bool,
 }
 
 impl SupersedeRequest {
     /// A belief `text` replacing `old` in `mode`, at the tier `tier` names (chosen by
     /// the writer's policy for [`SupersedeTier::Inherit`]), with `old`'s visibility
     /// when `visibility` is `None`; an `llm` tier at confidence 1.0 is refused.
+    /// `same_claim` keeps `old`'s visible assumptions and what depends on it, and is
+    /// refused unless `mode` is a correction.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         old: MemId,
@@ -314,7 +317,9 @@ impl SupersedeRequest {
         mode: SupersedeMode,
         tier: SupersedeTier,
         visibility: Option<Visibility>,
+        same_claim: bool,
     ) -> Input<Self> {
+        writer_rule("mode", validation::same_claim_refusal(same_claim, mode))?;
         let probabilistic =
             (tier.parts().0 == Some(Entrenchment::Llm)).then_some(DerivationMethod::LlmSynthesis);
         writer_rule(
@@ -332,6 +337,7 @@ impl SupersedeRequest {
             mode,
             tier,
             visibility,
+            same_claim,
         })
     }
 }
@@ -702,7 +708,7 @@ pub fn parse_supersede(p: &Value) -> Input<SupersedeRequest> {
     let tier = opt_derivation_method(p)?.map_or(SupersedeTier::Inherit, SupersedeTier::Method);
     let visibility = opt_visibility(p)?;
     SupersedeRequest::new(
-        old, text, reason, confidence, valid_from, valid_to, mode, tier, visibility,
+        old, text, reason, confidence, valid_from, valid_to, mode, tier, visibility, false,
     )
 }
 
@@ -848,7 +854,18 @@ pub async fn execute_supersede(
     );
     let reason = req.reason.as_deref().unwrap_or("");
     let superseded = writer
-        .supersede_with(ctx, req.old, belief, reason, req.mode, method)
+        .supersede_with(
+            ctx,
+            req.old,
+            belief,
+            reason,
+            req.mode,
+            method,
+            Carry {
+                assumptions: req.same_claim,
+                same_claim: req.same_claim,
+            },
+        )
         .await?;
     Ok(SupersedeReply {
         id: superseded.id,
@@ -1656,6 +1673,7 @@ mod tests {
             reason: &str,
             mode: SupersedeMode,
             _: Option<DerivationMethod>,
+            _: Carry,
         ) -> Result<gecko_extension_api::Superseded, EpistemicError> {
             *self.draft.lock().unwrap() = Some(belief.clone());
             *self.mode.lock().unwrap() = Some(mode);
@@ -2077,6 +2095,7 @@ mod tests {
             SupersedeMode::WorldChange,
             SupersedeTier::Entrenchment(Entrenchment::Llm),
             None,
+            false,
         )
         .unwrap_err();
         assert_eq!(e.field, "confidence");
@@ -2108,6 +2127,7 @@ mod tests {
             _: &str,
             _: SupersedeMode,
             _: Option<DerivationMethod>,
+            _: Carry,
         ) -> Result<gecko_extension_api::Superseded, EpistemicError> {
             Err(EpistemicError::Unreachable("down".into()))
         }

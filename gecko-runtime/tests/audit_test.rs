@@ -119,6 +119,7 @@ async fn supersede(db: &Database, old: &str) -> String {
         .mem_session()
         .supersede(SupersedeOpts {
             visibility: None,
+            same_claim: false,
             old: old.into(),
             text: format!("after {old}"),
             reason: Some("changed".into()),

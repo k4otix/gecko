@@ -1,12 +1,15 @@
 //! The blast-radius preview: what `retract` would report, for any actor.
 
 use gecko_engine::db::TransactionReader;
-use gecko_extension_api::{ActorId, BeliefState, EpistemicWriter, MemId, Visibility};
+use gecko_extension_api::{
+    ActorId, BeliefState, Carry, DerivationMethod, EpistemicReader, EpistemicWriter, MemId,
+    SupersedeMode, Visibility,
+};
 use mem_gecko::reads::{self, BlastPreviewView, ReadScope};
 
 use super::reads_card::{concept, episode};
 use super::reads_list::{agent_count, assert_as};
-use super::support::{Fixture, ctx_at, dt};
+use super::support::{Fixture, belief_vis, ctx_at, dt};
 
 async fn preview_as(fx: &Fixture, actor: &str, id: &str) -> Option<BlastPreviewView> {
     let handle = fx.shared.lock().await.graph_handle().await.unwrap();
@@ -28,6 +31,24 @@ async fn rest(w: &mem_gecko::MemWriter, actor: &str, resting: &MemId, on: &MemId
     )
     .await
     .unwrap();
+}
+
+/// A team belief of `owner`'s derived from `source`.
+async fn derived_from(w: &mem_gecko::MemWriter, owner: &str, text: &str, source: &MemId) -> MemId {
+    w.assert_belief(
+        &ctx_at(owner, dt("2026-01-01T00:00:00Z")),
+        belief_vis(text, 0.5, Visibility::Team),
+        std::slice::from_ref(source),
+        DerivationMethod::HumanAssertion,
+    )
+    .await
+    .unwrap()
+}
+
+fn sorted(ids: Vec<MemId>) -> Vec<String> {
+    let mut ids: Vec<String> = ids.into_iter().map(|m| m.0).collect();
+    ids.sort();
+    ids
 }
 
 #[tokio::test]
@@ -136,6 +157,152 @@ async fn a_retracted_target_still_reports_its_state() {
     assert_eq!(view.target.state, BeliefState::Retracted);
     assert!(!view.target.holds_now);
     assert_eq!(dependents(&view), vec![d.0.clone()]);
+
+    fx.drop_db().await;
+}
+
+/// Regression test: a closure that nested a call per link ended the TypeDB server past
+/// about 32 links.
+/// catches: that recursion, and a closure that stops early or drops an edge kind.
+#[tokio::test]
+async fn a_sixty_link_chain_is_reported_whole() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None);
+    let root = assert_as(&w, "a", "b0", Visibility::Team).await;
+    let mut chain = vec![root.clone()];
+    for i in 1..=60 {
+        let text = format!("b{i}");
+        let before = chain.last().unwrap().clone();
+        let next = if i % 2 == 0 {
+            derived_from(&w, "a", &text, &before).await
+        } else {
+            let next = assert_as(&w, "a", &text, Visibility::Team).await;
+            rest(&w, "a", &next, &before).await;
+            next
+        };
+        chain.push(next);
+    }
+    let mut want: Vec<String> = chain[1..].iter().map(|m| m.0.clone()).collect();
+    want.sort();
+
+    let mut previewed = dependents(&preview_as(&fx, "a", &root.0).await.unwrap());
+    previewed.sort();
+    assert_eq!(previewed, want);
+
+    let reported = w
+        .retract(&ctx_at("a", chrono::Utc::now()), root, None)
+        .await
+        .unwrap();
+    assert_eq!(sorted(reported), want);
+
+    fx.drop_db().await;
+}
+
+/// Corrects `old` as its owner, keeping what `carry` names.
+async fn correct(w: &mem_gecko::MemWriter, old: &MemId, carry: Carry) -> MemId {
+    w.supersede_with(
+        &ctx_at("a", dt("2026-01-01T00:00:00Z")),
+        old.clone(),
+        belief_vis("restated", 0.5, Visibility::Team),
+        "restated",
+        SupersedeMode::Correction,
+        None,
+        carry,
+    )
+    .await
+    .unwrap()
+    .id
+}
+
+async fn promote(w: &mem_gecko::MemWriter, old: &MemId) -> MemId {
+    let carry = Carry {
+        assumptions: true,
+        same_claim: true,
+    };
+    correct(w, old, carry).await
+}
+
+async fn radius(w: &mem_gecko::MemWriter, id: &MemId) -> Vec<String> {
+    sorted(w.blast_radius(id.clone()).await.unwrap())
+}
+
+/// `d` is derived from `a`, not resting on it, so its promotion copies no link to `a` and
+/// is reached only as a later version.
+/// catches: a radius that follows a promotion one way only, that misses a promoted
+/// dependent of a promoted belief, or that lists the new version under the old one.
+#[tokio::test]
+async fn a_radius_crosses_a_promotion_both_ways() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None);
+    let e = assert_as(&w, "a", "e", Visibility::Team).await;
+    let a = derived_from(&w, "a", "a", &e).await;
+    let d = derived_from(&w, "a", "d", &a).await;
+    let b = promote(&w, &a).await;
+
+    assert_eq!(radius(&w, &b).await, sorted(vec![d.clone()]));
+    assert_eq!(radius(&w, &a).await, sorted(vec![d.clone()]));
+    assert_eq!(
+        radius(&w, &e).await,
+        sorted(vec![a.clone(), b.clone(), d.clone()])
+    );
+
+    let d2 = promote(&w, &d).await;
+    assert_eq!(radius(&w, &b).await, sorted(vec![d, d2]));
+
+    fx.drop_db().await;
+}
+
+/// catches: a radius that follows every supersession, forward or back.
+#[tokio::test]
+async fn a_plain_supersede_is_not_crossed() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None);
+    let a = assert_as(&w, "a", "a", Visibility::Team).await;
+    let d = assert_as(&w, "a", "d", Visibility::Team).await;
+    rest(&w, "a", &d, &a).await;
+
+    correct(&w, &d, Carry::default()).await;
+    assert_eq!(radius(&w, &a).await, sorted(vec![d]));
+
+    let successor = correct(&w, &a, Carry::default()).await;
+    assert!(radius(&w, &successor).await.is_empty());
+
+    fx.drop_db().await;
+}
+
+/// The promoted belief is derived from `e`, not resting on it: a copied link would tie
+/// every version to `e` directly.
+/// catches: a walk over versions that nests a call per promotion, or stops at the first.
+#[tokio::test]
+async fn sixty_promotions_are_crossed() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None);
+    let e = assert_as(&w, "a", "e", Visibility::Team).await;
+    let first = derived_from(&w, "a", "claim", &e).await;
+    let d = assert_as(&w, "a", "d", Visibility::Team).await;
+    rest(&w, "a", &d, &first).await;
+    let mut newest = first;
+    for _ in 0..60 {
+        newest = promote(&w, &newest).await;
+    }
+
+    let mut previewed = dependents(&preview_as(&fx, "a", &e.0).await.unwrap());
+    previewed.sort();
+    assert_eq!(
+        previewed,
+        sorted(vec![newest.clone(), d.clone()]),
+        "an earlier version no longer holds, so the preview leaves it out"
+    );
+    assert_eq!(
+        radius(&w, &e).await.len(),
+        62,
+        "the first version, its sixty promotions and d"
+    );
+    let reported = w
+        .retract(&ctx_at("a", chrono::Utc::now()), newest, None)
+        .await
+        .unwrap();
+    assert_eq!(sorted(reported), sorted(vec![d]));
 
     fx.drop_db().await;
 }

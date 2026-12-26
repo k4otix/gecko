@@ -65,12 +65,38 @@ define
 
   # blast-radius($retracted) -> {memory-item}  (recursive over rests-on U derivation)
   #   blast-step is the one-edge relation: the items resting on $r as an assumption
-  #   and the items derived from $r as a source. The closure recurses over it and
-  #   terminates on a cycle of either edge.
-  fun blast-radius($r: memory-item) -> { memory-item } @doc("Recursive closure of everything that would be undermined by retracting $r — all memory items reachable through rests-on assumptions and derivation sources."):
+  #   and the items derived from $r as a source. blast-hop is a step taken from $r or an
+  #   earlier version of it, to an item or a later version of it, where a version is what
+  #   a supersession marked same-claim replaced. The closure terminates on a cycle.
+  #   Each recursive function calls itself only with its own parameter: a call bound to a
+  #   new item nests one level per edge on a server thread, and about 32 levels overflow
+  #   its stack and end the server.
+  fun blast-radius($r: memory-item) -> { memory-item } @doc("Recursive closure of everything that would be undermined by retracting $r — all memory items reachable through rests-on assumptions and derivation sources, crossing supersessions marked as the same claim."):
+      match
+          { let $m in blast-hop($r); }
+          or { let $mid in blast-radius($r); let $m in blast-hop($mid); };
+      return { $m };
+
+  fun blast-hop($r: memory-item) -> { memory-item } @doc("The memory items retracting $r undermines directly, counting what depends on an earlier version of $r and the later versions of each dependent."):
       match
           { let $m in blast-step($r); }
-          or { let $mid in blast-step($r); let $m in blast-radius($mid); };
+          or { let $o in earlier-versions($r); let $m in blast-step($o); }
+          or { let $d in blast-step($r); let $m in later-versions($d); }
+          or { let $o2 in earlier-versions($r); let $d2 in blast-step($o2); let $m in later-versions($d2); };
+      return { $m };
+
+  fun earlier-versions($n: memory-item) -> { memory-item } @doc("The memory items $n replaced, directly or through others, by supersessions marked as the same claim."):
+      match
+          { $s isa supersession, links (superseding: $n, superseded: $m), has same-claim true; }
+          or { let $mid in earlier-versions($n);
+               $s2 isa supersession, links (superseding: $mid, superseded: $m), has same-claim true; };
+      return { $m };
+
+  fun later-versions($n: memory-item) -> { memory-item } @doc("The memory items that replaced $n, directly or through others, by supersessions marked as the same claim."):
+      match
+          { $s isa supersession, links (superseded: $n, superseding: $m), has same-claim true; }
+          or { let $mid in later-versions($n);
+               $s2 isa supersession, links (superseded: $mid, superseding: $m), has same-claim true; };
       return { $m };
 
   fun blast-step($r: memory-item) -> { memory-item } @doc("The memory items one edge from $r that retracting $r undermines directly: those resting on it as an assumption and those derived from it as a source."):

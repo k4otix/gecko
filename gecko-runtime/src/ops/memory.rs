@@ -79,6 +79,10 @@ pub struct SupersedeOpts {
     /// Who may see the new belief; the old belief's when absent. A team or shared
     /// belief cannot be replaced by a private one: retract it instead.
     pub visibility: Option<Visibility>,
+    /// The new belief makes the same claim as the old one, on the caller's word: it keeps
+    /// the old belief's visible assumptions, and retracting it reports what depends on the
+    /// old one. Only a correction can say so.
+    pub same_claim: bool,
     /// Where the write comes from.
     pub source: ProvenanceSource,
 }
@@ -188,8 +192,8 @@ pub struct RetractOutcome {
     pub run_id: String,
     /// The belief retracted.
     pub id: String,
-    /// The visible current beliefs resting on it, or `null` when they could not be
-    /// read after the retraction committed.
+    /// The visible current beliefs resting on it, or on a belief it replaced as the same
+    /// claim, or `null` when they could not be read after the retraction committed.
     pub blast_radius: Option<Vec<String>>,
     /// Why the blast radius could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -387,6 +391,7 @@ impl MemSession {
             opts.mode,
             opts.tier,
             opts.visibility,
+            opts.same_claim,
         )?;
         let writer = self.writer("superseding").await?;
         let ctx = self.context(opts.source);

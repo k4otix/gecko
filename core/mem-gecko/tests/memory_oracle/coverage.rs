@@ -27,10 +27,11 @@ pub enum Trigger {
     ZeroChunkRecall,
     StepBackExcusedProbe,
     FreshWriteSkipped,
+    RadiusCrossedAPromotion,
 }
 
 impl Trigger {
-    pub const ALL: [Trigger; 21] = [
+    pub const ALL: [Trigger; 22] = [
         Trigger::SameStampCorrectionOfBounded,
         Trigger::FutureEffectiveWorldChange,
         Trigger::WorldChangeAppliedAsCorrection,
@@ -52,6 +53,7 @@ impl Trigger {
         Trigger::ZeroChunkRecall,
         Trigger::StepBackExcusedProbe,
         Trigger::FreshWriteSkipped,
+        Trigger::RadiusCrossedAPromotion,
     ];
 }
 

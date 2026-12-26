@@ -9,8 +9,8 @@ use proptest::test_runner::TestCaseError;
 use crate::coverage::{Coverage, Trigger};
 use crate::harness::{Applied, Db, IdMap, Snapshot, StoredBelief};
 use crate::model::{
-    DerivationMethod, Entrenchment, Expected, FRESH, Interval, Lineage, Mode, Model, Outcome,
-    ResolvedOp, T, Visibility, WritePolicy,
+    DerivationMethod, Entrenchment, Expected, FRESH, Interval, ItemRef, Lineage, Mode, Model,
+    Outcome, ResolvedOp, T, Visibility, WritePolicy,
 };
 use crate::ops::{self, Step};
 use crate::reads::{R, ReadDigest, ReadError, end_reads, probe_times, spread};
@@ -241,6 +241,24 @@ fn count_end(model: &Model, now: T, cov: &Coverage) {
             && eff > now
         {
             cov.hit(Trigger::FutureSupersededResolution);
+        }
+    }
+    let unmarked = Model {
+        marked: BTreeSet::new(),
+        ..model.clone()
+    };
+    for b in 0..model.beliefs.len() {
+        let assumes = |x: usize| {
+            let links = model.rests_on.iter().filter(move |(r, _, _)| *r == x);
+            links.map(|(_, a, _)| *a).collect::<BTreeSet<_>>()
+        };
+        let copied = model
+            .earlier_versions(b)
+            .iter()
+            .any(|&o| !assumes(o).is_disjoint(&assumes(b)));
+        let item = ItemRef::Belief(b);
+        if copied && model.blast_radius(item) != unmarked.blast_radius(item) {
+            cov.hit(Trigger::RadiusCrossedAPromotion);
         }
     }
 }

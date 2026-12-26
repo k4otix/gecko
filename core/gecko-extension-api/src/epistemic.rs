@@ -11,6 +11,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+use crate::belief_edge::Carry;
 use crate::error::EpistemicError;
 use crate::ids::{DateTime, MemId};
 use crate::provenance::RunContext;
@@ -298,14 +299,19 @@ pub trait EpistemicWriter: Send + Sync {
         reason: &str,
         mode: SupersedeMode,
     ) -> Result<Superseded> {
-        self.supersede_with(ctx, old, new, reason, mode, None).await
+        self.supersede_with(ctx, old, new, reason, mode, None, Carry::default())
+            .await
     }
 
     /// [`supersede`](EpistemicWriter::supersede) for a new belief derived by
     /// `method`: before any I/O, the writer's policy refuses a method it does not
     /// allow, a draft with no tier takes the method's tier, and an explicit tier
     /// above the method's ceiling is refused. `None` names no method, and the draft's
-    /// tier alone applies.
+    /// tier alone applies. What `carry` names is kept in the same transaction.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each input is a distinct part of the supersede"
+    )]
     async fn supersede_with(
         &self,
         ctx: &RunContext,
@@ -314,12 +320,15 @@ pub trait EpistemicWriter: Send + Sync {
         reason: &str,
         mode: SupersedeMode,
         method: Option<DerivationMethod>,
+        carry: Carry,
     ) -> Result<Superseded>;
 
     /// Withdraws belief `id` with no replacement, recording the caller, the run and
     /// `reason`, and ending every interval it is currently believed over. Returns
     /// the beliefs that rested on it (its blast radius) that the caller can see and
-    /// that are still current, sorted by id.
+    /// that are still current, sorted by id. The radius crosses a supersession marked
+    /// [`same_claim`](Carry::same_claim): it counts what rested on a belief this one
+    /// replaced so, and what replaced a dependent so.
     async fn retract(
         &self,
         ctx: &RunContext,

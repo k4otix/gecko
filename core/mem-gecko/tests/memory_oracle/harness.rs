@@ -8,7 +8,7 @@ use gecko_engine::db::RouterGraphStore;
 use gecko_engine::db::router::{DbConfig, DbError, TlsMode, TypeDbRouter};
 use gecko_engine::db::write_stamp::FixedClock;
 use gecko_extension_api::{
-    ActorId, BeliefDraft, EpisodeDraft, EpistemicError, EpistemicWriter, GeckoExtension,
+    ActorId, BeliefDraft, Carry, EpisodeDraft, EpistemicError, EpistemicWriter, GeckoExtension,
     GraphReader, GraphStore, GraphValue, GraphWrite, MemId, ProvenanceSource, RunContext,
 };
 use mem_gecko::MemWriter;
@@ -300,6 +300,7 @@ impl Db {
                 valid_to,
                 tier,
                 method,
+                same_claim,
                 policy,
             } => {
                 let w = self.writer_at(t, *policy).await?;
@@ -319,6 +320,10 @@ impl Db {
                         "oracle",
                         *mode,
                         *method,
+                        Carry {
+                            assumptions: *same_claim,
+                            same_claim: *same_claim,
+                        },
                     )
                     .await?;
                 out.belief = Some(s.id);

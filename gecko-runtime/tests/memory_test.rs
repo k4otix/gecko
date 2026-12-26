@@ -196,6 +196,7 @@ async fn each_write_round_trips() {
     let sup = s
         .supersede(SupersedeOpts {
             visibility: None,
+            same_claim: false,
             old: a.id.clone(),
             text: "host a was compromised".into(),
             reason: Some("cleaned".into()),
@@ -428,6 +429,7 @@ async fn supersede_with_a_lower_tier_is_refused() {
     let err = s
         .supersede(SupersedeOpts {
             visibility: None,
+            same_claim: false,
             old: held.clone(),
             text: "an agent thinks otherwise".into(),
             reason: None,
@@ -672,6 +674,7 @@ async fn derive_and_supersede_carry_visibility() {
             mode: SupersedeMode::Correction,
             tier: gecko_runtime::SupersedeTier::Inherit,
             visibility: None,
+            same_claim: false,
             source: tool("supersede"),
         })
         .await
@@ -690,6 +693,7 @@ async fn derive_and_supersede_carry_visibility() {
             mode: SupersedeMode::Correction,
             tier: gecko_runtime::SupersedeTier::Inherit,
             visibility: Some(gecko_runtime::Visibility::Private),
+            same_claim: false,
             source: tool("supersede"),
         })
         .await

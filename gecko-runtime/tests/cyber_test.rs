@@ -473,6 +473,7 @@ mod writes {
             mode: gecko_runtime::SupersedeMode::Correction,
             tier: gecko_runtime::SupersedeTier::Inherit,
             visibility: None,
+            same_claim: false,
             source: tool("supersede"),
         })
         .await

@@ -6082,7 +6082,7 @@
             "type": "string"
           },
           "blast_radius": {
-            "description": "The visible current beliefs resting on it, or `null` when they could not be\nread after the retraction committed.",
+            "description": "The visible current beliefs resting on it, or on a belief it replaced as the same\nclaim, or `null` when they could not be read after the retraction committed.",
             "items": {
               "type": "string"
             },
@@ -8115,6 +8115,10 @@
               "string",
               "null"
             ]
+          },
+          "same_claim": {
+            "description": "The new belief makes the same claim as the old one, for example at a higher tier. It\nthen rests on each assumption of the old one that the caller can see, and retracting\nit reports what depends on the old one. Requires mode `correction`. The server takes\nthe caller's word: it does not compare the texts. False when absent.",
+            "type": "boolean"
           },
           "text": {
             "description": "The new belief.",

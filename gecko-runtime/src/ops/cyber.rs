@@ -201,7 +201,9 @@ impl MemSession {
 
     /// Revises a current detection claim the session's actor may see, in one
     /// correction supersede that carries the claim's own logic and technique onto a
-    /// successor at the given method, confidence and visibility. A claim whose
+    /// successor at the given method, confidence and visibility. The successor keeps
+    /// the claim's visible assumptions, and retracting it reports what depends on the
+    /// claim. A claim whose
     /// technique is no longer live is refused on `belief_id`.
     pub async fn promote_claim(
         &self,

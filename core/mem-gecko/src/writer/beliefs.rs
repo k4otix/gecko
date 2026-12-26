@@ -585,8 +585,12 @@ impl EpistemicWriter for MemWriter {
         reason: &str,
         mode: SupersedeMode,
         method: Option<DerivationMethod>,
+        carry: Carry,
     ) -> Result<Superseded> {
-        let plan = match self.plan_supersede(ctx, &old, new, mode, method).await {
+        let plan = match self
+            .plan_supersede(ctx, &old, new, mode, method, carry)
+            .await
+        {
             Ok(plan) => plan,
             Err(e) => {
                 warn!(
@@ -629,17 +633,8 @@ impl EpistemicWriter for MemWriter {
             plan.visibility,
             plan.new_rows,
         );
-        self.commit_supersede(
-            ctx,
-            &old,
-            &plan,
-            &new_id,
-            ops,
-            reason,
-            Carry::default(),
-            |e| e,
-        )
-        .await
+        self.commit_supersede(ctx, &old, &plan, &new_id, ops, reason, carry, |e| e)
+            .await
     }
 
     async fn retract(
@@ -864,8 +859,9 @@ pub(super) struct PlannedSupersede {
 
 impl MemWriter {
     /// Every check a supersede of `old` by `new` makes before its write: the method's
-    /// policy and ceiling, the confidence, the window, the tier cap, invariant 7 and the
-    /// successor's visibility; then the resolution of old's rows under `mode`.
+    /// policy and ceiling, `carry` against `mode`, the confidence, the window, the tier cap,
+    /// invariant 7 and the successor's visibility; then the resolution of old's rows under
+    /// `mode`.
     pub(super) async fn plan_supersede(
         &self,
         ctx: &RunContext,
@@ -873,6 +869,7 @@ impl MemWriter {
         new: BeliefDraft,
         mode: SupersedeMode,
         method: Option<DerivationMethod>,
+        carry: Carry,
     ) -> Result<PlannedSupersede> {
         // A named method is checked against the write policy, gives a draft with no
         // tier the method's tier, and caps an explicit tier at the method's ceiling,
@@ -885,6 +882,7 @@ impl MemWriter {
                 .get_or_insert_with(|| Entrenchment::for_method(method));
             check_ceiling(method, tier)?;
         }
+        refused(validation::same_claim_refusal(carry.same_claim, mode))?;
         validate_confidence(new.confidence, None)?;
         // The new belief's window: a world change starts it at `eff`; a correction
         // takes the draft's bounds, or inherits old's rows when the draft gives none.
@@ -953,9 +951,10 @@ impl MemWriter {
                 let kept = world_change_kept_rows(&self.current_rows(old, &ctx.actor).await?, eff);
                 resolve_world_change(&kept, eff)
             }
-            SupersedeMode::Correction => {
-                tql::SupersedeResolution::Correction { inherit: !explicit }
-            }
+            SupersedeMode::Correction => tql::SupersedeResolution::Correction {
+                inherit: !explicit,
+                same_claim: carry.same_claim,
+            },
         };
         Ok(PlannedSupersede {
             new,
@@ -1359,8 +1358,14 @@ mod prop_tests {
         for res in [
             tql::SupersedeResolution::WorldChange { eff },
             tql::SupersedeResolution::DowngradedCorrection { eff },
-            tql::SupersedeResolution::Correction { inherit: true },
-            tql::SupersedeResolution::Correction { inherit: false },
+            tql::SupersedeResolution::Correction {
+                inherit: true,
+                same_claim: false,
+            },
+            tql::SupersedeResolution::Correction {
+                inherit: false,
+                same_claim: false,
+            },
         ] {
             let ops = tql::supersession_ops(
                 &ActorId::new("a"),

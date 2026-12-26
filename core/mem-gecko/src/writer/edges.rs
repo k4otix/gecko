@@ -154,7 +154,7 @@ impl BeliefEdgeWriter for BoundEdgeWriter {
         validate_evidence(evidence, "supersede")?;
         let plan = self
             .writer
-            .plan_supersede(ctx, &old, draft, mode, Some(method))
+            .plan_supersede(ctx, &old, draft, mode, Some(method), carry)
             .await?;
 
         // Every domain edge `old` carries is either written again or named as dropped.

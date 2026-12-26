@@ -6,6 +6,8 @@ mod scan;
 
 pub(crate) use domain::is_domain_relation;
 pub use registry::{BeliefEdgeRegistry, ExtensionFragment, RegistryError};
+#[cfg(test)]
+pub(crate) use scan::strip_comments_and_strings;
 
 /// The relation labels a schema fragment introduces.
 pub(crate) fn relation_labels(fragment: &str) -> Vec<String> {

@@ -694,6 +694,7 @@ impl gecko_extension_api::EpistemicWriter for UnreachableWriter {
         _: &str,
         _: gecko_extension_api::SupersedeMode,
         _: Option<gecko_extension_api::DerivationMethod>,
+        _: gecko_extension_api::Carry,
     ) -> Result<gecko_extension_api::Superseded, gecko_extension_api::EpistemicError> {
         unreachable!("supersede")
     }

@@ -118,6 +118,7 @@ const BELIEF_ATTRS: &[&str] = &[
     "supersession-reason",
     "supersession-mode",
     "effective-at",
+    "same-claim",
     "retraction-reason",
 ];
 

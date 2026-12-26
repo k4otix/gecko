@@ -1,12 +1,14 @@
 //! Supersede entrenchment guards, refusals over missing or already-replaced beliefs, missing-id link ops, predictions, and contest.
 
 use gecko_extension_api::{
-    ActorId, DerivationMethod, Entrenchment, EpisodeDraft, EpistemicError, EpistemicWriter, MemId,
-    SupersedeMode, Visibility,
+    ActorId, Carry, DerivationMethod, Entrenchment, EpisodeDraft, EpistemicError, EpistemicWriter,
+    MemId, SupersedeMode, Visibility,
 };
 
 use mem_gecko::reads::{SupersedeEffect, TimelineEvent};
 
+use super::reads_card::card_as;
+use super::reads_list::assert_as;
 use super::reads_timeline::{first_page, timeline_as};
 use super::support::{
     Fixture, agents_named, belief, belief_ent, belief_vis, ctx_at, dt, rewrite_rows, storage_msg,
@@ -826,5 +828,56 @@ async fn downgraded_world_change_is_stored_as_correction() {
             .is_empty(),
         "the correction closes every row"
     );
+    fx.drop_db().await;
+}
+
+/// catches: a plain supersede that drops what `carry` names, or marks every correction.
+#[tokio::test]
+async fn a_same_claim_supersede_marks_the_lineage_and_carries_the_assumptions() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None);
+    let ctx = ctx_at("a", dt("2026-01-01T00:00:00Z"));
+    let assumption = assert_as(&w, "a", "an assumption", Visibility::Team).await;
+    let promoted = Carry {
+        assumptions: true,
+        same_claim: true,
+    };
+    for (carry, rests_on, marks) in [
+        (promoted, vec![assumption.0.clone()], vec![true]),
+        (Carry::default(), vec![], vec![]),
+    ] {
+        let old = assert_as(&w, "a", "a claim", Visibility::Team).await;
+        w.rests_on(&ctx, old.clone(), std::slice::from_ref(&assumption))
+            .await
+            .unwrap();
+        let new = w
+            .supersede_with(
+                &ctx,
+                old,
+                belief_vis("a claim, restated", 0.5, Visibility::Team),
+                "restated",
+                SupersedeMode::Correction,
+                None,
+                carry,
+            )
+            .await
+            .unwrap()
+            .id;
+
+        let card = card_as(&fx, "a", &new.0).await.unwrap();
+        assert_eq!(card.rests_on, rests_on, "{carry:?}");
+        let marked: Vec<bool> = fx
+            .raw_fetch(&format!(
+                r#"match $n isa belief, has concept-id "{}";
+                     $s isa supersession, links (superseding: $n), has same-claim $m;
+                   fetch {{ "m": $m }};"#,
+                new.0
+            ))
+            .await
+            .iter()
+            .map(|row| row["m"].as_bool().unwrap())
+            .collect();
+        assert_eq!(marked, marks, "{carry:?}");
+    }
     fx.drop_db().await;
 }

@@ -123,6 +123,8 @@ pub enum ResolvedOp {
         valid_to: Option<T>,
         tier: Option<Entrenchment>,
         method: Option<DerivationMethod>,
+        /// Keeps `old`'s visible assumptions and marks the supersession.
+        same_claim: bool,
         policy: WritePolicy,
     },
     Retract {
@@ -209,6 +211,8 @@ pub struct Model {
     pub derivations: Vec<(ItemRef, usize, DerivationMethod)>,
     /// (resting belief, assumption, created-at).
     pub rests_on: Vec<(usize, ItemRef, T)>,
+    /// The beliefs whose supersession is marked as the same claim.
+    pub marked: BTreeSet<usize>,
     /// Each anomaly's claims and its stamp.
     pub anomalies: Vec<(Vec<usize>, T)>,
 }
@@ -393,17 +397,64 @@ impl Model {
         resting.chain(derived).collect()
     }
 
-    /// Everything reachable from `item` in one or more downstream steps; `item`
-    /// itself only on a cycle.
+    /// The beliefs `b` replaced through marked supersessions, nearest first.
+    pub fn earlier_versions(&self, b: usize) -> Vec<usize> {
+        let replaced = |n: usize| {
+            self.marked.iter().copied().find(
+                |&o| matches!(self.beliefs[o].lineage, Lineage::Superseded { by, .. } if by == n),
+            )
+        };
+        std::iter::successors(replaced(b), |&n| replaced(n)).collect()
+    }
+
+    /// The beliefs that replaced `b` through marked supersessions, nearest first.
+    fn later_versions(&self, b: usize) -> Vec<usize> {
+        let replacing = |o: usize| match self.beliefs[o].lineage {
+            Lineage::Superseded { by, .. } if self.marked.contains(&o) => Some(by),
+            _ => None,
+        };
+        std::iter::successors(replacing(b), |&o| replacing(o)).collect()
+    }
+
+    /// The items downstream of `item` or of an earlier version of it, each with its later
+    /// versions.
+    fn undermined(&self, item: ItemRef) -> Vec<ItemRef> {
+        let with = |item: ItemRef, versions: fn(&Self, usize) -> Vec<usize>| -> Vec<ItemRef> {
+            let others = match item {
+                ItemRef::Belief(b) => versions(self, b),
+                ItemRef::Episode(_) => Vec::new(),
+            };
+            std::iter::once(item)
+                .chain(others.into_iter().map(ItemRef::Belief))
+                .collect()
+        };
+        with(item, Self::earlier_versions)
+            .into_iter()
+            .flat_map(|source| self.downstream(source))
+            .flat_map(|d| with(d, Self::later_versions))
+            .collect()
+    }
+
+    /// Everything retracting `item` undermines, in one or more steps; `item` itself only
+    /// on a cycle.
     pub fn blast_radius(&self, item: ItemRef) -> BTreeSet<ItemRef> {
         let mut seen = BTreeSet::new();
-        let mut frontier = self.downstream(item);
+        let mut frontier = self.undermined(item);
         while let Some(x) = frontier.pop() {
             if seen.insert(x) {
-                frontier.extend(self.downstream(x));
+                frontier.extend(self.undermined(x));
             }
         }
         seen
+    }
+
+    /// The distinct assumptions of `b` that `actor` can see.
+    pub fn visible_assumptions(&self, b: usize, actor: &str) -> BTreeSet<ItemRef> {
+        self.rests_on
+            .iter()
+            .filter(|(r, a, _)| *r == b && self.visible(*a, actor))
+            .map(|(_, a, _)| *a)
+            .collect()
     }
 
     /// The transitive sources `b` was derived from.
@@ -640,6 +691,7 @@ impl Model {
                 valid_to,
                 tier,
                 method,
+                same_claim,
                 policy,
             } => {
                 let mut draft_tier = *tier;
@@ -656,6 +708,9 @@ impl Model {
                     if above(t_, ceiling) {
                         return refuse(Entrenchment);
                     }
+                }
+                if *same_claim && *mode == SupersedeMode::WorldChange {
+                    return refuse(InvalidInput);
                 }
                 if !confidence_ok(*confidence, false) {
                     return refuse(InvalidInput);
@@ -814,6 +869,7 @@ impl Model {
                 valid_to,
                 tier,
                 method,
+                same_claim,
                 policy,
             } => {
                 let old = old.expect("a successful supersede names a belief");
@@ -870,6 +926,12 @@ impl Model {
                     by: n,
                     mode: applied,
                 };
+                if *same_claim {
+                    self.marked.insert(old);
+                    for a in self.visible_assumptions(old, actor) {
+                        self.rests_on.push((n, a, t));
+                    }
+                }
                 effect.belief = Some(n);
                 effect.mode = Some(applied);
             }
@@ -993,6 +1055,7 @@ mod tests {
             valid_to: None,
             tier: None,
             method: None,
+            same_claim: false,
             policy: WritePolicy::Unrestricted,
         }
     }
@@ -1315,6 +1378,7 @@ mod tests {
                 valid_to,
                 tier,
                 method,
+                same_claim,
                 policy,
                 ..
             } => ResolvedOp::Supersede {
@@ -1327,6 +1391,7 @@ mod tests {
                 valid_to,
                 tier,
                 method,
+                same_claim,
                 policy,
             },
             other => other,

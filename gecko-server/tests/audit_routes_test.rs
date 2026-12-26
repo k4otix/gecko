@@ -82,6 +82,7 @@ async fn audit_routes_serve_and_accept_view_as() {
         .mem_session()
         .supersede(SupersedeOpts {
             visibility: None,
+            same_claim: false,
             old: old.clone(),
             text: "the office is in York".into(),
             reason: Some("moved".into()),

@@ -333,7 +333,8 @@ impl GeckoMcp {
     }
 
     /// Replaces a detection claim by a revised one in one write, keeping its
-    /// lineage; plain `supersede` refuses a claim.
+    /// lineage, the assumptions you can see and what depends on it; plain `supersede`
+    /// refuses a claim.
     #[tool(
         input_schema = schema_for_type::<CyberPromoteClaimInput>(),
         annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = false)
