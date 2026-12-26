@@ -30,9 +30,9 @@ use gecko_runtime::{
     PlaybookListOutcome, PlaybookSummary, PlaybookTimeout, Precision, PrecisionOutcome,
     PromoteClaimOutcome, PromoteClaimReply, ProvNode, ProvenanceOutcome, ProvenanceView,
     QueryOutcome, QueryPayload, RecallChunk, RecallOutcome, RecallRanking, Replaced, ReplacedView,
-    RestsOnEdge, RestsOnOutcome, RetiredTechnique, RetrievalView, ReviseDispositionOutcome,
-    ReviseDispositionReply, RunOutcome, RuntimeError, RuntimeEventView, SchemaInitOutcome,
-    SchemaOutcome, SensorRow, Sensors, SensorsOutcome, SourceRecommendation,
+    RestsOnEdge, RestsOnOutcome, RetiredTechnique, RetractionView, RetrievalView,
+    ReviseDispositionOutcome, ReviseDispositionReply, RunOutcome, RuntimeError, RuntimeEventView,
+    SchemaInitOutcome, SchemaOutcome, SensorRow, Sensors, SensorsOutcome, SourceRecommendation,
     SourceRecommendationOutcome, SourceStep, StaleComponent, StatusOutcome, SubTechniqueCount,
     SurfacedView, SyncOkfOutcome, SyncResult, SyncSensorsOutcome, SyncStixOutcome, TacticCoverage,
     Tier, TypeCategory, UndermineRef, Undermined, UnderminedList, UndetectedTechnique,
@@ -2553,15 +2553,37 @@ fn fixtures() -> Vec<(&'static str, Value)> {
     let near = NearDuplicateRow {
         belief: belief_rows().remove(0),
         similarity: 0.97,
+        retracted: None,
     };
-    add("NearDuplicateRow", v(&near));
+    let replaced = RetractionView {
+        edge_id: "mem/edge/3".into(),
+        ender: "alice".into(),
+        at: at("2026-12-01T12:00:00Z"),
+        reason: Some("it was a guess".into()),
+        successor: Some("b-3".into()),
+    };
+    let bare = RetractionView {
+        reason: None,
+        successor: None,
+        ..replaced.clone()
+    };
+    for retraction in [&replaced, &bare] {
+        add("RetractionView", v(retraction));
+    }
+    let rejected = NearDuplicateRow {
+        retracted: Some(replaced),
+        ..near.clone()
+    };
+    for row in [&near, &rejected] {
+        add("NearDuplicateRow", v(row));
+    }
     add(
         "AssertOutcome",
         v(AssertOutcome::NearDuplicate {
             database: db(),
             actor: actor(),
             run_id: run(),
-            near_duplicates: vec![near],
+            near_duplicates: vec![near, rejected],
             near_duplicates_more: true,
         }),
     );

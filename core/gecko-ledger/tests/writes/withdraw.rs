@@ -549,8 +549,9 @@ impl Embedder for Renamed {
     }
 }
 
-/// catches: a belief brought back that recall cannot find, its successor still found, an
-/// embedding paid for that is already there, and a withdrawal lost for want of one.
+/// catches: a belief brought back that recall cannot find, a successor that an agent ended left
+/// for recall to compare, an embedding paid for that is already there, and a withdrawal lost
+/// for want of one.
 #[tokio::test]
 async fn a_belief_brought_back_gets_its_embedding_again() {
     with_ledger(async |db| {
@@ -559,7 +560,7 @@ async fn a_belief_brought_back_gets_its_embedding_again() {
         let renamed = |ready| Ledger::new(db.store.clone(), Some(Renamed::new(ready)));
         let model = Some(embedder.model_id().to_string());
         let other = Some("renamed".to_string());
-        let ctx = human("a");
+        let ctx = agent("a");
         let later = Some(at("2099-01-01T00:00:00Z"));
         // (case, the withdrawing ledger, effective time, embeddings by `embedder`, the pair)
         for (case, by, effective_at, embedded, pair) in [

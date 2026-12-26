@@ -787,38 +787,50 @@ async fn the_same_claim_takes_over_the_assumptions_the_caller_sees() {
     .await;
 }
 
-/// catches: a belief hidden from a recall at a time it still held, and one that never held left
-/// for recall to compare.
+/// catches: a belief hidden from a recall at a time it still held, one that a person retracted
+/// lost to the warning of who says it again, and any other that never held left for recall to
+/// compare.
 #[tokio::test]
-async fn an_ended_belief_loses_its_embedding_only_when_it_never_held() {
+async fn an_ended_belief_keeps_its_embedding_only_while_one_is_of_use() {
     with_ledger(async |db| {
         let embedder = CountingEmbedder::new();
         let ledger = Ledger::new(db.store.clone(), Some(embedder.clone()));
-        let ctx = human("a");
+        let (person, program) = (human("a"), agent("a"));
         let later = "2099-01-01T00:00:00Z";
-        // (case, start of the belief, effective time, whether the pair stays)
-        for (case, from, effective_at, stays) in [
-            ("a retraction", RUN_TIME, None, false),
-            ("in effect", RUN_TIME, Some("2026-04-01T00:00:00Z"), true),
-            ("to come", RUN_TIME, Some(later), true),
-            ("at a start to come", later, Some(later), false),
+        let past = "2026-04-01T00:00:00Z";
+        // (case, who, start of the belief, effective time, the same claim, whether the pair stays)
+        for (case, ctx, from, effective_at, same_claim, stays) in [
+            ("retracted", &person, RUN_TIME, None, false, true),
+            ("reworded", &person, RUN_TIME, None, true, false),
+            ("by an agent", &program, RUN_TIME, None, false, false),
+            ("in effect", &program, RUN_TIME, Some(past), false, true),
+            ("to come", &program, RUN_TIME, Some(later), false, true),
+            (
+                "at a start to come",
+                &program,
+                later,
+                Some(later),
+                false,
+                false,
+            ),
         ] {
             let successor = |text| Draft {
                 valid_from: effective_at.map(at),
-                ..draft(&ctx, text, &[])
+                ..draft(ctx, text, &[])
             };
             let old = Draft {
                 valid_from: Some(at(from)),
-                ..draft(&ctx, case, &[])
+                ..draft(ctx, case, &[])
             };
-            let old = ledger.assert(&ctx, old).await.unwrap();
+            let old = ledger.assert(ctx, old).await.unwrap();
             assert!(db.embedding_model(&old).await.is_some(), "{case}");
             let embedded = embedder.embedded();
             let request = EndRequest {
                 effective_at: effective_at.map(at),
+                same_claim,
                 ..replacement(old.as_str(), successor("the successor"))
             };
-            let reply = ledger.end(&ctx, request).await.unwrap();
+            let reply = ledger.end(ctx, request).await.unwrap();
             assert_eq!(embedder.embedded(), embedded + 1, "{case}");
             assert_eq!(db.embedding_model(&old).await.is_some(), stays, "{case}");
             let successor = reply.successor.unwrap();

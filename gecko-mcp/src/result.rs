@@ -1435,6 +1435,7 @@ mod tests {
                 .map(|i| gecko_runtime::NearDuplicateRow {
                     belief: big_row(i),
                     similarity: 0.99,
+                    retracted: None,
                 })
                 .collect(),
             near_duplicates_more: false,
