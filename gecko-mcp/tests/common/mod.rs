@@ -26,19 +26,19 @@ pub fn live_conn() -> ConnectionOpts {
     }
 }
 
-/// A playbook that derives one belief with `text` and outputs its id.
-fn derive_playbook(text: &str) -> String {
+/// A playbook that asserts one belief with `text` and outputs its id.
+fn assert_playbook(text: &str) -> String {
     format!(
-        "---\ntype: playbook\ntitle: Rig derive\nengine: quickjs\nscopes: [mem:derive]\n---\n\n\
-         # Rig derive\n\n```javascript\nconst b = mem.derive({}, []);\n({{ id: b.id }})\n```\n",
+        "---\ntype: playbook\ntitle: Rig assert\nengine: quickjs\nscopes: [mem:assert]\n---\n\n\
+         # Rig assert\n\n```javascript\nconst b = mem.assert({}, []);\n({{ id: b.id }})\n```\n",
         serde_json::to_string(text).expect("a string serializes")
     )
 }
 
-/// A playbook that derives a belief as a human assertion.
+/// A playbook that asserts a belief as a human assertion.
 const HUMAN_PLAYBOOK: &str = "---\ntype: playbook\ntitle: Claims a human said so\nengine: quickjs\n\
-     scopes: [mem:derive]\n---\n\n# Claims a human said so\n\n```javascript\n\
-     const b = mem.derive(\"a human said so\", [], { method: \"human-assertion\" });\n({ id: b.id })\n```\n";
+     scopes: [mem:assert]\n---\n\n# Claims a human said so\n\n```javascript\n\
+     const b = mem.assert(\"a human said so\", [], { method: \"human-assertion\" });\n({ id: b.id })\n```\n";
 
 /// A playbook whose script throws.
 const FAILING_PLAYBOOK: &str = "---\ntype: playbook\ntitle: Always fails\nengine: quickjs\n---\n\n\
@@ -58,6 +58,8 @@ pub struct Settings {
     pub semantic_index: Option<String>,
     /// The body of an `[mcp]` table, when there is one.
     pub mcp: Option<String>,
+    /// Tables appended to the config as they are.
+    pub tables: String,
 }
 
 impl Default for Settings {
@@ -67,13 +69,14 @@ impl Default for Settings {
             actor: None,
             semantic_index: None,
             mcp: None,
+            tables: String::new(),
         }
     }
 }
 
 /// A temp working directory: a config, a cache and an OKF
-/// bundle with two derive playbooks (`playbooks/first`, `playbooks/second`), one that
-/// derives as a human assertion (`playbooks/human`) and one that throws
+/// bundle with two assert playbooks (`playbooks/first`, `playbooks/second`), one that
+/// asserts as a human assertion (`playbooks/human`) and one that throws
 /// (`playbooks/fails`).
 pub struct Rig {
     _tmp: tempfile::TempDir,
@@ -107,6 +110,7 @@ impl Rig {
         if let Some(mcp) = settings.mcp {
             text.push_str(&format!("\n[mcp]\n{mcp}\n"));
         }
+        text.push_str(&settings.tables);
         let config = root.join("gecko.toml");
         std::fs::write(&config, &text).expect("write gecko.toml");
         let cache = root.join("cache");
@@ -121,7 +125,7 @@ impl Rig {
         for (name, text) in [("first", "first claim"), ("second", "second claim")] {
             std::fs::write(
                 okf_dir.join(format!("playbooks/{name}.md")),
-                derive_playbook(text),
+                assert_playbook(text),
             )
             .expect("write playbook");
         }

@@ -179,7 +179,7 @@ async fn a_failing_playbook_is_an_error_with_its_outcome() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_run_cannot_write_a_human_assertion() {
+async fn a_run_cannot_name_a_method() {
     let rig = Rig::new();
     let db = TestDb::new("mcp_human");
     setup(&rig, &db).await;
@@ -191,7 +191,10 @@ async fn a_run_cannot_write_a_human_assertion() {
     let message = body["execution"]["failure"]["message"]
         .as_str()
         .expect("a failure message");
-    assert!(message.contains("entrenchment violation"), "{body}");
+    assert!(
+        message.contains("`method`") || message.contains("method"),
+        "{body}"
+    );
     let beliefs = success(&call(&client, "beliefs", json!({})).await);
     assert_eq!(beliefs["beliefs"], json!([]), "{beliefs}");
     client.cancel().await.expect("client closes");
@@ -224,10 +227,10 @@ async fn the_actor_comes_from_the_config() {
     client.cancel().await.expect("client closes");
 }
 
-/// Regression test: over stdio, writes and a recall share the session's run, and a
-/// derive citing a recalled belief is linked to that recall.
+/// Regression test: over stdio, writes and a recall share the session's run, and an
+/// assert citing a recalled belief is linked to that recall.
 #[tokio::test(flavor = "multi_thread")]
-async fn recall_then_derive_links_over_stdio() {
+async fn recall_then_assert_links_over_stdio() {
     let rig = Rig::with(Settings {
         mcp: Some("allow_writes = true".to_string()),
         ..Settings::default()
@@ -236,11 +239,11 @@ async fn recall_then_derive_links_over_stdio() {
     setup(&rig, &db).await;
     let client = spawn_mcp(&rig, &db.name, &[]).await;
 
-    let ep = success(&call(&client, "remember", json!({"text": "port 4444 open"})).await);
+    let ep = success(&call(&client, "observe", json!({"text": "port 4444 open"})).await);
     let belief = success(
         &call(
             &client,
-            "derive",
+            "assert",
             json!({"text": "a listener runs on 4444", "evidence": [ep["id"]]}),
         )
         .await,
@@ -258,7 +261,7 @@ async fn recall_then_derive_links_over_stdio() {
     let synth = success(
         &call(
             &client,
-            "derive",
+            "assert",
             json!({"text": "the host runs a backdoor", "evidence": [belief["id"]]}),
         )
         .await,
@@ -266,23 +269,13 @@ async fn recall_then_derive_links_over_stdio() {
     for result in [&belief, &recalled, &synth] {
         assert_eq!(result["run_id"], ep["run_id"], "{result}");
     }
-    client.cancel().await.expect("client closes");
-
-    let tql = format!(
-        r#"match $b isa belief, has concept-id "{}";
-           $i isa informs-synthesis, links (synthesized: $b);"#,
-        synth["id"].as_str().expect("an id")
+    let prov = success(&call(&client, "provenance", json!({"id": synth["id"]})).await);
+    assert_eq!(
+        prov["retrievals"].as_array().map(Vec::len),
+        Some(1),
+        "{prov}"
     );
-    let linked = rig
-        .runtime()
-        .database(db.name.clone())
-        .query(&tql, gecko_runtime::QueryOpts::default())
-        .await
-        .expect("query");
-    match linked.payload {
-        gecko_runtime::QueryPayload::Rows { rows } => assert_eq!(rows.len(), 1, "{rows:?}"),
-        other => panic!("rows expected: {other:?}"),
-    }
+    client.cancel().await.expect("client closes");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -519,6 +512,7 @@ async fn each_policy_lists_its_tools_over_stdio() {
             "belief",
             "provenance",
             "blast_radius",
+            "observations",
             "query",
             "sync"
         ])
@@ -534,7 +528,8 @@ async fn each_policy_lists_its_tools_over_stdio() {
             "beliefs",
             "belief",
             "provenance",
-            "blast_radius"
+            "blast_radius",
+            "observations"
         ])
     );
 }
@@ -583,7 +578,7 @@ async fn closing_stdin_exits_cleanly() {
     let outcome = rig
         .runtime()
         .database(db.name.clone())
-        .run_playbook("playbooks/second", None)
+        .run_playbook("playbooks/second", gecko_runtime::RunOpts::cli(false))
         .await
         .expect("run in process");
     assert!(outcome.execution.success(), "{outcome:?}");
@@ -599,11 +594,11 @@ async fn the_read_tools_list_and_answer_over_stdio() {
     setup(&rig, &db).await;
     let client = spawn_mcp(&rig, &db.name, &[]).await;
 
-    let ep = success(&call(&client, "remember", json!({"text": "port 4444 open"})).await);
+    let ep = success(&call(&client, "observe", json!({"text": "port 4444 open"})).await);
     let belief = success(
         &call(
             &client,
-            "derive",
+            "assert",
             json!({"text": "a listener runs on 4444", "evidence": [ep["id"]]}),
         )
         .await,
@@ -652,10 +647,10 @@ async fn log_file_writes_jsonl_for_tool_calls_recalls_and_writes() {
     )
     .await;
 
-    let derived = success(
+    let written = success(
         &call(
             &client,
-            "derive",
+            "assert",
             json!({"text": secret_belief, "visibility": "team"}),
         )
         .await,
@@ -663,11 +658,11 @@ async fn log_file_writes_jsonl_for_tool_calls_recalls_and_writes() {
     let _ = success(&call(&client, "recall", json!({"text": "find my belief"})).await);
     let refused = call(
         &client,
-        "derive",
+        "assert",
         json!({"text": "not allowed", "method": "human-assertion"}),
     )
     .await;
-    assert_eq!(error_code(&refused), "ENTRENCHMENT_VIOLATION");
+    assert_eq!(error_code(&refused), "INVALID_INPUT");
     client.cancel().await.expect("client closes");
 
     let raw = std::fs::read_to_string(&log_path).expect("read jsonl log");
@@ -680,16 +675,15 @@ async fn log_file_writes_jsonl_for_tool_calls_recalls_and_writes() {
         .map(|l| serde_json::from_str(l).expect("valid jsonl line"))
         .collect();
 
-    let derive_write = records
+    let write = records
         .iter()
-        .find(|r| r["message"] == "mem.write" && r["fields"]["op"] == "derive")
-        .expect("mem.write for derive");
-    assert_eq!(derive_write["fields"]["id"], derived["id"]);
-    assert_eq!(derive_write["fields"]["ok"], true);
-    assert_eq!(derive_write["fields"]["visibility"], "team");
-    assert_eq!(derive_write["span"]["database"], db.name.as_str());
-    assert_eq!(derive_write["span"]["actor"], "agent:dogfood");
-    assert_eq!(derive_write["span"]["tool"], "derive");
+        .find(|r| r["message"] == "mem.call" && r["fields"]["op"] == "assert")
+        .expect("mem.call for assert");
+    assert_eq!(write["fields"]["outcome"], "ok");
+    assert_eq!(write["fields"]["run_id"], written["run_id"]);
+    assert_eq!(write["span"]["database"], db.name.as_str());
+    assert_eq!(write["span"]["actor"], "agent:dogfood");
+    assert_eq!(write["span"]["tool"], "assert");
 
     let recall_event = records
         .iter()
@@ -704,16 +698,49 @@ async fn log_file_writes_jsonl_for_tool_calls_recalls_and_writes() {
         .iter()
         .find(|r| {
             r["message"] == "mcp.tool_call"
-                && r["fields"]["tool"] == "derive"
+                && r["fields"]["tool"] == "assert"
                 && r["fields"]["ok"] == false
         })
         .expect("refused mcp.tool_call");
-    assert_eq!(
-        refused_call["fields"]["error_code"],
-        "ENTRENCHMENT_VIOLATION"
-    );
+    assert_eq!(refused_call["fields"]["error_code"], "INVALID_INPUT");
     assert_eq!(refused_call["fields"]["actor"], "agent:dogfood");
     assert_eq!(refused_call["fields"]["database"], db.name.as_str());
+}
+
+/// catches: what a check printed, secrets included, written to a log, at whatever level
+/// the owner reads it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_output_of_a_check_is_never_logged() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    let secret = "SECRET_CHECK_OUTPUT_NEVER_IN_LOGS";
+    std::fs::write(cwd.path().join("out"), secret).expect("write the output");
+    let rig = Rig::with(Settings {
+        mcp: Some("allow_writes = true".to_string()),
+        tables: format!(
+            "\n[check.unit]\ncommand = [\"/bin/cat\", \"out\"]\ncwd = {}\n",
+            toml_str(cwd.path().to_str().expect("utf-8 temp path"))
+        ),
+        ..Settings::default()
+    });
+    let db = TestDb::new("mcp_check_log");
+    setup(&rig, &db).await;
+    let log = cwd.path().join("mcp.jsonl");
+    let client = spawn_mcp_with(
+        &rig,
+        &db.name,
+        &["--log-file", log.to_str().expect("utf8 path")],
+        &[("RUST_LOG", "trace")],
+    )
+    .await;
+
+    let checked = success(&call(&client, "check", json!({"name": "unit"})).await);
+    assert_eq!(checked["output_tail"], secret, "{checked}");
+    client.cancel().await.expect("client closes");
+
+    let raw = std::fs::read_to_string(&log).expect("read jsonl log");
+    assert!(raw.contains("mcp.tool_call"), "the log is written");
+    let leaked: Vec<&str> = raw.lines().filter(|l| l.contains(secret)).collect();
+    assert!(leaked.is_empty(), "{leaked:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

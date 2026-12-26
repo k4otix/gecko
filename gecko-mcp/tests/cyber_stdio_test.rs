@@ -1,5 +1,5 @@
 //! The Stage 2 gate over stdio, against live TypeDB (`localhost:1729`): an agent
-//! recalls, derives, claims detections, records a verdict and runs the cyber
+//! recalls, asserts, claims detections, records a verdict and runs the cyber
 //! detection analysis through the `gecko-mcp` binary. The database is seeded in
 //! process first (ATT&CK, the sample detections, the sample sensor file): loading
 //! them is an operator's ingestion, not the agent's loop.
@@ -66,7 +66,7 @@ async fn an_agent_runs_the_detection_loop_over_stdio() {
     let ep = success(
         &call(
             &client,
-            "remember",
+            "observe",
             json!({"text": "powershell ran an encoded command on host-7"}),
         )
         .await,
@@ -74,7 +74,7 @@ async fn an_agent_runs_the_detection_loop_over_stdio() {
     let belief = success(
         &call(
             &client,
-            "derive",
+            "assert",
             json!({"text": "encoded powershell ran on host-7", "evidence": [ep["id"]]}),
         )
         .await,
@@ -151,13 +151,13 @@ async fn an_agent_runs_the_detection_loop_over_stdio() {
     );
     rig.runtime()
         .database(db.name.clone())
-        .mem_session()
+        .mem_session(gecko_runtime::Surface::Http)
         .disposition(gecko_runtime::DispositionOpts {
             logic_id: "detections/encoded_powershell".into(),
             verdict: gecko_runtime::DetectionVerdict::FalsePositive,
-            method: gecko_runtime::DerivationMethod::HumanAssertion,
+            method: Some(gecko_runtime::Method::HumanAssertion),
             evidence: vec![],
-            visibility: gecko_runtime::Visibility::Team,
+            visibility: gecko_runtime::Audience::Team,
             source: gecko_runtime::ProvenanceSource::Manual,
         })
         .await
@@ -185,27 +185,17 @@ async fn an_agent_runs_the_detection_loop_over_stdio() {
         ]),
         "{precision}"
     );
-    client.cancel().await.expect("client closes");
-
-    let tql = format!(
-        r#"match $b isa belief, has concept-id "{}";
-           $i isa informs-synthesis, links (synthesized: $b);"#,
-        claim["belief_id"].as_str().expect("a belief id")
+    let prov = success(&call(&client, "provenance", json!({"id": claim["belief_id"]})).await);
+    assert_eq!(
+        prov["retrievals"].as_array().map(Vec::len),
+        Some(1),
+        "{prov}"
     );
-    let linked = rig
-        .runtime()
-        .database(db.name.clone())
-        .query(&tql, gecko_runtime::QueryOpts::default())
-        .await
-        .expect("query");
-    match linked.payload {
-        gecko_runtime::QueryPayload::Rows { rows } => assert_eq!(rows.len(), 1, "{rows:?}"),
-        other => panic!("rows expected: {other:?}"),
-    }
+    client.cancel().await.expect("client closes");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn run_of_record_verdict_over_mcp_needs_an_agent_method() {
+async fn run_of_record_verdict_over_mcp_is_an_agents_and_names_no_method() {
     let rig = Rig::with(Settings {
         extensions: r#"["cyber"]"#.to_string(),
         ..Settings::default()
@@ -213,8 +203,22 @@ async fn run_of_record_verdict_over_mcp_needs_an_agent_method() {
     let db = TestDb::new("mcp_cyber_verdict_run");
     seed(&rig, &db).await;
     let client = spawn_mcp(&rig, &db.name, &[]).await;
-    let args = json!({ "logic_id": "detections/encoded_powershell", "verdict": "true-positive" });
+    let mut args = json!({ "logic_id": LOGIC, "verdict": "true-positive" });
 
+    let run = success(
+        &call(
+            &client,
+            "run",
+            json!({ "concept_id": "playbooks/record_verdict", "args": args }),
+        )
+        .await,
+    );
+    assert_eq!(run["execution"]["success"], true, "{run}");
+    let id = run["execution"]["output"]["belief_id"].clone();
+    let card = success(&call(&client, "belief", json!({ "id": id })).await);
+    assert_eq!(card["entrenchment"], "llm", "{card}");
+
+    args["method"] = json!("human-assertion");
     let result = call(
         &client,
         "run",
@@ -226,38 +230,19 @@ async fn run_of_record_verdict_over_mcp_needs_an_agent_method() {
     let message = body["execution"]["failure"]["message"]
         .as_str()
         .unwrap_or_default();
-    assert!(message.contains("entrenchment violation"), "{body}");
-
-    let mut args = args;
-    args["method"] = json!("llm-synthesis");
-    let run = success(
-        &call(
-            &client,
-            "run",
-            json!({ "concept_id": "playbooks/record_verdict", "args": args }),
-        )
-        .await,
-    );
-    assert_eq!(run["execution"]["success"], true, "{run}");
+    assert!(message.contains("method"), "{body}");
     client.cancel().await.expect("client closes");
 }
 
-/// Whether belief `id` has an ownership with visibility `visibility`.
-async fn has_visibility(rig: &Rig, db: &TestDb, id: &str, visibility: &str) -> bool {
-    let tql = format!(
-        r#"match $b isa belief, has concept-id "{id}";
-           $o isa ownership, links (owned: $b), has visibility "{visibility}";"#
-    );
-    let out = rig
+/// The visibility of belief `id`, as the server's actor reads it.
+async fn visibility(rig: &Rig, db: &TestDb, id: &Value) -> Value {
+    let card = rig
         .runtime()
         .database(db.name.clone())
-        .query(&tql, gecko_runtime::QueryOpts::default())
+        .belief_card(id.as_str().expect("a belief id"))
         .await
-        .expect("query");
-    match out.payload {
-        gecko_runtime::QueryPayload::Rows { rows } => rows.len() == 1,
-        other => panic!("rows expected: {other:?}"),
-    }
+        .expect("the card");
+    serde_json::to_value(card).expect("json")["visibility"].clone()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -285,7 +270,7 @@ async fn cyber_claim_and_disposition_accept_a_visibility() {
             &client,
             "cyber_disposition",
             json!({ "logic_id": "detections/encoded_powershell", "verdict": "true-positive",
-                    "visibility": "shared" }),
+                    "visibility": "team" }),
         )
         .await,
     );
@@ -293,7 +278,7 @@ async fn cyber_claim_and_disposition_accept_a_visibility() {
         &client,
         "cyber_claim",
         json!({ "logic_id": "detections/encoded_powershell", "technique_id": "T1059.001",
-                "confidence": 0.8, "visibility": "public" }),
+                "confidence": 0.8, "visibility": "shared" }),
     )
     .await;
     let body = common::error_body(&refused);
@@ -301,8 +286,8 @@ async fn cyber_claim_and_disposition_accept_a_visibility() {
     assert_eq!(body["error"]["field"], "visibility", "{body}");
     client.cancel().await.expect("client closes");
 
-    assert!(has_visibility(&rig, &db, claim["belief_id"].as_str().unwrap(), "team").await);
-    assert!(has_visibility(&rig, &db, verdict["belief_id"].as_str().unwrap(), "shared").await);
+    assert_eq!(visibility(&rig, &db, &claim["belief_id"]).await, "team");
+    assert_eq!(visibility(&rig, &db, &verdict["belief_id"]).await, "team");
 }
 
 const LOGIC: &str = "detections/encoded_powershell";
@@ -334,37 +319,15 @@ async fn cyber_promote_claim_round_trip_over_stdio() {
         &call(
             &client,
             "cyber_promote_claim",
-            json!({ "belief_id": claim["belief_id"], "method": "external-tool",
-                    "confidence": 1.0, "reason": "a sandbox run confirmed it" }),
+            json!({ "belief_id": claim["belief_id"], "confidence": 0.9,
+                    "reason": "a sandbox run confirmed it" }),
         )
         .await,
     );
     assert_ne!(promoted["belief_id"], claim["belief_id"], "{promoted}");
+    assert_eq!(promoted["replaced"], claim["belief_id"], "{promoted}");
+    assert!(promoted["edge_id"].is_string(), "{promoted}");
     assert_eq!(promoted["run_id"], claim["run_id"], "{promoted}");
-    client.cancel().await.expect("client closes");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn cyber_promote_claim_refuses_human_assertion() {
-    let (rig, db) = writes_rig("mcp_cyber_promote_human").await;
-    let client = spawn_mcp(&rig, &db.name, &[]).await;
-    let claim = success(
-        &call(
-            &client,
-            "cyber_claim",
-            json!({ "logic_id": LOGIC, "technique_id": "T1059.001", "confidence": 0.8 }),
-        )
-        .await,
-    );
-    let refused = call(
-        &client,
-        "cyber_promote_claim",
-        json!({ "belief_id": claim["belief_id"], "method": "human-assertion",
-                "confidence": 1.0, "reason": "an analyst says so" }),
-    )
-    .await;
-    let body = common::error_body(&refused);
-    assert_eq!(body["error"]["code"], "ENTRENCHMENT_VIOLATION", "{body}");
     client.cancel().await.expect("client closes");
 }
 
@@ -385,13 +348,12 @@ async fn cyber_promote_claim_without_visibility_inherits_team() {
         &call(
             &client,
             "cyber_promote_claim",
-            json!({ "belief_id": claim["belief_id"], "method": "external-tool",
-                    "confidence": 1.0, "reason": "confirmed" }),
+            json!({ "belief_id": claim["belief_id"], "confidence": 0.9, "reason": "confirmed" }),
         )
         .await,
     );
     client.cancel().await.expect("client closes");
-    assert!(has_visibility(&rig, &db, promoted["belief_id"].as_str().unwrap(), "team").await);
+    assert_eq!(visibility(&rig, &db, &promoted["belief_id"]).await, "team");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -411,7 +373,7 @@ async fn cyber_revise_disposition_round_trip_over_stdio() {
             &client,
             "cyber_revise_disposition",
             json!({ "belief_id": verdict["belief_id"], "verdict": "true-positive",
-                    "method": "external-tool", "reason": "the alert was real" }),
+                    "reason": "the alert was real" }),
         )
         .await,
     );
