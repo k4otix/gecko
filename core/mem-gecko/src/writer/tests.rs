@@ -738,7 +738,7 @@ async fn a_refusal_whose_re_read_row_lacks_its_state_is_an_error_with_context() 
             .unwrap_err(),
     );
     for want in [
-        "retract of mem/bel/r",
+        "retract of `mem/bel/r`",
         "reading why failed",
         "lacks its `state` field",
         "nothing was committed",
@@ -1919,7 +1919,7 @@ async fn a_refused_retract_names_the_id_and_reads_no_dependents() {
         .await
         .expect_err("refused");
     let msg = err.to_string();
-    assert!(msg.contains("retract of mem/bel/OLD"), "{msg}");
+    assert!(msg.contains("retract of `mem/bel/OLD`"), "{msg}");
     assert!(
         msg.contains("not a current belief visible to the caller; nothing was committed"),
         "{msg}"

@@ -923,6 +923,13 @@ async fn an_unusable_id_is_named() {
             none("memory-item", gone),
         ),
         (
+            format!("memory/retract?id=%20{real}"),
+            json!({}),
+            404,
+            "id",
+            none("belief", &spaced),
+        ),
+        (
             format!("memory/retract?id={gone}"),
             json!({}),
             404,
@@ -969,6 +976,10 @@ async fn an_unusable_id_is_named() {
         assert_eq!(out["error"]["code"], code, "{case}");
         assert_eq!(out["error"]["field"], field, "{case}");
         assert_eq!(out["error"]["details"], details, "{case}");
+        // Delimited, so a stray space around the id shows.
+        let quoted = format!("`{}`", details["id"].as_str().unwrap());
+        let message = out["error"]["message"].as_str().unwrap();
+        assert!(message.contains(&quoted), "{case}");
     }
 }
 
