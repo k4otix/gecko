@@ -469,8 +469,8 @@ impl MemSession {
         .await
     }
 
-    /// Writes a belief, unless one that holds says nearly the same and the call neither
-    /// proceeds nor replaces.
+    /// Writes a belief, unless one that holds, or for an agent one that a person retracted, says
+    /// nearly the same and the call neither proceeds nor replaces.
     pub async fn assert(&self, opts: AssertOpts) -> Result<AssertOutcome, RuntimeError> {
         let doing = "asserting";
         self.logged("assert", self.run_id(), async {

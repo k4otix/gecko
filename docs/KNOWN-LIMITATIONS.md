@@ -320,10 +320,10 @@ command, `databases`, `drop` and `status` included, with guidance to remove the 
 - **An ending with an effective time keeps the embedding,** as does a belief whose window
   closes. Neither is recalled once it has stopped holding, but a run that began before then
   still recalls it, until `gecko index rebuild` prunes the pair; each one left adds to the
-  cost of a recall. A correction or a retraction by an agent removes the pair at once, and
-  withdrawing it computes the pair again.
-- **A belief that a person retracted keeps its embedding for good,** so that an agent that
-  says it again can be told. A rebuild makes one that is missing. Recall never returns it, but
+  cost of a recall. An ending without an effective time removes the pair at once if an
+  agent wrote it or it only rewords the claim, and withdrawing it computes the pair again.
+- **A belief that a person retracted or corrected keeps its embedding for good,** unless the
+  correction only rewords it, so that an agent that says it again can be told. A rebuild makes one that is missing. Recall never returns it, but
   compares with it.
 - **Rebuild is one database at a time.** `gecko index rebuild` resolves one database like
   other single-database commands (`gecko` unless `--database` names another), in batches of

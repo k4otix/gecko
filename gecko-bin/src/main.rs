@@ -251,12 +251,13 @@ enum ModelCommands {
 
 #[derive(Subcommand)]
 enum IndexCommands {
-    /// Re-embed the live beliefs of one database (`--database`, default "gecko")
-    /// whose embedding is missing or from another model than the configured one,
-    /// and delete the embeddings of beliefs no longer live. Exits non-zero when any
+    /// Restore the embeddings of one database (`--database`, default "gecko"): embed
+    /// each belief that holds, may hold later or was retracted by a person and whose
+    /// embedding is missing or from another model than the configured one, and delete
+    /// the embeddings of all other beliefs. Exits non-zero when any
     /// belief could not be embedded.
     Rebuild {
-        /// Re-embed every live belief, whatever model produced its embedding.
+        /// Re-embed every belief that should have an embedding, whatever model produced its embedding.
         #[arg(long)]
         force: bool,
 

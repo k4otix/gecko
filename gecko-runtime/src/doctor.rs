@@ -534,7 +534,7 @@ enum IndexNeed {
     Nothing,
     /// A rebuild of the counted beliefs.
     Rebuild(gecko_ledger::EmbeddingStatus),
-    /// Only embeddings of beliefs no longer live: ordinary use leaves them, and a
+    /// Only embeddings of beliefs that should have none: ordinary use leaves them, and a
     /// rebuild prunes them.
     Prunable(u64),
     /// The database holds the memory of an earlier version, which must be imported into
