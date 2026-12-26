@@ -1,7 +1,11 @@
 //! The ledger's schema, and the role names no other schema may declare.
 
-/// The ledger's types, as one `define` applied over the engine's core schema.
-pub const SCHEMA: &str = include_str!("../schema/ledger_types.tql");
+/// The ledger's types and functions, as one `define` applied over the engine's core schema.
+/// TypeDB takes a single `define` per query, so the functions continue that of the types.
+pub const SCHEMA: &str = concat!(
+    include_str!("../schema/ledger_types.tql"),
+    include_str!("../schema/ledger_functions.tql")
+);
 
 /// The roles the ledger's reads match by name alone, with no relation type beside them.
 const RESERVED_ROLES: [&str; 2] = ["ended", "withdrawn"];
@@ -107,8 +111,9 @@ mod tests {
     fn queries_use_current_relation_syntax() {
         use gecko_extension_api::relation_syntax::deprecated_relation_lines;
         for (file, text) in [
-            ("schema/ledger_types.tql", SCHEMA),
+            ("schema/*.tql", SCHEMA),
             ("src/tql/items.rs", include_str!("tql/items.rs")),
+            ("src/tql/reads.rs", include_str!("tql/reads.rs")),
             ("src/tql/run.rs", include_str!("tql/run.rs")),
         ] {
             let lines = deprecated_relation_lines(text);

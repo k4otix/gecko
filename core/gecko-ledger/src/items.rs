@@ -25,6 +25,13 @@ impl Kind {
         resource: "memory-item",
         noun: "belief, episode or observation",
     };
+
+    /// A belief.
+    pub(crate) const BELIEF: Kind = Kind {
+        types: &["belief"],
+        resource: "belief",
+        noun: "belief",
+    };
 }
 
 /// Which of `ids`, all distinct, name an item of `kind` that `actor` can see. An actor with
