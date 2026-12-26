@@ -10,6 +10,7 @@ use std::error::Error as StdError;
 
 use gecko_engine::db::router::DbError;
 use gecko_engine::db::surface::BeliefTierChange;
+use gecko_extension_api::{BeliefState, EndedBelief, EndedState, MissingIds};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -98,6 +99,24 @@ pub enum RuntimeError {
     /// A per-call input is unusable.
     #[error("{message}")]
     InvalidInput { field: String, message: String },
+
+    /// The input `field` names ids that match no `resource` the caller can see.
+    #[error("{message}")]
+    InputNotFound {
+        field: &'static str,
+        resource: &'static str,
+        ids: MissingIds,
+        message: String,
+    },
+
+    /// The operation cannot act on what the input `field` names; `ended` is the belief
+    /// that is no longer current, when that is why.
+    #[error("{message}")]
+    InputRefused {
+        field: &'static str,
+        message: String,
+        ended: Option<EndedBelief>,
+    },
 
     /// `gecko.toml` or another configuration source is unusable. `field` names the
     /// offending key when one is to blame.
@@ -469,6 +488,21 @@ impl RuntimeError {
         }
     }
 
+    /// Names the input `from` as `to`, for a surface that calls it something else.
+    pub fn with_field_renamed(mut self, from: &str, to: &'static str) -> Self {
+        match &mut self {
+            RuntimeError::InvalidInput { field, .. } if field == from => *field = to.to_string(),
+            RuntimeError::InputNotFound { field, .. }
+            | RuntimeError::InputRefused { field, .. }
+                if *field == from =>
+            {
+                *field = to;
+            }
+            _ => {}
+        }
+        self
+    }
+
     /// Prefixes the message with the `outer` operation that failed, keeping the
     /// variant and its data. [`RuntimeError::ConceptRetired`] is returned unchanged:
     /// its message is complete on its own.
@@ -485,6 +519,26 @@ impl RuntimeError {
             E::InvalidInput { field, message } => E::InvalidInput {
                 field,
                 message: wrap(message),
+            },
+            E::InputNotFound {
+                field,
+                resource,
+                ids,
+                message,
+            } => E::InputNotFound {
+                field,
+                resource,
+                ids,
+                message: wrap(message),
+            },
+            E::InputRefused {
+                field,
+                message,
+                ended,
+            } => E::InputRefused {
+                field,
+                message: wrap(message),
+                ended,
             },
             E::Config {
                 field,
@@ -665,6 +719,25 @@ impl RuntimeError {
                 (ErrorCode::InvalidInput, Some(field.clone()), None)
             }
             RuntimeError::Config { field, .. } => (ErrorCode::ConfigError, field.clone(), None),
+            RuntimeError::InputNotFound {
+                field,
+                resource,
+                ids,
+                ..
+            } => (
+                ErrorCode::NotFound,
+                Some(field.to_string()),
+                Some(json!({
+                    "resource": resource,
+                    "id": ids.first(),
+                    "ids": ids.iter().collect::<Vec<_>>(),
+                })),
+            ),
+            RuntimeError::InputRefused { field, ended, .. } => (
+                ErrorCode::InvalidInput,
+                Some(field.to_string()),
+                ended.as_ref().map(ended_details),
+            ),
             RuntimeError::NotFound { resource, id, .. } => (
                 ErrorCode::NotFound,
                 None,
@@ -787,10 +860,25 @@ fn type_changes(ids: &[(String, String, String)]) -> Vec<Value> {
         .collect()
 }
 
+/// The details of a refusal over a belief that ended. `successor` is absent when there
+/// is none to show.
+fn ended_details(ended: &EndedBelief) -> Value {
+    let (state, successor) = match &ended.state {
+        EndedState::Retracted => (BeliefState::Retracted, None),
+        EndedState::Superseded { successor } => (BeliefState::Superseded, successor.as_ref()),
+    };
+    let mut details = json!({ "id": ended.id, "state": state.as_str() });
+    if let Some(successor) = successor {
+        details["successor"] = json!(successor);
+    }
+    details
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use gecko_engine::db::surface::{BeliefTierChange, BeliefTierMeasure};
+    use gecko_extension_api::MemId;
 
     fn db_err_schema() -> DbError {
         DbError::Schema("bad define".into())
@@ -802,6 +890,48 @@ mod tests {
         let back: ErrorEnvelope = serde_json::from_str(&json).unwrap();
         assert_eq!(back, env, "an envelope survives a JSON round trip");
         env
+    }
+
+    /// A refusal on `id` because belief `x` ended as `state`.
+    fn ended(state: EndedState) -> RuntimeError {
+        RuntimeError::InputRefused {
+            field: "id",
+            message: "x ended".into(),
+            ended: Some(EndedBelief {
+                id: MemId::new("x"),
+                state,
+            }),
+        }
+    }
+
+    /// catches: a rename that relabels every field, or skips a variant.
+    #[test]
+    fn renaming_a_field_leaves_other_fields_alone() {
+        let on = |field: &'static str| {
+            [
+                RuntimeError::InvalidInput {
+                    field: field.into(),
+                    message: "bad".into(),
+                },
+                RuntimeError::InputNotFound {
+                    field,
+                    resource: "belief",
+                    ids: MissingIds::one(MemId::new("x")),
+                    message: "none".into(),
+                },
+                RuntimeError::InputRefused {
+                    field,
+                    message: "ended".into(),
+                    ended: None,
+                },
+            ]
+        };
+        for (field, want) in [("old", "id"), ("evidence", "evidence")] {
+            for err in on(field) {
+                let env = err.with_field_renamed("old", "id").to_envelope();
+                assert_eq!(env.field.as_deref(), Some(want), "{env:?}");
+            }
+        }
     }
 
     #[test]
@@ -832,6 +962,47 @@ mod tests {
                 },
                 ErrorCode::InvalidInput,
                 Some("args"),
+                None,
+            ),
+            (
+                RuntimeError::InputNotFound {
+                    field: "evidence",
+                    resource: "memory-item",
+                    ids: MissingIds::from_ids(vec![MemId::new("b"), MemId::new("a")]).unwrap(),
+                    message: "no memory item".into(),
+                },
+                ErrorCode::NotFound,
+                Some("evidence"),
+                Some(json!({"resource": "memory-item", "id": "b", "ids": ["b", "a"]})),
+            ),
+            (
+                ended(EndedState::Retracted),
+                ErrorCode::InvalidInput,
+                Some("id"),
+                Some(json!({"id": "x", "state": "retracted"})),
+            ),
+            (
+                ended(EndedState::Superseded {
+                    successor: Some(MemId::new("y")),
+                }),
+                ErrorCode::InvalidInput,
+                Some("id"),
+                Some(json!({"id": "x", "state": "superseded", "successor": "y"})),
+            ),
+            (
+                ended(EndedState::Superseded { successor: None }),
+                ErrorCode::InvalidInput,
+                Some("id"),
+                Some(json!({"id": "x", "state": "superseded"})),
+            ),
+            (
+                RuntimeError::InputRefused {
+                    field: "mode",
+                    message: "not held then".into(),
+                    ended: None,
+                },
+                ErrorCode::InvalidInput,
+                Some("mode"),
                 None,
             ),
             (

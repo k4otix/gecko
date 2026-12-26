@@ -265,40 +265,55 @@ impl RuntimeInner {
 
     /// Classifies an epistemic error from an operation on the caller's input in
     /// `database`, `context` naming the failing operation: a lost graph server is
-    /// [`RuntimeError::TypeDbUnreachable`] with the run mode's hint, a refused
-    /// input is [`RuntimeError::InvalidInput`] on the field `input` (the epistemic
-    /// layer names no field), a schema mismatch is [`RuntimeError::SchemaMissing`],
-    /// and anything else is a storage error.
+    /// [`RuntimeError::TypeDbUnreachable`] with the run mode's hint; ids the caller
+    /// cannot use are [`RuntimeError::InputNotFound`] and a belief that cannot be acted
+    /// on is [`RuntimeError::InputRefused`], each on the writer's field; any other
+    /// refused input is [`RuntimeError::InvalidInput`] on the field `input`; a schema
+    /// mismatch is [`RuntimeError::SchemaMissing`]; and anything else is a storage
+    /// error.
     pub(crate) fn epistemic_error(
         &self,
         err: gecko_extension_api::EpistemicError,
         database: &str,
         context: Option<&str>,
     ) -> RuntimeError {
+        use gecko_extension_api::EpistemicError as E;
+        let worded = |message: String| match context {
+            Some(context) => format!("{context}: {message}"),
+            None => message,
+        };
         match err {
-            gecko_extension_api::EpistemicError::SchemaMismatch { label, message } => {
+            E::SchemaMismatch { label, message } => {
                 schema_missing(database, label, &message, context)
             }
-            gecko_extension_api::EpistemicError::Unreachable(message) => {
-                self.db_error(DbError::Unreachable(message), context)
-            }
-            gecko_extension_api::EpistemicError::InvalidInput(message) => {
-                RuntimeError::InvalidInput {
-                    field: "input".to_string(),
-                    message: match context {
-                        Some(context) => format!("{context}: {message}"),
-                        None => message,
-                    },
-                }
-            }
-            gecko_extension_api::EpistemicError::EntrenchmentViolation(message) => {
-                RuntimeError::EntrenchmentViolation {
-                    message: match context {
-                        Some(context) => format!("{context}: {message}"),
-                        None => message,
-                    },
-                }
-            }
+            E::Unreachable(message) => self.db_error(DbError::Unreachable(message), context),
+            E::InvalidInput(message) => RuntimeError::InvalidInput {
+                field: "input".to_string(),
+                message: worded(message),
+            },
+            E::NotFound {
+                field,
+                resource,
+                ids,
+                message,
+            } => RuntimeError::InputNotFound {
+                field,
+                resource,
+                ids,
+                message: worded(message),
+            },
+            E::Refused {
+                field,
+                message,
+                ended,
+            } => RuntimeError::InputRefused {
+                field,
+                message: worded(message),
+                ended,
+            },
+            E::EntrenchmentViolation(message) => RuntimeError::EntrenchmentViolation {
+                message: worded(message),
+            },
             other => match context {
                 Some(context) => RuntimeError::storage(context, other),
                 None => crate::ops::storage_error(other),
@@ -1132,6 +1147,53 @@ pub(crate) mod tests {
             .to_envelope();
         assert_eq!(env.code, ErrorCode::SchemaMissing);
         assert_eq!(env.details, Some(serde_json::json!({"database": "d"})));
+    }
+
+    /// catches: a typed refusal flattened on its way out, or a read blamed on the caller.
+    #[test]
+    fn an_epistemic_refusal_keeps_its_field_and_context() {
+        use gecko_extension_api::{EndedBelief, EndedState, EpistemicError, MemId, MissingIds};
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        let missing = || EpistemicError::NotFound {
+            field: "evidence",
+            resource: "memory-item",
+            ids: MissingIds::one(MemId::new("x")),
+            message: "no memory item".into(),
+        };
+        let env = rt
+            .inner
+            .epistemic_error(missing(), "d", Some("deriving"))
+            .to_envelope();
+        assert_eq!(env.code, ErrorCode::NotFound);
+        assert_eq!(env.field.as_deref(), Some("evidence"));
+        assert_eq!(env.message, "deriving: no memory item");
+        assert_eq!(
+            env.details,
+            Some(serde_json::json!({"resource": "memory-item", "id": "x", "ids": ["x"]}))
+        );
+
+        let refused = EpistemicError::Refused {
+            field: "id",
+            message: "it was retracted".into(),
+            ended: Some(EndedBelief {
+                id: MemId::new("x"),
+                state: EndedState::Retracted,
+            }),
+        };
+        let env = rt
+            .inner
+            .epistemic_error(refused, "d", Some("retracting"))
+            .to_envelope();
+        assert_eq!(env.code, ErrorCode::InvalidInput);
+        assert_eq!(env.field.as_deref(), Some("id"));
+        assert_eq!(env.message, "retracting: it was retracted");
+        assert_eq!(
+            env.details,
+            Some(serde_json::json!({"id": "x", "state": "retracted"}))
+        );
+
+        let read = rt.inner.graph_error(missing(), "d", "reading");
+        assert_eq!(read.to_envelope().code, ErrorCode::StorageError);
     }
 
     /// A graph read the runtime makes for itself is never the caller's input: an

@@ -56,7 +56,7 @@ pub use epistemic::{
     EpistemicWriter, KnowledgeChange, Outcome, RecallQuery, SupersedeMode, SupersedeTier,
     Superseded,
 };
-pub use error::EpistemicError;
+pub use error::{EndedBelief, EndedState, EpistemicError, MissingIds};
 pub use graph::{
     GraphReader, GraphSnapshots, GraphStore, GraphValue, GraphWrite, RowCountMismatch, SyncHook,
     distinct_string_values, is_schema_label, validate_read_rows,
