@@ -34,6 +34,56 @@ The guest imports two functions from module `env`. Only the guest calls them.
 Both imports trap if the guest exports no linear memory. The guest allocates exactly
 `|len|` bytes for each call.
 
+## The `mem` object
+
+`mem.*` is the run's memory. Each function is a host call to the extension `mem`, and is
+granted by a scope of its host name:
+
+| Guest | Scope | Returns |
+|---|---|---|
+| `mem.observe(text, { eventTime })` | `mem:observe` | `{ id }` |
+| `mem.assert(text, evidence, { confidence, validFrom, validTo, visibility, proceed, replaces, method })` | `mem:assert` | `{ id }`, or `{ near_duplicates, near_duplicates_more }` when nothing was written |
+| `mem.end(id, successor, { reason, effectiveAt, sameClaim })` | `mem:end` | `{ id, edge_id, successor, effective_at, undermined, undermined_more }` |
+| `mem.withdraw(id, reason)` | `mem:withdraw` | `{ edge_id, kind, restored, ended_successor, undermined, undermined_more }` |
+| `mem.contest(claims)` | `mem:contest` | `{ anomaly, edge_id }` |
+| `mem.restsOn(resting, assumptions)` | `mem:rests_on` | `{ resting, edges: [{ edge_id, assumption }] }` |
+| `mem.recall(query, { maxChunks, asOf, knownAt, minTier, edgeKind, excludeContested })` | `mem:recall` | `[{ id, text, score }]` |
+| `mem.observations()` | `mem:observations` | `[{ id, extension, function, outcome }]` |
+
+- **Arguments.** Only the first one is needed, and `restsOn` needs both. `successor` is a new
+  belief, `{ text, evidence, confidence, validFrom, validTo, visibility, method }`, or `null`.
+- **Replies.** `undermined` is `[{ id, undermined }]`, the beliefs the write left without an
+  intact support. It is `null`, with the reason in `undermined_error`, when it could not be
+  read: the write is done all the same. With `replaces`, `assert` adds
+  `replaced: { id, edge_id, undermined, undermined_more }`.
+- **Checks.** The guest checks the shape of the arguments and renames the options to the
+  host's snake_case keys. The host checks everything else, because
+  `gecko.callExtension("mem", …)` reaches it without the guest's checks. It refuses an
+  unknown key, a blank text or id, and a value of the wrong type.
+- **Identity.** The run's id, actor, source and authority are the host's. A payload that names
+  one is refused.
+- **Method.** A playbook runs as an agent, and an agent that passes `method` is refused: the
+  host decides from the evidence how a belief came about. In a run with a human's authority
+  `method` is required, and is `human-assertion`, `external-tool` or `llm-synthesis`.
+
+## Observations
+
+The host records each call that an extension other than `mem` serviced, whether it
+succeeded or failed: the extension and function, the outcome, the SHA-256 digest of the
+arguments, the digest and size of the reply, and a small summary if the extension supplies
+one. The digests are of the JSON text that crossed the boundary, or of an error's text. A
+reply over 16 MiB is recorded as the success it was, though the guest gets an error for it. A
+call refused before it ran, for its scope for example, leaves no observation.
+
+`mem.observations()` lists them, oldest first. An agent's belief that cites one with outcome
+`ok` in its `evidence` is `external-tool`; any other is `llm-synthesis`. An observation is
+stored with the first belief that cites it or rests on it, and one that nothing cites is
+never stored.
+
+A run remembers its latest 1024 calls. Beyond that it forgets the oldest: the call leaves the
+list, and if it was not stored yet it can no longer be cited. A playbook that makes more calls
+cites the ones it needs as it goes.
+
 ## Run arguments
 
 The guest's program arrives on stdin. Its run arguments arrive in its environment, which
@@ -127,6 +177,7 @@ change, the regenerated binary and its stamp **together**:
 
 ```
 cargo test -p gecko-engine --test wasm_tests --test pipeline_tests --no-default-features
+cargo test -p gecko-ledger --test guest --no-default-features       # live TypeDB on :1729
 cargo test -p gecko-bin --test sandbox_test --no-default-features   # live TypeDB on :1729
 ```
 
