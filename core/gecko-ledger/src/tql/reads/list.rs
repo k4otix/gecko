@@ -85,3 +85,14 @@ fn in_state(state: BeliefState) -> String {
         }
     }
 }
+
+/// Reads one document if `kind` is a relation that a belief can play a role in, and none if not.
+pub(crate) fn edge_kind_read(kind: &str) -> Read {
+    Params::default().string("kind", kind).read(
+        "match
+  relation $t, relates $r; belief plays $r;
+  let $label = label($t); $label == $kind;
+limit 1;
+fetch { \"kind\": $label };",
+    )
+}

@@ -59,8 +59,6 @@ pub struct AnomalyRow {
     /// The contradiction, which the anomaly's id withdraws as well.
     pub edge_id: String,
     pub status: AnomalyStatus,
-    /// Always `None`: a contradiction in the ledger records no condition.
-    pub condition: Option<String>,
     pub created_at: DateTime,
     /// The run that filed it. The ledger's schema requires one.
     pub run_id: Option<String>,
@@ -148,7 +146,6 @@ async fn anomalies(
                 id: id.0.clone(),
                 edge_id: row::string(doc, "edge")?.to_owned(),
                 status: status(doc)?,
-                condition: None,
                 created_at: row::datetime(doc, "at")?,
                 run_id: Some(row::string(doc, "run")?.to_owned()),
                 blast_radius_size,

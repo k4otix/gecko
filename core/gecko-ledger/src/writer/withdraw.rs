@@ -153,7 +153,7 @@ impl Attempt for Withdraw<'_> {
                     reason: None,
                 };
                 ops.push(tql::end::ending_op(ctx, &ending));
-                ops.push(tql::end::remove_embedding_op(&successor, None));
+                ops.push(tql::end::remove_embedding_op(&successor));
                 ended_successor = Some((successor, self.successor_edge.clone()));
             }
             if let Some(embedding) = &self.embedding {

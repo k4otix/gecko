@@ -3,7 +3,7 @@
 use std::num::NonZeroUsize;
 
 use gecko_extension_api::ledger::{Audience, Method, Tier};
-use gecko_extension_api::{ActorId, BeliefState, DateTime, EpistemicError};
+use gecko_extension_api::{ActorId, BeliefState, DateTime, EpistemicError, GraphReader};
 use serde::{Deserialize, Serialize};
 
 use super::rows::{BeliefListRow, list_rows};
@@ -31,7 +31,8 @@ pub struct BeliefQuery {
     /// Whether a contradiction in force has another claim the reader can see.
     pub contested: Option<bool>,
     /// A belief with an edge of this relation, which an extension defines, that links no
-    /// item hidden from the reader. A relation the database lacks matches nothing.
+    /// item hidden from the reader. A relation that no belief can have in this database is
+    /// refused.
     pub edge_kind: Option<String>,
     /// World time: beliefs that held then.
     pub as_of: Option<DateTime>,
@@ -72,15 +73,27 @@ pub struct BeliefPage {
     pub next_cursor: Option<String>,
 }
 
-/// Refuses to filter by one of the ledger's own relations: whether a belief has one can tell of
-/// what the reader cannot see.
-pub(crate) fn check_edge_kind(kind: Option<&str>) -> Result<()> {
-    match kind.filter(|kind| schema::is_own_relation(kind)) {
-        Some(kind) => Err(EpistemicError::InvalidInput(format!(
-            "edge_kind: `{kind}` is the ledger's own relation, not an extension's edge"
-        ))),
-        None => Ok(()),
-    }
+/// Refuses to filter by a relation that is no extension's edge: one of the ledger's own, since
+/// whether a belief has one can tell of what the reader cannot see, and one that the database
+/// does not have or that no belief plays a role in.
+pub(crate) async fn check_edge_kind(snapshot: &dyn GraphReader, kind: Option<&str>) -> Result<()> {
+    let Some(kind) = kind else {
+        return Ok(());
+    };
+    let why = if schema::is_own_relation(kind) {
+        "is the ledger's own relation, not an extension's edge"
+    } else if tql::reads::list::edge_kind_read(kind)
+        .run(snapshot)
+        .await?
+        .is_empty()
+    {
+        "is no relation that a belief can have in this database"
+    } else {
+        return Ok(());
+    };
+    Err(EpistemicError::InvalidInput(format!(
+        "edge_kind: `{kind}` {why}"
+    )))
 }
 
 /// The beliefs the scope's actor can see that match `query`, newest first by id.
@@ -88,7 +101,7 @@ pub(crate) fn check_edge_kind(kind: Option<&str>) -> Result<()> {
 /// Its number of queries does not depend on the size of the page.
 pub async fn belief_list(scope: &ReadScope<'_>, query: &BeliefQuery) -> Result<BeliefPage> {
     let limit = page_size(query.limit, "beliefs")?;
-    check_edge_kind(query.edge_kind.as_deref())?;
+    check_edge_kind(scope.snapshot, query.edge_kind.as_deref()).await?;
     let methods: Vec<Method> = Method::ALL
         .into_iter()
         .filter(|method| {

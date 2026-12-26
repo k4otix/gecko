@@ -557,7 +557,6 @@ fn anomaly_rows() -> Vec<AnomalyRow> {
         id: "a-3".into(),
         edge_id: "mem/edge/3".into(),
         status: AnomalyStatus::Active,
-        condition: Some("the cache is warm and cold".into()),
         created_at: at("2026-12-02T10:00:00Z"),
         run_id: Some("run-1".into()),
         blast_radius_size: Some(4),
@@ -566,7 +565,6 @@ fn anomaly_rows() -> Vec<AnomalyRow> {
     let closed = |id: &str, status| AnomalyRow {
         id: id.into(),
         status,
-        condition: None,
         run_id: None,
         blast_radius_size: None,
         claims: rows[2..].to_vec(),
@@ -920,9 +918,11 @@ fn run_rests_on() -> Vec<RunRestsOn> {
         assumption: "b-2".into(),
         declarer: Some("alice".into()),
         created_at: at("2026-12-01T12:00:00Z"),
+        withdrawn: false,
     };
     let bare = RunRestsOn {
         declarer: None,
+        withdrawn: true,
         ..full.clone()
     };
     vec![full, bare]
@@ -933,14 +933,14 @@ fn run_contradictions() -> Vec<RunContradiction> {
         anomaly: "mem/anom/1".into(),
         edge_id: "mem/edge/4".into(),
         claims: strings(&["b-1", "b-2"]),
-        condition: Some("same host".into()),
         created_at: at("2026-12-01T12:00:00Z"),
+        withdrawn: false,
     };
-    let bare = RunContradiction {
-        condition: None,
+    let withdrawn = RunContradiction {
+        withdrawn: true,
         ..full.clone()
     };
-    vec![full, bare]
+    vec![full, withdrawn]
 }
 
 fn run_withdrawals() -> Vec<RunWithdrawal> {
@@ -2450,10 +2450,10 @@ fn fixtures() -> Vec<(&'static str, Value)> {
         );
     }
     add("RecallChunk", v(chunk()));
-    for ranking in [
-        RecallRanking::Similarity,
-        RecallRanking::Salience,
-        RecallRanking::Time,
+    for (ranking, run_id) in [
+        (RecallRanking::Similarity, Some(run())),
+        (RecallRanking::Salience, Some(run())),
+        (RecallRanking::Time, None),
     ] {
         add("RecallRanking", v(ranking));
         add(
@@ -2461,7 +2461,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
             v(RecallOutcome {
                 database: db(),
                 actor: actor(),
-                run_id: run(),
+                run_id,
                 ranking,
                 chunks: vec![chunk()],
             }),

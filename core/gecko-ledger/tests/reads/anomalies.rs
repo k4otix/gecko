@@ -201,7 +201,7 @@ async fn the_queue_shows_each_anomaly_with_its_status() {
             row,
             json!({
                 "id": "k01-active", "edge_id": "x-k01-active", "status": "active",
-                "condition": null, "created_at": FILED, "run_id": "seed-seeder-human",
+                "created_at": FILED, "run_id": "seed-seeder-human",
                 "blast_radius_size": 2,
             })
         );

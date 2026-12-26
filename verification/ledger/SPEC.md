@@ -247,7 +247,7 @@ Effect, in one batch, moving the head:
 
 - One ending. Its effective time is `effective_at`, except that a time equal to the belief's `valid_from` is stored as none, because nothing of the old window is left.
 - With `same_claim`, one new rests-on from the successor to each assumption that the belief has in force and the caller can see, declared by the caller in this run. The belief keeps its own.
-- The belief's embedding pair is removed, unless the ending has an effective time later than the stamp.
+- The belief's embedding pair is removed if the ending has no effective time. One that held until some time keeps it, so that a run that began before then still recalls it; an index rebuild removes it once the belief is over.
 
 Reply: the ended id; the edge id; the successor's id; the effective time as stored; and `undermined`: the beliefs visible to the caller that directly cite or rest on the ended belief or on one of its earlier versions (5.4), and are now undermined, sorted by id, at most 100, with a flag when there are more.
 
@@ -280,7 +280,7 @@ Effect, in one batch, moving the head:
 
 - One withdrawal of the edge.
 - If the edge is an ending with a successor, also one ending of that successor, without successor, effective time or mark, and the removal of its embedding pair. The caller does not ask for it; the reply reports it. A batch without it is never committed (model: the successor must be ended).
-- If the edge is an ending, the ended belief gets its embedding pair again, computed before the transaction. A pair that is still there, because the ending lay in the future, is left as it is, unless another model than the configured one produced it. If the embedder is not ready the batch commits without it and an index rebuild restores it.
+- If the edge is an ending, the ended belief gets its embedding pair again, computed before the transaction. A pair that is still there, because the ending had an effective time, is left as it is, unless another model than the configured one produced it. If the embedder is not ready the batch commits without it and an index rebuild restores it.
 
 Reply: the edge id and its kind; the belief brought back, if any; the successor ended with its new edge id, if any; and `undermined` as in 4.6, for the successor.
 
@@ -453,7 +453,7 @@ Order: `created` descending, then `end` before `withdrawal`, then edge id descen
 
 ### 5.13 Run page
 
-The run's facts, its actor class among them, and what it wrote that the reader may see, in sections, each capped with a flag when there is more: beliefs; episodes; observations (those the reader owns, or whose summary they may read); contradictions (with at least two visible claims); rests-on, one row per edge; endings, each marked if since withdrawn; withdrawals; retrievals (shown to their owner, and to anyone who sees a belief they informed). A run that wrote nothing the reader may see is `NotFound`.
+The run's facts, its actor class among them, and what it wrote that the reader may see, in sections, each capped with a flag when there is more: beliefs; episodes; observations (those the reader owns, or whose summary they may read); contradictions (with at least two visible claims); rests-on, one row per edge; endings; withdrawals; retrievals (shown to their owner, and to anyone who sees a belief they informed). A contradiction, a rests-on or an ending that has since been withdrawn is marked. A run that wrote nothing the reader may see is `NotFound`.
 
 ## 6 Invariants
 

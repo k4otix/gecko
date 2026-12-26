@@ -288,13 +288,6 @@
             },
             "type": "array"
           },
-          "condition": {
-            "description": "Always `None`: a contradiction in the ledger records no condition.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "created_at": {
             "format": "date-time",
             "type": "string"
@@ -321,7 +314,6 @@
           "id",
           "edge_id",
           "status",
-          "condition",
           "created_at",
           "run_id",
           "claims"
@@ -6389,7 +6381,7 @@
             ]
           },
           "edge_kind": {
-            "description": "Only beliefs with an edge of this relation, which an extension defines.",
+            "description": "Only beliefs with an edge of this relation, which an extension defines; one the\ndatabase lacks is refused.",
             "type": [
               "string",
               "null"
@@ -6486,8 +6478,11 @@
             "description": "How the chunks were chosen: [`RecallRanking::Time`] for a temporal recall,\nand only [`RecallRanking::Similarity`] reads the text."
           },
           "run_id": {
-            "description": "The recall's run id. A run with this id exists only when something was recorded\nin it: a temporal recall over HTTP, and one that returns nothing, record nothing.",
-            "type": "string"
+            "description": "The run that recorded the recall. `None` when nothing was recorded: for a temporal\nrecall over HTTP, and for any recall that returns nothing.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -7331,27 +7326,24 @@
             },
             "type": "array"
           },
-          "condition": {
-            "description": "The ledger records none.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "created_at": {
             "format": "date-time",
             "type": "string"
           },
           "edge_id": {
             "type": "string"
+          },
+          "withdrawn": {
+            "description": "Whether it has since been withdrawn, which dismissed the anomaly.",
+            "type": "boolean"
           }
         },
         "required": [
           "anomaly",
           "edge_id",
           "claims",
-          "condition",
-          "created_at"
+          "created_at",
+          "withdrawn"
         ],
         "type": "object"
       },
@@ -7680,6 +7672,10 @@
           },
           "resting": {
             "type": "string"
+          },
+          "withdrawn": {
+            "description": "Whether it has since been withdrawn, and no longer counts.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -7687,7 +7683,8 @@
           "resting",
           "assumption",
           "declarer",
-          "created_at"
+          "created_at",
+          "withdrawn"
         ],
         "type": "object"
       },
@@ -13851,7 +13848,7 @@
             }
           },
           {
-            "description": "Beliefs with an edge of this relation, which an extension defines\n(`technique-detection`, for example); one the database lacks matches nothing.",
+            "description": "Beliefs with an edge of this relation, which an extension defines\n(`technique-detection`, for example); one the database lacks is refused.",
             "in": "query",
             "name": "edge_kind",
             "required": false,

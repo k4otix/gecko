@@ -132,7 +132,10 @@ impl Ledger {
                 req.max_chunks
             ));
         }
-        check_edge_kind(req.edge_kind.as_deref())?;
+        if req.edge_kind.is_some() {
+            let snapshot = self.store.snapshot().await?;
+            check_edge_kind(&*snapshot, req.edge_kind.as_deref()).await?;
+        }
         if req.max_chunks == 0 {
             return Ok((Vec::new(), false));
         }

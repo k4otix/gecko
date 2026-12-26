@@ -160,21 +160,13 @@ fn edge_params(ctx: &RunContext, edge: &EdgeId) -> Params {
         .stamp("now")
 }
 
-/// Removes the embedding pair of belief `id`, if it has one, unless `effective_at`, when
-/// its ending takes effect, is later than the batch's stamp: until then it holds, and a
-/// recall must find it.
-pub(crate) fn remove_embedding_op(id: &MemId, effective_at: Option<DateTime>) -> GraphWrite {
-    let mut params = Params::default().string("id", id.as_str());
-    let mut due = "";
-    if let Some(effective_at) = effective_at {
-        params = params.datetime("effective", effective_at).stamp("now");
-        due = " $effective <= $now;";
-    }
-    params.write(&format!(
+/// Removes the embedding pair of belief `id`, if it has one.
+pub(crate) fn remove_embedding_op(id: &MemId) -> GraphWrite {
+    Params::default().string("id", id.as_str()).write(
         "match
-  $b isa belief, has concept-id == $id, has belief-embedding $v, has embedding-model $m;{due}
-delete has $v of $b; has $m of $b;"
-    ))
+  $b isa belief, has concept-id == $id, has belief-embedding $v, has embedding-model $m;
+delete has $v of $b; has $m of $b;",
+    )
 }
 
 /// Gives belief `id` the pair `embedding`, in place of the one it has, if any.

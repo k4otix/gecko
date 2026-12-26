@@ -85,9 +85,9 @@ pub struct RecallOutcome {
     pub database: String,
     /// The actor the recall ran as.
     pub actor: String,
-    /// The recall's run id. A run with this id exists only when something was recorded
-    /// in it: a temporal recall over HTTP, and one that returns nothing, record nothing.
-    pub run_id: String,
+    /// The run that recorded the recall. `None` when nothing was recorded: for a temporal
+    /// recall over HTTP, and for any recall that returns nothing.
+    pub run_id: Option<String>,
     /// How the chunks were chosen: [`RecallRanking::Time`] for a temporal recall,
     /// and only [`RecallRanking::Similarity`] reads the text.
     pub ranking: RecallRanking,
@@ -180,7 +180,7 @@ impl MemSession {
         Ok(RecallOutcome {
             database,
             actor,
-            run_id,
+            run_id: (record && !chunks.is_empty()).then_some(run_id),
             ranking,
             chunks: chunks
                 .into_iter()
@@ -226,7 +226,7 @@ mod tests {
             &RecallOutcome {
                 database: "d".into(),
                 actor: "a".into(),
-                run_id: "r1".into(),
+                run_id: Some("r1".into()),
                 ranking: RecallRanking::Salience,
                 chunks: vec![RecallChunk {
                     id: "mem/bel/1".into(),

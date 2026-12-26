@@ -97,7 +97,7 @@ async fn each_filter_keeps_its_rows() {
         }
 
         let all: &[&str] = &["i", "h", "g", "f", "d", "c", "b", "a"];
-        let cases: [(&str, BeliefQuery, &[&str]); 27] = [
+        let cases: [(&str, BeliefQuery, &[&str]); 26] = [
             ("none", query(|_| {}), all),
             (
                 "asserted",
@@ -182,11 +182,6 @@ async fn each_filter_keeps_its_rows() {
                 query(|q| q.edge_kind = Some("probe-other".into())),
                 &["c"],
             ),
-            (
-                "with an edge nobody defined",
-                query(|q| q.edge_kind = Some("probe-none".into())),
-                &[],
-            ),
             // By all that is recorded now.
             (
                 "holding on day one",
@@ -259,14 +254,22 @@ async fn each_filter_keeps_its_rows() {
 }
 
 /// catches: a relation of the ledger's own taken as an edge, which would tell the reader of
-/// recalls and contradictions they cannot see, and a page beyond the size the statuses are
-/// meant for.
+/// recalls and contradictions they cannot see, a misspelt one answered with an empty page, and a
+/// page beyond the size the statuses are meant for.
 #[tokio::test]
 async fn a_query_out_of_bounds_is_refused() {
     with_ledger(async |db| {
         for (query, field) in [
             (
                 query(|q| q.edge_kind = Some("surfaced".into())),
+                "edge_kind",
+            ),
+            (
+                query(|q| q.edge_kind = Some("probe-none".into())),
+                "edge_kind",
+            ),
+            (
+                query(|q| q.edge_kind = Some("citation".into())),
                 "edge_kind",
             ),
             (
