@@ -210,8 +210,9 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         "/api/v1/jobs/{id}/cancel",
         Op {
             id: "cancelJob",
-            summary: "Cancel a job: a queued job ends at once and a running playbook run \
-                      stops at its next checkpoint; other running jobs cannot be cancelled",
+            summary: "Cancel a job: a queued job ends at once, a running playbook run stops \
+                      at its next checkpoint and a running check has its command ended; \
+                      other running jobs cannot be cancelled",
             tag: TAG,
             errors: &["INVALID_INPUT", "NOT_FOUND", "NOT_CANCELLABLE"],
         },

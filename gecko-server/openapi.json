@@ -10210,7 +10210,7 @@
                 }
               }
             },
-            "description": "CONFLICT"
+            "description": "CONFLICT, SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -15302,7 +15302,7 @@
                 }
               }
             },
-            "description": "CONFLICT, SCHEMA_MISSING"
+            "description": "CONFLICT, LEDGER_CONTENDED, SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -17499,7 +17499,7 @@
             "description": "TYPEDB_UNREACHABLE"
           }
         },
-        "summary": "Cancel a job: a queued job ends at once and a running playbook run stops at its next checkpoint; other running jobs cannot be cancelled",
+        "summary": "Cancel a job: a queued job ends at once, a running playbook run stops at its next checkpoint and a running check has its command ended; other running jobs cannot be cancelled",
         "tags": [
           "jobs"
         ]

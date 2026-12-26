@@ -156,6 +156,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
                 "INVALID_JSON",
                 "DATABASE_NOT_FOUND",
                 "CONFLICT",
+                "LEDGER_CONTENDED",
                 "CONFIG_ERROR",
                 "SCHEMA_MISSING",
                 "STORAGE_ERROR",

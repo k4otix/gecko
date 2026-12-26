@@ -42,8 +42,13 @@ const fn with_typedb_errors<const N: usize, const M: usize>(
     out
 }
 
-const SCHEMA_INIT_ERRORS: [&str; 7] =
-    with_typedb_errors(["INVALID_INPUT", "CONFLICT", "CONFIG_ERROR", "SCHEMA_ERROR"]);
+const SCHEMA_INIT_ERRORS: [&str; 8] = with_typedb_errors([
+    "INVALID_INPUT",
+    "CONFLICT",
+    "CONFIG_ERROR",
+    "SCHEMA_ERROR",
+    "SCHEMA_MISSING",
+]);
 
 const DROP_ERRORS: [&str; 6] =
     with_typedb_errors(["INVALID_INPUT", "CONFLICT", "RESERVED_DATABASE"]);

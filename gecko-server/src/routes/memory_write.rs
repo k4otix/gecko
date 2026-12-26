@@ -441,8 +441,8 @@ mod tests {
         }
     }
 
-    /// catches: a write route, now or later, that does not tell its clients to expect a
-    /// lost race for the ledger.
+    /// catches: a route that writes, now or later, and does not tell its clients to expect a
+    /// lost race for the ledger. A recall writes too: it records what it returned.
     #[test]
     fn every_memory_and_cyber_write_documents_contention() {
         let doc = crate::openapi().as_json().clone();
@@ -450,8 +450,8 @@ mod tests {
         for (path, item) in doc["paths"].as_object().unwrap() {
             let ledger = path.contains("/memory/") || path.contains("/cyber/");
             let answers = &item["post"]["responses"];
-            // A recall and the sync jobs do not change what is believed.
-            if !ledger || answers["200"].is_null() || path.ends_with("/recall") {
+            // The sync jobs answer 202, before they write.
+            if !ledger || answers["200"].is_null() {
                 continue;
             }
             let conflict = answers["409"]["description"].as_str().unwrap_or_default();
@@ -459,7 +459,7 @@ mod tests {
             writes.push(path);
         }
         let cyber = if cfg!(feature = "cyber") { 4 } else { 0 };
-        assert_eq!(writes.len(), 6 + cyber, "{writes:?}");
+        assert_eq!(writes.len(), 7 + cyber, "{writes:?}");
     }
 
     #[test]
