@@ -5,62 +5,47 @@
 // sync a sensor file over the ATT&CK fixture and assert the whole report. Exercises the sync->async
 // bridge over a read-only graph handle and an edge writer bound to cyber-gecko.
 //
-// Gated on `cyber`; needs the multi-thread runtime the bridge's block_in_place
-// requires.
-#![cfg(feature = "cyber")]
+// Needs the multi-thread runtime the bridge's block_in_place requires.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::sync::Arc;
 
-use cyber_gecko::CyberGecko;
-use cyber_gecko::detect::{ClaimRequest, cyber_extension_callback};
+use cyber_gecko::detect::{
+    self, ClaimRequest, DetectError, MatrixRequest, NeighborhoodRequest, PrecisionWindow,
+    PromoteClaimRequest, cyber_extension_callback,
+};
 use cyber_gecko::sensors;
-use gecko_engine::db::CORE_SCHEMA;
 use gecko_engine::db::graph_store::RouterGraphStore;
-use gecko_engine::extension::GeckoExtension;
 use gecko_engine::okf::parser::parse_bundle;
 use gecko_engine::sandbox::engine::ExtensionCallback;
 use gecko_engine::syncer::bundle::sync_bundle;
-use gecko_extension_api::{
-    ActorId, BeliefDraft, BeliefEdge, BeliefEdgeWriter, ConceptId, DerivationMethod, GraphReader,
-    GraphSnapshots, ProvenanceSource, RunContext,
+use gecko_extension_api::ledger::{
+    ActorClass, Audience, CallOutcome, Draft, EdgedEnd, EndRequest, LedgerEdgeWriter, Method,
+    ObservationDraft,
 };
 use gecko_extension_api::{
-    EpistemicError, EpistemicWriter, GraphValue, MemId, SupersedeMode, Visibility,
+    ActorId, BeliefEdge, BitemporalPoint, ConceptId, EpistemicError, GraphReader, GraphSnapshots,
+    GraphValue, MemId, ProvenanceSource, RunContext,
 };
-use mem_gecko::{BeliefEdgeRegistry, MemGecko, MemWriter};
+use gecko_ledger::Ledger;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::Mutex;
 
-#[path = "common/attack.rs"]
+#[path = "../../../gecko-bin/tests/common/attack.rs"]
 mod attack;
 mod common;
 #[path = "common/stix_objects.rs"]
 mod stix_objects;
-#[path = "common/structure.rs"]
+#[path = "../../../gecko-bin/tests/common/structure.rs"]
 mod structure;
-use common::TestDb;
+use common::{BELIEF_TIER_ROOTS, TestDb};
 
 const LOGIC_ID: &str = "playbooks/detect-t1059";
 
 fn call(cb: &ExtensionCallback, func: &str, args: Value) -> Result<Value, String> {
     cb("cyber-gecko", func, args)
-}
-
-/// Applies the core, mem and cyber schemas to the test database.
-async fn apply_schemas(test_db: &TestDb) {
-    let mut db = test_db.router();
-    db.apply_schema(CORE_SCHEMA).await.expect("core schema");
-    for ext in [
-        Box::new(MemGecko::new()) as Box<dyn GeckoExtension>,
-        Box::new(CyberGecko::new()),
-    ] {
-        db.apply_schema(ext.schema())
-            .await
-            .unwrap_or_else(|e| panic!("{} schema: {e}", ext.name()));
-    }
 }
 
 /// Syncs the ATT&CK fixture, then a playbook bundle holding the detection-logic
@@ -82,43 +67,83 @@ async fn seed_detection_graph(test_db: &TestDb) {
     )
     .expect("write playbook");
     let playbooks = parse_bundle(dir.path()).expect("parse playbook bundle");
-    sync_bundle(&mut db, &playbooks, &[], mem_gecko::BELIEF_TIER_ROOTS)
+    sync_bundle(&mut db, &playbooks, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("sync playbook bundle");
 }
 
 /// The read-only graph handle and the cyber-bound belief-edge writer the host
 /// gives the detect bridge.
-fn detect_handles(test_db: &TestDb) -> (Arc<dyn GraphSnapshots>, Arc<dyn BeliefEdgeWriter>) {
+fn detect_handles(test_db: &TestDb) -> (Arc<dyn GraphSnapshots>, Arc<dyn LedgerEdgeWriter>) {
     let (store, edges) = detect_store(test_db);
     (store as Arc<dyn GraphSnapshots>, edges)
 }
 
 /// The store behind [`detect_handles`] and its cyber-bound belief-edge writer.
-fn detect_store(test_db: &TestDb) -> (Arc<RouterGraphStore>, Arc<dyn BeliefEdgeWriter>) {
+fn detect_store(test_db: &TestDb) -> (Arc<RouterGraphStore>, Arc<dyn LedgerEdgeWriter>) {
     let store = Arc::new(RouterGraphStore::new(Arc::new(Mutex::new(
         test_db.router(),
     ))));
-    let registry = BeliefEdgeRegistry::from_extensions(
-        CORE_SCHEMA,
-        &[mem_gecko::extension(), cyber_gecko::extension()],
-    )
-    .expect("belief-edge registry");
-    let mem = Arc::new(MemWriter::without_embedder(store.clone()).with_belief_edges(registry));
-    let edges = mem
+    let edges = common::ledger(store.clone())
         .edge_writer_for("cyber-gecko")
         .expect("cyber-gecko declares belief edges");
     (store, edges)
 }
 
-fn run_ctx(concept_id: &str) -> RunContext {
+/// The ledger itself, for the ends and withdrawals the extension does not write.
+fn ledger(test_db: &TestDb) -> Arc<Ledger> {
+    common::ledger(Arc::new(RouterGraphStore::new(Arc::new(Mutex::new(
+        test_db.router(),
+    )))))
+}
+
+/// A run context for `actor`, of `class`.
+fn run_ctx_of(actor: &str, class: ActorClass, concept_id: &str) -> RunContext {
     RunContext::new(
-        ActorId::new("system"),
+        ActorId::new(actor),
         ProvenanceSource::ExecutableDoc {
             concept_id: ConceptId::new(concept_id),
         },
         chrono::Utc::now(),
     )
+    .with_class(class)
+}
+
+/// A human's run, which names the method of each claim.
+fn run_ctx(concept_id: &str) -> RunContext {
+    run_ctx_of("system", ActorClass::Human, concept_id)
+}
+
+/// The request that ends `id` as `end` says.
+fn end_of(id: &MemId, successor: Option<Draft>) -> EndRequest {
+    EndRequest {
+        id: id.clone(),
+        successor,
+        effective_at: None,
+        same_claim: false,
+        reason: Some("reviewed again".into()),
+        max_tier: None,
+    }
+}
+
+/// A human's successor `text` for `end`, without the edge of the ended belief in `relation`.
+fn without_edge(end: EndRequest, relation: &str) -> EdgedEnd {
+    EdgedEnd {
+        end,
+        written: vec![],
+        dropped: vec![relation.into()],
+        keep_others: false,
+        keep_assumptions: false,
+    }
+}
+
+/// A human's draft of `text`.
+fn draft(text: &str) -> Draft {
+    Draft {
+        text: text.into(),
+        method: Some(Method::HumanAssertion),
+        ..Draft::default()
+    }
 }
 
 fn base() -> ExtensionCallback {
@@ -211,7 +236,7 @@ async fn precision_counts_a_revised_disposition_once() {
                 "reason": "the alert was reviewed again" }),
     )
     .expect("revise the false-positive disposition");
-    assert_eq!(revised["superseded"], fp_belief.as_str());
+    assert_eq!(revised["replaced"], fp_belief.as_str());
 
     let prec = call(
         &cb,
@@ -243,24 +268,18 @@ async fn precision_with_no_asserted_dispositions_is_null() {
     )
     .expect("disposition");
     edges
-        .supersede_belief_with_edges(
+        .end_with_edges(
             &ctx,
-            MemId::new(disposed["belief_id"].as_str().unwrap()),
-            BeliefDraft {
-                text: "the alert was reviewed again".into(),
-                visibility: None,
-                confidence: Some(0.5),
-                entrenchment: None,
-                valid_from: None,
-                valid_to: None,
-            },
-            "corrected",
-            SupersedeMode::WorldChange,
-            DerivationMethod::HumanAssertion,
-            &[],
-            &[],
-            &["alert-disposition"],
-            gecko_extension_api::Carry::default(),
+            without_edge(
+                EndRequest {
+                    effective_at: Some(ctx.occurred_at),
+                    ..end_of(
+                        &MemId::new(disposed["belief_id"].as_str().unwrap()),
+                        Some(draft("the alert was reviewed again")),
+                    )
+                },
+                "alert-disposition",
+            ),
         )
         .await
         .expect("supersede the false-positive disposition, dropping its edge");
@@ -291,7 +310,7 @@ async fn detect_rejects_bad_input_instead_of_fabricating() {
         &cb,
         "claim",
         json!({ "logic_id": LOGIC_ID, "technique_id": attack::TECHNIQUE_ATTACK_ID,
-                "method": "external-tool", "confidence": 0.9, "visiblity": "shared" }),
+                "method": "external-tool", "confidence": 0.9, "visiblity": "team" }),
     )
     .expect_err("an unknown argument");
     assert!(err.contains("\"visiblity\""), "{err}");
@@ -350,20 +369,17 @@ async fn edge_to_an_unknown_technique_commits_no_belief() {
 
     let (graph, edges) = detect_handles(&test_db);
     let ctx = run_ctx(LOGIC_ID);
-    let draft = BeliefDraft {
+    let draft = Draft {
         text: format!("detection '{LOGIC_ID}' detects technique 'T1059' (confidence 0.9)"),
-        visibility: None,
+        method: Some(Method::ExternalTool),
         confidence: Some(0.9),
-        entrenchment: None,
-        valid_from: None,
-        valid_to: None,
+        ..Draft::default()
     };
-    let method = DerivationMethod::ExternalTool;
 
     // Control: an edge to a technique in the graph commits one belief.
     let before = belief_count(graph.as_ref()).await;
     edges
-        .assert_belief_with_edges(&ctx, draft.clone(), &[], method, &[edge("T1059")])
+        .assert_with_edges(&ctx, draft.clone(), &[edge("T1059")])
         .await
         .expect("an edge to a known technique commits");
     let after_control = belief_count(graph.as_ref()).await;
@@ -371,13 +387,16 @@ async fn edge_to_an_unknown_technique_commits_no_belief() {
 
     // An edge whose technique matches nothing fails the whole write.
     let err = edges
-        .assert_belief_with_edges(&ctx, draft, &[], method, &[edge("T9999")])
+        .assert_with_edges(&ctx, draft, &[edge("T9999")])
         .await
         .expect_err("an edge to an unknown technique must fail");
-    let msg = err.to_string();
     assert!(
-        msg.contains("technique-detection") && msg.contains("T9999"),
-        "the failure must name the edge write: {msg}"
+        matches!(&err, EpistemicError::NotFound { field, .. } if *field == "edges"),
+        "{err:?}"
+    );
+    assert!(
+        err.to_string().contains("T9999"),
+        "it names the technique: {err}"
     );
     assert_eq!(
         belief_count(graph.as_ref()).await,
@@ -452,7 +471,7 @@ async fn sync_playbooks(test_db: &TestDb, logic_ids: &[&str]) {
     }
     let playbooks = parse_bundle(dir.path()).expect("parse playbook bundle");
     let mut db = test_db.router();
-    sync_bundle(&mut db, &playbooks, &[], mem_gecko::BELIEF_TIER_ROOTS)
+    sync_bundle(&mut db, &playbooks, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("sync playbook bundle");
 }
@@ -480,7 +499,7 @@ async fn resync_attack(test_db: &TestDb, json: &str) {
         &mut db,
         &manifest,
         &cyber_gecko::stix::cyber_post_sync(&rels),
-        mem_gecko::BELIEF_TIER_ROOTS,
+        BELIEF_TIER_ROOTS,
     )
     .await
     .expect("re-sync the ATT&CK bundle");
@@ -494,7 +513,7 @@ async fn sync_sensor_file(test_db: &TestDb, yaml: &str, bundle_name: &str) {
         &mut db,
         &sensors::to_okf(&file, bundle_name),
         &[],
-        mem_gecko::BELIEF_TIER_ROOTS,
+        BELIEF_TIER_ROOTS,
     )
     .await
     .expect("sync the sensor file");
@@ -596,11 +615,8 @@ async fn retracting_a_claim_removes_it_from_blinded_and_reopens_its_gap() {
     assert_ne!(rig.blinded(), report(vec![]), "the claim starts blind");
     assert_eq!(undetected(&rig.cb), 0, "the claim covers T1059");
 
-    let writer = MemWriter::without_embedder(Arc::new(RouterGraphStore::new(Arc::new(
-        Mutex::new(rig.test_db.router()),
-    ))));
-    writer
-        .retract(&run_ctx(LOGIC_ID), rig.claims[0].clone(), Some("bad rule"))
+    ledger(&rig.test_db)
+        .end(&run_ctx(LOGIC_ID), end_of(&rig.claims[0], None))
         .await
         .expect("retract the claim");
 
@@ -631,24 +647,12 @@ async fn correcting_a_claim_removes_it_from_blinded_and_reopens_its_gap() {
     let (_, edges) = detect_handles(&rig.test_db);
     let ctx = run_ctx(LOGIC_ID);
     edges
-        .supersede_belief_with_edges(
+        .end_with_edges(
             &ctx,
-            rig.claims[0].clone(),
-            BeliefDraft {
-                text: "the rule never detected T1059".into(),
-                visibility: None,
-                confidence: None,
-                entrenchment: None,
-                valid_from: None,
-                valid_to: None,
-            },
-            "mis-recorded",
-            SupersedeMode::Correction,
-            DerivationMethod::HumanAssertion,
-            &[],
-            &[],
-            &["technique-detection"],
-            gecko_extension_api::Carry::default(),
+            without_edge(
+                end_of(&rig.claims[0], Some(draft("the rule never detected T1059"))),
+                "technique-detection",
+            ),
         )
         .await
         .expect("correct the claim");
@@ -1184,7 +1188,7 @@ async fn blinded_errors_on_a_pre_current_graph() {
 /// directly, and a sensor file; and the bridge over it.
 async fn pre_current_bridge(name: &str) -> (TestDb, ExtensionCallback) {
     let test_db = TestDb::new(name);
-    apply_schemas(&test_db).await;
+    stix_objects::prepare(&test_db).await;
     let json = json!({
         "type": "bundle",
         "id": "bundle--f0000000-0000-4000-8000-000000000002",
@@ -2102,28 +2106,22 @@ async fn precision_reads_a_whole_float_window_and_refuses_one_past_the_ceiling()
 /// Asserts a detection claim of `LOGIC_ID` on `technique` that holds over
 /// `[valid_from, valid_to)` in world time.
 async fn claim_with_window(
-    edges: &Arc<dyn BeliefEdgeWriter>,
+    edges: &Arc<dyn LedgerEdgeWriter>,
     ctx: &RunContext,
     technique: &str,
     valid_from: chrono::DateTime<chrono::Utc>,
     valid_to: Option<chrono::DateTime<chrono::Utc>>,
 ) -> MemId {
-    let draft = BeliefDraft {
-        text: format!("detection '{LOGIC_ID}' detects technique '{technique}'"),
-        visibility: None,
+    let draft = Draft {
         confidence: Some(0.9),
-        entrenchment: None,
         valid_from: Some(valid_from),
         valid_to,
+        ..draft(&format!(
+            "detection '{LOGIC_ID}' detects technique '{technique}'"
+        ))
     };
     edges
-        .assert_belief_with_edges(
-            ctx,
-            draft,
-            &[],
-            DerivationMethod::HumanAssertion,
-            &[edge(technique)],
-        )
+        .assert_with_edges(ctx, draft, &[edge(technique)])
         .await
         .expect("assert the windowed claim")
 }
@@ -2316,12 +2314,12 @@ async fn a_team_claim_is_written_team() {
     let verdict = call(
         &cb,
         "disposition",
-        json!({ "logic_id": LOGIC_ID, "verdict": "true-positive", "visibility": "shared" }),
+        json!({ "logic_id": LOGIC_ID, "verdict": "true-positive", "visibility": "team" }),
     )
     .expect("disposition");
     assert_eq!(
         visibility_of(graph.as_ref(), verdict["belief_id"].as_str().unwrap()).await,
-        "shared"
+        "team"
     );
 }
 
@@ -2478,15 +2476,9 @@ async fn the_evaluator_matches_claim_platforms() {
     );
 }
 
-/// A run context for `actor`.
+/// A human's run by `actor`.
 fn run_ctx_as(actor: &str) -> RunContext {
-    RunContext::new(
-        ActorId::new(actor),
-        ProvenanceSource::ExecutableDoc {
-            concept_id: ConceptId::new(LOGIC_ID),
-        },
-        chrono::Utc::now(),
-    )
+    run_ctx_of(actor, ActorClass::Human, LOGIC_ID)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2667,7 +2659,7 @@ impl WriteMidCall {
 /// the claim holds for that bridge.
 fn claim_t1059(
     store: Arc<RouterGraphStore>,
-    edges: Arc<dyn BeliefEdgeWriter>,
+    edges: Arc<dyn LedgerEdgeWriter>,
     ctx: RunContext,
 ) -> MidCallWrite {
     Box::new(move || {
@@ -2676,10 +2668,10 @@ fn claim_t1059(
             let req = ClaimRequest::new(
                 LOGIC_ID.to_string(),
                 attack::TECHNIQUE_ATTACK_ID.to_string(),
-                DerivationMethod::ExternalTool,
+                Some(Method::ExternalTool),
                 0.9,
                 vec![],
-                Visibility::Private,
+                Audience::Private,
             )
             .expect("claim request");
             cyber_gecko::detect::claim(store.as_ref(), edges.as_ref(), &ctx, req)
@@ -2703,7 +2695,7 @@ fn sync_sensors(
                 &mut *router.lock().await,
                 &sensors::to_okf(&file, sensors::DEFAULT_BUNDLE_NAME),
                 &[],
-                mem_gecko::BELIEF_TIER_ROOTS,
+                BELIEF_TIER_ROOTS,
             )
             .await
             .expect("the mid-call sensor sync commits");
@@ -2833,4 +2825,398 @@ async fn a_blinded_read_answers_from_one_snapshot() {
     );
     let after = call(&cb, "blinded", json!({})).expect("blinded");
     assert_eq!(after, report(vec![]), "the next call sees the sensor file");
+}
+
+// ── endings, withdrawals and what a verdict rests on ────────────────────────
+
+/// Every read of the claims and verdicts on [`LOGIC_ID`] and T1059 for `actor`, by name.
+/// The bridge's reads are at `now` as now recorded; the workbench's at `now` as recorded by
+/// `known_at`, if given.
+async fn every_read(
+    test_db: &TestDb,
+    actor: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    known_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> BTreeMap<&'static str, Value> {
+    fn value<T: serde::Serialize>(read: Result<T, DetectError>) -> Value {
+        serde_json::to_value(read.expect("the read answers")).expect("it serializes")
+    }
+    let (store, _) = detect_store(test_db);
+    let who = ActorId::new(actor);
+    let point = match known_at {
+        None => BitemporalPoint::Present { now },
+        Some(recorded_at) => BitemporalPoint::AsRecorded {
+            valid_at: now,
+            recorded_at,
+        },
+    };
+    let window = PrecisionWindow::DEFAULT;
+    let around = NeighborhoodRequest::new(
+        LOGIC_ID,
+        None,
+        Some("technique-detection"),
+        None,
+        None,
+        None,
+    )
+    .expect("a request");
+    let mut reads = BTreeMap::from([
+        (
+            "matrix",
+            value(detect::matrix(&*store, &who, &point, &MatrixRequest::default()).await),
+        ),
+        (
+            "detections",
+            detect::detections(&*store, &who, &point, window)
+                .await
+                .map(|list| json!({ "rules": list.rules }))
+                .expect("the read answers"),
+        ),
+        (
+            "detection",
+            value(detect::detection(&*store, &who, &point, window, LOGIC_ID).await),
+        ),
+        (
+            "neighborhood",
+            value(detect::neighborhood(&*store, &who, &point, &around).await),
+        ),
+    ]);
+    if known_at.is_none() {
+        reads.extend([
+            (
+                "coverage_gaps",
+                value(detect::coverage_gaps(&*store, &who, now).await),
+            ),
+            ("blinded", value(detect::blinded(&*store, &who, now).await)),
+            (
+                "recommend_sources",
+                value(detect::recommend_sources(&*store, &who, now).await),
+            ),
+        ]);
+    }
+    reads
+}
+
+/// Asserts that every read of `a` differs from the one of its name in `b`.
+fn assert_all_differ(a: &BTreeMap<&str, Value>, b: &BTreeMap<&str, Value>, what: &str) {
+    for (name, read) in a {
+        assert_ne!(read, &b[name], "{what}: `{name}` reads the same");
+    }
+}
+
+/// catches: a read that misses an ending, or one that still counts it once withdrawn. The
+/// answers before the ending and after its withdrawal are compared whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_withdrawn_ending_brings_the_claim_back_to_every_read() {
+    let rig = Rig::with_sensors(
+        "gecko_test_detect_restored",
+        "platforms: [Windows]\nsensors: []\n",
+    )
+    .await;
+    let ledger = ledger(&rig.test_db);
+    let (_, edges) = detect_handles(&rig.test_db);
+    let ctx = run_ctx(LOGIC_ID);
+    let now = ctx.occurred_at;
+    let claim = &rig.claims[0];
+    let before = every_read(&rig.test_db, "system", now, None).await;
+
+    for how in ["retraction", "correction", "world change"] {
+        let successor = (how != "retraction").then(|| draft("the rule changed"));
+        let end = EndRequest {
+            effective_at: (how == "world change").then_some(now),
+            ..end_of(claim, successor)
+        };
+        let ended = if end.successor.is_none() {
+            ledger.end(&ctx, end).await
+        } else {
+            let end = without_edge(end, "technique-detection");
+            edges.end_with_edges(&ctx, end).await
+        }
+        .unwrap_or_else(|e| panic!("{how}: {e}"));
+
+        let without = every_read(&rig.test_db, "system", now, None).await;
+        assert_all_differ(&before, &without, how);
+        let listed = &without["detection"]["ended_claims"];
+        assert_eq!(listed.as_array().map(Vec::len), Some(1), "{how}: {listed}");
+        assert_eq!(listed[0]["belief_id"], claim.0.as_str(), "{how}");
+        assert_eq!(listed[0]["edge_id"], ended.edge.0.as_str(), "{how}");
+        let recorded_at = listed[0]["ended_recorded_at"]
+            .as_str()
+            .and_then(|t| t.parse().ok())
+            .expect("when the ending was recorded");
+
+        ledger
+            .withdraw(&ctx, &ended.edge.0, Some("it does detect it"))
+            .await
+            .unwrap_or_else(|e| panic!("withdraw the {how}: {e}"));
+        let after = every_read(&rig.test_db, "system", now, None).await;
+        assert_eq!(after, before, "the {how} is withdrawn");
+
+        // As recorded between the two, the claim is still ended.
+        let then = every_read(&rig.test_db, "system", now, Some(recorded_at)).await;
+        assert_eq!(
+            then["detection"]["ended_claims"], *listed,
+            "the {how}, before its withdrawal"
+        );
+        assert_eq!(then["detection"]["claims"], json!([]), "{how}");
+    }
+}
+
+/// catches: a workbench or graph read without the visibility rule, or one that needs the
+/// actor's `agent` node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_read_shows_another_actors_private_claim_or_verdict() {
+    let rig = Rig::with_sensors(
+        "gecko_test_detect_hidden",
+        "platforms: [Windows]\nsensors: []\n",
+    )
+    .await;
+    let now = run_ctx(LOGIC_ID).occurred_at;
+    let empty = every_read(&rig.test_db, "nobody", now, None).await;
+    assert_eq!(empty["detections"]["rules"], json!({}), "a private claim");
+
+    call(
+        &rig.cb,
+        "disposition",
+        json!({ "logic_id": LOGIC_ID, "verdict": "true-positive" }),
+    )
+    .expect("a private verdict");
+    // Retracting the claim lists it as ended, for those who see it.
+    ledger(&rig.test_db)
+        .end(&run_ctx(LOGIC_ID), end_of(&rig.claims[0], None))
+        .await
+        .expect("retract the claim");
+    let owner = every_read(&rig.test_db, "system", now, None).await;
+    assert_eq!(owner["detection"]["ended_claims_total"], json!(1));
+    assert_eq!(owner["detection"]["dispositions_total"], json!(1));
+    assert_eq!(
+        every_read(&rig.test_db, "nobody", now, None).await,
+        empty,
+        "another actor's verdict and ended claim"
+    );
+}
+
+/// catches: a verdict that keeps an assumption whose rests-on was withdrawn, or loses one
+/// still in force; or a past read that applies the withdrawal too early.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_withdrawn_rests_on_leaves_the_verdict() {
+    let rig = Rig::new(
+        "gecko_test_detect_rests_on",
+        &[LOGIC_ID, "playbooks/second"],
+    )
+    .await;
+    rig.sensors("platforms: [Windows]\nsensors: []\n").await;
+    let verdict = call(
+        &rig.cb,
+        "disposition",
+        json!({ "logic_id": LOGIC_ID, "verdict": "false-positive" }),
+    )
+    .expect("disposition");
+    let verdict = MemId::new(verdict["belief_id"].as_str().unwrap());
+    let ledger = ledger(&rig.test_db);
+    let ctx = run_ctx(LOGIC_ID);
+    let declared = ledger
+        .rests_on(&ctx, &verdict, &rig.claims)
+        .await
+        .expect("the verdict rests on both claims");
+
+    let now = chrono::Utc::now();
+    let rests_on = async |known_at| {
+        let reads = every_read(&rig.test_db, "system", now, known_at).await;
+        reads["detection"]["dispositions"][0]["rests_on"].clone()
+    };
+    let mut both: Vec<&str> = rig.claims.iter().map(|c| c.0.as_str()).collect();
+    both.sort_unstable();
+    assert_eq!(rests_on(None).await, json!(both));
+
+    let known_at = chrono::Utc::now();
+    ledger
+        .withdraw(&ctx, &declared[0].1.0, Some("it never relied on it"))
+        .await
+        .expect("withdraw one assumption");
+    assert_eq!(rests_on(None).await, json!([rig.claims[1].0]));
+    assert_eq!(
+        rests_on(Some(known_at)).await,
+        json!(both),
+        "as recorded before the withdrawal"
+    );
+}
+
+/// catches: a revision whose reply names another belief or edge than the ending it wrote,
+/// or that loses the assumptions of the belief it replaces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_promotion_and_a_revision_name_the_ending_and_keep_the_assumptions() {
+    let test_db = TestDb::new("gecko_test_detect_promote");
+    seed_detection_graph(&test_db).await;
+    sync_sensor_file(&test_db, WINDOWS_FULL, sensors::DEFAULT_BUNDLE_NAME).await;
+    let (store, edges) = detect_store(&test_db);
+    let ledger = ledger(&test_db);
+    let agent = run_ctx_of("bot", ActorClass::Agent, LOGIC_ID);
+    let human = run_ctx(LOGIC_ID);
+    let as_agent = cyber_extension_callback(store.clone(), edges.clone(), agent.clone(), base());
+    let as_human = cyber_extension_callback(store.clone(), edges.clone(), human.clone(), base());
+    let write = |cb: &ExtensionCallback, func: &str, args: Value| {
+        call(cb, func, args).unwrap_or_else(|e| panic!("{func}: {e}"))
+    };
+    let id_of = |reply: &Value| MemId::new(reply["belief_id"].as_str().expect("a belief id"));
+
+    let claimed = write(
+        &as_agent,
+        "claim",
+        json!({ "logic_id": LOGIC_ID, "technique_id": attack::TECHNIQUE_ATTACK_ID,
+                "confidence": 0.6, "visibility": "team" }),
+    );
+    let verdict = write(
+        &as_human,
+        "disposition",
+        json!({ "logic_id": LOGIC_ID, "verdict": "false-positive", "visibility": "team" }),
+    );
+    let ground = ledger
+        .assert(
+            &human,
+            Draft {
+                visibility: Some(Audience::Team),
+                ..draft("the sensor was healthy")
+            },
+        )
+        .await
+        .expect("an assumption");
+    for resting in [id_of(&claimed), id_of(&verdict)] {
+        ledger
+            .rests_on(&human, &resting, std::slice::from_ref(&ground))
+            .await
+            .expect("rests on it");
+    }
+
+    let promoted = write(
+        &as_human,
+        "promote_claim",
+        json!({ "belief_id": claimed["belief_id"], "method": "human-assertion",
+                "confidence": 1.0, "reason": "tested against the emulation" }),
+    );
+    let revised = write(
+        &as_human,
+        "revise_disposition",
+        json!({ "belief_id": verdict["belief_id"], "verdict": "true-positive",
+                "reason": "reviewed" }),
+    );
+    for (old, reply) in [(&claimed, &promoted), (&verdict, &revised)] {
+        assert_eq!(reply["replaced"], old["belief_id"]);
+        let row = store
+            .read(
+                "given $id: string; \
+                 match $b isa belief, has concept-id $bc; $bc == $id; \
+                       $e isa ending, links (ended: $b, successor: $s), has edge-id $edge; \
+                 fetch { \"edge\": $edge, \"successor\": $s.concept-id, \
+                         \"rests_on\": [ match $r isa rests-on, links (resting: $s, assumption: $a); \
+                                         fetch { \"id\": $a.concept-id }; ] };",
+                &["id".into()],
+                &[GraphValue::from(old["belief_id"].as_str().unwrap())],
+            )
+            .await
+            .expect("read the ending");
+        assert_eq!(
+            row,
+            vec![
+                json!({ "edge": reply["edge_id"], "successor": reply["belief_id"],
+                         "rests_on": [{ "id": ground.0 }] })
+            ]
+        );
+    }
+
+    let reads = every_read(&test_db, "bot", human.occurred_at, None).await;
+    let detail = &reads["detection"];
+    let claims = detail["claims"].as_array().expect("claims");
+    assert_eq!(claims.len(), 1, "{detail}");
+    assert_eq!(claims[0]["belief_id"], promoted["belief_id"]);
+    assert_eq!(claims[0]["method"], "human-assertion");
+    assert_eq!(claims[0]["visibility"], "team", "kept from the old claim");
+    assert_eq!(detail["ended_claims"][0]["reason"], "superseded");
+    assert_eq!(detail["ended_claims"][0]["edge_id"], promoted["edge_id"]);
+    assert_eq!(detail["ended_claims"][0]["entrenchment"], "llm");
+    assert_eq!(detail["dispositions"][0]["rests_on"], json!([ground.0]));
+
+    // The claim is now a human's, which an agent may not replace.
+    let req = PromoteClaimRequest::new(
+        promoted["belief_id"].as_str().unwrap().into(),
+        None,
+        0.5,
+        vec![],
+        None,
+        "doubtful".into(),
+    )
+    .expect("a request");
+    let refused = detect::promote_claim(&*store, &*edges, &agent, req).await;
+    assert!(
+        matches!(
+            refused,
+            Err(DetectError::Epistemic(
+                EpistemicError::EntrenchmentViolation(_)
+            ))
+        ),
+        "{refused:?}"
+    );
+}
+
+/// catches: an agent's claim whose method is not decided by its evidence, or one that
+/// names a method and is written all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agents_claim_takes_its_method_from_its_evidence() {
+    let test_db = TestDb::new("gecko_test_detect_agent_method");
+    seed_detection_graph(&test_db).await;
+    sync_sensor_file(&test_db, WINDOWS_FULL, sensors::DEFAULT_BUNDLE_NAME).await;
+    let (store, edges) = detect_store(&test_db);
+    let agent = run_ctx_of("bot", ActorClass::Agent, LOGIC_ID);
+    let host = run_ctx_of("bot", ActorClass::Host, LOGIC_ID);
+    let tool_run = ledger(&test_db)
+        .host_observe(
+            &host,
+            vec![ObservationDraft {
+                extension: "cyber-gecko".into(),
+                function: "blinded".into(),
+                outcome: CallOutcome::Ok,
+                args_digest: "sha256:0".into(),
+                result_digest: "sha256:1".into(),
+                result_size: 2,
+                summary: json!({}),
+            }],
+        )
+        .await
+        .expect("an observation");
+    let cb = cyber_extension_callback(store.clone(), edges, agent.clone(), base());
+    let claim = |extra: Value| {
+        let mut args = json!({ "logic_id": LOGIC_ID, "confidence": 0.9,
+                               "technique_id": attack::TECHNIQUE_ATTACK_ID });
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        call(&cb, "claim", args)
+    };
+
+    let cited = claim(json!({ "evidence": [tool_run[0].0] })).expect("cites the observation");
+    let bare = claim(json!({})).expect("cites nothing");
+    let beliefs = belief_count(store.as_ref()).await;
+    let refused = claim(json!({ "method": "external-tool" })).expect_err("names a method");
+    assert!(refused.contains("method"), "{refused}");
+    assert_eq!(belief_count(store.as_ref()).await, beliefs);
+
+    let reads = every_read(&test_db, "bot", agent.occurred_at, None).await;
+    let methods: BTreeMap<&str, &str> = reads["detection"]["claims"]
+        .as_array()
+        .expect("claims")
+        .iter()
+        .map(|c| {
+            (
+                c["belief_id"].as_str().unwrap(),
+                c["method"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        methods,
+        BTreeMap::from([
+            (cited["belief_id"].as_str().unwrap(), "external-tool"),
+            (bare["belief_id"].as_str().unwrap(), "llm-synthesis"),
+        ])
+    );
 }

@@ -1,7 +1,8 @@
 //! The generated detection graph: index pools only, never live ids, so a graph is
 //! `Clone + Debug`, shrinks, and reproduces from the oracle's seed.
 
-use gecko_extension_api::Visibility;
+use cyber_gecko::detect::DetectionVerdict;
+use gecko_extension_api::ledger::Audience;
 use proptest::prelude::*;
 
 /// The platforms a graph uses, matched exactly by both implementations.
@@ -205,16 +206,24 @@ pub struct GenEnvironment {
     pub platforms: Vec<usize>,
 }
 
-/// A claim's bitemporal history (the spec's claim table).
+/// What happened to a claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ClaimState {
-    Holding { bounded: bool },
+    Holding {
+        bounded: bool,
+    },
     Future,
     Expired,
     Retracted,
     Corrected,
     WorldChangePast,
     WorldChangeFuture,
+    /// [`ClaimState::Retracted`], and then the retraction withdrawn.
+    RetractionWithdrawn,
+    /// [`ClaimState::Corrected`], and then the correction withdrawn.
+    CorrectionWithdrawn,
+    /// [`ClaimState::WorldChangePast`], and then the change withdrawn.
+    WorldChangeWithdrawn,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,8 +232,47 @@ pub struct GenClaim {
     pub writer: usize,
     pub logic: usize,
     pub technique: usize,
-    pub visibility: Visibility,
+    pub visibility: Audience,
     pub state: ClaimState,
+}
+
+impl GenClaim {
+    pub fn is_visible_to(&self, actor: &str) -> bool {
+        self.visibility == Audience::Team || WRITERS[self.writer] == actor
+    }
+}
+
+/// What happened to a verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum VerdictState {
+    Holding,
+    /// Holding since before the precision window.
+    Old,
+    Future,
+    Retracted,
+    /// Retracted, and then the retraction withdrawn.
+    RetractionWithdrawn,
+}
+
+/// A claim a verdict was declared to rest on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GenAssumption {
+    /// The claim's index.
+    pub claim: usize,
+    /// Whether the declaration was withdrawn.
+    pub withdrawn: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenVerdict {
+    /// An index into [`WRITERS`].
+    pub writer: usize,
+    pub logic: usize,
+    pub visibility: Audience,
+    pub verdict: DetectionVerdict,
+    pub state: VerdictState,
+    /// Claims the writer sees, each once.
+    pub assumptions: Vec<GenAssumption>,
 }
 
 /// A templated shape spliced into every case.
@@ -271,6 +319,7 @@ pub struct GenGraph {
     /// The number of detection-logic concepts.
     pub logics: usize,
     pub claims: Vec<GenClaim>,
+    pub verdicts: Vec<GenVerdict>,
     pub motif: Motif,
     /// Whether every flag an item does not set true is written `false`, as STIX ingest
     /// writes `revoked: false` and `x_mitre_deprecated: false`.
@@ -291,6 +340,7 @@ pub fn empty_graph() -> GenGraph {
         environments: vec![],
         logics: 0,
         claims: vec![],
+        verdicts: vec![],
         motif: Motif::StaleFallback,
         explicit_false: false,
         malware: 0,
@@ -419,24 +469,57 @@ fn platforms() -> impl Strategy<Value = Vec<usize>> {
     proptest::sample::subsequence(vec![0usize, 1, 2], 1..=3)
 }
 
-fn visibility() -> impl Strategy<Value = Visibility> {
+fn visibility() -> impl Strategy<Value = Audience> {
     prop_oneof![
-        Just(Visibility::Private),
-        Just(Visibility::Team),
-        Just(Visibility::Shared)
+        1 => Just(Audience::Private),
+        2 => Just(Audience::Team),
     ]
 }
 
 fn claim_state() -> impl Strategy<Value = ClaimState> {
     prop_oneof![
-        3 => any::<bool>().prop_map(|bounded| ClaimState::Holding { bounded }),
+        4 => any::<bool>().prop_map(|bounded| ClaimState::Holding { bounded }),
         1 => Just(ClaimState::Future),
         1 => Just(ClaimState::Expired),
         1 => Just(ClaimState::Retracted),
         1 => Just(ClaimState::Corrected),
         1 => Just(ClaimState::WorldChangePast),
         1 => Just(ClaimState::WorldChangeFuture),
+        1 => Just(ClaimState::RetractionWithdrawn),
+        1 => Just(ClaimState::CorrectionWithdrawn),
+        1 => Just(ClaimState::WorldChangeWithdrawn),
     ]
+}
+
+fn verdict() -> impl Strategy<Value = GenVerdict> {
+    let state = prop_oneof![
+        3 => Just(VerdictState::Holding),
+        1 => Just(VerdictState::Old),
+        1 => Just(VerdictState::Future),
+        1 => Just(VerdictState::Retracted),
+        1 => Just(VerdictState::RetractionWithdrawn),
+    ];
+    let assumption =
+        (index(), any::<bool>()).prop_map(|(claim, withdrawn)| GenAssumption { claim, withdrawn });
+    (
+        0..2usize,
+        index(),
+        // Mostly the team's, so that some rest on a claim only their writer sees.
+        prop_oneof![1 => Just(Audience::Private), 4 => Just(Audience::Team)],
+        proptest::sample::select(DetectionVerdict::ALL.to_vec()),
+        state,
+        proptest::collection::vec(assumption, 1..=3),
+    )
+        .prop_map(
+            |(writer, logic, visibility, verdict, state, assumptions)| GenVerdict {
+                writer,
+                logic,
+                visibility,
+                verdict,
+                state,
+                assumptions,
+            },
+        )
 }
 
 fn requirement() -> impl Strategy<Value = GenRequirement> {
@@ -538,8 +621,9 @@ fn random_graph() -> impl Strategy<Value = GenGraph> {
         proptest::collection::vec(sensor, 0..=4),
         proptest::collection::vec(environment, 0..=2),
         1..=3usize,
-        proptest::collection::vec(claim, 0..=6),
+        proptest::collection::vec(claim, 0..=7),
         any::<bool>(),
+        proptest::collection::vec(verdict(), 0..=4),
     )
         .prop_map(
             |(
@@ -553,6 +637,7 @@ fn random_graph() -> impl Strategy<Value = GenGraph> {
                 logics,
                 claims,
                 explicit_false,
+                verdicts,
             )| {
                 GenGraph {
                     techniques,
@@ -564,6 +649,7 @@ fn random_graph() -> impl Strategy<Value = GenGraph> {
                     environments,
                     logics,
                     claims,
+                    verdicts,
                     motif: Motif::StaleFallback,
                     explicit_false,
                     malware: 0,
@@ -578,7 +664,7 @@ pub struct MotifParams {
     pub platform: usize,
     pub keys: [usize; 3],
     pub writer: usize,
-    pub visibility: Visibility,
+    pub visibility: Audience,
     pub flag: DeadFlag,
     pub case: NameCase,
     pub component: usize,
@@ -589,7 +675,7 @@ fn motif_params() -> impl Strategy<Value = MotifParams> {
         0..PLATFORMS.len(),
         proptest::sample::subsequence((0..KEYS.len()).collect::<Vec<_>>(), 3),
         0..2usize,
-        prop_oneof![Just(Visibility::Team), Just(Visibility::Shared)],
+        Just(Audience::Team),
         dead_flag(),
         name_case(),
         0..COMPONENTS.len(),
@@ -1014,6 +1100,25 @@ pub fn normalise(mut g: GenGraph) -> GenGraph {
         c.technique = t;
         techniques[t].lifecycle.claimable()
     });
+    let claims = &g.claims;
+    g.verdicts.retain_mut(|v| {
+        let Some(logic) = wrap(v.logic, logics) else {
+            return false;
+        };
+        v.writer %= WRITERS.len();
+        v.logic = logic;
+        let mut named = std::collections::BTreeSet::new();
+        let writer = v.writer;
+        v.assumptions
+            .retain_mut(|a| match wrap(a.claim, claims.len()) {
+                Some(c) => {
+                    a.claim = c;
+                    claims[c].is_visible_to(WRITERS[writer]) && named.insert(c)
+                }
+                None => false,
+            });
+        true
+    });
     g
 }
 
@@ -1124,6 +1229,22 @@ pub fn schema_violations(g: &GenGraph) -> Vec<String> {
             ));
         }
     }
+    for (i, x) in g.verdicts.iter().enumerate() {
+        if x.writer >= WRITERS.len() || x.logic >= g.logics {
+            v.push(format!("verdict {i}: out of range {x:?}"));
+        }
+        let named: Vec<usize> = x.assumptions.iter().map(|a| a.claim).collect();
+        if has_dups(&named) {
+            v.push(format!("verdict {i}: a repeated assumption"));
+        }
+        if !named.iter().all(|&c| {
+            g.claims
+                .get(c)
+                .is_some_and(|c| c.is_visible_to(WRITERS[x.writer]))
+        }) {
+            v.push(format!("verdict {i}: an assumption its writer cannot see"));
+        }
+    }
     v
 }
 
@@ -1193,8 +1314,19 @@ mod tests {
                 writer: 5,
                 logic: 4,
                 technique: 3,
-                visibility: Visibility::Team,
+                visibility: Audience::Team,
                 state: ClaimState::Future,
+            }],
+            verdicts: vec![GenVerdict {
+                writer: 5,
+                logic: 4,
+                visibility: Audience::Team,
+                verdict: DetectionVerdict::BenignTrue,
+                state: VerdictState::Holding,
+                assumptions: vec![GenAssumption {
+                    claim: 3,
+                    withdrawn: false,
+                }],
             }],
             motif: Motif::StaleFallback,
             explicit_false: false,
@@ -1203,6 +1335,7 @@ mod tests {
         let g = normalise(empty);
         assert!(schema_violations(&g).is_empty(), "{g:?}");
         assert!(g.claims.is_empty());
+        assert!(g.verdicts.is_empty());
 
         let dangling = GenGraph {
             techniques: vec![
@@ -1229,14 +1362,14 @@ mod tests {
                     writer: 0,
                     logic: 0,
                     technique: 0,
-                    visibility: Visibility::Private,
+                    visibility: Audience::Private,
                     state: ClaimState::Expired,
                 },
                 GenClaim {
                     writer: 1,
                     logic: 0,
                     technique: 1,
-                    visibility: Visibility::Shared,
+                    visibility: Audience::Team,
                     state: ClaimState::Retracted,
                 },
             ],

@@ -2,9 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use gecko_extension_api::{
-    ClaimsBasis, DateTime, DerivationMethod, Entrenchment, SupersedeMode, Visibility,
-};
+use gecko_extension_api::ledger::{Audience, Method, Tier};
+use gecko_extension_api::{ClaimsBasis, DateTime};
 use serde::{Deserialize, Serialize};
 
 use super::{CatalogKey, DetectionVerdict, StixKind};
@@ -18,19 +17,19 @@ pub struct ClaimReply {
     pub technique_id: String,
 }
 
-/// A detection claim revised in one supersede: the successor belief and the claim
-/// it replaced.
+/// A revised detection claim: the successor belief and the claim it replaced.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PromoteClaimReply {
     /// The successor belief.
     pub belief_id: String,
     /// The replaced claim.
-    pub superseded: String,
+    pub replaced: String,
+    /// The ending that replaced it.
+    pub edge_id: String,
     pub logic_id: String,
     /// The technique's live ATT&CK id.
     pub technique_id: String,
-    pub mode: SupersedeMode,
 }
 
 /// A committed verdict on a detection.
@@ -42,18 +41,18 @@ pub struct DispositionReply {
     pub verdict: DetectionVerdict,
 }
 
-/// A verdict on a detection revised in one supersede: the successor belief and the
-/// verdict it replaced.
+/// A revised verdict on a detection: the successor belief and the verdict it replaced.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ReviseDispositionReply {
     /// The successor belief.
     pub belief_id: String,
     /// The replaced verdict.
-    pub superseded: String,
+    pub replaced: String,
+    /// The ending that replaced it.
+    pub edge_id: String,
     pub logic_id: String,
     pub verdict: DetectionVerdict,
-    pub mode: SupersedeMode,
 }
 
 /// The live techniques no claim holding now detects, and coverage by tactic.
@@ -379,7 +378,7 @@ mod tests {
     #[test]
     fn a_tier_row_writes_its_entrenchment_in_kebab_case() {
         let named = TierCounts {
-            entrenchment: Some(Entrenchment::UserStated),
+            entrenchment: Tier::UserStated,
             counts: VerdictCounts {
                 true_positives: 1,
                 ..Default::default()
@@ -392,16 +391,6 @@ mod tests {
                     "benign_true": 0, "precision": null })
         );
         assert_eq!(serde_json::from_value::<TierCounts>(value).unwrap(), named);
-        let untiered = TierCounts {
-            entrenchment: None,
-            counts: VerdictCounts::default(),
-        };
-        let value = serde_json::to_value(&untiered).unwrap();
-        assert_eq!(value["entrenchment"], Value::Null);
-        assert_eq!(
-            serde_json::from_value::<TierCounts>(value).unwrap(),
-            untiered
-        );
     }
 
     #[test]
@@ -466,7 +455,7 @@ pub struct MatrixCell {
     pub platforms: Vec<PlatformCell>,
     /// The number of distinct detection logics claiming it.
     pub rule_count: u32,
-    /// Whether any claim is user-stated or an axiom.
+    /// Whether any claim is user-stated.
     pub human_verified: bool,
     /// The first of `claims`.
     pub strongest: Option<ClaimCell>,
@@ -507,12 +496,12 @@ pub struct StatusCounts {
 pub struct ClaimCell {
     pub belief_id: String,
     pub logic_id: String,
-    #[serde(default, with = "gecko_extension_api::kebab::option")]
+    #[serde(with = "gecko_extension_api::kebab")]
     #[cfg_attr(
         feature = "schema",
-        schemars(with = "Option<gecko_extension_api::kebab::KebabEntrenchment>")
+        schemars(with = "gecko_extension_api::kebab::KebabTier")
     )]
-    pub entrenchment: Option<Entrenchment>,
+    pub entrenchment: Tier,
     pub confidence: Option<f64>,
 }
 
@@ -678,19 +667,18 @@ pub struct VerdictCounts {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TierCounts {
-    /// `None` for a verdict belief with no entrenchment.
-    #[serde(default, with = "gecko_extension_api::kebab::option")]
+    #[serde(with = "gecko_extension_api::kebab")]
     #[cfg_attr(
         feature = "schema",
-        schemars(with = "Option<gecko_extension_api::kebab::KebabEntrenchment>")
+        schemars(with = "gecko_extension_api::kebab::KebabTier")
     )]
-    pub entrenchment: Option<Entrenchment>,
+    pub entrenchment: Tier,
     #[serde(flatten)]
     pub counts: VerdictCounts,
 }
 
 /// A rule's verdict counts over the window: the totals, split once into human-verified
-/// (`user-stated` or `axiom`) and every other verdict, and again by entrenchment tier.
+/// (`user-stated`) and every other verdict, and again by entrenchment tier.
 /// Each split sums to the totals.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -698,9 +686,9 @@ pub struct RulePrecision {
     #[serde(flatten)]
     pub totals: VerdictCounts,
     pub human_verified: VerdictCounts,
-    /// Every verdict not human-verified, untiered ones included.
+    /// Every verdict not human-verified.
     pub not_human_verified: VerdictCounts,
-    /// The tiers holding a verdict, strongest first, untiered (`null`) last.
+    /// The tiers holding a verdict, strongest first.
     pub by_entrenchment: Vec<TierCounts>,
 }
 
@@ -711,12 +699,12 @@ pub struct RuleClaimCell {
     pub belief_id: String,
     /// The technique's concept id.
     pub technique: String,
-    #[serde(default, with = "gecko_extension_api::kebab::option")]
+    #[serde(with = "gecko_extension_api::kebab")]
     #[cfg_attr(
         feature = "schema",
-        schemars(with = "Option<gecko_extension_api::kebab::KebabEntrenchment>")
+        schemars(with = "gecko_extension_api::kebab::KebabTier")
     )]
-    pub entrenchment: Option<Entrenchment>,
+    pub entrenchment: Tier,
     pub confidence: Option<f64>,
 }
 
@@ -738,7 +726,7 @@ pub struct RuleSummary {
     /// Its claim beliefs holding at the point.
     pub claim_count: u32,
     pub strongest: Option<RuleClaimCell>,
-    /// Whether a holding claim is `user-stated` or `axiom`.
+    /// Whether a holding claim is `user-stated`.
     pub human_verified: bool,
     pub precision: RulePrecision,
 }
@@ -773,30 +761,30 @@ pub struct TechniqueRef {
 pub struct ActiveClaim {
     pub belief_id: String,
     pub technique: TechniqueRef,
-    #[serde(default, with = "gecko_extension_api::kebab::option")]
+    #[serde(with = "gecko_extension_api::kebab")]
     #[cfg_attr(
         feature = "schema",
-        schemars(with = "Option<gecko_extension_api::kebab::KebabEntrenchment>")
+        schemars(with = "gecko_extension_api::kebab::KebabTier")
     )]
-    pub entrenchment: Option<Entrenchment>,
+    pub entrenchment: Tier,
     pub confidence: Option<f64>,
     #[serde(with = "gecko_extension_api::kebab")]
     #[cfg_attr(
         feature = "schema",
-        schemars(with = "gecko_extension_api::kebab::KebabVisibility")
+        schemars(with = "gecko_extension_api::kebab::KebabAudience")
     )]
-    pub visibility: Visibility,
+    pub visibility: Audience,
     /// Its owners' agent ids, sorted.
     pub owners: Vec<String>,
-    /// How it was derived; `None` for a claim with no evidence.
-    #[serde(default, with = "gecko_extension_api::kebab::option")]
+    /// How it came about.
+    #[serde(with = "gecko_extension_api::kebab")]
     #[cfg_attr(
         feature = "schema",
-        schemars(with = "Option<gecko_extension_api::kebab::KebabDerivationMethod>")
+        schemars(with = "gecko_extension_api::kebab::KebabMethod")
     )]
-    pub method: Option<DerivationMethod>,
+    pub method: Method,
     pub run_id: Option<String>,
-    /// The start of its interval holding at the point.
+    /// The start of its window.
     pub valid_from: DateTime,
 }
 
@@ -806,28 +794,32 @@ pub struct ActiveClaim {
 pub struct EndedClaim {
     pub belief_id: String,
     pub technique: TechniqueRef,
-    #[serde(default, with = "gecko_extension_api::kebab::option")]
+    #[serde(with = "gecko_extension_api::kebab")]
     #[cfg_attr(
         feature = "schema",
-        schemars(with = "Option<gecko_extension_api::kebab::KebabEntrenchment>")
+        schemars(with = "gecko_extension_api::kebab::KebabTier")
     )]
-    pub entrenchment: Option<Entrenchment>,
+    pub entrenchment: Tier,
     pub confidence: Option<f64>,
     #[serde(with = "gecko_extension_api::kebab")]
     #[cfg_attr(
         feature = "schema",
-        schemars(with = "gecko_extension_api::kebab::KebabVisibility")
+        schemars(with = "gecko_extension_api::kebab::KebabAudience")
     )]
-    pub visibility: Visibility,
+    pub visibility: Audience,
     /// Its owners' agent ids, sorted.
     pub owners: Vec<String>,
     pub run_id: Option<String>,
-    /// The world-time start of its reference interval.
+    /// The start of its window.
     pub valid_from: DateTime,
-    /// The world-time end of its reference interval, if it has one.
+    /// Until when it held: the effective time of its ending, else the end of its window,
+    /// if it has one.
     pub valid_to: Option<DateTime>,
     pub reason: EndReason,
-    /// When the retraction or supersession was recorded; `None` when it expired.
+    /// The ending in force, which a withdrawal would name to restore the claim; `None`
+    /// when it expired.
+    pub edge_id: Option<String>,
+    /// When the ending was recorded; `None` when it expired.
     pub ended_recorded_at: Option<DateTime>,
 }
 
@@ -837,20 +829,20 @@ pub struct EndedClaim {
 pub struct Disposition {
     pub belief_id: String,
     pub verdict: DetectionVerdict,
-    /// The start of its holding interval: when it was recorded.
+    /// The start of its window.
     pub at: DateTime,
-    #[serde(default, with = "gecko_extension_api::kebab::option")]
-    #[cfg_attr(
-        feature = "schema",
-        schemars(with = "Option<gecko_extension_api::kebab::KebabEntrenchment>")
-    )]
-    pub entrenchment: Option<Entrenchment>,
     #[serde(with = "gecko_extension_api::kebab")]
     #[cfg_attr(
         feature = "schema",
-        schemars(with = "gecko_extension_api::kebab::KebabVisibility")
+        schemars(with = "gecko_extension_api::kebab::KebabTier")
     )]
-    pub visibility: Visibility,
+    pub entrenchment: Tier,
+    #[serde(with = "gecko_extension_api::kebab")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "gecko_extension_api::kebab::KebabAudience")
+    )]
+    pub visibility: Audience,
     /// Its owners' agent ids, sorted.
     pub owners: Vec<String>,
     pub run_id: Option<String>,
@@ -1069,12 +1061,12 @@ pub struct GraphNode {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct EdgeClaim {
     pub belief_id: String,
-    #[serde(default, with = "gecko_extension_api::kebab::option")]
+    #[serde(with = "gecko_extension_api::kebab")]
     #[cfg_attr(
         feature = "schema",
-        schemars(with = "Option<gecko_extension_api::kebab::KebabEntrenchment>")
+        schemars(with = "gecko_extension_api::kebab::KebabTier")
     )]
-    pub entrenchment: Option<Entrenchment>,
+    pub entrenchment: Tier,
     pub confidence: Option<f64>,
 }
 
@@ -1088,7 +1080,7 @@ pub enum GraphEdge {
         source: String,
         target: String,
         claim_count: u32,
-        /// Any of the claims is `user-stated` or `axiom`.
+        /// Any of the claims is `user-stated`.
         human_verified: bool,
         strongest: EdgeClaim,
     },

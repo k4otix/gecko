@@ -4,7 +4,8 @@
 use std::collections::BTreeSet;
 use std::num::{NonZeroU64, NonZeroUsize};
 
-use gecko_extension_api::{DerivationMethod, MemId, Visibility, validation};
+use gecko_extension_api::ledger::{Audience, Method};
+use gecko_extension_api::{DerivationMethod, MemId, validation};
 use serde::{Deserialize, Serialize};
 
 use super::DetectError;
@@ -118,11 +119,12 @@ pub(crate) fn window_refusal(shown: impl std::fmt::Display) -> String {
 pub struct ClaimRequest {
     pub(crate) logic_id: String,
     pub(crate) technique_id: String,
-    pub(crate) method: DerivationMethod,
+    /// How it came about; only a human's run may name it.
+    pub(crate) method: Option<Method>,
     pub(crate) confidence: f64,
     pub(crate) evidence: Vec<MemId>,
     /// Who may see the claim.
-    pub(crate) visibility: Visibility,
+    pub(crate) visibility: Audience,
 }
 
 impl ClaimRequest {
@@ -131,16 +133,14 @@ impl ClaimRequest {
     pub fn new(
         logic_id: String,
         technique_id: String,
-        method: DerivationMethod,
+        method: Option<Method>,
         confidence: f64,
         evidence: Vec<MemId>,
-        visibility: Visibility,
+        visibility: Audience,
     ) -> Result<ClaimRequest, DetectError> {
         non_blank("logic_id", &logic_id)?;
         non_blank("technique_id", &technique_id)?;
-        if let Some(message) = validation::confidence_refusal(Some(confidence), Some(method)) {
-            return Err(DetectError::invalid("confidence", message));
-        }
+        checked_confidence(confidence, method)?;
         checked_evidence(&evidence, "claim")?;
         Ok(ClaimRequest {
             logic_id,
@@ -154,16 +154,17 @@ impl ClaimRequest {
 }
 
 /// A revision of a current detection claim: the same logic and technique,
-/// re-asserted at the method's tier with a new confidence.
+/// re-asserted with a new confidence.
 #[derive(Debug, Clone)]
 pub struct PromoteClaimRequest {
     pub(crate) belief_id: String,
-    pub(crate) method: DerivationMethod,
+    /// How it came about; only a human's run may name it.
+    pub(crate) method: Option<Method>,
     pub(crate) confidence: f64,
     pub(crate) evidence: Vec<MemId>,
     /// Who may see the revised claim; `None` keeps the replaced claim's visibility.
-    pub(crate) visibility: Option<Visibility>,
-    /// Why the claim is revised, recorded on the supersession.
+    pub(crate) visibility: Option<Audience>,
+    /// Why the claim is revised, recorded on the ending.
     pub(crate) reason: String,
 }
 
@@ -172,17 +173,15 @@ impl PromoteClaimRequest {
     /// cannot carry, or a blank or repeated evidence id.
     pub fn new(
         belief_id: String,
-        method: DerivationMethod,
+        method: Option<Method>,
         confidence: f64,
         evidence: Vec<MemId>,
-        visibility: Option<Visibility>,
+        visibility: Option<Audience>,
         reason: String,
     ) -> Result<PromoteClaimRequest, DetectError> {
         non_blank("belief_id", &belief_id)?;
         non_blank("reason", &reason)?;
-        if let Some(message) = validation::confidence_refusal(Some(confidence), Some(method)) {
-            return Err(DetectError::invalid("confidence", message));
-        }
+        checked_confidence(confidence, method)?;
         checked_evidence(&evidence, "promote_claim")?;
         Ok(PromoteClaimRequest {
             belief_id,
@@ -200,10 +199,11 @@ impl PromoteClaimRequest {
 pub struct DispositionRequest {
     pub(crate) logic_id: String,
     pub(crate) verdict: DetectionVerdict,
-    pub(crate) method: DerivationMethod,
+    /// How it came about; only a human's run may name it.
+    pub(crate) method: Option<Method>,
     pub(crate) evidence: Vec<MemId>,
     /// Who may see the verdict.
-    pub(crate) visibility: Visibility,
+    pub(crate) visibility: Audience,
 }
 
 impl DispositionRequest {
@@ -211,9 +211,9 @@ impl DispositionRequest {
     pub fn new(
         logic_id: String,
         verdict: DetectionVerdict,
-        method: DerivationMethod,
+        method: Option<Method>,
         evidence: Vec<MemId>,
-        visibility: Visibility,
+        visibility: Audience,
     ) -> Result<DispositionRequest, DetectError> {
         non_blank("logic_id", &logic_id)?;
         checked_evidence(&evidence, "disposition")?;
@@ -228,16 +228,17 @@ impl DispositionRequest {
 }
 
 /// A revision of a current verdict on a detection: the same logic, re-recorded with
-/// a new verdict at the method's tier.
+/// a new verdict.
 #[derive(Debug, Clone)]
 pub struct ReviseDispositionRequest {
     pub(crate) belief_id: String,
     pub(crate) verdict: DetectionVerdict,
-    pub(crate) method: DerivationMethod,
+    /// How it came about; only a human's run may name it.
+    pub(crate) method: Option<Method>,
     pub(crate) evidence: Vec<MemId>,
     /// Who may see the revised verdict; `None` keeps the replaced verdict's visibility.
-    pub(crate) visibility: Option<Visibility>,
-    /// Why the verdict is revised, recorded on the supersession.
+    pub(crate) visibility: Option<Audience>,
+    /// Why the verdict is revised, recorded on the ending.
     pub(crate) reason: String,
 }
 
@@ -247,9 +248,9 @@ impl ReviseDispositionRequest {
     pub fn new(
         belief_id: String,
         verdict: DetectionVerdict,
-        method: DerivationMethod,
+        method: Option<Method>,
         evidence: Vec<MemId>,
-        visibility: Option<Visibility>,
+        visibility: Option<Audience>,
         reason: String,
     ) -> Result<ReviseDispositionRequest, DetectError> {
         non_blank("belief_id", &belief_id)?;
@@ -289,6 +290,20 @@ pub(crate) fn non_blank(field: &str, value: &str) -> Result<(), DetectError> {
         ));
     }
     Ok(())
+}
+
+/// Refuses a `confidence` outside its range, or one a belief that came about by `method`
+/// cannot carry. The ledger judges a method that is not named, once it has decided it.
+pub(crate) fn checked_confidence(
+    confidence: f64,
+    method: Option<Method>,
+) -> Result<(), DetectError> {
+    let probabilistic =
+        (method == Some(Method::LlmSynthesis)).then_some(DerivationMethod::LlmSynthesis);
+    match validation::confidence_refusal(Some(confidence), probabilistic) {
+        Some(message) => Err(DetectError::invalid("confidence", message)),
+        None => Ok(()),
+    }
 }
 
 fn checked_evidence(evidence: &[MemId], op: &str) -> Result<(), DetectError> {
@@ -798,10 +813,10 @@ mod tests {
         ClaimRequest::new(
             logic.into(),
             technique.into(),
-            DerivationMethod::HumanAssertion,
+            Some(Method::HumanAssertion),
             confidence,
             ids(evidence),
-            Visibility::Private,
+            Audience::Private,
         )
         .expect_err("refused")
     }
@@ -821,9 +836,9 @@ mod tests {
         let err = DispositionRequest::new(
             "".into(),
             DetectionVerdict::TruePositive,
-            DerivationMethod::HumanAssertion,
+            Some(Method::HumanAssertion),
             vec![],
-            Visibility::Private,
+            Audience::Private,
         )
         .expect_err("refused");
         assert_eq!(field_of(err).0, "logic_id");
@@ -848,9 +863,9 @@ mod tests {
         let err = DispositionRequest::new(
             "detections/x".into(),
             DetectionVerdict::TruePositive,
-            DerivationMethod::HumanAssertion,
+            Some(Method::HumanAssertion),
             ids(&[""]),
-            Visibility::Private,
+            Audience::Private,
         )
         .expect_err("refused");
         assert_eq!(field_of(err).0, "evidence");
@@ -864,9 +879,9 @@ mod tests {
         let err = DispositionRequest::new(
             "detections/x".into(),
             DetectionVerdict::FalsePositive,
-            DerivationMethod::HumanAssertion,
+            Some(Method::HumanAssertion),
             ids(&["ev1", "ev1"]),
-            Visibility::Private,
+            Audience::Private,
         )
         .expect_err("refused");
         assert_eq!(
@@ -880,10 +895,10 @@ mod tests {
         let err = ClaimRequest::new(
             "detections/x".into(),
             "T1059".into(),
-            DerivationMethod::LlmSynthesis,
+            Some(Method::LlmSynthesis),
             1.0,
             vec![],
-            Visibility::Private,
+            Audience::Private,
         )
         .expect_err("refused");
         let (field, message) = field_of(err);
@@ -913,10 +928,10 @@ mod tests {
         let req = ClaimRequest::new(
             "detections/x".into(),
             "T1059".into(),
-            DerivationMethod::HumanAssertion,
+            Some(Method::HumanAssertion),
             1.0,
             ids(&["ev1"]),
-            Visibility::Private,
+            Audience::Private,
         )
         .expect("valid");
         assert_eq!(req.logic_id, "detections/x");

@@ -13,7 +13,7 @@ Counts the verdicts recorded on the detection `logic_id` over the last `window` 
 an integer greater than 0. It returns the precision: true positives over true plus false
 positives, `null` when both counts are 0. `benign-true` verdicts are counted in
 `benign_true` but kept out of the denominator. The counts are also split into
-`human_verified` (`user-stated` or `axiom` verdicts), `not_human_verified` and one
+`human_verified` (`user-stated` verdicts), `not_human_verified` and one
 `by_entrenchment` row per tier.
 
 ```javascript
