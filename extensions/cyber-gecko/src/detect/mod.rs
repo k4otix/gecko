@@ -3406,15 +3406,16 @@ mod tests {
         .await
         .expect("revised");
 
-        let kept: Vec<(bool, bool)> = edges
+        let kept: Vec<(bool, bool, bool)> = edges
             .ended()
             .iter()
-            .map(|c| (c.keep_assumptions, c.end.same_claim))
+            .map(|c| (c.keep_assumptions, c.keep_others, c.end.same_claim))
             .collect();
-        assert_eq!(kept, [(true, false)]);
+        assert_eq!(kept, [(true, false, false)]);
     }
 
-    /// catches: a promotion that keeps only one of its two kinds of link.
+    /// catches: a promotion that loses the assumptions or the mark, or that silently keeps an
+    /// edge of the claim it does not write.
     #[tokio::test]
     async fn a_promotion_carries_assumptions_and_the_mark() {
         let edges = RecordingEdges::default();
@@ -3427,12 +3428,12 @@ mod tests {
         .await
         .expect("promoted");
 
-        let kept: Vec<(bool, bool)> = edges
+        let kept: Vec<(bool, bool, bool)> = edges
             .ended()
             .iter()
-            .map(|c| (c.keep_assumptions, c.end.same_claim))
+            .map(|c| (c.keep_assumptions, c.keep_others, c.end.same_claim))
             .collect();
-        assert_eq!(kept, [(true, true)]);
+        assert_eq!(kept, [(true, false, true)]);
     }
 
     #[tokio::test]
