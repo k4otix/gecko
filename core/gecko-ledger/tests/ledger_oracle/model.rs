@@ -1,6 +1,6 @@
 //! The reference model of the ledger: a plain transcription of sections 2 to 5 of
 //! `verification/ledger/SPEC.md` for the operations and reads of
-//! [`gecko_extension_api::ledger`]. It never calls into `gecko_ledger`, so agreement
+//! [`gecko_extension_api::ledger`]; `answers` beside it has the views. It never calls into `gecko_ledger`, so agreement
 //! between the two is evidence about both.
 //!
 //! The model mints its own ids; a harness pairs them with the store's by the step that
@@ -10,10 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::Duration;
 use gecko_extension_api::ledger::{
-    ActorClass, Audience, CallOutcome, Contested, Draft, EndRequest, Ended, Method, Tier,
-    UnderminedBeliefs, Withdrawn, WithdrawnKind,
+    ActorClass, Audience, CallOutcome, Contested, Draft, EdgedEnd, EndRequest, Ended, Method, Tier,
+    Withdrawn, WithdrawnKind,
 };
-use gecko_extension_api::{AnomalyId, DateTime, EdgeId, MemId};
+use gecko_extension_api::{AnomalyId, BeliefEdge, DateTime, EdgeId, GraphValue, MemId};
 
 pub type T = DateTime;
 
@@ -21,12 +21,11 @@ pub type T = DateTime;
 /// between two stamps.
 pub const UNIT: Duration = Duration::microseconds(1);
 
-/// What the model says of the beliefs a write undermined: nothing. Live tests of the replies
-/// check those against tables.
-pub const UNMODELLED: Result<UnderminedBeliefs, String> = Ok(UnderminedBeliefs {
-    beliefs: Vec::new(),
-    more: false,
-});
+/// The relations that an extension attaches to beliefs, each linking one to a [`CONCEPT`].
+pub const RELATIONS: [&str; 2] = ["mark", "tick"];
+
+/// The one concept an extension edge can link a belief to.
+pub const CONCEPT: &str = "c1";
 
 /// A run: what the host fixes before any of its calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,7 +53,9 @@ pub enum Op {
     HostCall(CallOutcome),
     Observe,
     Assert(Draft),
+    AssertWithEdges(Draft, Vec<BeliefEdge>),
     End(EndRequest),
+    EndWithEdges(EdgedEnd),
     /// By edge id or anomaly id.
     Withdraw(String),
     Contest(Vec<MemId>),
@@ -106,6 +107,13 @@ pub enum Rule {
     RestsOnItself,
     RestingNotFound,
     AssumptionsNotFound,
+    /// The edges of a request, or what it drops, are not as declared.
+    UnfitEdges,
+    PlayersNotFound,
+    /// The form with edges says nothing of one that the ended belief has.
+    EdgeLost,
+    /// A plain end would replace, or a withdrawal end, a belief with an extension edge.
+    ExtensionEdge,
 }
 
 /// The error kind of a refusal, with what SPEC 4.1 says it carries.
@@ -191,6 +199,8 @@ fn distinct(ids: &[MemId]) -> bool {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Belief {
+    pub text: String,
+    pub confidence: Option<f64>,
     pub owner: &'static str,
     pub visibility: Audience,
     pub method: Method,
@@ -198,6 +208,8 @@ pub struct Belief {
     pub valid_to: Option<T>,
     pub created: T,
     pub evidence: Vec<MemId>,
+    /// The relations of its extension edges.
+    pub relations: BTreeSet<String>,
 }
 
 impl Belief {
@@ -221,8 +233,20 @@ pub struct Edge {
     pub link: Link,
     pub actor: &'static str,
     pub class: ActorClass,
+    /// The [id](Run::id) of the run that wrote it.
+    pub run: &'static str,
+    /// Why, for an ending whose request says so.
+    pub reason: Option<String>,
     pub created: T,
-    pub withdrawn: Option<T>,
+    pub withdrawn: Option<Withdrawal>,
+}
+
+/// Who withdrew an edge, and when.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Withdrawal {
+    pub at: T,
+    pub actor: &'static str,
+    pub run: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -245,10 +269,10 @@ pub enum Link {
 
 impl Edge {
     /// In force at recorded time `c`, or by all that is recorded when `c` is `None`.
-    fn in_force(&self, c: Option<T>) -> bool {
+    pub fn in_force(&self, c: Option<T>) -> bool {
         match c {
             None => self.withdrawn.is_none(),
-            Some(c) => self.created <= c && self.withdrawn.is_none_or(|w| c < w),
+            Some(c) => self.created <= c && self.withdrawn.is_none_or(|w| c < w.at),
         }
     }
 }
@@ -311,8 +335,26 @@ impl Model {
                 self.episodes.insert(id.clone(), step.run.actor);
                 Ok(Reply::Observed(id))
             }
-            Op::Assert(draft) => self.assert(step, draft).map(Reply::Asserted),
-            Op::End(request) => self.end(step, request).map(Reply::Ended),
+            Op::Assert(draft) => self.assert(step, draft, &[]).map(Reply::Asserted),
+            Op::AssertWithEdges(draft, edges) => {
+                valid(!edges.is_empty() && fitting(edges), Rule::UnfitEdges)?;
+                self.assert(step, draft, edges).map(Reply::Asserted)
+            }
+            Op::End(request) => self.end(step, request, None).map(Reply::Ended),
+            Op::EndWithEdges(request) => {
+                let dropped = &request.dropped;
+                let known = |r: &String| RELATIONS.contains(&r.as_str());
+                let written = |r: &String| request.written.iter().any(|e| e.relation == *r);
+                valid(
+                    request.end.successor.is_some()
+                        && fitting(&request.written)
+                        && dropped.iter().all(|r| known(r) && !written(r))
+                        && dropped.iter().collect::<BTreeSet<_>>().len() == dropped.len(),
+                    Rule::UnfitEdges,
+                )?;
+                let ended = self.end(step, &request.end, Some(request));
+                ended.map(Reply::Ended)
+            }
             Op::Withdraw(id) => self.withdraw(step, id).map(Reply::Withdrawn),
             Op::Contest(claims) => self.contest(step, claims).map(Reply::Contested),
             Op::RestsOn {
@@ -324,10 +366,11 @@ impl Model {
         }
     }
 
-    /// SPEC 4.5.
-    fn assert(&mut self, step: &Step, draft: &Draft) -> Outcome<MemId> {
+    /// SPEC 4.5. A plain assert has no `edges`.
+    fn assert(&mut self, step: &Step, draft: &Draft, edges: &[BeliefEdge]) -> Outcome<MemId> {
         check_draft(step.run.class, draft, step.time)?;
         let method = self.check_evidence(step.run, draft)?;
+        check_players(edges)?;
         self.move_head(step.stamp);
         Ok(self.write_belief(
             step,
@@ -335,11 +378,17 @@ impl Model {
             method,
             draft.visibility.unwrap_or(Audience::Private),
             (draft.valid_from.unwrap_or(step.time), draft.valid_to),
+            edges,
         ))
     }
 
-    /// SPEC 4.6.
-    fn end(&mut self, step: &Step, request: &EndRequest) -> Outcome<Ended> {
+    /// SPEC 4.6. `edged` is the whole request of the form with extension edges.
+    fn end(
+        &mut self,
+        step: &Step,
+        request: &EndRequest,
+        edged: Option<&EdgedEnd>,
+    ) -> Outcome<Ended> {
         let EndRequest {
             id,
             successor,
@@ -348,6 +397,9 @@ impl Model {
             reason: _,
             max_tier,
         } = request;
+        let written = edged.map_or(&[][..], |edged| &edged.written);
+        let dropped = edged.map_or(&[][..], |edged| &edged.dropped);
+        let keeps_assumptions = *same_claim || edged.is_some_and(|edged| edged.keep_assumptions);
         let default_start = effective_at.unwrap_or(step.time);
         valid(
             !same_claim || (successor.is_some() && effective_at.is_none()),
@@ -404,6 +456,18 @@ impl Model {
                 Rule::VisibilityNeverNarrows,
                 "visibility",
             )?;
+            allowed(
+                old.relations
+                    .iter()
+                    .all(|r| dropped.contains(r) || written.iter().any(|e| e.relation == *r)),
+                if edged.is_some() {
+                    Rule::EdgeLost
+                } else {
+                    Rule::ExtensionEdge
+                },
+                "id",
+            )?;
+            check_players(written)?;
             let window = match (draft.valid_from, draft.valid_to, effective_at) {
                 (None, None, None) => (old.valid_from, old.valid_to),
                 (None, None, Some(at)) => (*at, None),
@@ -414,7 +478,7 @@ impl Model {
 
         self.move_head(step.stamp);
         let successor = replacement.map(|(draft, method, visibility, window)| {
-            self.write_belief(step, draft, method, visibility, window)
+            self.write_belief(step, draft, method, visibility, window, written)
         });
         let effective = effective_at.filter(|at| *at != old.valid_from);
         let edge = self.write_edge(
@@ -426,7 +490,7 @@ impl Model {
                 same_claim: *same_claim,
             },
         );
-        if let (true, Some(successor)) = (same_claim, &successor) {
+        if let (true, Some(successor)) = (keeps_assumptions, &successor) {
             let kept: Vec<MemId> = self
                 .assumptions(id)
                 .into_iter()
@@ -448,7 +512,7 @@ impl Model {
             edge,
             successor,
             effective_at: effective,
-            undermined: UNMODELLED,
+            undermined: Ok(self.left_undermined(step, id)),
         })
     }
 
@@ -501,10 +565,19 @@ impl Model {
                 Rule::SuccessorHasEnding,
                 "id",
             )?;
+            allowed(
+                self.beliefs[successor].relations.is_empty(),
+                Rule::ExtensionEdge,
+                "id",
+            )?;
         }
 
         self.move_head(step.stamp);
-        self.edges[at].withdrawn = Some(step.stamp);
+        self.edges[at].withdrawn = Some(Withdrawal {
+            at: step.stamp,
+            actor: run.actor,
+            run: run.id,
+        });
         let ended_successor = successor.map(|successor| {
             let ending = Link::Ending {
                 ended: successor.clone(),
@@ -514,12 +587,15 @@ impl Model {
             };
             (successor, self.write_edge(step, ending))
         });
+        let undermined = ended_successor
+            .as_ref()
+            .map(|(b, _)| self.left_undermined(step, b));
         Ok(Withdrawn {
             edge: edge.id,
             kind,
             restored,
             ended_successor,
-            undermined: UNMODELLED,
+            undermined: Ok(undermined.unwrap_or_default()),
         })
     }
 
@@ -651,12 +727,15 @@ impl Model {
         method: Method,
         visibility: Audience,
         (valid_from, valid_to): (T, Option<T>),
+        edges: &[BeliefEdge],
     ) -> MemId {
         let id = MemId::new(format!("b{:03}", self.beliefs.len()));
         self.store_observations(&draft.evidence);
         self.beliefs.insert(
             id.clone(),
             Belief {
+                text: draft.text.clone(),
+                confidence: draft.confidence,
                 owner: step.run.actor,
                 visibility,
                 method,
@@ -664,6 +743,7 @@ impl Model {
                 valid_to,
                 created: step.stamp,
                 evidence: draft.evidence.clone(),
+                relations: edges.iter().map(|e| e.relation.clone()).collect(),
             },
         );
         id
@@ -671,11 +751,20 @@ impl Model {
 
     fn write_edge(&mut self, step: &Step, link: Link) -> EdgeId {
         let id = EdgeId::new(format!("x{:03}", self.edges.len()));
+        let reason = match (&step.op, &link) {
+            (
+                Op::End(request) | Op::EndWithEdges(EdgedEnd { end: request, .. }),
+                Link::Ending { .. },
+            ) => request.reason.clone(),
+            _ => None,
+        };
         self.edges.push(Edge {
             id: id.clone(),
             link,
             actor: step.run.actor,
             class: step.run.class,
+            run: step.run.id,
+            reason,
             created: step.stamp,
             withdrawn: None,
         });
@@ -689,6 +778,28 @@ impl Model {
             }
         }
     }
+}
+
+/// Whether each of `edges` is of a declared relation. The generator gets the rest of an edge
+/// right.
+fn fitting(edges: &[BeliefEdge]) -> bool {
+    edges
+        .iter()
+        .all(|e| RELATIONS.contains(&e.relation.as_str()))
+}
+
+/// Requires every node that `edges` link to exist.
+fn check_players(edges: &[BeliefEdge]) -> Outcome<()> {
+    let mut missing: Vec<MemId> = Vec::new();
+    for (_, key) in edges.iter().flat_map(|e| &e.players) {
+        let GraphValue::String(key) = key else {
+            unreachable!("concepts are named by text")
+        };
+        if key != CONCEPT && !missing.iter().any(|id| id.as_str() == key) {
+            missing.push(MemId::new(key));
+        }
+    }
+    found(missing, Rule::PlayersNotFound, "edges")
 }
 
 /// D1 to D5.
@@ -764,7 +875,8 @@ impl Model {
 
 pub struct Ending<'a> {
     pub successor: Option<&'a MemId>,
-    effective: Option<T>,
+    pub effective: Option<T>,
+    pub same_claim: bool,
 }
 
 impl Model {
@@ -775,12 +887,13 @@ impl Model {
                 ended,
                 successor,
                 effective,
-                ..
+                same_claim,
             } if ended == b && e.in_force(c) => Some((
                 &e.id,
                 Ending {
                     successor: successor.as_ref(),
                     effective: *effective,
+                    same_claim: *same_claim,
                 },
             )),
             _ => None,
@@ -856,17 +969,24 @@ impl Model {
     fn hop(&self, x: &MemId) -> BTreeSet<MemId> {
         let mut reached = BTreeSet::new();
         for version in self.versions(x, Direction::Earlier) {
-            for (d, belief) in &self.beliefs {
-                if belief.evidence.contains(&version) || self.assumptions(d).contains(&version) {
-                    reached.extend(self.versions(d, Direction::Later));
-                }
+            for d in self.depends(&version) {
+                reached.extend(self.versions(&d, Direction::Later));
             }
         }
         reached
     }
 
+    /// The beliefs that cite `x`, or rest on it by an edge in force.
+    pub fn depends(&self, x: &MemId) -> BTreeSet<MemId> {
+        let beliefs = self.beliefs.iter();
+        beliefs
+            .filter(|(d, belief)| belief.evidence.contains(x) || self.assumptions(d).contains(x))
+            .map(|(d, _)| d.clone())
+            .collect()
+    }
+
     /// `x` and the beliefs that version steps reach from it.
-    fn versions(&self, x: &MemId, direction: Direction) -> BTreeSet<MemId> {
+    pub fn versions(&self, x: &MemId, direction: Direction) -> BTreeSet<MemId> {
         let mut reached = BTreeSet::from([x.clone()]);
         loop {
             let further: Vec<MemId> = self
@@ -912,7 +1032,7 @@ impl Model {
             {
                 found.world.extend(around(at));
             }
-            let stamps = std::iter::once(e.created).chain(e.withdrawn);
+            let stamps = std::iter::once(e.created).chain(e.withdrawn.map(|w| w.at));
             found.recorded.extend(stamps.flat_map(around));
         }
         found
@@ -920,7 +1040,7 @@ impl Model {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum Direction {
+pub enum Direction {
     Earlier,
     Later,
 }

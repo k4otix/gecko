@@ -2,6 +2,7 @@
 //! generator of the operation sequences it is compared over, and that comparison with the
 //! ledger in a live TypeDB. The model, the generator and their own tests need no database.
 
+mod answers;
 mod batched;
 mod cases;
 mod check;
@@ -13,6 +14,7 @@ mod instants;
 mod model;
 mod ops;
 mod situations;
+mod views;
 mod witness;
 
 use std::sync::Mutex;
@@ -135,11 +137,11 @@ fn a_write_changes_nothing_recorded_before_it() {
 const DATABASES: usize = 4;
 
 /// The cases of the live comparison unless the environment names others.
-const LIVE: usize = 16;
+const LIVE: usize = 20;
 
 /// SPEC 3 to 5, over generated sequences on a live TypeDB.
-/// catches: a ledger that accepts, refuses, answers, stores or believes anything else than
-/// the specification says.
+/// catches: a ledger that accepts, refuses, answers, stores, believes or shows anything else
+/// than the specification says.
 #[test]
 fn the_ledger_does_what_the_model_does() {
     let cases = live_cases(|| choose(LIVE, &coverage()));
@@ -147,6 +149,7 @@ fn the_ledger_does_what_the_model_does() {
     let total = Mutex::new(Tally::default());
     Queue::drain(&cases, DATABASES, async |queue| {
         common::with_ledger(async |db| {
+            db.define(common::extension::PAIR.schema).await;
             let mut tally = Tally::default();
             queue
                 .run(async |plans, trace| check::compare(db, plans, pairs, trace, &mut tally).await)
@@ -175,5 +178,6 @@ fn the_ledger_does_what_the_model_does() {
             "{} radii had members",
             tally.dependents
         );
+        assert_eq!(tally.views.unmet(), [""; 0], "never shown");
     }
 }

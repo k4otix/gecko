@@ -548,6 +548,7 @@ Outside the subset, or not compared:
 | an ending is final | it can be withdrawn |
 | a belief cannot be ended at a date without a successor | `effective_at` alone |
 | a plain supersede takes no evidence | a successor may cite evidence |
+| `assert_belief_with_edges` accepts an empty list of edges | `assert_with_edges` needs at least one |
 | carrying assumptions and marking the same claim are independent for every writer-level caller | `same_claim` always copies; only the extension form copies without the mark |
 | a second end is refused after the checks of the successor; a time outside the window last of all | the order of 4.6. Compare acceptance, not the kind of refusal. |
 | narrowing visibility and dropping an extension edge give `InvalidInput` | `Refused`, which names the field |

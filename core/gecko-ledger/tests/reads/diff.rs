@@ -11,22 +11,12 @@ use proptest::strategy::{Strategy, ValueTree};
 use proptest::test_runner::{Config, RngSeed, TestRunner};
 use serde_json::to_value;
 
+use crate::answers::Change;
 use crate::common::seed::{Belief, By, Row, by};
 use crate::common::{Db, RUN_TIME, at, with_ledger};
 use crate::model::{Link, Model};
 use crate::ops::{self, READERS, sequence};
 use crate::views::{History, READER};
-
-/// Why a belief holds at one point and not at another (SPEC 5.8).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Change {
-    Learned,
-    Restored,
-    BecameEffective,
-    Superseded,
-    Retracted,
-    Expired,
-}
 
 /// Beliefs by id, each with why it changed.
 type Changes<'a> = &'a [(&'a str, Change)];
@@ -249,36 +239,6 @@ async fn a_diff_names_what_changed_and_why() {
     .await;
 }
 
-/// The beliefs `reader` sees whose holding differs between world time `t1` by what was
-/// recorded up to `c1`, and `t2` up to `c2`, or by all that is recorded without a `c2`.
-fn expected(
-    model: &Model,
-    reader: &str,
-    (t1, c1): (DateTime, DateTime),
-    (t2, c2): (DateTime, Option<DateTime>),
-) -> BTreeMap<MemId, Change> {
-    let mut changes = BTreeMap::new();
-    for (b, belief) in &model.beliefs {
-        if !model.sees_belief(reader, b) {
-            continue;
-        }
-        let after = c2.map_or_else(|| model.holds(b, t2), |c2| model.held(b, t2, c2));
-        let change = match (model.held(b, t1, c1), after) {
-            (false, true) if belief.created > c1 => Change::Learned,
-            (false, true) if !model.held(b, t2, c1) => Change::Restored,
-            (false, true) => Change::BecameEffective,
-            (true, false) => match model.ending(b, c2) {
-                Some((_, ending)) if ending.successor.is_some() => Change::Superseded,
-                Some(_) => Change::Retracted,
-                None => Change::Expired,
-            },
-            _ => continue,
-        };
-        changes.insert(b.clone(), change);
-    }
-    changes
-}
-
 const SEED: u64 = 0x6469_6666;
 const HISTORIES: usize = 12;
 const COMPARISONS: usize = 60;
@@ -327,7 +287,7 @@ fn rows(model: &Model, prefix: &str) -> Vec<Row<'static>> {
         if let Some(withdrawn) = edge.withdrawn {
             rows.push(Row::Withdrawal {
                 edge: named(edge.id.as_str()),
-                by: By::default().created(withdrawn),
+                by: By::default().created(withdrawn.at),
             });
         }
     }
@@ -397,7 +357,7 @@ async fn a_diff_is_that_of_the_model() {
             for reader in READERS {
                 let changed: BTreeMap<MemId, Change> = (models.iter())
                     .flat_map(|(prefix, model)| {
-                        (expected(model, reader, before, after).into_iter())
+                        (model.diff(reader, before, after).into_iter())
                             .map(move |(id, change)| (MemId::new(format!("{prefix}{id}")), change))
                     })
                     .collect();
