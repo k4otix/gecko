@@ -7,10 +7,12 @@ license = "Apache-2.0"
 
 [dependencies]
 anyhow = "1"
+chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 gecko-engine = { path = "../../core/gecko-engine", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+typedb-driver = "=3.16.0-rc0"
 ulid = "3"
 
 [profile.dev]

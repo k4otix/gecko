@@ -1378,10 +1378,12 @@ name = "ledger-probe"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "futures-util",
  "gecko-engine",
  "tokio",
+ "typedb-driver",
  "ulid",
 ]
 
