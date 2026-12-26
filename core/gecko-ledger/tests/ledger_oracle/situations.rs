@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use gecko_extension_api::MemId;
-use gecko_extension_api::ledger::{CallOutcome, EdgedEnd, EndRequest, WithdrawnKind};
+use gecko_extension_api::ledger::{ActorClass, CallOutcome, EdgedEnd, EndRequest, WithdrawnKind};
 
 use crate::cases::Taken;
 use crate::model::{Link, Model, Op, RELATIONS, Reply, Rule};
@@ -46,6 +46,8 @@ pub enum Situation {
     EndingWithdrawn,
     ScheduledEndingWithdrawn,
     SuccessorEndedByWithdrawal,
+    /// So did a person's, who retracted the successor by it.
+    SuccessorEndedByAPerson,
     /// A withdrawal ended a successor that other beliefs are left resting on.
     WithdrawalUndermines,
     /// A withdrawn contradiction of which a reader sees two claims, and not all.
@@ -86,7 +88,7 @@ pub enum Situation {
 }
 
 impl Situation {
-    pub const ALL: [Self; 45] = [
+    pub const ALL: [Self; 46] = [
         Self::CitesPendingOk,
         Self::CitesPendingError,
         Self::CitesStoredObservation,
@@ -111,6 +113,7 @@ impl Situation {
         Self::EndingWithdrawn,
         Self::ScheduledEndingWithdrawn,
         Self::SuccessorEndedByWithdrawal,
+        Self::SuccessorEndedByAPerson,
         Self::WithdrawalUndermines,
         Self::HiddenClaimWithdrawn,
         Self::Dependents,
@@ -378,6 +381,9 @@ fn withdrawal(taken: &Taken, after: &Model, met: &mut BTreeSet<Situation>) {
     }
     if withdrawn.ended_successor.is_some() {
         met.insert(Situation::SuccessorEndedByWithdrawal);
+        if taken.step.run.class == ActorClass::Human {
+            met.insert(Situation::SuccessorEndedByAPerson);
+        }
     }
     let undermined = withdrawn.undermined.as_ref();
     if undermined.is_ok_and(|undermined| !undermined.beliefs.is_empty()) {

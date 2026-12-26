@@ -908,6 +908,39 @@ impl Model {
                 .is_none_or(|(_, ending)| ending.effective.is_some_and(|e| t < e))
     }
 
+    /// Whether a person ended belief `b` as never having held, and did not only reword it.
+    pub fn retracted_by_person(&self, b: &MemId) -> bool {
+        self.ending(b, None).is_some_and(|(edge, ending)| {
+            let class = self.edges.iter().find(|e| e.id == *edge).map(|e| e.class);
+            class == Some(ActorClass::Human) && ending.effective.is_none() && !ending.same_claim
+        })
+    }
+
+    /// The beliefs whose embedding the operations leave in place (SPEC 4.6, 4.7).
+    pub fn embedded(&self) -> BTreeSet<MemId> {
+        let kept = |b: &&MemId| match self.ending(b, None) {
+            Some((_, ending)) => ending.effective.is_some() || self.retracted_by_person(b),
+            None => true,
+        };
+        self.beliefs.keys().filter(kept).cloned().collect()
+    }
+
+    /// The beliefs that have an embedding after a rebuild at `now`: those that hold or may
+    /// hold later, and those that a person retracted.
+    pub fn embedded_by_rebuild(&self, now: T) -> BTreeSet<MemId> {
+        let wanted = |b: &&MemId| {
+            let ending = self.ending(b, None).map(|(_, ending)| ending.effective);
+            let last = match ending {
+                Some(None) => return self.retracted_by_person(b),
+                Some(Some(effective)) => Some(effective),
+                None => None,
+            };
+            let ends = [self.beliefs[*b].valid_to, last];
+            ends.into_iter().flatten().all(|end| now < end)
+        };
+        self.beliefs.keys().filter(wanted).cloned().collect()
+    }
+
     /// Whether belief `b` holds at world time `t`, by all that is recorded.
     pub fn holds(&self, b: &MemId, t: T) -> bool {
         self.stands(b, t, None)

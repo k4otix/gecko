@@ -444,6 +444,51 @@ async fn an_agent_is_told_what_a_person_retracted() {
     .await;
 }
 
+/// catches: retracted beliefs left out of the ten at most or of the flag for more, and the two
+/// kinds listed one after the other and not by similarity and then id.
+#[tokio::test]
+async fn retracted_and_holding_beliefs_share_one_list() {
+    with_ledger(async |db| {
+        let near = [
+            ("a-holds", 0.99),
+            ("b-retracted", 0.99),
+            ("c-holds", 0.98),
+            ("d-retracted", 0.97),
+            ("e-holds", 0.965),
+            ("f-retracted", 0.96),
+            ("g-holds", 0.955),
+            ("h-retracted", 0.95),
+            ("i-holds", 0.945),
+            ("j-retracted", 0.94),
+        ];
+        let expected: Vec<&str> = near.iter().map(|(id, _)| *id).collect();
+        let seed = async |ids: &[(&str, f64)]| {
+            let mut rows = Vec::new();
+            for (id, _) in ids {
+                rows.push(Row::Belief(Belief {
+                    id,
+                    ..Belief::default()
+                }));
+                if id.ends_with("retracted") {
+                    rows.push(ending(id, None));
+                }
+            }
+            db.seed(&rows).await;
+            db.embed(MODEL, ids).await;
+        };
+        let ledger = db.ledger_with(&[]);
+        let ctx = agent("a");
+        for (more, seeded) in [(false, &near[..]), (true, &[("k-retracted", 0.93)][..])] {
+            seed(seeded).await;
+            let new = request(draft(&ctx, QUERY, &[]));
+            let found = duplicates(ledger.assert_request(&ctx, new).await.unwrap());
+            let ids: Vec<&str> = found.beliefs.iter().map(|b| b.id.as_str()).collect();
+            assert_eq!((ids, found.more), (expected.clone(), more));
+        }
+    })
+    .await;
+}
+
 /// catches: a warning lost with the embedding of the retracted belief, when it is ended or by
 /// a rebuild, and a reason not passed on.
 #[tokio::test]

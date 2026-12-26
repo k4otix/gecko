@@ -603,6 +603,37 @@ async fn a_belief_brought_back_gets_its_embedding_again() {
     .await;
 }
 
+/// catches: a successor that a person gave up stripped of the embedding that warns who says it
+/// again, and an embedding paid for a retracted belief that still has its own.
+#[tokio::test]
+async fn a_person_who_brings_a_belief_back_retracts_its_successor() {
+    with_ledger(async |db| {
+        let embedder = CountingEmbedder::new();
+        let ledger = Ledger::new(db.store.clone(), Some(embedder.clone()));
+        let ctx = human("a");
+        let old = ledger.assert(&ctx, draft(&ctx, "old", &[])).await.unwrap();
+        let request = EndRequest {
+            id: old.clone(),
+            successor: Some(draft(&ctx, "new", &[])),
+            effective_at: None,
+            same_claim: false,
+            reason: None,
+            max_tier: None,
+        };
+        let ended = ledger.end(&ctx, request).await.unwrap();
+        let successor = ended.successor.unwrap();
+
+        let before = embedder.embedded();
+        let edge = ended.edge.as_str();
+        ledger.withdraw(&ctx, edge, None).await.unwrap();
+        assert_eq!(embedder.embedded(), before);
+        let model = Some(embedder.model_id().to_string());
+        assert_eq!(db.embedding_model(&old).await, model);
+        assert_eq!(db.embedding_model(&successor).await, model);
+    })
+    .await;
+}
+
 /// catches: a withdrawal that commits although, after its checks, another process ended the
 /// successor, which would then have two endings, or withdrew the same edge.
 #[tokio::test]

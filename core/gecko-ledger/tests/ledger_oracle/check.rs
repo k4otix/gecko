@@ -4,7 +4,8 @@
 use std::collections::BTreeSet;
 
 use gecko_extension_api::ledger::{EdgedEnd, Ended, UnderminedBeliefs, Withdrawn};
-use gecko_extension_api::{EndedBelief, EndedState, EpistemicError, MemId};
+use gecko_extension_api::{Embedder, EndedBelief, EndedState, EpistemicError, MemId};
+use gecko_semantic_index::StubEmbedder;
 
 use crate::cases::{Failure, Taken, Trace, Walk};
 use crate::common::{Counts, Db};
@@ -31,6 +32,10 @@ pub struct Tally {
     /// Blast radii with a member.
     pub dependents: usize,
     pub views: Shown,
+    /// Comparisons in which a belief that a person retracted kept its embedding.
+    pub kept_retracted: usize,
+    /// Comparisons in which a belief had lost its embedding.
+    pub lost: usize,
 }
 
 impl Tally {
@@ -43,6 +48,8 @@ impl Tally {
         self.inhabited += other.inhabited;
         self.dependents += other.dependents;
         self.views.add(&other.views);
+        self.kept_retracted += other.kept_retracted;
+        self.lost += other.lost;
     }
 }
 
@@ -73,6 +80,7 @@ pub async fn compare(
         let answer = live.apply(&taken.step).await;
         compare_answers(&mut live, &walk.model, &taken, answer).await?;
         contents = compare_contents(db, &taken, &walk.model, &contents).await?;
+        compare_embedded(&live, &walk.model, tally).await?;
         tally.steps.record(&taken, &walk.model);
         let times = Instants::after(&taken, &walk.model);
         compare_reads(&live, &walk.model, &times, tally).await?;
@@ -87,6 +95,7 @@ pub async fn compare(
         compare_single_reads(&live, &walk.model, time).await?;
         views::compare(&live, &walk.model, time, 8, &mut tally.views).await?;
         views::compare_single(&live, &walk.model, time).await?;
+        compare_rebuild(&live, &walk.model, time).await?;
     }
     tally.cases += 1;
     Ok(())
@@ -301,6 +310,49 @@ async fn pair_copies(live: &mut Live, after: &Model, reply: &Reply) -> Result<()
 }
 
 // ── what a step leaves behind ────────────────────────────────────────────────
+
+/// Compares which beliefs have an embedding.
+async fn compare_embedded(live: &Live, model: &Model, tally: &mut Tally) -> Result<(), Failure> {
+    let (expected, stored) = (model.embedded(), live.embedded().await?);
+    if stored != expected {
+        let what = "the beliefs with an embedding";
+        return Err(differ(what, expected, format!("{stored:?}")));
+    }
+    let kept = expected.iter().any(|b| model.retracted_by_person(b));
+    tally.kept_retracted += usize::from(kept);
+    tally.lost += usize::from(expected.len() < model.beliefs.len());
+    Ok(())
+}
+
+/// Compares what a rebuild at `now` finds to do, and which beliefs have an embedding after it.
+async fn compare_rebuild(live: &Live, model: &Model, now: T) -> Result<(), Failure> {
+    let (before, expected) = (model.embedded(), model.embedded_by_rebuild(now));
+    let todo = [
+        expected.difference(&before).count() as u64,
+        before.difference(&expected).count() as u64,
+    ];
+    let fault = |e| unexpected("the rebuild of the embeddings", &e);
+    let status = live
+        .ledger
+        .embedding_status(StubEmbedder::new(1024).model_id(), now)
+        .await;
+    let status = status.map_err(fault)?;
+    let done = live.ledger.rebuild_embeddings(false, now).await;
+    let done = done.map_err(fault)?;
+    if [status.missing + status.mismatched, status.stale] != todo
+        || [done.reembedded + done.failures, done.pruned] != todo
+    {
+        let what = format!("what a rebuild at {now} embeds and prunes");
+        return Err(differ(what, todo, format!("{status:?}, {done:?}")));
+    }
+    let stored = live.embedded().await?;
+    if stored == expected {
+        Ok(())
+    } else {
+        let what = format!("the beliefs with an embedding after a rebuild at {now}");
+        Err(differ(what, expected, format!("{stored:?}")))
+    }
+}
 
 /// Compares how much the graph holds and where its head is, and returns that. It held
 /// `earlier` before the step.
