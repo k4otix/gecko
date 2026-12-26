@@ -4,10 +4,7 @@
 //! address and database name first and deletes the database afterwards.
 
 mod head;
-mod reads;
 mod recursion;
-mod seed;
-mod stores;
 
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, resume_unwind};
@@ -42,10 +39,6 @@ struct Cli {
 enum Command {
     /// Define the candidate schema in a fresh database.
     Schema,
-    /// Probe reads.
-    Reads,
-    /// Time the public reads of both stores over one written history.
-    Stores,
     /// Probe recursion.
     Recursion,
     /// Probe the ledger head.
@@ -179,8 +172,6 @@ async fn main() -> anyhow::Result<()> {
             })
             .await
         }
-        Command::Reads => reads::run(&cli.addr).await,
-        Command::Stores => stores::run(&cli.addr).await,
         Command::Recursion => with_probe_db(&cli.addr, &[CANDIDATE_SCHEMA], recursion::run).await,
         Command::Head => with_probe_db(&cli.addr, &[CANDIDATE_SCHEMA], head::run).await,
     }
