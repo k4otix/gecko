@@ -421,6 +421,54 @@ async fn an_end_is_refused_by_the_first_check_it_fails() {
     .await;
 }
 
+/// catches: a limit that refuses what lies exactly at it, and a successor's own visibility
+/// refused or ignored where it narrows nothing.
+#[tokio::test]
+async fn an_end_is_allowed_up_to_its_limits() {
+    with_ledger(async |db| {
+        let private = |id| {
+            Row::Belief(Belief {
+                id,
+                by: by("a"),
+                visibility: Audience::Private,
+                ..Belief::default()
+            })
+        };
+        db.seed(&[
+            Row::Belief(Belief {
+                id: "tool",
+                method: Method::ExternalTool,
+                ..Belief::default()
+            }),
+            private("kept"),
+            private("shared"),
+        ])
+        .await;
+        let ledger = db.ledger();
+        let human = human("a");
+
+        let request = EndRequest {
+            max_tier: Some(Tier::ToolDerived),
+            ..retraction("tool")
+        };
+        ledger.end(&human, request).await.expect("at the limit");
+
+        for (id, visibility, stored) in [
+            ("kept", Audience::Private, "private"),
+            ("shared", Audience::Team, "team"),
+        ] {
+            let successor = Draft {
+                visibility: Some(visibility),
+                ..draft(&human, "t", &[])
+            };
+            let ended = ledger.end(&human, replacement(id, successor)).await;
+            let successor = ended.expect(id).successor.unwrap();
+            assert_eq!(belief(db, &successor).await["visibility"], stored, "{id}");
+        }
+    })
+    .await;
+}
+
 /// The one ending of `ended` that is in force.
 async fn ending(db: &Db, ended: &MemId) -> Value {
     let mut docs = db

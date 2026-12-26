@@ -57,6 +57,7 @@ async fn a_withdrawal_is_refused_by_the_first_check_it_fails() {
         let withdrawal = |edge| Row::Withdrawal { edge, by: by("b") };
         db.seed(&[
             belief("stated", Method::HumanAssertion, Audience::Team),
+            belief("stated-too", Method::HumanAssertion, Audience::Team),
             belief("hidden", Method::LlmSynthesis, Audience::Private),
             belief("hidden-too", Method::LlmSynthesis, Audience::Private),
             Row::Episode {
@@ -93,6 +94,7 @@ async fn a_withdrawal_is_refused_by_the_first_check_it_fails() {
             ending("humans-hidden", by("b"), "hidden-too", None),
             ending("humans-stated", by("b"), "stated", None),
             ending("from-above", mine, "old3", Some("stated")),
+            ending("of-above", mine, "stated-too", None),
             rests_on("rests-above", others, "stated", "x"),
             rests_on("anothers", others, "x", "y"),
             contradiction("anothers-claims", others, "an-anothers", &["x", "y"]),
@@ -174,6 +176,7 @@ async fn a_withdrawal_is_refused_by_the_first_check_it_fails() {
                 "humans",
                 Denied("a human wrote"),
             ),
+            ("4 ended", &agent, "of-above", Denied("an agent may act")),
             (
                 "4 successor",
                 &agent,
@@ -281,9 +284,9 @@ async fn withdrawals(db: &Db, ctx: &RunContext) -> Vec<serde_json::Value> {
 }
 
 /// catches: a withdrawal of the wrong edge, or one refused to those it is open to: an agent
-/// for what it wrote itself, a human for anything, also past a claim they cannot see.
+/// for what it wrote itself and for any agent's ending, a human for anything, also past a claim they cannot see.
 #[tokio::test]
-async fn assumptions_and_contradictions_are_withdrawn_by_their_writer_or_a_human() {
+async fn a_withdrawal_is_open_to_those_the_rules_name() {
     with_ledger(async |db| {
         let llm = |id| {
             Row::Belief(Belief {
@@ -308,6 +311,15 @@ async fn assumptions_and_contradictions_are_withdrawn_by_their_writer_or_a_human
         db.seed(&[
             llm("x"),
             llm("y"),
+            llm("ended"),
+            Row::Ending {
+                edge: "anothers-ending",
+                by: agents("b"),
+                ended: "ended",
+                successor: None,
+                effective_at: None,
+                same_claim: false,
+            },
             Row::Belief(Belief {
                 id: "stated",
                 ..Belief::default()
@@ -376,6 +388,13 @@ async fn assumptions_and_contradictions_are_withdrawn_by_their_writer_or_a_human
                 "{id}"
             );
         }
+
+        // An ending is not its writer's: any agent may withdraw it within its cap.
+        let reply = ledger
+            .withdraw(&agent("a"), "anothers-ending", None)
+            .await
+            .unwrap();
+        assert_eq!(reply.restored, Some(mem("ended")));
     })
     .await;
 }

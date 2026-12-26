@@ -2,7 +2,7 @@
 
 use chrono::TimeDelta;
 use gecko_extension_api::ledger::{Audience, LedgerReader};
-use gecko_extension_api::{EpistemicError, MemId};
+use gecko_extension_api::{EpistemicError, GraphStore, GraphWrite, MemId};
 
 use crate::common::seed::{Belief, By, Row, by, mem};
 use crate::common::{RUN_TIME, at, human, refusal_of, with_ledger};
@@ -69,8 +69,10 @@ async fn blast_radius_crosses_versions_and_skips_withdrawn_edges() {
             "cites",
             "rests",
             "rests-no-more",
+            "both",
             "sibling",
             "disputes",
+            "informed",
             // Three versions of one claim, then a different one.
             "v1",
             "v2",
@@ -141,6 +143,14 @@ async fn blast_radius_crosses_versions_and_skips_withdrawn_edges() {
             rests("r-1", "rests", "direct"),
             rests("r-2", "rests-no-more", "direct"),
             withdraw("r-2"),
+            // Two edges to one source, and two paths: still one row.
+            cites("both", &["direct", "cites"]),
+            rests("r-3", "both", "direct"),
+            Row::Retrieval {
+                id: "recall",
+                by: By::default(),
+                surfaced: &["direct"],
+            },
             // It shares a source with `cites`, which makes neither depend on the other.
             cites("sibling", &["path"]),
             Row::Contradiction {
@@ -219,13 +229,24 @@ async fn blast_radius_crosses_versions_and_skips_withdrawn_edges() {
             rests("e-2", "on-w2", "e1"),
         ]);
         db.seed(&rows).await;
+        let informs = GraphWrite::plain(
+            "match $r isa retrieval-event, has concept-id \"recall\";
+               $b isa belief, has concept-id \"informed\";
+             insert informs-synthesis (retrieval: $r, synthesized: $b);",
+        );
+        db.store
+            .write(&[informs.expecting(1)])
+            .await
+            .expect("link the recall to a belief");
 
         let ledger = db.ledger();
         let reader: &dyn LedgerReader = &ledger;
         let ctx = human("reader");
         for (root, dependents) in [
-            ("cites", &[][..]),
-            ("direct", &["cites", "rests"]),
+            ("sibling", &[][..]),
+            ("cites", &["both"]),
+            // Not `informed`: a recall that returned `direct` makes nothing depend on it.
+            ("direct", &["both", "cites", "rests"]),
             // Dependents of every version up to the root, and neither the versions nor
             // the dependents of a later one.
             ("v1", &["on-v1"]),
@@ -244,6 +265,7 @@ async fn blast_radius_crosses_versions_and_skips_withdrawn_edges() {
             (
                 "path",
                 &[
+                    "both",
                     "cites",
                     "last-moment",
                     "past-hidden",
