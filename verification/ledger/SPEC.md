@@ -465,7 +465,7 @@ The run's facts, its actor class among them, and what it wrote that the reader m
 | P4 | The blast radius exists, and computing it terminates on cycles. It may shrink, since edges can be withdrawn. | its definition as a least fixed point | witness `blast_radius_follows_edges_in_force` |
 | I6 | A successor's tier is at least the ended belief's. | 4.6 rule 11 | model check I6 |
 | I7 | A `team` belief has no `private` successor. | 4.6 rule 12 | model check I7 |
-| P8 | A hidden target and a missing one are told alike. | one lookup, one text; near-duplicates list visible beliefs only | witness `hidden_and_missing_are_refused_alike`; crate test for the text |
+| P8 | A hidden target and a missing one are told alike. | one lookup, one text; near-duplicates list visible beliefs only | witnesses `hidden_and_missing_are_refused_alike` and `a_hidden_claim_does_not_keep_an_anomaly_in_a_humans_queue`; crate test for the text |
 | I9 | Run, actor, actor class and stamps are the host's. | no operation takes them as input | crate test |
 | I10 | No dependency read (5.4, 5.6, derivation chain) follows the retrieval ledger. | distinct relation types | crate test |
 | N1 | Every observation was written by the host for a call it executed. | 4.3 rule 1 | witness `only_the_host_observes`; crate test |
