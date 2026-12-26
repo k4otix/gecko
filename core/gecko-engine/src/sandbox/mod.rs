@@ -9,6 +9,7 @@ mod cancel;
 pub mod engine;
 mod log_pipe;
 pub mod mem_host;
+pub mod observe;
 pub mod wasm_executor;
 pub mod wasm_pool;
 

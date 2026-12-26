@@ -27,6 +27,7 @@ constructor the Assembler can register:
 | `belief_edges()` | Declares the relations this extension writes alongside a belief, through `BeliefEdgeWriter`. |
 | `host_imports()` | Declares the callable host functions (`HostImportDef { name, description }`). |
 | `call_import(name, args)` | **Synchronous** dispatch for host imports that need nothing but their arguments. |
+| `observation_summary(function, result)` | Optional: a few typed facts about a call, stored with its observation. Whoever can see a belief citing the call reads them, so keep out anything raw or secret; the host drops a summary over 4 KiB. |
 
 Register it in the Assembler (`build_extensions` in `gecko-runtime/src/config.rs`), and
 build the extension only inside the CLI arms that use it — a typo in
@@ -197,8 +198,8 @@ callback.
 
 Two reference bridges exist, wired in `build_host_bridge` (`gecko-runtime/src/ops/mod.rs`):
 
-- **mem** — `epistemic_extension_callback` (`core/gecko-engine/src/sandbox/mem_host.rs`)
-  routes `mem.*` to the `EpistemicWriter`/`EpistemicReader`.
+- **mem** — `ledger_extension_callback` (`core/gecko-engine/src/sandbox/mem_host.rs`)
+  routes `mem.*` to the `LedgerWriter`/`LedgerReader`.
 - **cyber** — `cyber_extension_callback` (`extensions/cyber-gecko/src/detect/mod.rs`)
   routes the detect imports to a `GraphSnapshots` (one snapshot per detect read call)
   and a `BeliefEdgeWriter`.

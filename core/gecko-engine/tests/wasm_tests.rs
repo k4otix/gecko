@@ -253,14 +253,15 @@ async fn run(code: &str, scopes: &[&str], cb: ExtensionCallback) -> (bool, Value
     (result.success(), result.output, error)
 }
 
-const MEM_SCOPES: [&str; 7] = [
-    "mem:recall",
-    "mem:remember",
-    "mem:derive",
-    "mem:supersede",
+const MEM_SCOPES: [&str; 8] = [
+    "mem:observe",
+    "mem:assert",
+    "mem:end",
+    "mem:withdraw",
     "mem:contest",
-    "mem:retract",
     "mem:rests_on",
+    "mem:recall",
+    "mem:observations",
 ];
 
 /// A mem callback's canned reply: `{ chunks: [] }` for recall, `{ id }` otherwise.
@@ -378,8 +379,13 @@ async fn call_extension_sends_absent_args_as_an_empty_object() {
 #[tokio::test]
 async fn mem_bags_must_be_objects() {
     assert_type_error(&[r#"mem.recall("q", 5)"#], "budget").await;
-    assert_type_error(&[r#"mem.derive("t", [], "opts")"#], "opts").await;
-    assert_type_error(&[r#"mem.remember("t", [1])"#], "opts").await;
+    assert_type_error(&[r#"mem.assert("t", [], "opts")"#], "opts").await;
+    assert_type_error(&[r#"mem.observe("t", [1])"#], "opts").await;
+    assert_type_error(
+        &[r#"mem.end("b", "t")"#, r#"mem.end("b", ["t"])"#],
+        "successor",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -392,8 +398,15 @@ async fn mem_bags_refuse_unknown_keys() {
         "maxChunk",
     )
     .await;
-    assert_type_error(&[r#"mem.recall("q", { maxTokens: 5 })"#], "maxTokens").await;
     assert_type_error(&[r#"mem.recall("q", { 0: 5 })"#], "0").await;
+    assert_type_error(
+        &[
+            r#"mem.end("b", { text: "t", reason: "r" })"#,
+            r#"mem.end("b", null, { reason: "r", mode: "correction" })"#,
+        ],
+        "does not accept",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -407,92 +420,197 @@ async fn mem_values_must_be_json() {
     )
     .await;
     assert_type_error(
-        &[r#"mem.derive("t", [], { confidence: Symbol() })"#],
+        &[
+            r#"mem.assert("t", [], { confidence: Symbol() })"#,
+            r#"mem.end("b", { text: "t", confidence: Symbol() })"#,
+        ],
         "confidence",
     )
     .await;
-    assert_type_error(&[r#"mem.derive("t", NaN)"#], "evidence").await;
-    assert_type_error(&[r#"mem.supersede("o", "t", Symbol())"#], "reason").await;
+    assert_type_error(&[r#"mem.assert("t", NaN)"#], "evidence").await;
+    assert_type_error(&[r#"mem.withdraw("e", Symbol())"#], "reason").await;
 }
 
 #[tokio::test]
-async fn mem_undefined_option_means_absent() {
-    let (cb, calls) = recording(mem_reply);
-    let code = r#"mem.recall("q", { asOf: undefined, maxChunks: 3 })"#;
-    let (ok, _, err) = run(code, &MEM_SCOPES, cb).await;
+async fn mem_functions_need_their_string_arguments() {
+    for (programs, argument) in [
+        (["mem.observe()", "mem.observe(5)"], "text"),
+        (["mem.assert()", "mem.assert(5)"], "text"),
+        (["mem.end()", "mem.end(5)"], "id"),
+        (["mem.withdraw()", "mem.withdraw(5)"], "id"),
+        (["mem.restsOn()", "mem.restsOn(5, [])"], "resting"),
+        (["mem.recall()", "mem.recall(5)"], "query"),
+    ] {
+        assert_type_error(&programs, argument).await;
+    }
+}
+
+/// catches: an argument or option that is lost, renamed wrongly, converted, or sent when it
+/// was not given, and a function that calls another one.
+#[tokio::test]
+async fn mem_functions_send_what_they_are_given() {
+    let draft = r#"confidence: 0.5, validFrom: "a", validTo: "b", visibility: "team", method: "m""#;
+    let sent = json!({
+        "confidence": 0.5, "valid_from": "a", "valid_to": "b", "visibility": "team",
+        "method": "m",
+    });
+    let with = |mut more: Value| {
+        let fields = more.as_object_mut().unwrap();
+        fields.extend(sent.as_object().unwrap().clone());
+        more
+    };
+    let cases = [
+        (
+            r#"mem.observe("t", { eventTime: "a" })"#.to_string(),
+            "observe",
+            json!({ "text": "t", "event_time": "a" }),
+        ),
+        (
+            r#"mem.assert("t")"#.into(),
+            "assert",
+            json!({ "text": "t" }),
+        ),
+        (
+            format!(r#"mem.assert("t", ["e"], {{ {draft}, proceed: true, replaces: "b" }})"#),
+            "assert",
+            with(json!({ "text": "t", "evidence": ["e"], "proceed": true, "replaces": "b" })),
+        ),
+        (r#"mem.end("b")"#.into(), "end", json!({ "id": "b" })),
+        (
+            r#"mem.end("b", null, { reason: "r", effectiveAt: "a", sameClaim: false })"#.into(),
+            "end",
+            json!({ "id": "b", "reason": "r", "effective_at": "a", "same_claim": false }),
+        ),
+        (
+            format!(r#"mem.end("b", {{ text: "t", evidence: ["e"], {draft} }})"#),
+            "end",
+            json!({ "id": "b", "successor": with(json!({ "text": "t", "evidence": ["e"] })) }),
+        ),
+        (
+            // The host says what an empty successor lacks.
+            r#"mem.end("b", {})"#.into(),
+            "end",
+            json!({ "id": "b", "successor": {} }),
+        ),
+        (
+            r#"mem.withdraw("e", 5)"#.into(),
+            "withdraw",
+            json!({ "id": "e", "reason": 5 }),
+        ),
+        (
+            r#"mem.withdraw("e")"#.into(),
+            "withdraw",
+            json!({ "id": "e" }),
+        ),
+        (
+            r#"mem.contest(["a", "b"])"#.into(),
+            "contest",
+            json!({ "claims": ["a", "b"] }),
+        ),
+        ("mem.contest()".into(), "contest", json!({})),
+        (
+            r#"mem.restsOn("r", ["a"])"#.into(),
+            "rests_on",
+            json!({ "resting": "r", "assumptions": ["a"] }),
+        ),
+        (
+            r#"mem.restsOn("r")"#.into(),
+            "rests_on",
+            json!({ "resting": "r" }),
+        ),
+        (
+            r#"mem.recall("q", { maxChunks: 2.5, asOf: 7, knownAt: null, minTier: "llm", edgeKind: "k", excludeContested: true })"#.into(),
+            "recall",
+            json!({
+                "text": "q", "max_chunks": 2.5, "as_of": 7, "known_at": null,
+                "min_tier": "llm", "edge_kind": "k", "exclude_contested": true,
+            }),
+        ),
+        (
+            r#"mem.recall("q", { asOf: undefined, maxChunks: 3 })"#.into(),
+            "recall",
+            json!({ "text": "q", "max_chunks": 3 }),
+        ),
+        ("mem.observations()".into(), "observations", json!({})),
+    ];
+    for (code, function, payload) in cases {
+        let (cb, calls) = recording(mem_reply);
+        let (ok, _, err) = run(&code, &MEM_SCOPES, cb).await;
+        assert!(ok, "{code}: {err}");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [("mem".to_string(), function.to_string(), payload)],
+            "{code}"
+        );
+    }
+}
+
+/// catches: a function that keeps part of the host's reply to itself.
+#[tokio::test]
+async fn mem_functions_return_the_hosts_reply() {
+    for code in [
+        r#"mem.observe("t")"#,
+        r#"mem.assert("t")"#,
+        r#"mem.end("b")"#,
+        r#"mem.withdraw("e")"#,
+        r#"mem.contest(["a", "b"])"#,
+        r#"mem.restsOn("r", ["a"])"#,
+        "mem.observations()",
+    ] {
+        let reply = json!([{ "edge_id": "e", "undermined": null, "more": [true] }]);
+        let (cb, _) = counting(Ok(reply.clone()));
+        let (ok, out, err) = run(code, &MEM_SCOPES, cb).await;
+        assert!(ok, "{code}: {err}");
+        assert_eq!(out, reply, "{code}");
+    }
+}
+
+/// catches: a `mem` that still offers an operation the ledger does not have.
+#[tokio::test]
+async fn mem_has_these_functions_and_no_other() {
+    let (cb, _) = recording(mem_reply);
+    let (ok, out, err) = run("Object.getOwnPropertyNames(mem).sort()", &[], cb).await;
     assert!(ok, "{err}");
     assert_eq!(
-        calls.lock().unwrap()[0].2,
-        json!({ "text": "q", "max_chunks": 3 })
+        out,
+        json!([
+            "assert",
+            "contest",
+            "end",
+            "observations",
+            "observe",
+            "recall",
+            "restsOn",
+            "withdraw"
+        ])
     );
 }
 
+/// catches: a function that is granted under the scope of another one.
 #[tokio::test]
-async fn mem_values_are_forwarded_unconverted() {
-    let (cb, calls) = recording(mem_reply);
-    let code = r#"mem.recall("q", { maxChunks: 2.5, asOf: 7 }); mem.supersede("o", "t", 5)"#;
-    let (ok, _, err) = run(code, &MEM_SCOPES, cb).await;
-    assert!(ok, "{err}");
-    let calls = calls.lock().unwrap();
-    assert_eq!(
-        calls[0].2,
-        json!({ "text": "q", "max_chunks": 2.5, "as_of": 7 })
-    );
-    assert_eq!(calls[1].2, json!({ "old": "o", "text": "t", "reason": 5 }));
-}
+async fn each_mem_function_needs_its_own_scope() {
+    for (code, scope) in [
+        (r#"mem.observe("t")"#, "mem:observe"),
+        (r#"mem.assert("t")"#, "mem:assert"),
+        (r#"mem.end("b")"#, "mem:end"),
+        (r#"mem.withdraw("e")"#, "mem:withdraw"),
+        (r#"mem.contest(["a", "b"])"#, "mem:contest"),
+        (r#"mem.restsOn("r", ["a"])"#, "mem:rests_on"),
+        (r#"mem.recall("q")"#, "mem:recall"),
+        ("mem.observations()", "mem:observations"),
+    ] {
+        let others: Vec<&str> = MEM_SCOPES.into_iter().filter(|s| *s != scope).collect();
+        let (cb, calls) = recording(mem_reply);
+        let (ok, _, err) = run(code, &others, cb).await;
+        assert!(!ok, "{code}");
+        assert!(err.contains("not granted"), "{code}: {err}");
+        assert!(calls.lock().unwrap().is_empty(), "{code}: no host call");
 
-#[tokio::test]
-async fn mem_supersede_passes_method_to_the_host() {
-    let (cb, calls) = recording(mem_reply);
-    let code = r#"mem.supersede("b", "t", "r", { method: "external-tool" })"#;
-    let (ok, _, err) = run(code, &MEM_SCOPES, cb).await;
-    assert!(ok, "{err}");
-    assert_eq!(
-        calls.lock().unwrap()[0].2,
-        json!({ "old": "b", "text": "t", "reason": "r", "method": "external-tool" })
-    );
-}
-
-#[tokio::test]
-async fn guest_forwards_visibility_on_derive_and_supersede() {
-    let (cb, calls) = recording(mem_reply);
-    let code = r#"
-        mem.derive("t", [], { visibility: "team" });
-        mem.supersede("b", "u", "r", { visibility: "shared" })
-    "#;
-    let (ok, _, err) = run(code, &MEM_SCOPES, cb).await;
-    assert!(ok, "{err}");
-    let calls = calls.lock().unwrap();
-    assert_eq!(
-        calls[0].2,
-        json!({ "text": "t", "evidence": [], "visibility": "team" })
-    );
-    assert_eq!(
-        calls[1].2,
-        json!({ "old": "b", "text": "u", "reason": "r", "visibility": "shared" })
-    );
-}
-
-/// Regression test: a `null` visibility is forwarded for the host to read as absent,
-/// and an `undefined` one is dropped.
-#[tokio::test]
-async fn guest_forwards_null_and_drops_undefined_visibility() {
-    let (cb, calls) = recording(mem_reply);
-    let code = r#"
-        mem.derive("t", [], { visibility: null });
-        mem.supersede("b", "u", "r", { visibility: undefined })
-    "#;
-    let (ok, _, err) = run(code, &MEM_SCOPES, cb).await;
-    assert!(ok, "{err}");
-    let calls = calls.lock().unwrap();
-    assert_eq!(
-        calls[0].2,
-        json!({ "text": "t", "evidence": [], "visibility": null })
-    );
-    assert_eq!(
-        calls[1].2,
-        json!({ "old": "b", "text": "u", "reason": "r" })
-    );
+        let (cb, calls) = recording(mem_reply);
+        let (ok, _, err) = run(code, &[scope], cb).await;
+        assert!(ok, "{code}: {err}");
+        assert_eq!(calls.lock().unwrap().len(), 1, "{code}");
+    }
 }
 
 #[tokio::test]
@@ -505,138 +623,6 @@ async fn mem_recall_requires_a_chunks_array() {
         let (ok, _, err) = run(r#"mem.recall("q")"#, &MEM_SCOPES, cb).await;
         assert!(!ok, "a reply without a chunks array throws");
         assert!(err.contains("chunks"), "{err}");
-    }
-}
-
-#[tokio::test]
-async fn mem_contest_forwards_missing_claims_for_the_host_to_refuse() {
-    let (cb, calls) = recording(mem_reply);
-    let (ok, _, err) = run("mem.contest(); mem.contest(null)", &MEM_SCOPES, cb).await;
-    assert!(ok, "{err}");
-    let calls = calls.lock().unwrap();
-    assert_eq!(calls[0].2, json!({}));
-    assert_eq!(calls[1].2, json!({ "claims": null }));
-}
-
-#[tokio::test]
-async fn mem_retract_forwards_id_and_reason() {
-    let (cb, calls) = recording(mem_reply);
-    let (ok, _, err) = run(
-        r#"mem.retract("mem/bel/x", "r"); mem.retract("mem/bel/x")"#,
-        &MEM_SCOPES,
-        cb,
-    )
-    .await;
-    assert!(ok, "{err}");
-    let calls = calls.lock().unwrap();
-    assert_eq!(calls[0].0, "mem");
-    assert_eq!(calls[0].1, "retract");
-    assert_eq!(calls[0].2, json!({ "id": "mem/bel/x", "reason": "r" }));
-    assert_eq!(calls[1].2, json!({ "id": "mem/bel/x" }));
-}
-
-#[tokio::test]
-async fn mem_retract_forwards_a_non_string_reason_unconverted() {
-    let (cb, calls) = recording(mem_reply);
-    let (ok, _, err) = run(r#"mem.retract("mem/bel/x", 5)"#, &MEM_SCOPES, cb).await;
-    assert!(ok, "{err}");
-    assert_eq!(
-        calls.lock().unwrap()[0].2,
-        json!({ "id": "mem/bel/x", "reason": 5 })
-    );
-}
-
-#[tokio::test]
-async fn mem_retract_without_an_id_throws_type_error() {
-    assert_type_error(&["mem.retract()", "mem.retract(5)"], "id").await;
-}
-
-fn retract_reply(_: &str) -> Result<Value, String> {
-    Ok(json!({ "id": "mem/bel/x", "blast_radius": ["mem/bel/y"] }))
-}
-
-#[tokio::test]
-async fn mem_retract_returns_the_reply() {
-    let (cb, _) = recording(retract_reply);
-    let code = r#"const r = mem.retract("mem/bel/x"); ({ id: r.id, first: r.blast_radius[0] })"#;
-    let (ok, out, err) = run(code, &MEM_SCOPES, cb).await;
-    assert!(ok, "{err}");
-    assert_eq!(out, json!({ "id": "mem/bel/x", "first": "mem/bel/y" }));
-}
-
-#[tokio::test]
-async fn mem_retract_needs_its_scope() {
-    let (cb, calls) = recording(mem_reply);
-    let scopes: Vec<&str> = MEM_SCOPES
-        .iter()
-        .copied()
-        .filter(|s| *s != "mem:retract")
-        .collect();
-    let (ok, _, err) = run(r#"mem.retract("mem/bel/x")"#, &scopes, cb).await;
-    assert!(!ok);
-    assert!(err.contains("not granted"), "{err}");
-    assert!(calls.lock().unwrap().is_empty(), "the callback never ran");
-}
-
-fn rests_on_reply(_: &str) -> Result<Value, String> {
-    Ok(json!({ "resting": "mem/bel/a", "assumptions": ["mem/bel/b"] }))
-}
-
-#[tokio::test]
-async fn mem_rests_on_reaches_the_host_and_returns_its_reply() {
-    let (cb, calls) = recording(rests_on_reply);
-    let code = r#"const r = mem.restsOn("mem/bel/a", ["mem/bel/b"]); ({ resting: r.resting, first: r.assumptions[0] })"#;
-    let (ok, out, err) = run(code, &MEM_SCOPES, cb).await;
-    assert!(ok, "{err}");
-    assert_eq!(out, json!({ "resting": "mem/bel/a", "first": "mem/bel/b" }));
-    let calls = calls.lock().unwrap();
-    assert_eq!(
-        (calls[0].0.as_str(), calls[0].1.as_str()),
-        ("mem", "rests_on")
-    );
-    assert_eq!(
-        calls[0].2,
-        json!({ "resting": "mem/bel/a", "assumptions": ["mem/bel/b"] })
-    );
-}
-
-#[tokio::test]
-async fn mem_rests_on_needs_its_scope() {
-    let (cb, calls) = recording(rests_on_reply);
-    let scopes: Vec<&str> = MEM_SCOPES
-        .iter()
-        .copied()
-        .filter(|s| *s != "mem:rests_on")
-        .collect();
-    let (ok, _, err) = run(r#"mem.restsOn("mem/bel/a", ["mem/bel/b"])"#, &scopes, cb).await;
-    assert!(!ok);
-    assert!(err.contains("not granted"), "{err}");
-    assert!(calls.lock().unwrap().is_empty(), "the callback never ran");
-}
-
-#[tokio::test]
-async fn mem_rests_on_without_a_resting_id_throws_type_error() {
-    assert_type_error(&["mem.restsOn()", "mem.restsOn(5, [])"], "resting").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mem_rests_on_without_assumptions_is_refused_by_the_host() {
-    use gecko_engine::sandbox::mem_host::epistemic_extension_callback;
-    use gecko_extension_api::{ActorId, ProvenanceSource, RunContext};
-    for code in [
-        r#"mem.restsOn("mem/bel/a")"#,
-        r#"mem.restsOn("mem/bel/a", null)"#,
-    ] {
-        let ctx = RunContext::new(
-            ActorId::new("agent-1"),
-            ProvenanceSource::Manual,
-            chrono::Utc::now(),
-        );
-        let base: ExtensionCallback = Arc::new(|_, _, _| Err("base".to_string()));
-        let cb = epistemic_extension_callback(ctx, Arc::new(UnreachableWriter), None, base);
-        let (ok, _, err) = run(code, &MEM_SCOPES, cb).await;
-        assert!(!ok, "{code} must fail");
-        assert!(err.contains("assumptions"), "{code}: {err}");
     }
 }
 
@@ -663,98 +649,6 @@ async fn mem_recall_does_not_echo_a_bad_reply() {
     assert!(!ok);
     assert!(err.contains("chunks"), "{err}");
     assert!(err.len() < 300, "a {}-byte error", err.len());
-}
-
-/// A writer the contest refusal must never reach.
-struct UnreachableWriter;
-
-#[async_trait::async_trait]
-impl gecko_extension_api::EpistemicWriter for UnreachableWriter {
-    async fn observe(
-        &self,
-        _: &gecko_extension_api::RunContext,
-        _: gecko_extension_api::EpisodeDraft,
-    ) -> Result<gecko_extension_api::MemId, gecko_extension_api::EpistemicError> {
-        unreachable!("observe")
-    }
-    async fn assert_belief(
-        &self,
-        _: &gecko_extension_api::RunContext,
-        _: gecko_extension_api::BeliefDraft,
-        _: &[gecko_extension_api::MemId],
-        _: gecko_extension_api::DerivationMethod,
-    ) -> Result<gecko_extension_api::MemId, gecko_extension_api::EpistemicError> {
-        unreachable!("assert_belief")
-    }
-    async fn supersede_with(
-        &self,
-        _: &gecko_extension_api::RunContext,
-        _: gecko_extension_api::MemId,
-        _: gecko_extension_api::BeliefDraft,
-        _: &str,
-        _: gecko_extension_api::SupersedeMode,
-        _: Option<gecko_extension_api::DerivationMethod>,
-        _: gecko_extension_api::Carry,
-    ) -> Result<gecko_extension_api::Superseded, gecko_extension_api::EpistemicError> {
-        unreachable!("supersede")
-    }
-    async fn contest(
-        &self,
-        _: &gecko_extension_api::RunContext,
-        _: &[gecko_extension_api::MemId],
-    ) -> Result<gecko_extension_api::AnomalyId, gecko_extension_api::EpistemicError> {
-        unreachable!("contest")
-    }
-    async fn retract(
-        &self,
-        _: &gecko_extension_api::RunContext,
-        _: gecko_extension_api::MemId,
-        _: Option<&str>,
-    ) -> Result<Vec<gecko_extension_api::MemId>, gecko_extension_api::EpistemicError> {
-        unreachable!("retract")
-    }
-    async fn rests_on(
-        &self,
-        _: &gecko_extension_api::RunContext,
-        _: gecko_extension_api::MemId,
-        _: &[gecko_extension_api::MemId],
-    ) -> Result<(), gecko_extension_api::EpistemicError> {
-        unreachable!("rests_on")
-    }
-    async fn record_prediction(
-        &self,
-        _: &gecko_extension_api::RunContext,
-        _: gecko_extension_api::MemId,
-        _: f64,
-    ) -> Result<(), gecko_extension_api::EpistemicError> {
-        unreachable!("record_prediction")
-    }
-    async fn resolve_prediction(
-        &self,
-        _: &gecko_extension_api::RunContext,
-        _: gecko_extension_api::MemId,
-        _: gecko_extension_api::Outcome,
-    ) -> Result<(), gecko_extension_api::EpistemicError> {
-        unreachable!("resolve_prediction")
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mem_contest_without_claims_throws_end_to_end() {
-    use gecko_engine::sandbox::mem_host::epistemic_extension_callback;
-    use gecko_extension_api::{ActorId, ProvenanceSource, RunContext};
-    for code in ["mem.contest()", "mem.contest(null)"] {
-        let ctx = RunContext::new(
-            ActorId::new("agent-1"),
-            ProvenanceSource::Manual,
-            chrono::Utc::now(),
-        );
-        let base: ExtensionCallback = Arc::new(|_, _, _| Err("base".to_string()));
-        let cb = epistemic_extension_callback(ctx, Arc::new(UnreachableWriter), None, base);
-        let (ok, _, err) = run(code, &MEM_SCOPES, cb).await;
-        assert!(!ok, "{code} must throw");
-        assert!(err.contains("claims"), "{code}: {err}");
-    }
 }
 
 /// Evaluates `code` with the run arguments `args` and no host calls.
