@@ -3,6 +3,7 @@
 //! Every connection goes through [`with_probe_db`], which [`guard`]s the server
 //! address and database name first and deletes the database afterwards.
 
+mod head;
 mod recursion;
 
 use std::future::Future;
@@ -175,7 +176,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Reads => bail!("the `reads` probe is not implemented"),
         Command::Recursion => with_probe_db(&cli.addr, &[CANDIDATE_SCHEMA], recursion::run).await,
-        Command::Head => bail!("the `head` probe is not implemented"),
+        Command::Head => with_probe_db(&cli.addr, &[CANDIDATE_SCHEMA], head::run).await,
     }
 }
 
