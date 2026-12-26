@@ -18,7 +18,7 @@ crash, leak or OOM.
 | `okf_parse_concept` | one file to `gecko_engine::okf::parser::parse_concept_source` as `b/page.md`; a concept's body to `extract_links` and `footnote_labels` | no panic |
 | `okf_resolve_path` | one value to `okf::linker::resolve_path` from `b`, `a/b` and `a/b/c` | no panic; no result starts with `/`; a non-empty result has no `""`, `.` or `..` segment; no result holds a NUL |
 | `stix_to_okf` | one STIX bundle (lossy UTF-8) to `cyber_gecko::stix::to_okf` | no panic |
-| `mem_guest_args` | byte 0 picks a `MemHostFn` and the class of the run; the rest to `wasm_executor::decode_guest_args`, then that function's request `parse` | an accepted payload is an object holding only `allowed_keys(func)`; an agent's names no `method`; a refusal has a field and a message |
+| `mem_guest_args` | byte 0 picks a `MemHostFn` and the class of the run; the rest to `wasm_executor::decode_guest_args`, then that function's request `parse` | an accepted payload is an object holding only `allowed_keys(func)`; an agent's names no `method`; a refusal has a message |
 | `cyber_guest_args` | byte 0 picks one of `detect::DETECT_FNS`; the rest to `decode_guest_args`, then `detect::decode_detect_args` | accepted args are an object holding only `detect_arg_names(func)`; a refusal has a message |
 | `sensor_file` | UTF-8 bytes to `cyber_gecko::sensors::parse`, then `to_okf(_, "sensors")` | every sensor name is valid; `1 + sensors` concepts, with distinct ids |
 | `guest_output` | stdout bytes to `wasm_executor::decode_guest_output` | a script error has a non-blank message; an invalid-output refusal quotes at most `MAX_QUOTED_OUTPUT_LEN` bytes, which start the trimmed output |

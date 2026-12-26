@@ -54,9 +54,10 @@ fuzz_target!(|data: &[u8]| {
                 );
             }
         }
+        // The field may be empty: `""` is a key a payload can have.
         Err(e) => assert!(
-            !e.field.is_empty() && !e.message.is_empty(),
-            "{func:?}: an empty refusal: {e:?}"
+            !e.message.is_empty(),
+            "{func:?}: a refusal without a message: {e:?}"
         ),
     }
 });
