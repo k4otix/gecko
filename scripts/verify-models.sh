@@ -3,8 +3,9 @@
 # `quint test`, then each invariant in manifest.tsv with seeded `quint run`, and, for
 # rows marked `verify=yes`, bounded `quint verify` (Apalache, needs Java 17+).
 # A `hold` row must find no violation; a `fail` row must find one (a pass means the
-# model lost the behaviour). Every check runs; the exit status is non-zero if any
-# mismatched or errored.
+# model lost the behaviour). Then runs the bounded model of the memory semantics,
+# verification/ledger/ledger_model.py (Python 3, standard library only). Every check runs;
+# the exit status is non-zero if any mismatched or errored.
 set -uo pipefail
 
 cd "$(dirname "$0")/../verification/quint"
@@ -75,4 +76,10 @@ done < manifest.tsv
 
 if (( rows == 0 )); then echo "FAIL manifest.tsv has no rows"; failed=1; fi
 echo "$rows manifest rows checked"
+
+if out=$(python3 ../ledger/ledger_model.py --depth 3 2>&1); then
+  echo "ok   ledger_model.py --depth 3: $(grep -c '^ok ' <<<"$out") witnesses and checks"
+else
+  echo "FAIL ledger_model.py --depth 3"; echo "$out"; failed=1
+fi
 exit "$failed"

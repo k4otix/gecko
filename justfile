@@ -132,7 +132,7 @@ fuzz target secs="60":
 fuzz-all secs="600":
     targets=$(cd fuzz && cargo +nightly fuzz list) || exit 1; for t in $targets; do just fuzz "$t" {{secs}} || exit 1; done
 
-# the Quint models: witnesses, seeded simulation of every invariant, bounded verify where marked (Node; Java for verify)
+# the Quint models: witnesses, seeded simulation of every invariant, bounded verify where marked (Node; Java for verify); then the memory model (Python 3)
 verify-models:
     scripts/verify-models.sh
 
