@@ -34,6 +34,13 @@ impl Kind {
         resource: "belief",
         noun: "belief",
     };
+
+    /// An edge that can be withdrawn, named by its own id or by that of its anomaly.
+    pub(crate) const EDGE: Kind = Kind {
+        types: &["ending", "rests-on", "contradiction"],
+        resource: "edge",
+        noun: "ending, rests-on or contradiction",
+    };
 }
 
 /// Which of `ids`, all distinct, name an item of `kind` that `actor` can see. An actor with
@@ -86,8 +93,7 @@ pub(crate) async fn any_succeeded(reader: &dyn GraphReader, ids: &[MemId]) -> Re
 }
 
 /// Refuses `ids`, given in the input `field`, unless `usable` holds for each: `NotFound`,
-/// naming every other one in the caller's order. A hidden id and a missing one are told
-/// alike, because nothing here knows which it is.
+/// naming every other one in the caller's order.
 pub(crate) fn require(
     field: &'static str,
     kind: Kind,
@@ -95,11 +101,17 @@ pub(crate) fn require(
     usable: impl Fn(&MemId) -> bool,
 ) -> Result<()> {
     let missing = ids.iter().filter(|id| !usable(id)).cloned().collect();
-    let Some(ids) = MissingIds::from_ids(missing) else {
-        return Ok(());
-    };
+    match MissingIds::from_ids(missing) {
+        Some(missing) => Err(not_found(field, kind, missing)),
+        None => Ok(()),
+    }
+}
+
+/// The refusal of `ids`, given in the input `field`. A hidden id and a missing one are told
+/// alike, because nothing here knows which it is.
+pub(crate) fn not_found(field: &'static str, kind: Kind, ids: MissingIds) -> EpistemicError {
     let named: Vec<String> = ids.iter().map(|id| format!("`{id}`")).collect();
-    Err(EpistemicError::NotFound {
+    EpistemicError::NotFound {
         field,
         resource: kind.resource,
         message: format!(
@@ -108,5 +120,5 @@ pub(crate) fn require(
             named.join(", ")
         ),
         ids,
-    })
+    }
 }

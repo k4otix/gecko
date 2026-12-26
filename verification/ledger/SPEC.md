@@ -280,7 +280,7 @@ Effect, in one batch, moving the head:
 
 - One withdrawal of the edge.
 - If the edge is an ending with a successor, also one ending of that successor, without successor, effective time or mark, and the removal of its embedding pair. The caller does not ask for it; the reply reports it. A batch without it is never committed (model: the successor must be ended).
-- If the edge is an ending, the ended belief gets its embedding pair again, computed before the transaction. A pair that is still there, because the ending lay in the future, is left as it is. If the embedder is not ready the batch commits without it and an index rebuild restores it.
+- If the edge is an ending, the ended belief gets its embedding pair again, computed before the transaction. A pair that is still there, because the ending lay in the future, is left as it is, unless another model than the configured one produced it. If the embedder is not ready the batch commits without it and an index rebuild restores it.
 
 Reply: the edge id and its kind; the belief brought back, if any; the successor ended with its new edge id, if any; and `undermined` as in 4.6, for the successor.
 

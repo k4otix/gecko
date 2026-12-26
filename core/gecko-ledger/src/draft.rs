@@ -21,6 +21,12 @@ pub(crate) struct Window {
     pub(crate) to: Option<DateTime>,
 }
 
+impl Window {
+    pub(crate) fn contains(&self, at: DateTime) -> bool {
+        self.from <= at && self.to.is_none_or(|to| at < to)
+    }
+}
+
 /// A draft that passed [`check`].
 #[derive(Debug)]
 pub(crate) struct Checked {
@@ -39,7 +45,7 @@ pub(crate) fn require_writer(ctx: &RunContext) -> Result<()> {
     }
 }
 
-fn invalid<T>(message: impl Into<String>) -> Result<T> {
+pub(crate) fn invalid<T>(message: impl Into<String>) -> Result<T> {
     Err(EpistemicError::InvalidInput(message.into()))
 }
 

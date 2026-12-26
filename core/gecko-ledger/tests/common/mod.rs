@@ -7,6 +7,7 @@
     reason = "each test binary uses its own part of the harness"
 )]
 
+use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -25,6 +26,7 @@ use gecko_ledger::Ledger;
 use gecko_semantic_index::StubEmbedder;
 use serde_json::Value;
 
+pub mod refusal;
 pub mod rival;
 pub mod seed;
 
@@ -131,6 +133,55 @@ impl Db {
     pub async fn store_with_clock(&self, clock: Arc<dyn WriteClock>) -> Arc<RouterGraphStore> {
         let handle = router(&self.name).graph_handle().await.expect("connect");
         Arc::new(RouterGraphStore::from_handle(handle.with_clock(clock)))
+    }
+
+    /// Applies `schema` over the ledger's, as an extension's is applied.
+    pub async fn define(&self, schema: &str) {
+        router(&self.name)
+            .apply_schema(schema)
+            .await
+            .expect("apply an extension's schema");
+    }
+
+    /// The model of the embedding pair of belief `id`; `None` without a pair.
+    pub async fn embedding_model(&self, id: &MemId) -> Option<String> {
+        let docs = self
+            .read(&format!(
+                "match $b isa belief, has concept-id \"{id}\", has belief-embedding $v,
+                   has embedding-model $m;
+                 fetch {{ \"m\": $m }};"
+            ))
+            .await;
+        docs.first().map(|doc| doc["m"].as_str().unwrap().into())
+    }
+
+    /// The beliefs that hold at world time `t`, or, given `c`, those that held at `t` by
+    /// what was recorded up to `c` (SPEC 5.2), whoever may see them.
+    pub async fn believed(&self, t: DateTime, c: Option<DateTime>) -> BTreeSet<String> {
+        let literal = |at: DateTime| at.format("%Y-%m-%dT%H:%M:%S%.9f").to_string();
+        let t = literal(t);
+        let recorded = |var: &str| {
+            c.map(|c| format!("{var} has created-at {var}c; {var}c <= {};", literal(c)))
+                .unwrap_or_default()
+        };
+        self.read(&format!(
+            "match
+               $b isa belief, has concept-id $id, has valid-from $from; $from <= {t}; {}
+               not {{ $b has valid-to $to; $to <= {t}; }};
+               not {{
+                 $e isa ending, links (ended: $b); {}
+                 not {{ $e has effective-at $at; $at > {t}; }};
+                 not {{ $w isa withdrawal, links (withdrawn: $e); {} }};
+               }};
+             fetch {{ \"id\": $id }};",
+            recorded("$b"),
+            recorded("$e"),
+            recorded("$w")
+        ))
+        .await
+        .iter()
+        .map(|doc| doc["id"].as_str().unwrap().into())
+        .collect()
     }
 
     /// The documents of a query without parameters.

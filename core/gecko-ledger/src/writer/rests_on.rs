@@ -11,6 +11,7 @@ use gecko_extension_api::{
 
 use crate::head::{self, Attempt, Batch};
 use crate::items::{self, Kind};
+use crate::stored::require_within_cap;
 use crate::{Ledger, Result, draft, mint, row, tql};
 
 impl Ledger {
@@ -68,13 +69,7 @@ impl Attempt for Declaration<'_> {
         let ids: Vec<MemId> = self.assumptions.iter().map(|(id, _)| id.clone()).collect();
         let unwritten =
             items::support(snapshot, &ctx.actor, "assumptions", &ids, &self.pending).await?;
-        if ctx.class.cap().is_some_and(|cap| method.tier() > cap) {
-            return Err(EpistemicError::EntrenchmentViolation(format!(
-                "`{resting}` is {}, above what an agent may act on, so it cannot declare what \
-                 it rests on; use contest to dispute it",
-                method.tier().as_str()
-            )));
-        }
+        require_within_cap(ctx, resting, method)?;
 
         let in_force = edges_of(snapshot, resting).await?;
         let mut ops = Vec::new();
@@ -125,9 +120,7 @@ async fn method_of(
         std::slice::from_ref(resting),
         |_| !docs.is_empty(),
     )?;
-    let method = row::string(&docs[0], "method")?;
-    Method::from_str(method)
-        .ok_or_else(|| EpistemicError::Storage(format!("`{resting}` has the method `{method}`")))
+    row::parsed(&docs[0], "method", Method::from_str)
 }
 
 /// The edge in force for each assumption of belief `resting`.

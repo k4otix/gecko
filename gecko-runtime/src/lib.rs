@@ -1198,6 +1198,7 @@ pub(crate) mod tests {
             ended: Some(EndedBelief {
                 id: MemId::new("x"),
                 state: EndedState::Retracted,
+                edge: None,
             }),
         };
         let env = rt

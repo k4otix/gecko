@@ -18,6 +18,7 @@ mod head;
 mod items;
 mod row;
 mod schema;
+mod stored;
 mod tql;
 mod writer;
 

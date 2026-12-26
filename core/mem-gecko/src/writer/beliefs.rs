@@ -1312,6 +1312,7 @@ fn refusal(
                 ended: Some(EndedBelief {
                     id: id.clone(),
                     state,
+                    edge: None,
                 }),
             }
         }

@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::Result;
 
+pub(crate) mod end;
 pub(crate) mod head;
 pub(crate) mod items;
 pub(crate) mod links;
