@@ -10,6 +10,13 @@ repository.workspace = true
 name = "gecko"
 path = "src/main.rs"
 
+# Left out of the build: it needs gecko-mcp and rmcp as dev-dependencies, and gecko-mcp does
+# not compile against gecko-runtime's API.
+[[test]]
+name = "mcp_cli_concurrent_test"
+path = "tests/mcp_cli_concurrent_test.rs"
+test = false
+
 [features]
 # `mem` is always compiled — it is substrate, not a feature. `cyber` is an
 # optional domain extension a packager can slim out at build time
@@ -55,5 +62,3 @@ sha2 = { workspace = true }
 chrono = { workspace = true }
 futures-util = "0.3.32"
 typedb-driver.workspace = true
-gecko-mcp = { path = "../gecko-mcp", default-features = false }
-rmcp = { workspace = true, features = ["client", "transport-async-rw"] }
