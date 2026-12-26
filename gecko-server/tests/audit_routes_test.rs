@@ -110,7 +110,7 @@ async fn audit_routes_serve_and_accept_view_as() {
     let window = format!("from={}&to={}", stamp(from), stamp(to));
 
     // alice sees her supersede, the change it made and her anomaly.
-    let (status, body) = get(&format!("/api/v0/db/{db}/memory/timeline?view_as=alice")).await;
+    let (status, body) = get(&format!("/api/v1/db/{db}/memory/timeline?view_as=alice")).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["database"], db.as_str(), "{body}");
     assert_eq!(body["actor"], "alice", "{body}");
@@ -124,7 +124,7 @@ async fn audit_routes_serve_and_accept_view_as() {
     assert_eq!(body["next_cursor"], Value::Null, "{body}");
 
     let (status, body) = get(&format!(
-        "/api/v0/db/{db}/memory/diff?{window}&view_as=alice"
+        "/api/v1/db/{db}/memory/diff?{window}&view_as=alice"
     ))
     .await;
     assert_eq!(status, 200, "{body}");
@@ -139,7 +139,7 @@ async fn audit_routes_serve_and_accept_view_as() {
     );
 
     let (status, body) = get(&format!(
-        "/api/v0/db/{db}/memory/anomalies?view_as=alice&status=active"
+        "/api/v1/db/{db}/memory/anomalies?view_as=alice&status=active"
     ))
     .await;
     assert_eq!(status, 200, "{body}");
@@ -148,7 +148,7 @@ async fn audit_routes_serve_and_accept_view_as() {
     assert_eq!(body["anomalies"][0]["status"], "active", "{body}");
     assert_eq!(body["anomalies"][0]["claims"].as_array().unwrap().len(), 2);
     let (status, body) = get(&format!(
-        "/api/v0/db/{db}/memory/anomalies?view_as=alice&known_at={}",
+        "/api/v1/db/{db}/memory/anomalies?view_as=alice&known_at={}",
         stamp(from)
     ))
     .await;
@@ -156,17 +156,17 @@ async fn audit_routes_serve_and_accept_view_as() {
     assert_eq!(body["anomalies"], serde_json::json!([]), "{body}");
 
     // bob sees none of alice's private beliefs, so none of their events.
-    let (status, body) = get(&format!("/api/v0/db/{db}/memory/timeline?view_as=bob")).await;
+    let (status, body) = get(&format!("/api/v1/db/{db}/memory/timeline?view_as=bob")).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["actor"], "bob", "{body}");
     assert_eq!(body["events"], serde_json::json!([]), "{body}");
-    let (status, body) = get(&format!("/api/v0/db/{db}/memory/diff?{window}&view_as=bob")).await;
+    let (status, body) = get(&format!("/api/v1/db/{db}/memory/diff?{window}&view_as=bob")).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(
         (body["added_total"].clone(), body["removed_total"].clone()),
         (0.into(), 0.into())
     );
-    let (status, body) = get(&format!("/api/v0/db/{db}/memory/anomalies?view_as=bob")).await;
+    let (status, body) = get(&format!("/api/v1/db/{db}/memory/anomalies?view_as=bob")).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["anomalies"], serde_json::json!([]), "{body}");
 }
@@ -176,7 +176,7 @@ async fn diff_from_after_to_is_400_naming_to() {
     let guard = created().await;
     let db = &guard.0;
     let (status, body) = get(&format!(
-        "/api/v0/db/{db}/memory/diff?from=2026-12-02T00:00:00Z&to=2026-12-01T00:00:00Z"
+        "/api/v1/db/{db}/memory/diff?from=2026-12-02T00:00:00Z&to=2026-12-01T00:00:00Z"
     ))
     .await;
     assert_eq!((status, field(&body)), (400, "to"), "{body}");
@@ -191,7 +191,7 @@ async fn diff_without_from_is_400() {
         "to=2026-12-01T00:00:00Z",
         "from=yesterday&to=2026-12-01T00:00:00Z",
     ] {
-        let (status, body) = get(&format!("/api/v0/db/{db}/memory/diff?{query}")).await;
+        let (status, body) = get(&format!("/api/v1/db/{db}/memory/diff?{query}")).await;
         assert_eq!(status, 400, "{query}: {body}");
         assert_eq!(body["error"]["code"], "INVALID_INPUT", "{query}: {body}");
         assert_eq!(field(&body), "from", "{query}: {body}");
@@ -203,13 +203,13 @@ async fn invalid_audit_query_params_are_400() {
     let guard = created().await;
     let db = &guard.0;
     for query in ["status=open", "known_at=yesterday", "limit=0"] {
-        let (status, body) = get(&format!("/api/v0/db/{db}/memory/anomalies?{query}")).await;
+        let (status, body) = get(&format!("/api/v1/db/{db}/memory/anomalies?{query}")).await;
         assert_eq!(status, 400, "{query}: {body}");
         assert_eq!(body["error"]["code"], "INVALID_INPUT", "{query}: {body}");
     }
-    let (status, body) = get(&format!("/api/v0/db/{db}/memory/anomalies?limit=101")).await;
+    let (status, body) = get(&format!("/api/v1/db/{db}/memory/anomalies?limit=101")).await;
     assert_eq!((status, field(&body)), (400, "limit"), "{body}");
-    let (status, body) = get(&format!("/api/v0/db/{db}/memory/timeline?cursor=")).await;
+    let (status, body) = get(&format!("/api/v1/db/{db}/memory/timeline?cursor=")).await;
     assert_eq!((status, field(&body)), (400, "cursor"), "{body}");
 }
 
@@ -225,7 +225,7 @@ async fn cursors_page_over_http() {
     }
     // One server state, so every request shares one cursor seal.
     let st = state(ServerConfig::default());
-    let base = format!("/api/v0/db/{db}/memory/timeline?view_as=alice&limit=1");
+    let base = format!("/api/v1/db/{db}/memory/timeline?view_as=alice&limit=1");
     let mut seen = Vec::new();
     let mut path = base.clone();
     let mut first_cursor = None;
@@ -249,7 +249,7 @@ async fn cursors_page_over_http() {
     let (status, body) = send(
         st,
         Method::GET,
-        &format!("/api/v0/db/{db}/memory/anomalies?view_as=alice&cursor={cursor}"),
+        &format!("/api/v1/db/{db}/memory/anomalies?view_as=alice&cursor={cursor}"),
         None,
     )
     .await;

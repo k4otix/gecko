@@ -39,7 +39,7 @@ pub struct PlaybookListQuery {
 /// Adds the playbook routes to `r`.
 pub fn routes(r: ApiRouter) -> ApiRouter {
     r.get(
-        "/api/v0/db/{db}/playbooks",
+        "/api/v1/db/{db}/playbooks",
         Op {
             id: "listPlaybooks",
             summary: "One page of the playbooks `run` accepts, in concept id order",
@@ -55,7 +55,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         list,
     )
     .get(
-        "/api/v0/db/{db}/playbook",
+        "/api/v1/db/{db}/playbook",
         Op {
             id: "getPlaybook",
             summary: "One playbook with its markdown body",

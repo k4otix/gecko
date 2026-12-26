@@ -27,7 +27,7 @@ async fn get(name: &str, tail: &str) -> (u16, Value) {
     send(
         state(ServerConfig::default()),
         Method::GET,
-        &format!("/api/v0/db/{name}/{tail}"),
+        &format!("/api/v1/db/{name}/{tail}"),
         None,
     )
     .await

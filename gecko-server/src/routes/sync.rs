@@ -45,7 +45,7 @@ pub struct OkfSyncBody {
 /// Adds the sync routes to `r`.
 pub fn routes(r: ApiRouter) -> ApiRouter {
     let r = r.post(
-        "/api/v0/sync/okf",
+        "/api/v1/sync/okf",
         Op {
             id: "syncOkf",
             summary: "Sync an OKF bundle directory into its database, as a job",
@@ -231,7 +231,7 @@ mod cyber {
 
     pub(super) fn routes(r: ApiRouter) -> ApiRouter {
         r.post(
-            "/api/v0/db/{db}/cyber/sync-stix",
+            "/api/v1/db/{db}/cyber/sync-stix",
             Op {
                 id: "cyberSyncStix",
                 summary: "Sync a STIX 2.1 bundle file into the database, creating it if \
@@ -242,7 +242,7 @@ mod cyber {
             sync_stix,
         )
         .post(
-            "/api/v0/db/{db}/cyber/sync-sensors",
+            "/api/v1/db/{db}/cyber/sync-sensors",
             Op {
                 id: "cyberSyncSensors",
                 summary: "Sync a sensor file into a database that holds ATT&CK, as a job",
@@ -409,13 +409,13 @@ mod tests {
         let state = state(runtime(true), &[]);
         let bodies = [json!({"path": str_path(dir.path())}), json!({"nope": 1})];
         for body in bodies {
-            let (status, answer) = post(state.clone(), "/api/v0/sync/okf", body).await;
+            let (status, answer) = post(state.clone(), "/api/v1/sync/okf", body).await;
             assert_eq!(status, 403, "{answer}");
             assert_eq!(answer["error"]["code"], "FEATURE_DISABLED", "{answer}");
         }
         #[cfg(feature = "cyber")]
         for tail in ["sync-stix", "sync-sensors"] {
-            let path = format!("/api/v0/db/x/cyber/{tail}");
+            let path = format!("/api/v1/db/x/cyber/{tail}");
             let (status, answer) = post(state.clone(), &path, json!({"nope": 1})).await;
             assert_eq!(status, 403, "{tail}: the gate runs first: {answer}");
             assert_eq!(answer["error"]["code"], "FEATURE_DISABLED", "{answer}");
@@ -429,7 +429,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let state = state(runtime(false), &[root.path().to_path_buf()]);
         for tail in ["sync-stix", "sync-sensors"] {
-            let path = format!("/api/v0/db/x/cyber/{tail}");
+            let path = format!("/api/v1/db/x/cyber/{tail}");
             let (status, answer) = post(state.clone(), &path, json!({"nope": 1})).await;
             assert_eq!(status, 403, "{tail}: {answer}");
             assert_eq!(answer["error"]["code"], "FEATURE_DISABLED", "{answer}");
@@ -457,7 +457,7 @@ mod tests {
         ];
         for path in &bad {
             let (status, body) =
-                post(state.clone(), "/api/v0/sync/okf", json!({ "path": path })).await;
+                post(state.clone(), "/api/v1/sync/okf", json!({ "path": path })).await;
             assert_refused(status, &body);
         }
         #[cfg(feature = "cyber")]
@@ -471,7 +471,7 @@ mod tests {
             ] {
                 let (status, body) = post(
                     state.clone(),
-                    "/api/v0/db/x/cyber/sync-stix",
+                    "/api/v1/db/x/cyber/sync-stix",
                     json!({ "path": path }),
                 )
                 .await;
@@ -491,7 +491,7 @@ mod tests {
         let state = state(runtime(false), &[root.path().to_path_buf()]);
         let (status, body) = post(
             state.clone(),
-            "/api/v0/sync/okf?view_as=bob",
+            "/api/v1/sync/okf?view_as=bob",
             json!({ "path": str_path(&bundle) }),
         )
         .await;
@@ -519,7 +519,7 @@ mod tests {
             .unwrap();
         let (status, body) = post(
             state.clone(),
-            "/api/v0/sync/okf",
+            "/api/v1/sync/okf",
             json!({ "path": str_path(&bundle) }),
         )
         .await;
@@ -617,7 +617,7 @@ mod tests {
         let state = state(runtime(false), &[]);
         let (status, body) = post(
             state.clone(),
-            "/api/v0/sync/okf?view_as=bob",
+            "/api/v1/sync/okf?view_as=bob",
             json!({"path": "/anywhere"}),
         )
         .await;
@@ -637,7 +637,7 @@ mod tests {
         let state = state(runtime(true), &[root.path().to_path_buf()]);
         let (status, body) = post(
             state.clone(),
-            "/api/v0/db/x/cyber/sync-stix",
+            "/api/v1/db/x/cyber/sync-stix",
             json!({ "path": str_path(&stix), "bundle_name": "  " }),
         )
         .await;

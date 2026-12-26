@@ -301,7 +301,7 @@ pub struct ReviseDispositionBody {
 /// Adds the cyber routes to `r`.
 pub fn routes(r: ApiRouter) -> ApiRouter {
     r.get(
-        "/api/v0/db/{db}/cyber/coverage-gaps",
+        "/api/v1/db/{db}/cyber/coverage-gaps",
         Op {
             id: "cyberCoverageGaps",
             summary: "The live techniques no claim visible to the reader covers, and coverage by tactic",
@@ -311,7 +311,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         coverage_gaps,
     )
     .get(
-        "/api/v0/db/{db}/cyber/blinded",
+        "/api/v1/db/{db}/cyber/blinded",
         Op {
             id: "cyberBlinded",
             summary: "The claims visible to the reader that are blind or unassessed on a declared platform",
@@ -321,7 +321,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         blinded,
     )
     .get(
-        "/api/v0/db/{db}/cyber/recommend-sources",
+        "/api/v1/db/{db}/cyber/recommend-sources",
         Op {
             id: "cyberRecommendSources",
             summary: "The log sources to add, in order, to unblind the most claims visible to the reader",
@@ -331,7 +331,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         recommend_sources,
     )
     .get(
-        "/api/v0/db/{db}/cyber/precision",
+        "/api/v1/db/{db}/cyber/precision",
         Op {
             id: "cyberPrecision",
             summary: "A detection's true-positive precision over a trailing window, from the verdicts visible to the reader, split by entrenchment tier",
@@ -341,7 +341,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         precision,
     )
     .get(
-        "/api/v0/db/{db}/cyber/sensors",
+        "/api/v1/db/{db}/cyber/sensors",
         Op {
             id: "cyberSensors",
             summary: "The declared platforms, the live sensors and their fallback components that match no data component",
@@ -351,7 +351,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         sensors,
     )
     .get(
-        "/api/v0/db/{db}/cyber/matrix",
+        "/api/v1/db/{db}/cyber/matrix",
         Op {
             id: "cyberMatrix",
             summary: "The ATT&CK matrix: every live technique, its status from the claims visible to the reader at a point, and an optional threat overlay",
@@ -361,7 +361,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         matrix,
     )
     .get(
-        "/api/v0/db/{db}/cyber/matrix/navigator",
+        "/api/v1/db/{db}/cyber/matrix/navigator",
         Op {
             id: "cyberMatrixNavigator",
             summary: "The ATT&CK matrix as an ATT&CK Navigator layer (format 4.5), with no envelope",
@@ -371,7 +371,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         navigator,
     )
     .get(
-        "/api/v0/db/{db}/cyber/detections",
+        "/api/v1/db/{db}/cyber/detections",
         Op {
             id: "cyberDetections",
             summary: "Every detection rule with its status, holding claims and precision over a window, from the claims and verdicts visible to the reader at a point",
@@ -381,7 +381,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         detections,
     )
     .get(
-        "/api/v0/db/{db}/cyber/detection",
+        "/api/v1/db/{db}/cyber/detection",
         Op {
             id: "cyberDetection",
             summary: "One detection rule in full: its document, holding and ended claims, telemetry checklists, verdicts in a window and precision, as visible to the reader at a point",
@@ -391,7 +391,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         detection,
     )
     .get(
-        "/api/v0/db/{db}/cyber/stix",
+        "/api/v1/db/{db}/cyber/stix",
         Op {
             id: "cyberStix",
             summary: "A page of the synced STIX objects, filtered by kind, text, platform and tactic",
@@ -401,7 +401,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         stix,
     )
     .get(
-        "/api/v0/db/{db}/cyber/stix/neighborhood",
+        "/api/v1/db/{db}/cyber/stix/neighborhood",
         Op {
             id: "cyberStixNeighborhood",
             summary: "The typed ego-graph around one concept, with detection edges from the claims visible to the reader at a point",
@@ -411,7 +411,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         stix_neighborhood,
     )
     .post(
-        "/api/v0/db/{db}/cyber/claim",
+        "/api/v1/db/{db}/cyber/claim",
         Op {
             id: "cyberClaim",
             summary: "Claim that a detection logic detects a technique",
@@ -421,7 +421,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         claim,
     )
     .post(
-        "/api/v0/db/{db}/cyber/disposition",
+        "/api/v1/db/{db}/cyber/disposition",
         Op {
             id: "cyberDisposition",
             summary: "Record a verdict on a detection's alert",
@@ -431,7 +431,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         disposition,
     )
     .post(
-        "/api/v0/db/{db}/cyber/claim/promote",
+        "/api/v1/db/{db}/cyber/claim/promote",
         Op {
             id: "cyberPromoteClaim",
             summary: "Promote or revise a detection claim",
@@ -441,7 +441,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         promote_claim,
     )
     .post(
-        "/api/v0/db/{db}/cyber/disposition/revise",
+        "/api/v1/db/{db}/cyber/disposition/revise",
         Op {
             id: "cyberReviseDisposition",
             summary: "Revise a verdict on a detection's alert",

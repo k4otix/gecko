@@ -58,7 +58,7 @@ pub struct AnomalyListQuery {
 /// Adds the audit read routes to `r`.
 pub fn routes(r: ApiRouter) -> ApiRouter {
     r.get(
-        "/api/v0/db/{db}/memory/timeline",
+        "/api/v1/db/{db}/memory/timeline",
         Op {
             id: "memoryTimeline",
             summary: "One page of the supersedes and retracts the actor can see, newest \
@@ -69,7 +69,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         timeline,
     )
     .get(
-        "/api/v0/db/{db}/memory/diff",
+        "/api/v1/db/{db}/memory/diff",
         Op {
             id: "memoryDiff",
             summary: "The beliefs the actor can see that were added and removed between \
@@ -80,7 +80,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         diff,
     )
     .get(
-        "/api/v0/db/{db}/memory/anomalies",
+        "/api/v1/db/{db}/memory/anomalies",
         Op {
             id: "listAnomalies",
             summary: "One page of the anomalies with at least two claims the actor can \

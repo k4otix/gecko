@@ -51,7 +51,7 @@ async fn cyber(method: Method, name: &str, tail: &str, body: Option<Value>) -> (
     send(
         state_with(cyber_runtime(), ServerConfig::default()),
         method,
-        &format!("/api/v0/db/{name}/cyber/{tail}"),
+        &format!("/api/v1/db/{name}/cyber/{tail}"),
         body,
     )
     .await
@@ -191,7 +191,7 @@ async fn a_cyber_write_is_refused_while_the_database_is_held_exclusively() {
     let (status, body) = send(
         st,
         Method::POST,
-        &format!("/api/v0/db/{}/cyber/disposition", db.0),
+        &format!("/api/v1/db/{}/cyber/disposition", db.0),
         Some(json!({"logic_id": "detections/x", "verdict": "true-positive", "method": "external-tool"})),
     )
     .await;
@@ -230,7 +230,7 @@ async fn cyber_routes_are_disabled_when_cyber_is_not_enabled() {
         let (status, body) = send(
             state(ServerConfig::default()),
             Method::GET,
-            &format!("/api/v0/db/{}/cyber/{tail}", db.0),
+            &format!("/api/v1/db/{}/cyber/{tail}", db.0),
             None,
         )
         .await;
@@ -258,7 +258,7 @@ async fn cyber_routes_are_disabled_when_cyber_is_not_enabled() {
         let (status, body) = send(
             state(ServerConfig::default()),
             Method::POST,
-            &format!("/api/v0/db/{}/cyber/{tail}", db.0),
+            &format!("/api/v1/db/{}/cyber/{tail}", db.0),
             Some(body),
         )
         .await;
@@ -280,7 +280,7 @@ async fn cyber_routes_are_disabled_when_cyber_is_not_enabled() {
         let (status, body) = send(
             state(ServerConfig::default()),
             method,
-            &format!("/api/v0/db/{unknown}/cyber/{tail}"),
+            &format!("/api/v1/db/{unknown}/cyber/{tail}"),
             body,
         )
         .await;
@@ -317,7 +317,7 @@ async fn visibility_of(name: &str, id: &str) -> String {
         let (status, page) = send(
             state_with(cyber_runtime(), ServerConfig::default()),
             Method::GET,
-            &format!("/api/v0/db/{name}/memory/beliefs?visibility={visibility}&limit=100"),
+            &format!("/api/v1/db/{name}/memory/beliefs?visibility={visibility}&limit=100"),
             None,
         )
         .await;
@@ -508,7 +508,7 @@ async fn sensors_without_cyber_is_feature_disabled() {
     let (status, body) = send(
         state(ServerConfig::default()),
         Method::GET,
-        &format!("/api/v0/db/{}/cyber/sensors", db.0),
+        &format!("/api/v1/db/{}/cyber/sensors", db.0),
         None,
     )
     .await;
@@ -599,7 +599,7 @@ async fn matrix_routes_without_cyber_are_feature_disabled() {
         let (status, body) = send(
             state(ServerConfig::default()),
             Method::GET,
-            &format!("/api/v0/db/{}/cyber/{tail}", db.0),
+            &format!("/api/v1/db/{}/cyber/{tail}", db.0),
             None,
         )
         .await;
@@ -682,7 +682,7 @@ async fn detections_is_403_without_cyber() {
         let (status, body) = send(
             state(ServerConfig::default()),
             Method::GET,
-            &format!("/api/v0/db/{}/cyber/{tail}", db.0),
+            &format!("/api/v1/db/{}/cyber/{tail}", db.0),
             None,
         )
         .await;
@@ -723,7 +723,7 @@ async fn first_stix_id(name: &str) -> String {
 async fn stix_catalog_lists_and_pages() {
     let db = seeded().await;
     let app = state_with(cyber_runtime(), ServerConfig::default());
-    let path = format!("/api/v0/db/{}/cyber/stix", db.0);
+    let path = format!("/api/v1/db/{}/cyber/stix", db.0);
     let (status, page) = send(app.clone(), Method::GET, &format!("{path}?limit=2"), None).await;
     assert_eq!(status, 200, "{page}");
     assert_eq!(page["database"], db.0.as_str());
@@ -769,7 +769,7 @@ async fn stix_catalog_bad_type_is_400() {
 async fn stix_catalog_foreign_cursor_is_400() {
     let db = seeded().await;
     let app = state_with(cyber_runtime(), ServerConfig::default());
-    let path = format!("/api/v0/db/{}/cyber/stix", db.0);
+    let path = format!("/api/v1/db/{}/cyber/stix", db.0);
     let (status, page) = send(
         app.clone(),
         Method::GET,
@@ -864,7 +864,7 @@ async fn stix_routes_are_403_without_cyber() {
         let (status, body) = send(
             state(ServerConfig::default()),
             Method::GET,
-            &format!("/api/v0/db/{}/cyber/{tail}", db.0),
+            &format!("/api/v1/db/{}/cyber/{tail}", db.0),
             None,
         )
         .await;
@@ -979,7 +979,7 @@ async fn a_revised_verdict_stays_in_its_mappings_blast_radius() {
         send(
             state_with(cyber_runtime(), ServerConfig::default()),
             method,
-            &format!("/api/v0/db/{}/memory/{tail}", db.0),
+            &format!("/api/v1/db/{}/memory/{tail}", db.0),
             body,
         )
         .await
@@ -1043,7 +1043,7 @@ async fn retracting_a_promoted_claim_flags_its_verdict() {
         let (status, out) = send(
             state_with(cyber_runtime(), ServerConfig::default()),
             method,
-            &format!("/api/v0/db/{}/memory/{tail}", db.0),
+            &format!("/api/v1/db/{}/memory/{tail}", db.0),
             body,
         )
         .await;
@@ -1127,7 +1127,7 @@ async fn plain_supersede_route_refuses_a_claim() {
     let (status, body) = send(
         state_with(cyber_runtime(), ServerConfig::default()),
         Method::POST,
-        &format!("/api/v0/db/{}/memory/supersede?id={old}", db.0),
+        &format!("/api/v1/db/{}/memory/supersede?id={old}", db.0),
         Some(json!({"text": "rewritten", "mode": "correction", "reason": "x"})),
     )
     .await;

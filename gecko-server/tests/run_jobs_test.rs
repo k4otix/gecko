@@ -68,7 +68,7 @@ async fn run(state: &AppState, db: &str, id: &str, body: Value) -> (u16, Value) 
     send(
         state.clone(),
         Method::POST,
-        &format!("/api/v0/db/{db}/playbooks/run?id={id}"),
+        &format!("/api/v1/db/{db}/playbooks/run?id={id}"),
         Some(body),
     )
     .await
@@ -280,7 +280,7 @@ async fn a_sync_during_a_run_is_409() {
     let (status, answer) = send(
         state.clone(),
         Method::POST,
-        "/api/v0/sync/okf",
+        "/api/v1/sync/okf",
         Some(json!({ "path": path_str(&bundle) })),
     )
     .await;
@@ -337,7 +337,7 @@ async fn cancel(state: &AppState, id: JobId) -> (u16, Value) {
     send(
         state.clone(),
         Method::POST,
-        &format!("/api/v0/jobs/{id}/cancel"),
+        &format!("/api/v1/jobs/{id}/cancel"),
         None,
     )
     .await
@@ -365,7 +365,7 @@ async fn cancelling_a_running_playbook_ends_it_and_frees_its_hold() {
     let (status, body) = send(
         state.clone(),
         Method::POST,
-        &format!("/api/v0/databases/{}/schema-init", db.0),
+        &format!("/api/v1/databases/{}/schema-init", db.0),
         None,
     )
     .await;
@@ -501,7 +501,7 @@ async fn a_running_playbooks_log_reaches_its_stream_before_it_ends() {
 
     let req = Request::builder()
         .method(Method::GET)
-        .uri(format!("/api/v0/jobs/{id}/events"))
+        .uri(format!("/api/v1/jobs/{id}/events"))
         .header(header::HOST, format!("127.0.0.1:{}", common::PORT))
         .header(header::AUTHORIZATION, format!("Bearer {}", common::TOKEN))
         .body(axum::body::Body::empty())

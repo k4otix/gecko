@@ -44,7 +44,7 @@ async fn get(name: &str, tail: &str) -> (u16, Value) {
     send(
         state(ServerConfig::default()),
         Method::GET,
-        &format!("/api/v0/db/{name}/{tail}"),
+        &format!("/api/v1/db/{name}/{tail}"),
         None,
     )
     .await
@@ -54,7 +54,7 @@ async fn recall(state: AppState, name: &str, query: &str, body: Value) -> (u16, 
     send(
         state,
         Method::POST,
-        &format!("/api/v0/db/{name}/memory/recall{query}"),
+        &format!("/api/v1/db/{name}/memory/recall{query}"),
         Some(body),
     )
     .await
@@ -299,7 +299,7 @@ async fn an_in_flight_recall_refuses_an_exclusive_request() {
     let (status, body) = send(
         state.clone(),
         Method::POST,
-        &format!("/api/v0/databases/{name}/schema-init"),
+        &format!("/api/v1/databases/{name}/schema-init"),
         None,
     )
     .await;
@@ -328,7 +328,7 @@ async fn post(state: AppState, name: &str, tail: &str, body: Value) -> (u16, Val
     send(
         state,
         Method::POST,
-        &format!("/api/v0/db/{name}/{tail}"),
+        &format!("/api/v1/db/{name}/{tail}"),
         Some(body),
     )
     .await
@@ -487,7 +487,7 @@ async fn get_as(state: &AppState, name: &str, tail: &str) -> (u16, Value) {
     send(
         state.clone(),
         Method::GET,
-        &format!("/api/v0/db/{name}/{tail}"),
+        &format!("/api/v1/db/{name}/{tail}"),
         None,
     )
     .await

@@ -45,7 +45,7 @@ pub struct RunBody {
 /// Adds the run route to `r`.
 pub fn routes(r: ApiRouter) -> ApiRouter {
     r.post(
-        "/api/v0/db/{db}/playbooks/run",
+        "/api/v1/db/{db}/playbooks/run",
         Op {
             id: "runPlaybook",
             summary: "Run a playbook in the sandbox, as a job; a program that fails is a \

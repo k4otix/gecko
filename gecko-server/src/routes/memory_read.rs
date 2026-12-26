@@ -86,7 +86,7 @@ pub struct RecallBody {
 /// Adds the belief read and recall routes to `r`.
 pub fn routes(r: ApiRouter) -> ApiRouter {
     r.get(
-        "/api/v0/db/{db}/memory/beliefs",
+        "/api/v1/db/{db}/memory/beliefs",
         Op {
             id: "listBeliefs",
             summary: "One page of the beliefs the actor can see, newest first",
@@ -96,7 +96,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         belief_list,
     )
     .get(
-        "/api/v0/db/{db}/memory/belief",
+        "/api/v1/db/{db}/memory/belief",
         Op {
             id: "getBelief",
             summary: "One belief's card: its row, validity intervals, supersessions and support",
@@ -106,7 +106,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         belief_card,
     )
     .get(
-        "/api/v0/db/{db}/memory/provenance",
+        "/api/v1/db/{db}/memory/provenance",
         Op {
             id: "beliefProvenance",
             summary: "Why a belief is believed: its derivations, origins and retrievals",
@@ -116,7 +116,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         provenance,
     )
     .get(
-        "/api/v0/db/{db}/memory/blast-radius",
+        "/api/v1/db/{db}/memory/blast-radius",
         Op {
             id: "beliefBlastRadius",
             summary: "What retracting a belief would undermine, without retracting it",
@@ -126,7 +126,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         blast_radius,
     )
     .post(
-        "/api/v0/db/{db}/memory/recall",
+        "/api/v1/db/{db}/memory/recall",
         Op {
             id: "recall",
             summary: "Recall memories by text, or as of a past time; stage the embedding \
@@ -247,7 +247,7 @@ mod tests {
 
     #[test]
     fn the_belief_list_documents_its_filters_in_kebab_case() {
-        let list = op("/api/v0/db/{db}/memory/beliefs", "get");
+        let list = op("/api/v1/db/{db}/memory/beliefs", "get");
         for name in [
             "view_as",
             "state",
@@ -273,15 +273,15 @@ mod tests {
     #[test]
     fn the_memory_reads_accept_view_as_and_recall_takes_a_body() {
         for path in [
-            "/api/v0/db/{db}/memory/belief",
-            "/api/v0/db/{db}/memory/provenance",
-            "/api/v0/db/{db}/memory/blast-radius",
+            "/api/v1/db/{db}/memory/belief",
+            "/api/v1/db/{db}/memory/provenance",
+            "/api/v1/db/{db}/memory/blast-radius",
         ] {
             let read = op(path, "get");
             assert_eq!(param(&read, "id")["required"], true, "{path}");
             assert_eq!(param(&read, "view_as")["required"], false, "{path}");
         }
-        let recall = op("/api/v0/db/{db}/memory/recall", "post");
+        let recall = op("/api/v1/db/{db}/memory/recall", "post");
         assert_eq!(param(&recall, "view_as")["required"], false);
         assert_eq!(
             recall["requestBody"]["content"]["application/json"]["schema"],

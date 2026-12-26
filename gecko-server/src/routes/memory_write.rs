@@ -183,7 +183,7 @@ pub struct RestsOnBody {
 /// Adds the memory write routes to `r`.
 pub fn routes(r: ApiRouter) -> ApiRouter {
     r.post(
-        "/api/v0/db/{db}/memory/episodes",
+        "/api/v1/db/{db}/memory/episodes",
         Op {
             id: "rememberEpisode",
             summary: "Record an episode",
@@ -193,7 +193,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         remember,
     )
     .post(
-        "/api/v0/db/{db}/memory/beliefs",
+        "/api/v1/db/{db}/memory/beliefs",
         Op {
             id: "deriveBelief",
             summary: "Derive a belief from evidence",
@@ -203,7 +203,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         derive,
     )
     .post(
-        "/api/v0/db/{db}/memory/supersede",
+        "/api/v1/db/{db}/memory/supersede",
         Op {
             id: "supersedeBelief",
             summary: "Replace a belief with a new one",
@@ -213,7 +213,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         supersede,
     )
     .post(
-        "/api/v0/db/{db}/memory/retract",
+        "/api/v1/db/{db}/memory/retract",
         Op {
             id: "retractBelief",
             summary: "Withdraw a belief and list the current beliefs resting on it",
@@ -223,7 +223,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         retract,
     )
     .post(
-        "/api/v0/db/{db}/memory/anomalies",
+        "/api/v1/db/{db}/memory/anomalies",
         Op {
             id: "contestBeliefs",
             summary: "Open an anomaly over beliefs that cannot all hold",
@@ -233,7 +233,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         contest,
     )
     .post(
-        "/api/v0/db/{db}/memory/rests-on",
+        "/api/v1/db/{db}/memory/rests-on",
         Op {
             id: "restsOn",
             summary: "Record the assumptions a belief rests on",
@@ -380,12 +380,12 @@ mod tests {
     #[test]
     fn the_writes_take_no_view_as_and_name_their_bodies() {
         for (path, body) in [
-            ("/api/v0/db/{db}/memory/episodes", "EpisodeBody"),
-            ("/api/v0/db/{db}/memory/beliefs", "BeliefBody"),
-            ("/api/v0/db/{db}/memory/supersede", "SupersedeBody"),
-            ("/api/v0/db/{db}/memory/retract", "RetractBody"),
-            ("/api/v0/db/{db}/memory/anomalies", "AnomalyBody"),
-            ("/api/v0/db/{db}/memory/rests-on", "RestsOnBody"),
+            ("/api/v1/db/{db}/memory/episodes", "EpisodeBody"),
+            ("/api/v1/db/{db}/memory/beliefs", "BeliefBody"),
+            ("/api/v1/db/{db}/memory/supersede", "SupersedeBody"),
+            ("/api/v1/db/{db}/memory/retract", "RetractBody"),
+            ("/api/v1/db/{db}/memory/anomalies", "AnomalyBody"),
+            ("/api/v1/db/{db}/memory/rests-on", "RestsOnBody"),
         ] {
             let write = op(path);
             let params = write["parameters"].as_array().unwrap();
@@ -400,8 +400,8 @@ mod tests {
             );
         }
         for path in [
-            "/api/v0/db/{db}/memory/supersede",
-            "/api/v0/db/{db}/memory/retract",
+            "/api/v1/db/{db}/memory/supersede",
+            "/api/v1/db/{db}/memory/retract",
         ] {
             let write = op(path);
             let id = write["parameters"]
