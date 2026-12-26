@@ -3,58 +3,24 @@
 //! answer through the builder's bridge layer, the S3 scope gate refuses an
 //! ungranted call before any layer sees it, a failing layer stops a run before its
 //! script reaches an extension, a handle scoped with `with_actor` stamps and
-//! writes as that actor, and a layer's belief write is held to the handle's write
-//! policy. These are regression and smoke proofs of the builder's
+//! writes as that actor, a layer's belief write has the authority of the run, and a call that
+//! a layer answers is on the run's record. These are regression and smoke proofs of the builder's
 //! unit tests. Each test uses a throwaway database; the real `gecko` database is
 //! never reached.
 
+mod common;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use gecko_engine::db::router::{DbConfig, SharedConnection, TlsMode};
+use common::*;
 use gecko_extension_api::{ExtensionCallback, GeckoExtension, HostImportDef};
 use gecko_runtime::config::ExtSel;
 use gecko_runtime::{
-    ActorName, ConceptValue, ConnectionOpts, GeckoConfig, GeckoRuntime, QueryOpts, QueryPayload,
+    ActorName, ConceptValue, GeckoConfig, GeckoRuntime, QueryOpts, QueryPayload, RunOpts,
     RuntimeError,
 };
 use serde_json::{Value, json};
-
-const LIVE: &str = "127.0.0.1:1729";
-
-/// A database name no other test run uses.
-fn unique(prefix: &str) -> String {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("{prefix}_{ts}_{}", std::process::id())
-}
-
-/// Deletes the database `0` when dropped, so a failing test leaves none behind.
-struct Cleanup(String);
-
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        let name = self.0.clone();
-        // A fresh runtime on its own thread: this may drop inside a test runtime.
-        let _ = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Runtime::new().expect("runtime");
-            runtime.block_on(async {
-                let conn = Arc::new(SharedConnection::new(DbConfig {
-                    address: LIVE.to_string(),
-                    database: String::new(),
-                    username: "admin".to_string(),
-                    password: "password".to_string(),
-                    tls: TlsMode::Disabled,
-                }));
-                let _ = conn.router(&name).delete_database(&name).await;
-            });
-        })
-        .join();
-    }
-}
 
 /// An extension with one host import, `ping`, counting the calls it answers.
 struct Probe(Arc<AtomicUsize>);
@@ -96,16 +62,8 @@ fn probe_builder(imports: &Arc<AtomicUsize>) -> gecko_runtime::GeckoRuntimeBuild
         ..GeckoConfig::default()
     };
     let imports = Arc::clone(imports);
-    GeckoRuntime::builder(
-        cfg,
-        ConnectionOpts {
-            address: Some(LIVE.to_string()),
-            username: "admin".into(),
-            password: "password".into(),
-            tls: TlsMode::Disabled,
-        },
-    )
-    .with_extension("probe", move || Box::new(Probe(Arc::clone(&imports))))
+    GeckoRuntime::builder(cfg, conn(LIVE))
+        .with_extension("probe", move || Box::new(Probe(Arc::clone(&imports))))
 }
 
 /// A runtime whose one layer counts every call it sees in `layer_calls`.
@@ -149,9 +107,9 @@ fn bundle(dir: &std::path::Path) -> std::path::PathBuf {
         r#"try { gecko.callExtension("probe-ext", "ping", {}); ({ called: true }) } catch (e) { ({ refused: String(e) }) }"#,
     );
     playbook(
-        "remember.md",
-        "scopes: [mem:remember]\n",
-        r#"mem.remember("builder actor check")"#,
+        "observe.md",
+        "scopes: [mem:observe]\n",
+        r#"mem.observe("builder actor check")"#,
     );
     okf
 }
@@ -166,7 +124,10 @@ async fn a_registered_extension_syncs_and_answers_through_its_layer() {
     let db = rt.database(&name);
 
     db.sync_okf(&bundle(tmp.path())).await.expect("sync");
-    let run = db.run_playbook("playbooks/ping", None).await.expect("run");
+    let run = db
+        .run_playbook("playbooks/ping", RunOpts::cli(false))
+        .await
+        .expect("run");
     assert!(run.execution.success(), "{run:?}");
     assert_eq!(run.execution.output, json!({"pong": true}));
     assert!(run.extensions.contains(&"probe-ext".to_string()), "{run:?}");
@@ -189,7 +150,7 @@ async fn an_ungranted_call_is_refused_before_any_layer_runs() {
 
     db.sync_okf(&bundle(tmp.path())).await.expect("sync");
     let run = db
-        .run_playbook("playbooks/ungranted", None)
+        .run_playbook("playbooks/ungranted", RunOpts::cli(false))
         .await
         .expect("run");
     assert!(
@@ -220,7 +181,7 @@ async fn a_failing_layer_fails_the_run_before_it_starts() {
         .build();
     match refusing
         .database(&name)
-        .run_playbook("playbooks/ping", None)
+        .run_playbook("playbooks/ping", RunOpts::cli(false))
         .await
     {
         Err(RuntimeError::Config { message, .. }) => {
@@ -248,7 +209,7 @@ async fn a_with_actor_run_is_stamped_and_written_as_that_actor() {
     let actor = ActorName::try_from("human:builder".to_string()).unwrap();
     let run = db
         .with_actor(actor)
-        .run_playbook("playbooks/remember", None)
+        .run_playbook("playbooks/observe", RunOpts::cli(false))
         .await
         .expect("run");
     assert!(run.execution.success(), "{run:?}");
@@ -273,89 +234,136 @@ async fn a_with_actor_run_is_stamped_and_written_as_that_actor() {
     assert!(written, "{rows:?}");
 }
 
-/// A custom layer's belief write through `edge_writer_for` is held to the handle's
-/// write policy: an agent handle refuses a human assertion, an unscoped one writes it.
+/// A runtime whose layer answers the calls to `layer`: `write` asserts a belief as cyber-gecko
+/// and by `method`, and any other says so.
 #[cfg(feature = "cyber")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_layer_edge_write_is_held_to_the_handle_policy() {
-    use gecko_extension_api::{BeliefDraft, DerivationMethod};
-    use gecko_runtime::WritePolicy;
+fn layered(method: Option<gecko_runtime::Method>) -> GeckoRuntime {
+    use gecko_extension_api::ledger::Draft;
 
     let cfg = GeckoConfig {
         extensions: ExtSel {
             enabled: vec!["cyber".to_string()],
         },
-        ..GeckoConfig::default()
+        ..config(None)
     };
-    let rt = GeckoRuntime::builder(
-        cfg,
-        ConnectionOpts {
-            address: Some(LIVE.to_string()),
-            username: "admin".into(),
-            password: "password".into(),
-            tls: TlsMode::Disabled,
-        },
-    )
-    .with_bridge_layer(|ctx, next| {
-        let writer = (ctx.edge_writer_for)("cyber-gecko")?;
-        let run_ctx = ctx.run_ctx.clone();
-        let layered: ExtensionCallback = Arc::new(move |ext, func, args| {
-            if ext != "layer" {
-                return next(ext, func, args);
-            }
-            let draft = BeliefDraft {
-                text: "a layer asserts this".to_string(),
-                visibility: None,
-                confidence: Some(0.9),
-                entrenchment: None,
-                valid_from: None,
-                valid_to: None,
-            };
-            let write = writer.assert_belief_with_edges(
-                &run_ctx,
-                draft,
-                &[],
-                DerivationMethod::HumanAssertion,
-                &[],
-            );
-            tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(write))
-                .map(|id| json!({ "id": id.0 }))
-                .map_err(|e| e.to_string())
-        });
-        Ok(layered)
-    })
-    .build();
+    GeckoRuntime::builder(cfg, conn(LIVE))
+        .with_bridge_layer(move |ctx, next| {
+            let writer = (ctx.edge_writer_for)("cyber-gecko")?;
+            let run_ctx = ctx.run_ctx.clone();
+            let layered: ExtensionCallback = Arc::new(move |ext, func, args| {
+                if ext != "layer" {
+                    return next(ext, func, args);
+                }
+                if func != "write" {
+                    return Ok(json!({ "answered": func }));
+                }
+                let draft = Draft {
+                    text: "a layer asserts this".to_string(),
+                    method,
+                    confidence: Some(0.9),
+                    ..Draft::default()
+                };
+                let edge = gecko_extension_api::BeliefEdge {
+                    relation: "alert-disposition".into(),
+                    players: vec![("dispositioned-logic".into(), "playbooks/layer".into())],
+                    attrs: vec![("detection-verdict".into(), "true-positive".into())],
+                };
+                let edges = [edge];
+                let write = writer.assert_with_edges(&run_ctx, draft, &edges);
+                tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(write))
+                    .map(|id| json!({ "id": id.0 }))
+                    .map_err(|e| e.to_string())
+            });
+            Ok(layered)
+        })
+        .build()
+}
 
-    let tmp = tempfile::tempdir().unwrap();
-    let name = unique("gecko_builder_policy");
-    let _cleanup = Cleanup(name.clone());
-    let db = rt.database(&name);
-    db.schema_init(None).await.expect("schema with cyber");
-    let okf = tmp.path().join("okf");
+/// A bundle of one playbook, `playbooks/layer`, that runs `code`.
+#[cfg(feature = "cyber")]
+fn layer_bundle(dir: &std::path::Path, code: &str) -> std::path::PathBuf {
+    let okf = dir.join("okf");
     std::fs::create_dir_all(okf.join("playbooks")).unwrap();
-    std::fs::write(okf.join("bundle.json"), r#"{"name":"policy-rig"}"#).unwrap();
+    std::fs::write(okf.join("bundle.json"), r#"{"name":"layer-rig"}"#).unwrap();
     std::fs::write(
         okf.join("playbooks/layer.md"),
-        "---\ntype: playbook\ntitle: layer\nengine: quickjs\nscopes: [layer:write]\n---\n\n\
-         # layer\n\n```javascript\ngecko.callExtension(\"layer\", \"write\", {})\n```\n",
+        format!(
+            "---\ntype: playbook\ntitle: layer\nengine: quickjs\n\
+             scopes: [layer:write, layer:look, mem:observations, mem:assert]\n---\n\n\
+             # layer\n\n```javascript\n{code}\n```\n"
+        ),
     )
     .unwrap();
+    okf
+}
+
+/// catches: a layer whose belief write has more authority than its run: only a run a person
+/// starts as their own may say what a person asserts.
+#[cfg(feature = "cyber")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_layer_edge_write_has_the_authority_of_its_run() {
+    let rt = layered(Some(gecko_runtime::Method::HumanAssertion));
+    let tmp = tempfile::tempdir().unwrap();
+    let (db, _cleanup) = fresh(&rt, "gecko_builder_authority").await;
+    let okf = layer_bundle(tmp.path(), r#"gecko.callExtension("layer", "write", {})"#);
     db.sync_okf(&okf).await.expect("sync");
 
-    let refused = db
-        .with_write_policy(WritePolicy::Agent)
-        .run_playbook("playbooks/layer", None)
+    for opts in [RunOpts::cli(false), RunOpts::http(false), RunOpts::mcp()] {
+        let refused = db.run_playbook("playbooks/layer", opts.clone()).await;
+        let refused = refused.expect("run");
+        let failure = refused.execution.failure();
+        let message = &failure
+            .unwrap_or_else(|| panic!("{opts:?} wrote it"))
+            .message;
+        assert!(message.contains("method"), "{opts:?}: {message}");
+        let listed = db.belief_list(Default::default()).await.expect("list");
+        assert!(listed.page.beliefs.is_empty(), "{opts:?}");
+    }
+    for (i, opts) in [RunOpts::cli(true), RunOpts::http(true)]
+        .into_iter()
+        .enumerate()
+    {
+        let written = db.run_playbook("playbooks/layer", opts).await.expect("run");
+        assert!(written.execution.success(), "{written:?}");
+        let run = db.run_detail(&written.run_id).await.expect("the run").run;
+        assert_eq!(
+            run.facts.actor_class,
+            Some(gecko_runtime::ActorClass::Human)
+        );
+        let listed = db.belief_list(Default::default()).await.expect("list");
+        assert_eq!(listed.page.beliefs.len(), i + 1);
+    }
+}
+
+/// catches: a call that a layer answers left off the record, because the observer sits
+/// inside the layer, or kept in a scratch the ledger does not read when a belief cites it.
+#[cfg(feature = "cyber")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_a_layer_answers_can_be_cited() {
+    let rt = layered(None);
+    let tmp = tempfile::tempdir().unwrap();
+    let (db, _cleanup) = fresh(&rt, "gecko_builder_observed").await;
+    let code = r#"gecko.callExtension("layer", "look", {});
+const seen = mem.observations();
+const b = mem.assert("the layer answered", seen.map((o) => o.id));
+({ seen, belief: b.id })"#;
+    db.sync_okf(&layer_bundle(tmp.path(), code))
+        .await
+        .expect("sync");
+    let run = db
+        .run_playbook("playbooks/layer", RunOpts::mcp())
         .await
         .expect("run");
-    assert!(!refused.execution.success(), "{refused:?}");
-    let message = &refused.execution.failure().expect("a failure").message;
-    assert!(message.contains("entrenchment violation"), "{message}");
-    let listed = db
-        .belief_list(gecko_runtime::BeliefListOpts::default())
-        .await
-        .expect("list");
-    assert!(listed.page.beliefs.is_empty(), "{:?}", listed.page.beliefs);
-
-    let written = db.run_playbook("playbooks/layer", None).await.expect("run");
-    assert!(written.execution.success(), "{written:?}");
+    assert!(run.execution.success(), "{run:?}");
+    let output = &run.execution.output;
+    let seen = output["seen"].as_array().expect("a list");
+    assert_eq!(seen.len(), 1, "{output}");
+    assert_eq!(
+        (&seen[0]["extension"], &seen[0]["function"]),
+        (&json!("layer"), &json!("look"))
+    );
+    let belief = output["belief"].as_str().expect("an id");
+    let card = db.belief_card(belief).await.expect("card").card;
+    assert_eq!(card.row.row.method, gecko_runtime::Method::ExternalTool);
+    assert_eq!(card.row.supported, Some(true));
 }

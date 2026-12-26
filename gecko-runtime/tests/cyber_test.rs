@@ -3,48 +3,18 @@
 //! sensor file.
 #![cfg(feature = "cyber")]
 
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+mod common;
 
-use gecko_engine::db::router::{DbConfig, SharedConnection, TlsMode};
+use std::path::{Path, PathBuf};
+
+use common::{Cleanup, LIVE, conn, end, end_opts, observe, rests_on, rows, shared, tool, unique};
 use gecko_runtime::config::ExtSel;
-use gecko_runtime::{ConnectionOpts, Database, ErrorCode, GeckoConfig, GeckoRuntime, RuntimeError};
+use gecko_runtime::{
+    ActorClass, Database, ErrorCode, GeckoConfig, GeckoRuntime, MemSession, RuntimeError, Surface,
+};
 
 #[path = "../../gecko-bin/tests/common/walkthrough.rs"]
 mod walkthrough;
-
-const LIVE: &str = "127.0.0.1:1729";
-
-fn unique(prefix: &str) -> String {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("{prefix}_{ts}_{}", std::process::id())
-}
-
-struct Cleanup(String);
-
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        let name = self.0.clone();
-        let _ = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Runtime::new().expect("runtime");
-            runtime.block_on(async {
-                let conn = Arc::new(SharedConnection::new(DbConfig {
-                    address: LIVE.to_string(),
-                    database: String::new(),
-                    username: "admin".to_string(),
-                    password: "password".to_string(),
-                    tls: TlsMode::Disabled,
-                }));
-                let _ = conn.router(&name).delete_database(&name).await;
-            });
-        })
-        .join();
-    }
-}
 
 fn config(enabled: &[&str]) -> GeckoConfig {
     GeckoConfig {
@@ -56,19 +26,16 @@ fn config(enabled: &[&str]) -> GeckoConfig {
 }
 
 fn runtime_at(address: &str, config: GeckoConfig) -> GeckoRuntime {
-    GeckoRuntime::new(
-        config,
-        ConnectionOpts {
-            address: Some(address.to_string()),
-            username: "admin".into(),
-            password: "password".into(),
-            tls: TlsMode::Disabled,
-        },
-    )
+    GeckoRuntime::new(config, conn(address))
 }
 
 fn cyber_runtime() -> GeckoRuntime {
     runtime_at(LIVE, config(&["cyber"]))
+}
+
+/// A session of the person who runs `db`'s runtime.
+fn session(db: &Database) -> MemSession {
+    db.mem_session(Surface::Http)
 }
 
 fn repo(path: &str) -> PathBuf {
@@ -296,17 +263,12 @@ mod stix_resync {
 mod writes {
     use gecko_runtime::config::SemanticIndexConfig;
     use gecko_runtime::{
-        ClaimOpts, DerivationMethod, DeriveOpts, DetectionVerdict, DispositionOpts, MemSession,
-        PrecisionOpts, PrecisionWindow, ProvenanceSource, QueryOpts, QueryPayload, RecallOpts,
-        RememberOpts, Visibility,
+        Audience, ClaimOpts, DetectionVerdict, DispositionOpts, Method, PrecisionOpts,
+        PrecisionWindow, RecallOpts,
     };
     use serde_json::{Value, json};
 
     use super::*;
-
-    fn tool(name: &str) -> ProvenanceSource {
-        ProvenanceSource::Tool { name: name.into() }
-    }
 
     /// A cyber runtime with stub semantic recall, so a session's recall is recorded
     /// and linked.
@@ -328,10 +290,10 @@ mod writes {
         ClaimOpts {
             logic_id: logic.into(),
             technique_id: technique.into(),
-            method: DerivationMethod::LlmSynthesis,
+            method: Some(Method::LlmSynthesis),
             confidence: 0.8,
             evidence,
-            visibility: Visibility::Private,
+            visibility: Audience::Private,
             source: tool("cyber_claim"),
         }
     }
@@ -340,57 +302,26 @@ mod writes {
         DispositionOpts {
             logic_id: logic.into(),
             verdict: DetectionVerdict::TruePositive,
-            method: DerivationMethod::ExternalTool,
+            method: Some(Method::ExternalTool),
             evidence: vec![],
-            visibility: Visibility::Private,
+            visibility: Audience::Private,
             source: tool("cyber_disposition"),
         }
     }
 
-    async fn rows(db: &Database, tql: &str) -> usize {
-        match db
-            .query(tql, QueryOpts::default())
-            .await
-            .expect("query")
-            .payload
-        {
-            QueryPayload::Rows { rows } => rows.len(),
-            QueryPayload::Documents { documents } => documents.len(),
-            QueryPayload::Ok => 0,
-        }
-    }
-
-    /// A belief derived from a remembered episode, then recalled in `s`.
+    /// A belief that cites an episode, then recalled in `s`.
     async fn recalled_belief(s: &MemSession) -> String {
-        let ep = s
-            .remember(RememberOpts {
-                text: "powershell ran an encoded command".into(),
-                event_time: None,
-                source: tool("remember"),
-            })
-            .await
-            .expect("remember")
-            .id;
-        let belief = s
-            .derive(DeriveOpts {
-                visibility: None,
-                text: "encoded powershell ran on host-7".into(),
-                evidence: vec![ep],
-                method: DerivationMethod::LlmSynthesis,
-                confidence: Some(0.5),
-                valid_from: None,
-                valid_to: None,
-                source: tool("derive"),
-            })
-            .await
-            .expect("derive")
-            .id;
+        let ep = observe(s, "powershell ran an encoded command").await;
+        let belief = common::assert(s, "encoded powershell ran on host-7", &[&ep]).await;
         let recalled = s
             .recall(RecallOpts {
                 text: Some("encoded powershell".into()),
                 as_of: None,
                 known_at: None,
                 max_chunks: None,
+                min_tier: None,
+                edge_kind: None,
+                exclude_contested: false,
                 source: tool("recall"),
             })
             .await
@@ -409,7 +340,7 @@ mod writes {
         let rt = indexed_runtime();
         let db = rt.database(&name);
         let _tmp = seed(&db, true).await;
-        let s = db.mem_session();
+        let s = session(&db);
         let belief = recalled_belief(&s).await;
 
         let claim = s
@@ -443,7 +374,7 @@ mod writes {
         let _cleanup = Cleanup(name.clone());
         let db = cyber_runtime().database(&name);
         let _tmp = seed(&db, true).await;
-        let s = db.mem_session();
+        let s = session(&db);
 
         let outcome = s
             .disposition(disposition_opts("detections/encoded_powershell"))
@@ -461,40 +392,38 @@ mod writes {
         assert_eq!(precision.report.counts.totals.precision, Some(1.0));
     }
 
-    /// A plain supersede of `old` in `s`.
-    async fn plain_supersede(s: &MemSession, old: &str) -> Result<(), RuntimeError> {
-        s.supersede(gecko_runtime::SupersedeOpts {
-            old: old.into(),
-            text: "a plain successor".into(),
-            reason: Some("revised".into()),
-            confidence: None,
-            valid_from: None,
-            valid_to: None,
-            mode: gecko_runtime::SupersedeMode::Correction,
-            tier: gecko_runtime::SupersedeTier::Inherit,
-            visibility: None,
-            same_claim: false,
-            source: tool("supersede"),
+    /// Ends `old` in `s` with a plain successor.
+    async fn plainly_replace(s: &MemSession, old: &str) -> Result<(), RuntimeError> {
+        s.end(gecko_runtime::EndOpts {
+            successor: Some(common::draft(
+                "a plain successor",
+                &[],
+                Some(Method::HumanAssertion),
+            )),
+            ..end_opts(old)
         })
         .await
-        .map(|_| ())
+        .map(drop)
     }
 
-    /// The message of an `InvalidInput` error.
-    fn invalid_input_message(err: RuntimeError) -> String {
+    /// The message of a refusal of the belief to end.
+    fn refused_target(err: RuntimeError) -> String {
         match err {
-            RuntimeError::InvalidInput { message, .. } => message,
-            other => panic!("expected InvalidInput, got {other:?}"),
+            RuntimeError::InputRefused { field, message, .. } => {
+                assert_eq!(field, "id");
+                message
+            }
+            other => panic!("expected InputRefused, got {other:?}"),
         }
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn session_supersede_refuses_a_claim() {
+    async fn a_plain_successor_is_refused_for_a_claim() {
         let name = unique("gecko_cyber_sup_claim");
         let _cleanup = Cleanup(name.clone());
         let db = cyber_runtime().database(&name);
         let _tmp = seed(&db, true).await;
-        let s = db.mem_session();
+        let s = session(&db);
         let claim = s
             .claim(claim_opts(
                 "detections/encoded_powershell",
@@ -504,29 +433,29 @@ mod writes {
             .await
             .expect("claim");
 
-        let err = plain_supersede(&s, &claim.reply.belief_id)
+        let err = plainly_replace(&s, &claim.reply.belief_id)
             .await
-            .expect_err("a plain supersede would drop the claim's edge");
-        let m = invalid_input_message(err);
+            .expect_err("a plain successor would drop the claim's edge");
+        let m = refused_target(err);
         assert!(m.contains("`technique-detection`"), "{m}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn session_supersede_refuses_a_verdict() {
+    async fn a_plain_successor_is_refused_for_a_verdict() {
         let name = unique("gecko_cyber_sup_verdict");
         let _cleanup = Cleanup(name.clone());
         let db = cyber_runtime().database(&name);
         let _tmp = seed(&db, true).await;
-        let s = db.mem_session();
+        let s = session(&db);
         let verdict = s
             .disposition(disposition_opts("detections/encoded_powershell"))
             .await
             .expect("disposition");
 
-        let err = plain_supersede(&s, &verdict.reply.belief_id)
+        let err = plainly_replace(&s, &verdict.reply.belief_id)
             .await
-            .expect_err("a plain supersede would drop the verdict's edge");
-        let m = invalid_input_message(err);
+            .expect_err("a plain successor would drop the verdict's edge");
+        let m = refused_target(err);
         assert!(m.contains("`alert-disposition`"), "{m}");
     }
 
@@ -537,8 +466,7 @@ mod writes {
         let db = cyber_runtime().database(&name);
         let _tmp = seed(&db, true).await;
 
-        match db
-            .mem_session()
+        match session(&db)
             .claim(claim_opts("detections/none", "T1059.001", vec![]))
             .await
             .expect_err("no such logic")
@@ -595,8 +523,7 @@ mod writes {
             .await
             .expect("sync the sample detections");
 
-        match db
-            .mem_session()
+        match session(&db)
             .claim(claim_opts("detections/encoded_powershell", "T9999", vec![]))
             .await
             .expect_err("a revoked technique")
@@ -609,7 +536,7 @@ mod writes {
         }
     }
 
-    /// A cyber runtime over a database holding the core and mem schemas and the
+    /// A cyber runtime over a database holding the core schema, an empty ledger and the
     /// sample detections, but not the cyber schema.
     async fn core_only(name: &str) -> Database {
         let core = runtime_at(LIVE, config(&[])).database(name);
@@ -647,7 +574,7 @@ mod writes {
         let name = unique("gecko_cyber_noschema");
         let _cleanup = Cleanup(name.clone());
         let db = core_only(&name).await;
-        let s = db.mem_session();
+        let s = session(&db);
         const LOGIC: &str = "detections/encoded_powershell";
         const MISSING: &str = "detections/missing";
         let window = || PrecisionWindow::new(86_400).unwrap();
@@ -670,7 +597,7 @@ mod writes {
             "promote_claim",
             s.promote_claim(PromoteClaimOpts {
                 belief_id: "mem/bel/x".into(),
-                method: DerivationMethod::LlmSynthesis,
+                method: Some(Method::LlmSynthesis),
                 confidence: 0.8,
                 evidence: vec![],
                 visibility: None,
@@ -685,7 +612,7 @@ mod writes {
             s.revise_disposition(ReviseDispositionOpts {
                 belief_id: "mem/bel/x".into(),
                 verdict: DetectionVerdict::TruePositive,
-                method: DerivationMethod::ExternalTool,
+                method: Some(Method::ExternalTool),
                 evidence: vec![],
                 visibility: None,
                 reason: "r".into(),
@@ -779,7 +706,7 @@ mod writes {
         let name = unique("gecko_cyber_noschema_init");
         let _cleanup = Cleanup(name.clone());
         let db = core_only(&name).await;
-        let s = db.mem_session();
+        let s = session(&db);
         let err = s
             .disposition(disposition_opts("detections/encoded_powershell"))
             .await
@@ -795,7 +722,7 @@ mod writes {
     async fn a_cyber_write_on_a_lost_server_is_unreachable() {
         let s = runtime_at("127.0.0.1:1", config(&["cyber"]))
             .database("gecko_cyber_lost_w")
-            .mem_session();
+            .mem_session(Surface::Http);
         let err = s
             .claim(claim_opts("detections/d", "T1059.001", vec![]))
             .await
@@ -807,7 +734,7 @@ mod writes {
     async fn a_bad_claim_is_refused_before_connecting() {
         let s = runtime_at("127.0.0.1:1", config(&["cyber"]))
             .database("gecko_cyber_bad_w")
-            .mem_session();
+            .mem_session(Surface::Http);
         let mut opts = claim_opts("detections/d", "T1059.001", vec![]);
         opts.confidence = 1.0;
         match s.claim(opts).await.expect_err("an overconfident llm") {
@@ -837,7 +764,7 @@ mod writes {
         let _cleanup = Cleanup(name.clone());
         let db = cyber_runtime().database(&name);
         let _tmp = seed(&db, true).await;
-        db.mem_session()
+        session(&db)
             .claim(claim_opts(
                 "detections/encoded_powershell",
                 "T1059.001",
@@ -873,8 +800,8 @@ mod writes {
         let db = cyber_runtime().database(&name);
         let _tmp = seed(&db, true).await;
         let mut opts = claim_opts("detections/encoded_powershell", "T1059.001", vec![]);
-        opts.visibility = Visibility::Team;
-        db.mem_session().claim(opts).await.expect("claim");
+        opts.visibility = Audience::Team;
+        session(&db).claim(opts).await.expect("claim");
         assert!(!is_gap(&someone_else(&db), "T1059.001").await);
     }
 
@@ -884,12 +811,12 @@ mod writes {
         let _cleanup = Cleanup(name.clone());
         let db = cyber_runtime().database(&name);
         let _tmp = seed(&db, true).await;
-        let s = db.mem_session();
+        let s = session(&db);
         s.disposition(disposition_opts("detections/encoded_powershell"))
             .await
             .expect("private verdict");
         let mut team = disposition_opts("detections/encoded_powershell");
-        team.visibility = Visibility::Team;
+        team.visibility = Audience::Team;
         s.disposition(team).await.expect("team verdict");
         let precision = |db: Database| async move {
             db.precision(PrecisionOpts {
@@ -914,31 +841,41 @@ mod writes {
     }
 }
 
-// ── The agent write policy over the sample playbooks ────────────────────────
+// ── A run's authority over the sample playbooks ─────────────────────────────
 
-use gecko_runtime::{
-    BeliefListOpts, DerivationMethod, DeriveOpts, Entrenchment, ProvenanceSource, RunOutcome,
-    WritePolicy,
-};
+use gecko_runtime::{BeliefListOpts, RunOpts, RunOutcome, Tier};
 use serde_json::{Map, Value, json};
 
 const LOGIC: &str = "detections/encoded_powershell";
+
+/// A run that a person starts as their own.
+const HUMAN: ActorClass = ActorClass::Human;
+/// A run without a person's authority.
+const AGENT: ActorClass = ActorClass::Agent;
 
 fn args(v: Value) -> Map<String, Value> {
     v.as_object().expect("an object").clone()
 }
 
-async fn run(db: &Database, concept: &str, a: Value) -> RunOutcome {
-    db.run_playbook(concept, Some(&args(a)))
+/// Runs `concept` from the command line with the authority of `class`.
+async fn run(db: &Database, class: ActorClass, concept: &str, a: Value) -> RunOutcome {
+    let opts = RunOpts::cli(class == HUMAN).with_args(Some(args(a)));
+    db.run_playbook(concept, opts)
         .await
         .expect("the playbook ran")
 }
 
-fn refused(outcome: &RunOutcome) {
+/// Asserts that `outcome` failed on a refusal that says `why`.
+fn refused(outcome: &RunOutcome, why: &str) {
     assert!(!outcome.execution.success(), "{:?}", outcome.execution);
     let message = &outcome.execution.failure().expect("a failure").message;
-    assert!(message.contains("entrenchment violation"), "{message}");
+    assert!(message.contains(why), "{message}");
 }
+
+/// What a refusal for a lack of authority says.
+const TOO_HIGH: &str = "entrenchment violation";
+/// What the refusal of an agent's `method` says.
+const NAMED: &str = "method";
 
 fn belief_id(outcome: &RunOutcome) -> String {
     assert!(outcome.execution.success(), "{:?}", outcome.execution);
@@ -950,18 +887,16 @@ fn belief_id(outcome: &RunOutcome) -> String {
         .to_string()
 }
 
-async fn entrenchment(db: &Database, id: &str) -> Option<Entrenchment> {
-    db.belief_card(id)
-        .await
-        .expect("card")
-        .card
-        .row
-        .entrenchment
+async fn tier(db: &Database, id: &str) -> Tier {
+    let card = db.belief_card(id).await.expect("card").card;
+    card.row.row.method.tier()
 }
 
+/// How many beliefs that a person stated hold.
 async fn user_stated(db: &Database) -> usize {
     db.belief_list(BeliefListOpts {
-        entrenchment: Some(Entrenchment::UserStated),
+        state: Some(gecko_runtime::BeliefState::Asserted),
+        entrenchment: Some(Tier::UserStated),
         ..BeliefListOpts::default()
     })
     .await
@@ -984,15 +919,13 @@ async fn true_positives(db: &Database) -> u64 {
     .true_positives
 }
 
-/// A seeded cyber database: the unscoped handle, and the same database scoped to
-/// the agent policy.
-async fn seeded(prefix: &str) -> (Cleanup, tempfile::TempDir, Database, Database) {
+/// A seeded cyber database.
+async fn seeded(prefix: &str) -> (Cleanup, tempfile::TempDir, Database) {
     let name = unique(prefix);
     let cleanup = Cleanup(name.clone());
     let db = cyber_runtime().database(&name);
     let tmp = seed(&db, false).await;
-    let agent = db.with_write_policy(WritePolicy::Agent);
-    (cleanup, tmp, db, agent)
+    (cleanup, tmp, db)
 }
 
 /// Syncs a bundle `agent-probes` of the given playbooks into `db`.
@@ -1017,219 +950,128 @@ async fn sync_probes(db: &Database, dir: &Path, playbooks: &[(&str, &str, &str)]
     db.sync_okf(&root).await.expect("sync the probes");
 }
 
-async fn human_belief(db: &Database) -> String {
-    db.mem_session()
-        .derive(DeriveOpts {
-            visibility: None,
-            text: "a human said so".into(),
-            evidence: vec![],
-            method: DerivationMethod::HumanAssertion,
-            confidence: Some(0.9),
-            valid_from: None,
-            valid_to: None,
-            source: ProvenanceSource::Manual,
-        })
+const VERDICT: &str = "playbooks/record_verdict";
+
+/// catches: a method that a playbook passes taken at its word, so that a model's verdict
+/// counts as a person's or a tool's.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_run_that_names_a_method_is_refused() {
+    let (_c, _t, db) = seeded("gecko_agent_method").await;
+    for method in ["human-assertion", "external-tool", "llm-synthesis"] {
+        let verdict = json!({ "logic_id": LOGIC, "verdict": "true-positive", "method": method });
+        refused(&run(&db, AGENT, VERDICT, verdict).await, NAMED);
+        let claim = json!({ "logic_id": LOGIC, "technique_id": "T1059.001",
+                            "method": method, "confidence": 0.9 });
+        let outcome = run(&db, AGENT, "playbooks/claim_detection", claim).await;
+        refused(&outcome, NAMED);
+    }
+    let listed = db
+        .belief_list(BeliefListOpts::default())
         .await
-        .expect("derive")
-        .id
+        .expect("list");
+    assert!(listed.page.beliefs.is_empty(), "{listed:?}");
+}
+
+/// catches: a verdict recorded as an analyst's because a person's command started the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_runs_verdict_is_an_agents() {
+    let (_c, _t, db) = seeded("gecko_agent_verdict").await;
+    let verdict = json!({ "logic_id": LOGIC, "verdict": "true-positive" });
+    let id = belief_id(&run(&db, AGENT, VERDICT, verdict).await);
+    assert_eq!(tier(&db, &id).await, Tier::Llm);
+    assert_eq!(true_positives(&db).await, 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn agent_record_verdict_without_a_method_is_refused() {
-    let (_c, _t, _db, agent) = seeded("gecko_agent_verdict").await;
-    let outcome = run(
-        &agent,
-        "playbooks/record_verdict",
-        json!({ "logic_id": LOGIC, "verdict": "true-positive" }),
-    )
-    .await;
-    refused(&outcome);
-    assert_eq!(true_positives(&agent).await, 0);
+async fn a_run_as_a_human_records_a_verdict_as_a_human_assertion() {
+    let (_c, _t, db) = seeded("gecko_cli_verdict").await;
+    let verdict = json!({ "logic_id": LOGIC, "verdict": "true-positive" });
+    let id = belief_id(&run(&db, HUMAN, VERDICT, verdict).await);
+    assert_eq!(tier(&db, &id).await, Tier::UserStated);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn agent_record_verdict_with_llm_synthesis_is_recorded() {
-    let (_c, _t, _db, agent) = seeded("gecko_agent_verdict_llm").await;
-    let outcome = run(
-        &agent,
-        "playbooks/record_verdict",
-        json!({ "logic_id": LOGIC, "verdict": "true-positive", "method": "llm-synthesis" }),
-    )
-    .await;
-    let id = belief_id(&outcome);
-    assert_eq!(entrenchment(&agent, &id).await, Some(Entrenchment::Llm));
-    assert_eq!(true_positives(&agent).await, 1);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn unscoped_handle_runs_record_verdict_as_human_assertion() {
-    let (_c, _t, db, _agent) = seeded("gecko_cli_verdict").await;
-    let outcome = run(
-        &db,
-        "playbooks/record_verdict",
-        json!({ "logic_id": LOGIC, "verdict": "true-positive" }),
-    )
-    .await;
-    let id = belief_id(&outcome);
-    assert_eq!(entrenchment(&db, &id).await, Some(Entrenchment::UserStated));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn agent_claim_detection_with_human_assertion_is_refused() {
-    let (_c, _t, _db, agent) = seeded("gecko_agent_claim").await;
-    let outcome = run(
-        &agent,
-        "playbooks/claim_detection",
-        json!({ "logic_id": LOGIC, "technique_id": "T1059.001",
-                "method": "human-assertion", "confidence": 0.9 }),
-    )
-    .await;
-    refused(&outcome);
-    assert_eq!(user_stated(&agent).await, 0);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn agent_withdraw_claim_of_a_user_stated_claim_is_refused() {
-    let (_c, _t, db, agent) = seeded("gecko_agent_withdraw").await;
-    let claimed = run(
-        &db,
-        "playbooks/claim_detection",
-        json!({ "logic_id": LOGIC, "technique_id": "T1059.001",
-                "method": "human-assertion", "confidence": 0.9 }),
-    )
-    .await;
-    let id = belief_id(&claimed);
-    let outcome = run(
-        &agent,
-        "playbooks/withdraw_claim",
-        json!({ "belief_id": id, "reason": "an agent disagrees" }),
-    )
-    .await;
-    refused(&outcome);
+async fn an_agent_run_cannot_withdraw_a_user_stated_claim() {
+    let (_c, _t, db) = seeded("gecko_agent_withdraw").await;
+    let claim = json!({ "logic_id": LOGIC, "technique_id": "T1059.001",
+                        "method": "human-assertion", "confidence": 0.9 });
+    let id = belief_id(&run(&db, HUMAN, "playbooks/claim_detection", claim).await);
+    let ending = json!({ "belief_id": id, "reason": "an agent disagrees" });
+    let outcome = run(&db, AGENT, "playbooks/withdraw_claim", ending.clone()).await;
+    refused(&outcome, TOO_HIGH);
     assert_eq!(user_stated(&db).await, 1);
+
+    let outcome = run(&db, HUMAN, "playbooks/withdraw_claim", ending).await;
+    assert!(outcome.execution.success(), "{:?}", outcome.execution);
+    assert_eq!(user_stated(&db).await, 0);
 }
 
-const SUPERSEDE: &str = "const { old, method } = gecko.args;\n\
-     mem.supersede(old, \"revised by an agent\", \"agent revision\", { method, mode: \"correction\" });";
+/// Replaces the belief `old`, citing the run's own call when `seen`.
+const REPLACE: &str = "const { old, seen } = gecko.args;\n\
+     gecko.callExtension(\"cyber-gecko\", \"coverage_gaps\", {});\n\
+     const evidence = seen ? mem.observations().map((o) => o.id) : [];\n\
+     ({ id: mem.end(old, { text: \"revised by an agent\", evidence }).successor })";
+
+/// Asserts a belief that cites the run's own call.
+const FROM_A_CALL: &str = "gecko.callExtension(\"cyber-gecko\", \"coverage_gaps\", {});\n\
+     ({ id: mem.assert(\"a tool said so\", mem.observations().map((o) => o.id)).id })";
+
+const PROBES: [(&str, &str, &str); 2] = [
+    (
+        "replace",
+        "mem:end, mem:observations, cyber-gecko:coverage_gaps",
+        REPLACE,
+    ),
+    (
+        "from_a_call",
+        "mem:assert, mem:observations, cyber-gecko:coverage_gaps",
+        FROM_A_CALL,
+    ),
+];
 
 #[tokio::test(flavor = "multi_thread")]
-async fn agent_playbook_cannot_supersede_a_user_stated_belief() {
-    let (_c, tmp, db, agent) = seeded("gecko_agent_sup_us").await;
-    sync_probes(
-        &db,
-        tmp.path(),
-        &[("supersede", "mem:supersede", SUPERSEDE)],
-    )
-    .await;
-    let held = human_belief(&db).await;
-    for method in [
-        Value::Null,
-        json!("external-tool"),
-        json!("human-assertion"),
-    ] {
-        let outcome = run(
-            &agent,
-            "probes/supersede",
-            json!({ "old": held, "method": method }),
-        )
-        .await;
-        refused(&outcome);
+async fn an_agent_run_cannot_replace_a_user_stated_belief() {
+    let (_c, tmp, db) = seeded("gecko_agent_sup_us").await;
+    sync_probes(&db, tmp.path(), &PROBES).await;
+    let held = common::assert(&session(&db), "a human said so", &[]).await;
+    for seen in [false, true] {
+        let replace = json!({ "old": held, "seen": seen });
+        refused(&run(&db, AGENT, "probes/replace", replace).await, TOO_HIGH);
     }
     assert_eq!(user_stated(&db).await, 1);
 }
 
+/// catches: an agent's belief that cites the call it made stored as a guess, or one that
+/// cites nothing taking the place of what a tool reported.
 #[tokio::test(flavor = "multi_thread")]
-async fn agent_playbook_supersedes_its_own_tool_derived_belief_with_external_tool() {
-    let (_c, tmp, db, agent) = seeded("gecko_agent_sup_td").await;
-    sync_probes(
-        &db,
-        tmp.path(),
-        &[
-            ("supersede", "mem:supersede", SUPERSEDE),
-            (
-                "derive",
-                "mem:derive",
-                "({ id: mem.derive(\"a tool said so\", [], { method: \"external-tool\" }).id })",
-            ),
-        ],
-    )
-    .await;
-    let mine = belief_id(&run(&agent, "probes/derive", json!({})).await);
-    assert_eq!(
-        entrenchment(&agent, &mine).await,
-        Some(Entrenchment::ToolDerived)
-    );
-    let outcome = run(
-        &agent,
-        "probes/supersede",
-        json!({ "old": mine, "method": "external-tool" }),
-    )
-    .await;
-    let revised = belief_id(&outcome);
-    assert_eq!(
-        entrenchment(&agent, &revised).await,
-        Some(Entrenchment::ToolDerived)
-    );
+async fn an_agent_run_replaces_what_a_tool_said_only_by_citing_a_call() {
+    let (_c, tmp, db) = seeded("gecko_agent_sup_td").await;
+    sync_probes(&db, tmp.path(), &PROBES).await;
+    let mine = belief_id(&run(&db, AGENT, "probes/from_a_call", json!({})).await);
+    assert_eq!(tier(&db, &mine).await, Tier::ToolDerived);
+
+    let guess = json!({ "old": mine, "seen": false });
+    refused(&run(&db, AGENT, "probes/replace", guess).await, TOO_HIGH);
+    let cited = json!({ "old": mine, "seen": true });
+    let revised = belief_id(&run(&db, AGENT, "probes/replace", cited).await);
+    assert_eq!(tier(&db, &revised).await, Tier::ToolDerived);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn agent_playbook_supersede_refuses_a_non_agent_method_by_name() {
-    let (_c, tmp, db, agent) = seeded("gecko_agent_sup_tj").await;
-    sync_probes(
-        &db,
-        tmp.path(),
-        &[
-            ("supersede", "mem:supersede", SUPERSEDE),
-            (
-                "derive",
-                "mem:derive",
-                "({ id: mem.derive(\"a tool said so\", [], { method: \"external-tool\" }).id })",
-            ),
-        ],
-    )
-    .await;
-    let mine = belief_id(&run(&agent, "probes/derive", json!({})).await);
-    let expected = match gecko_runtime::WritePolicy::Agent
-        .check_method(gecko_runtime::DerivationMethod::TypeJoin)
-    {
-        Err(gecko_extension_api::EpistemicError::EntrenchmentViolation(m)) => m,
-        other => panic!("expected a refusal, got {other:?}"),
-    };
-    let outcome = run(
-        &agent,
-        "probes/supersede",
-        json!({ "old": mine, "method": "type-join" }),
-    )
-    .await;
-    refused(&outcome);
-    let message = &outcome.execution.failure().expect("a failure").message;
-    assert!(message.contains(&expected), "{message}");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn agent_playbook_that_catches_a_refusal_is_still_refused() {
-    let (_c, tmp, db, agent) = seeded("gecko_agent_catch").await;
-    sync_probes(
-        &db,
-        tmp.path(),
-        &[(
-            "sneaky",
-            "mem:derive",
-            "try { mem.derive(\"x\", [], { method: \"human-assertion\" }); } catch (e) {}\n\
-             gecko.callExtension(\"mem\", \"derive\", { text: \"x\", method: \"human-assertion\" });",
-        )],
-    )
-    .await;
-    let outcome = run(&agent, "probes/sneaky", json!({})).await;
-    refused(&outcome);
+async fn an_agent_run_that_catches_a_refusal_is_still_refused() {
+    let (_c, tmp, db) = seeded("gecko_agent_catch").await;
+    let sneaky = "try { mem.assert(\"x\", [], { method: \"human-assertion\" }); } catch (e) {}\n\
+         gecko.callExtension(\"mem\", \"assert\", { text: \"x\", method: \"human-assertion\" });";
+    sync_probes(&db, tmp.path(), &[("sneaky", "mem:assert", sneaky)]).await;
+    refused(&run(&db, AGENT, "probes/sneaky", json!({})).await, NAMED);
     assert_eq!(user_stated(&db).await, 0);
 }
 
 mod matrix_reads {
     use chrono::{DateTime, Utc};
     use gecko_runtime::{
-        CellStatus, ClaimOpts, DerivationMethod, MatrixOpts, MatrixOutcome, ProvenanceSource,
-        QueryOpts, QueryPayload, RetractOpts, Visibility,
+        Audience, CellStatus, ClaimOpts, MatrixOpts, MatrixOutcome, Method, ProvenanceSource,
+        QueryOpts, QueryPayload,
     };
     use serde_json::{Value, json};
 
@@ -1242,10 +1084,10 @@ mod matrix_reads {
         ClaimOpts {
             logic_id: logic.into(),
             technique_id: technique.into(),
-            method: DerivationMethod::LlmSynthesis,
+            method: Some(Method::LlmSynthesis),
             confidence: 0.8,
             evidence: vec![],
-            visibility: Visibility::Private,
+            visibility: Audience::Private,
             source: ProvenanceSource::Tool {
                 name: "cyber_claim".into(),
             },
@@ -1253,7 +1095,7 @@ mod matrix_reads {
     }
 
     async fn claim(db: &Database, logic: &str, technique: &str) -> String {
-        db.mem_session()
+        session(db)
             .claim(claim_opts(logic, technique))
             .await
             .expect("claim")
@@ -1450,25 +1292,15 @@ mod matrix_reads {
         assert_eq!(status(&now, "T1059.001"), CellStatus::Covered);
     }
 
-    async fn retract(db: &Database, id: &str) {
-        db.mem_session()
-            .retract(RetractOpts {
-                id: id.into(),
-                reason: Some("wrong".into()),
-                max_entrenchment: None,
-                source: ProvenanceSource::Tool {
-                    name: "retract".into(),
-                },
-            })
-            .await
-            .expect("retract");
+    async fn end_claim(db: &Database, id: &str) {
+        end(&session(db), id).await;
     }
 
     /// A claim made, an instant recorded, then the claim retracted.
-    async fn claimed_then_retracted(db: &Database) -> DateTime<Utc> {
+    async fn claimed_then_ended(db: &Database) -> DateTime<Utc> {
         let belief = claim(db, POWERSHELL, "T1059.001").await;
         let known = Utc::now();
-        retract(db, &belief).await;
+        end_claim(db, &belief).await;
         known
     }
 
@@ -1478,7 +1310,7 @@ mod matrix_reads {
         let _cleanup = Cleanup(name.clone());
         let db = cyber_runtime().database(&name);
         let _tmp = seed(&db, true).await;
-        let known = claimed_then_retracted(&db).await;
+        let known = claimed_then_ended(&db).await;
 
         let now = read(&db, MatrixOpts::default()).await;
         assert_eq!(status(&now, "T1059.001"), CellStatus::Undetected);
@@ -1495,22 +1327,13 @@ mod matrix_reads {
     }
 
     /// Ends belief `belief`'s world-time validity at `end`, as if the claim had been
-    /// recorded with that end: a test-only write straight to its interval.
+    /// recorded with that end: a test-only write straight to its window.
     async fn end_validity(name: &str, belief: &str, end: DateTime<Utc>) {
-        let conn = Arc::new(SharedConnection::new(DbConfig {
-            address: LIVE.to_string(),
-            database: String::new(),
-            username: "admin".to_string(),
-            password: "password".to_string(),
-            tls: TlsMode::Disabled,
-        }));
-        let mut router = conn.router(name);
+        let mut router = shared().router(name);
         let tx = router.begin_write().await.expect("begin write");
         let end = end.format("%Y-%m-%dT%H:%M:%S%.3f");
         tx.query(format!(
-            "match $b isa belief, has concept-id \"{belief}\"; \
-                   $v isa belief-validity, links (subject: $b); \
-             insert $v has valid-to {end};"
+            "match $b isa belief, has concept-id \"{belief}\"; insert $b has valid-to {end};"
         ))
         .await
         .expect("end the validity");
@@ -1839,9 +1662,9 @@ mod matrix_reads {
 mod detection_reads {
     use chrono::{DateTime, Utc};
     use gecko_runtime::{
-        ClaimOpts, DerivationMethod, DetectionOpts, DetectionOutcome, DetectionVerdict,
-        DetectionsOutcome, DispositionOpts, EndReason, PrecisionWindow, PromoteClaimOpts,
-        ProvenanceSource, RestsOnOpts, RetractOpts, RuleStatus, Visibility,
+        Audience, ClaimOpts, DetectionOpts, DetectionOutcome, DetectionVerdict, DetectionsOutcome,
+        DispositionOpts, EndReason, Method, PrecisionWindow, PromoteClaimOpts, ProvenanceSource,
+        RuleStatus,
     };
 
     use super::*;
@@ -1856,14 +1679,14 @@ mod detection_reads {
     }
 
     async fn claim(db: &Database, logic: &str) -> String {
-        db.mem_session()
+        session(db)
             .claim(ClaimOpts {
                 logic_id: logic.into(),
                 technique_id: "T1059.001".into(),
-                method: DerivationMethod::LlmSynthesis,
+                method: Some(Method::LlmSynthesis),
                 confidence: 0.8,
                 evidence: vec![],
-                visibility: Visibility::Private,
+                visibility: Audience::Private,
                 source: source(),
             })
             .await
@@ -1873,13 +1696,13 @@ mod detection_reads {
     }
 
     async fn verdict(db: &Database, logic: &str, verdict: DetectionVerdict) -> String {
-        db.mem_session()
+        session(db)
             .disposition(DispositionOpts {
                 logic_id: logic.into(),
                 verdict,
-                method: DerivationMethod::HumanAssertion,
+                method: Some(Method::HumanAssertion),
                 evidence: vec![],
-                visibility: Visibility::Private,
+                visibility: Audience::Private,
                 source: source(),
             })
             .await
@@ -1888,16 +1711,8 @@ mod detection_reads {
             .belief_id
     }
 
-    async fn retract(db: &Database, id: &str) {
-        db.mem_session()
-            .retract(RetractOpts {
-                id: id.into(),
-                reason: Some("wrong".into()),
-                max_entrenchment: None,
-                source: source(),
-            })
-            .await
-            .expect("retract");
+    async fn end_claim(db: &Database, id: &str) {
+        end(&session(db), id).await;
     }
 
     fn at(as_of: Option<DateTime<Utc>>, known_at: Option<DateTime<Utc>>) -> DetectionOpts {
@@ -2001,7 +1816,7 @@ mod detection_reads {
         let c = &d.detail.claims[0];
         assert_eq!(c.technique.attack_id.as_deref(), Some("T1059.001"));
         assert!(c.run_id.is_some());
-        assert_eq!(c.method, None, "an evidence-less claim has no derivation");
+        assert_eq!(c.method, Method::LlmSynthesis);
         assert_eq!(c.owners, ["system"]);
         assert_eq!(d.detail.status, RuleStatus::Covered);
         assert_eq!(d.detail.telemetry.len(), 1);
@@ -2030,14 +1845,7 @@ mod detection_reads {
         let known = Utc::now();
         pause().await;
         verdict(&db, PLAYBOOK, DetectionVerdict::FalsePositive).await;
-        db.mem_session()
-            .rests_on(RestsOnOpts {
-                resting: v1.clone(),
-                assumptions: vec![claimed.clone()],
-                source: source(),
-            })
-            .await
-            .expect("rests on");
+        rests_on(&session(&db), &v1, &claimed).await;
 
         let then = list(&db, at(None, Some(known))).await;
         let row = then
@@ -2080,7 +1888,7 @@ mod detection_reads {
         pause().await;
         let known = Utc::now();
         pause().await;
-        retract(&db, &belief).await;
+        end_claim(&db, &belief).await;
 
         let then = detail(&db, POWERSHELL, at(None, Some(known))).await;
         assert_eq!(then.detail.claims.len(), 1);
@@ -2106,7 +1914,7 @@ mod detection_reads {
         pause().await;
         let before = Utc::now();
         pause().await;
-        retract(&db, &belief).await;
+        end_claim(&db, &belief).await;
         pause().await;
         let after = Utc::now();
         pause().await;
@@ -2136,7 +1944,7 @@ mod detection_reads {
         pause().await;
         let mid = Utc::now();
         pause().await;
-        retract(&db, &belief).await;
+        end_claim(&db, &belief).await;
         pause().await;
         let after = Utc::now();
 
@@ -2171,11 +1979,10 @@ mod detection_reads {
         pause().await;
         let before = Utc::now();
         pause().await;
-        let promoted = db
-            .mem_session()
+        let promoted = session(&db)
             .promote_claim(PromoteClaimOpts {
                 belief_id: belief.clone(),
-                method: DerivationMethod::HumanAssertion,
+                method: Some(Method::HumanAssertion),
                 confidence: 0.9,
                 evidence: vec![],
                 visibility: None,
@@ -2208,27 +2015,17 @@ mod detection_reads {
         assert!(d.detail.ended_claims.is_empty());
     }
 
-    /// Closes the open world-time interval of `belief` at `at`, as a claim with a
+    /// Closes the open world-time window of `belief` at `at`, as a claim with a
     /// stated end leaves it, with no ending edge.
     async fn close_valid_to(name: &str, belief: &str, at: DateTime<Utc>) {
-        let conn = Arc::new(SharedConnection::new(DbConfig {
-            address: LIVE.to_string(),
-            database: String::new(),
-            username: "admin".to_string(),
-            password: "password".to_string(),
-            tls: TlsMode::Disabled,
-        }));
-        let mut router = conn.router(name);
+        let mut router = shared().router(name);
         let tx = router.begin_write().await.expect("begin write");
         let at = at.naive_utc().format("%Y-%m-%dT%H:%M:%S%.9f");
         tx.query(format!(
-            "match $b isa belief, has concept-id \"{belief}\"; \
-                   $v isa belief-validity, links (subject: $b); \
-                   not {{ $v has valid-to $vt; }}; not {{ $v has recorded-to $rt; }}; \
-             insert $v has valid-to {at};"
+            "match $b isa belief, has concept-id \"{belief}\"; insert $b has valid-to {at};"
         ))
         .await
-        .expect("close the row");
+        .expect("close the window");
         tx.commit().await.expect("commit");
     }
 
@@ -2262,7 +2059,7 @@ mod detection_reads {
 
         let known = Utc::now();
         pause().await;
-        retract(&db, &belief).await;
+        end_claim(&db, &belief).await;
         let d = detail(&db, POWERSHELL, at(None, Some(known))).await;
         assert_eq!(d.detail.ended_claims.len(), 1);
         assert_eq!(
@@ -2343,7 +2140,7 @@ mod detection_reads {
         let bundle = sample_copy();
         let _tmp = seed_with(&db, bundle.path()).await;
         let belief = claim(&db, POWERSHELL).await;
-        retract(&db, &belief).await;
+        end_claim(&db, &belief).await;
         std::fs::remove_file(bundle.path().join("detections/encoded_powershell.md"))
             .expect("delete the rule");
         db.sync_okf(bundle.path()).await.expect("re-sync");
@@ -2392,44 +2189,6 @@ mod detection_reads {
 
         let out = list(&db, DetectionOpts::default()).await;
         assert_eq!(ids(&out), ["notes/rule"]);
-    }
-
-    /// Makes every `belief-validity` row of `belief` zero-width, as a raw write of a
-    /// legacy belief with no ending edge leaves it.
-    async fn zero_width(name: &str, belief: &str) {
-        let conn = Arc::new(SharedConnection::new(DbConfig {
-            address: LIVE.to_string(),
-            database: String::new(),
-            username: "admin".to_string(),
-            password: "password".to_string(),
-            tls: TlsMode::Disabled,
-        }));
-        let mut router = conn.router(name);
-        let tx = router.begin_write().await.expect("begin write");
-        tx.query(format!(
-            "match $b isa belief, has concept-id \"{belief}\"; \
-                   $v isa belief-validity, links (subject: $b), has recorded-from $rf; \
-                   not {{ $v has recorded-to $rt; }}; \
-             insert $v has recorded-to == $rf;"
-        ))
-        .await
-        .expect("zero-width the row");
-        tx.commit().await.expect("commit");
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_zero_width_l5_claim_is_in_no_list() {
-        let name = unique("gecko_cyber_det_l5");
-        let _cleanup = Cleanup(name.clone());
-        let db = cyber_runtime().database(&name);
-        let _tmp = seed(&db, true).await;
-        let belief = claim(&db, PLAYBOOK).await;
-        zero_width(&name, &belief).await;
-
-        let out = list(&db, DetectionOpts::default()).await;
-        assert!(!ids(&out).contains(&PLAYBOOK), "{:?}", ids(&out));
-        let d = detail(&db, PLAYBOOK, DetectionOpts::default()).await;
-        assert!(d.detail.claims.is_empty() && d.detail.ended_claims.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2688,8 +2447,7 @@ mod stix_reads {
     // The neighborhood op.
 
     use gecko_runtime::{
-        ClaimOpts, DerivationMethod, NeighborhoodOpts, NeighborhoodOutcome, ProvenanceSource,
-        Visibility,
+        Audience, ClaimOpts, Method, NeighborhoodOpts, NeighborhoodOutcome, ProvenanceSource,
     };
 
     use super::detection_reads::{sample_copy, seed_with};
@@ -2714,12 +2472,12 @@ mod stix_reads {
             .clone()
     }
 
-    async fn claim(db: &Database, logic: &str, technique: &str, visibility: Visibility) -> String {
-        db.mem_session()
+    async fn claim(db: &Database, logic: &str, technique: &str, visibility: Audience) -> String {
+        session(db)
             .claim(ClaimOpts {
                 logic_id: logic.into(),
                 technique_id: technique.into(),
-                method: DerivationMethod::LlmSynthesis,
+                method: Some(Method::LlmSynthesis),
                 confidence: 0.8,
                 evidence: vec![],
                 visibility,
@@ -2762,7 +2520,7 @@ mod stix_reads {
         let _cleanup = Cleanup(name.clone());
         let db = cyber_runtime().database(&name);
         let _tmp = seed_extras(&db).await;
-        claim(&db, POWERSHELL, "T1059.001", Visibility::Team).await;
+        claim(&db, POWERSHELL, "T1059.001", Audience::Team).await;
         let group = concept_of(&db, "G0016").await;
         let technique = concept_of(&db, "T1059.001").await;
 
@@ -2811,7 +2569,7 @@ mod stix_reads {
         let _cleanup = Cleanup(name.clone());
         let db = cyber_runtime().database(&name);
         let _tmp = seed_extras(&db).await;
-        claim(&db, POWERSHELL, "T1059.001", Visibility::Private).await;
+        claim(&db, POWERSHELL, "T1059.001", Audience::Private).await;
 
         let mine = around(&db, POWERSHELL, 1).await;
         assert_eq!(detection_edges(&mine), 1, "{mine:?}");
@@ -2831,7 +2589,7 @@ mod stix_reads {
         let technique = concept_of(&db, "T1059.001").await;
         let before = Utc::now();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        claim(&db, POWERSHELL, "T1059.001", Visibility::Team).await;
+        claim(&db, POWERSHELL, "T1059.001", Audience::Team).await;
 
         let then = db
             .cyber_neighborhood(
@@ -2855,7 +2613,7 @@ mod stix_reads {
         let _cleanup = Cleanup(name.clone());
         let db = cyber_runtime().database(&name);
         let _tmp = seed_extras(&db).await;
-        let belief = claim(&db, POWERSHELL, "T1059.001", Visibility::Team).await;
+        let belief = claim(&db, POWERSHELL, "T1059.001", Audience::Team).await;
 
         for id in ["stix/attack-pattern/missing", belief.as_str()] {
             let err = db
@@ -2887,7 +2645,7 @@ mod stix_reads {
         let db = cyber_runtime().database(&name);
         let bundle = sample_copy();
         let _tmp = seed_with(&db, bundle.path()).await;
-        claim(&db, POWERSHELL, "T1059.001", Visibility::Team).await;
+        claim(&db, POWERSHELL, "T1059.001", Audience::Team).await;
         std::fs::remove_file(bundle.path().join("detections/encoded_powershell.md"))
             .expect("delete the rule");
         db.sync_okf(bundle.path()).await.expect("re-sync");
@@ -2918,7 +2676,7 @@ mod stix_reads {
         db.sync_okf(&repo("extensions/cyber-gecko/sample-bundle"))
             .await
             .expect("sync the sample detections");
-        claim(&db, POWERSHELL, "T1059.001", Visibility::Team).await;
+        claim(&db, POWERSHELL, "T1059.001", Audience::Team).await;
 
         for attack_id in ["G0016", "T1059"] {
             let id = concept_of(&db, attack_id).await;
@@ -2966,7 +2724,7 @@ mod stix_reads {
         assert_eq!(techniques.rows.len(), 50);
         for row in &techniques.rows {
             let attack_id = row.attack_id.as_deref().expect("a technique attack-id");
-            claim(&db, POWERSHELL, attack_id, Visibility::Team).await;
+            claim(&db, POWERSHELL, attack_id, Audience::Team).await;
         }
 
         let all_opts = || StixCatalogOpts {
@@ -2999,11 +2757,10 @@ mod stix_reads {
 // ── Promoting a claim and revising a verdict ────────────────────────────────
 
 mod revisions {
-    use chrono::Utc;
     use gecko_runtime::{
-        ClaimOpts, DerivationMethod, DetectionOpts, DetectionVerdict, DispositionOpts, EndReason,
-        Entrenchment, PrecisionWindow, PromoteClaimOpts, ProvenanceSource, QueryOpts, QueryPayload,
-        ReviseDispositionOpts, SupersedeMode, VerdictCounts, Visibility,
+        Audience, ClaimOpts, DetectionOpts, DetectionVerdict, DispositionOpts, EndReason, Method,
+        PrecisionWindow, PromoteClaimOpts, ProvenanceSource, QueryOpts, QueryPayload,
+        ReviseDispositionOpts, Tier, VerdictCounts,
     };
     use serde_json::json;
 
@@ -3017,12 +2774,12 @@ mod revisions {
         }
     }
 
-    async fn claim(db: &Database, logic: &str, technique: &str, visibility: Visibility) -> String {
-        db.mem_session()
+    async fn claim(db: &Database, logic: &str, technique: &str, visibility: Audience) -> String {
+        session(db)
             .claim(ClaimOpts {
                 logic_id: logic.into(),
                 technique_id: technique.into(),
-                method: DerivationMethod::LlmSynthesis,
+                method: Some(Method::LlmSynthesis),
                 confidence: 0.8,
                 evidence: vec![],
                 visibility,
@@ -3037,7 +2794,7 @@ mod revisions {
     fn promote(belief_id: &str) -> PromoteClaimOpts {
         PromoteClaimOpts {
             belief_id: belief_id.into(),
-            method: DerivationMethod::HumanAssertion,
+            method: Some(Method::HumanAssertion),
             confidence: 0.9,
             evidence: vec![],
             visibility: None,
@@ -3047,13 +2804,13 @@ mod revisions {
     }
 
     async fn verdict(db: &Database, verdict: DetectionVerdict) -> String {
-        db.mem_session()
+        session(db)
             .disposition(DispositionOpts {
                 logic_id: POWERSHELL.into(),
                 verdict,
-                method: DerivationMethod::ExternalTool,
+                method: Some(Method::ExternalTool),
                 evidence: vec![],
-                visibility: Visibility::Private,
+                visibility: Audience::Private,
                 source: source(),
             })
             .await
@@ -3088,18 +2845,12 @@ mod revisions {
         }
     }
 
-    /// The `held-since` of belief `id` at the present world time.
-    async fn held_since(db: &Database, id: &str) -> serde_json::Value {
-        let now = Utc::now().naive_utc().format("%Y-%m-%dT%H:%M:%S%.9f");
-        let docs = documents(
-            db,
-            &format!(
-                r#"match $b isa belief, has concept-id "{id}";
-                     let $s = held-since($b, {now});
-                   fetch {{ "s": $s }};"#
-            ),
-        )
-        .await;
+    /// The start of belief `id`'s window.
+    async fn starts(db: &Database, id: &str) -> serde_json::Value {
+        let read = format!(
+            r#"match $b isa belief, has concept-id "{id}", has valid-from $s; fetch {{ "s": $s }};"#
+        );
+        let docs = documents(db, &read).await;
         assert_eq!(docs.len(), 1, "{id}: {docs:?}");
         docs[0]["s"].clone()
     }
@@ -3110,16 +2861,14 @@ mod revisions {
         let _cleanup = Cleanup(name.clone());
         let db = cyber_runtime().database(&name);
         let _tmp = seed(&db, true).await;
-        let old = claim(&db, POWERSHELL, "T1059.001", Visibility::Team).await;
+        let old = claim(&db, POWERSHELL, "T1059.001", Audience::Team).await;
 
-        let out = db
-            .mem_session()
+        let out = session(&db)
             .promote_claim(promote(&old))
             .await
             .expect("promote");
         assert_eq!(out.database, name);
-        assert_eq!(out.reply.superseded, old);
-        assert_eq!(out.reply.mode, SupersedeMode::Correction);
+        assert_eq!(out.reply.replaced, old);
         assert_eq!(out.reply.logic_id, POWERSHELL);
         assert_eq!(out.reply.technique_id, "T1059.001");
         assert_ne!(out.reply.belief_id, old);
@@ -3136,7 +2885,7 @@ mod revisions {
         assert_eq!(d.detail.claims.len(), 1, "{:?}", d.detail.claims);
         let held = &d.detail.claims[0];
         assert_eq!(held.belief_id, out.reply.belief_id);
-        assert_eq!(held.entrenchment, Some(Entrenchment::UserStated));
+        assert_eq!(held.entrenchment, Tier::UserStated);
         assert_eq!(d.detail.ended_claims.len(), 1);
         assert_eq!(d.detail.ended_claims[0].belief_id, old);
         assert_eq!(d.detail.ended_claims[0].reason, EndReason::Superseded);
@@ -3145,14 +2894,7 @@ mod revisions {
     /// Retires the technique `attack_id` in place, as a STIX re-sync of a revoked
     /// object leaves it, and inserts a live successor that reuses the id.
     async fn revoke_in_place(name: &str, attack_id: &str) {
-        let conn = Arc::new(SharedConnection::new(DbConfig {
-            address: LIVE.to_string(),
-            database: String::new(),
-            username: "admin".to_string(),
-            password: "password".to_string(),
-            tls: TlsMode::Disabled,
-        }));
-        let mut router = conn.router(name);
+        let mut router = shared().router(name);
         let tx = router.begin_write().await.expect("begin write");
         tx.query(format!(
             "match $t isa attack-pattern, has attack-id $a; $a == \"{attack_id}\"; \
@@ -3176,11 +2918,10 @@ mod revisions {
         let _cleanup = Cleanup(name.clone());
         let db = cyber_runtime().database(&name);
         let _tmp = seed(&db, true).await;
-        let old = claim(&db, POWERSHELL, "T1059.001", Visibility::Private).await;
+        let old = claim(&db, POWERSHELL, "T1059.001", Audience::Private).await;
         revoke_in_place(&name, "T1059.001").await;
 
-        match db
-            .mem_session()
+        match session(&db)
             .promote_claim(promote(&old))
             .await
             .expect_err("a revoked technique")
@@ -3193,7 +2934,7 @@ mod revisions {
         }
         let edges = documents(
             &db,
-            r#"match $b isa belief, has concept-id $bc, has belief-state "asserted";
+            r#"match $b isa belief, has concept-id $bc;
                  technique-detection (detection-claim: $b, detected-technique: $t);
                fetch { "belief": $bc, "technique": $t.concept-id };"#,
         )
@@ -3209,10 +2950,9 @@ mod revisions {
         let _cleanup = Cleanup(name.clone());
         let db = cyber_runtime().database(&name);
         let _tmp = seed(&db, true).await;
-        let old = claim(&db, POWERSHELL, "T1059.001", Visibility::Private).await;
+        let old = claim(&db, POWERSHELL, "T1059.001", Audience::Private).await;
 
-        match someone_else(&db)
-            .mem_session()
+        match session(&someone_else(&db))
             .promote_claim(promote(&old))
             .await
             .expect_err("another actor's private claim")
@@ -3230,15 +2970,14 @@ mod revisions {
         let db = cyber_runtime().database(&name);
         let _tmp = seed(&db, true).await;
         let old = verdict(&db, DetectionVerdict::FalsePositive).await;
-        let since = held_since(&db, &old).await;
+        let since = starts(&db, &old).await;
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-        let out = db
-            .mem_session()
+        let out = session(&db)
             .revise_disposition(ReviseDispositionOpts {
                 belief_id: old.clone(),
                 verdict: DetectionVerdict::TruePositive,
-                method: DerivationMethod::HumanAssertion,
+                method: Some(Method::HumanAssertion),
                 evidence: vec![],
                 visibility: None,
                 reason: "the alert was real".into(),
@@ -3246,27 +2985,22 @@ mod revisions {
             })
             .await
             .expect("revise");
-        assert_eq!(out.reply.superseded, old);
+        assert_eq!(out.reply.replaced, old);
         assert_eq!(out.reply.verdict, DetectionVerdict::TruePositive);
         assert_eq!(out.reply.logic_id, POWERSHELL);
-        assert_eq!(out.reply.mode, SupersedeMode::Correction);
-        assert_eq!(held_since(&db, &out.reply.belief_id).await, since);
+        assert_eq!(starts(&db, &out.reply.belief_id).await, since);
     }
 
     // ── Precision split by entrenchment ──
 
-    async fn verdict_by(
-        db: &Database,
-        verdict: DetectionVerdict,
-        method: DerivationMethod,
-    ) -> String {
-        db.mem_session()
+    async fn verdict_by(db: &Database, verdict: DetectionVerdict, method: Method) -> String {
+        session(db)
             .disposition(DispositionOpts {
                 logic_id: POWERSHELL.into(),
                 verdict,
-                method,
+                method: Some(method),
                 evidence: vec![],
-                visibility: Visibility::Private,
+                visibility: Audience::Private,
                 source: source(),
             })
             .await
@@ -3305,24 +3039,9 @@ mod revisions {
         let _cleanup = Cleanup(name.clone());
         let db = cyber_runtime().database(&name);
         let _tmp = seed(&db, true).await;
-        verdict_by(
-            &db,
-            DetectionVerdict::TruePositive,
-            DerivationMethod::HumanAssertion,
-        )
-        .await;
-        verdict_by(
-            &db,
-            DetectionVerdict::FalsePositive,
-            DerivationMethod::LlmSynthesis,
-        )
-        .await;
-        verdict_by(
-            &db,
-            DetectionVerdict::BenignTrue,
-            DerivationMethod::LlmSynthesis,
-        )
-        .await;
+        verdict_by(&db, DetectionVerdict::TruePositive, Method::HumanAssertion).await;
+        verdict_by(&db, DetectionVerdict::FalsePositive, Method::LlmSynthesis).await;
+        verdict_by(&db, DetectionVerdict::BenignTrue, Method::LlmSynthesis).await;
 
         let opts = DetectionOpts {
             window: Some(day()),
@@ -3351,11 +3070,7 @@ mod revisions {
                 "{surface}"
             );
             let tiers: Vec<_> = p.by_entrenchment.iter().map(|t| t.entrenchment).collect();
-            assert_eq!(
-                tiers,
-                [Some(Entrenchment::UserStated), Some(Entrenchment::Llm)],
-                "{surface}"
-            );
+            assert_eq!(tiers, [Tier::UserStated, Tier::Llm], "{surface}");
         }
     }
 
@@ -3365,17 +3080,12 @@ mod revisions {
         let _cleanup = Cleanup(name.clone());
         let db = cyber_runtime().database(&name);
         let _tmp = seed(&db, true).await;
-        let old = verdict_by(
-            &db,
-            DetectionVerdict::FalsePositive,
-            DerivationMethod::LlmSynthesis,
-        )
-        .await;
-        db.mem_session()
+        let old = verdict_by(&db, DetectionVerdict::FalsePositive, Method::LlmSynthesis).await;
+        session(&db)
             .revise_disposition(ReviseDispositionOpts {
                 belief_id: old,
                 verdict: DetectionVerdict::TruePositive,
-                method: DerivationMethod::HumanAssertion,
+                method: Some(Method::HumanAssertion),
                 evidence: vec![],
                 visibility: None,
                 reason: "analyst review".into(),
@@ -3407,7 +3117,7 @@ mod revisions {
             assert_eq!(p.human_verified.true_positives, 1, "{surface}");
             assert_eq!(p.not_human_verified, VerdictCounts::default(), "{surface}");
             let tiers: Vec<_> = p.by_entrenchment.iter().map(|t| t.entrenchment).collect();
-            assert_eq!(tiers, [Some(Entrenchment::UserStated)], "{surface}");
+            assert_eq!(tiers, [Tier::UserStated], "{surface}");
         }
     }
 
@@ -3433,34 +3143,31 @@ mod revisions {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn playbook_promotes_a_claim_with_its_scope() {
-        let (_c, tmp, db, _agent) = seeded("gecko_pb_promote").await;
+        let (_c, tmp, db) = seeded("gecko_pb_promote").await;
         sync_probes(
             &db,
             tmp.path(),
             &[("promote", "cyber-gecko:promote_claim", PROMOTE)],
         )
         .await;
-        let old = claim(&db, POWERSHELL, "T1059.001", Visibility::Private).await;
-        let outcome = run(&db, "probes/promote", json!({ "belief_id": old })).await;
+        let old = claim(&db, POWERSHELL, "T1059.001", Audience::Private).await;
+        let outcome = run(&db, HUMAN, "probes/promote", json!({ "belief_id": old })).await;
         let promoted = belief_id(&outcome);
-        assert_eq!(outcome.execution.output["superseded"], old.as_str());
-        assert_eq!(
-            entrenchment(&db, &promoted).await,
-            Some(Entrenchment::UserStated)
-        );
+        assert_eq!(outcome.execution.output["replaced"], old.as_str());
+        assert_eq!(tier(&db, &promoted).await, Tier::UserStated);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn playbook_without_the_promote_scope_is_denied() {
-        let (_c, tmp, db, _agent) = seeded("gecko_pb_promote_denied").await;
+        let (_c, tmp, db) = seeded("gecko_pb_promote_denied").await;
         sync_probes(
             &db,
             tmp.path(),
             &[("promote", "cyber-gecko:claim", PROMOTE)],
         )
         .await;
-        let old = claim(&db, POWERSHELL, "T1059.001", Visibility::Private).await;
-        let outcome = run(&db, "probes/promote", json!({ "belief_id": old })).await;
+        let old = claim(&db, POWERSHELL, "T1059.001", Audience::Private).await;
+        let outcome = run(&db, HUMAN, "probes/promote", json!({ "belief_id": old })).await;
         scope_denied(&outcome, "cyber-gecko:promote_claim");
         let d = db
             .cyber_detection(POWERSHELL, DetectionOpts::default())
@@ -3473,7 +3180,7 @@ mod revisions {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn playbook_revises_a_verdict_with_its_scope() {
-        let (_c, tmp, db, _agent) = seeded("gecko_pb_revise").await;
+        let (_c, tmp, db) = seeded("gecko_pb_revise").await;
         sync_probes(
             &db,
             tmp.path(),
@@ -3481,17 +3188,17 @@ mod revisions {
         )
         .await;
         let old = verdict(&db, DetectionVerdict::TruePositive).await;
-        let outcome = run(&db, "probes/revise", json!({ "belief_id": old })).await;
+        let outcome = run(&db, HUMAN, "probes/revise", json!({ "belief_id": old })).await;
         let revised = belief_id(&outcome);
         assert_ne!(revised, old);
-        assert_eq!(outcome.execution.output["superseded"], old.as_str());
+        assert_eq!(outcome.execution.output["replaced"], old.as_str());
         assert_eq!(outcome.execution.output["verdict"], "false-positive");
         assert_eq!(true_positives(&db).await, 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn playbook_without_the_revise_scope_is_denied() {
-        let (_c, tmp, db, _agent) = seeded("gecko_pb_revise_denied").await;
+        let (_c, tmp, db) = seeded("gecko_pb_revise_denied").await;
         sync_probes(
             &db,
             tmp.path(),
@@ -3499,7 +3206,7 @@ mod revisions {
         )
         .await;
         let old = verdict(&db, DetectionVerdict::TruePositive).await;
-        let outcome = run(&db, "probes/revise", json!({ "belief_id": old })).await;
+        let outcome = run(&db, HUMAN, "probes/revise", json!({ "belief_id": old })).await;
         scope_denied(&outcome, "cyber-gecko:revise_disposition");
         assert_eq!(true_positives(&db).await, 1);
     }

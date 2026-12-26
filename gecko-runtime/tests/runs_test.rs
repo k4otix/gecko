@@ -2,91 +2,20 @@
 //! page, as another actor, and on an empty memory. Each test
 //! uses a throwaway database; the real `gecko` database is never reached.
 
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+mod common;
 
-use gecko_engine::db::router::{DbConfig, SharedConnection, TlsMode};
-use gecko_runtime::{
-    ActorName, ConnectionOpts, Database, DerivationMethod, DeriveOpts, ErrorEnvelope, GeckoConfig,
-    GeckoRuntime, ProvenanceSource, RunListOpts, RuntimeError,
-};
-
-const LIVE: &str = "127.0.0.1:1729";
-
-fn unique(prefix: &str) -> String {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("{prefix}_{ts}_{}", std::process::id())
-}
-
-fn shared() -> Arc<SharedConnection> {
-    Arc::new(SharedConnection::new(DbConfig {
-        address: LIVE.to_string(),
-        database: String::new(),
-        username: "admin".to_string(),
-        password: "password".to_string(),
-        tls: TlsMode::Disabled,
-    }))
-}
-
-struct Cleanup(String);
-
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        let name = self.0.clone();
-        let _ = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Runtime::new().expect("runtime");
-            runtime.block_on(async {
-                let _ = shared().router(&name).delete_database(&name).await;
-            });
-        })
-        .join();
-    }
-}
+use common::*;
+use gecko_runtime::{ActorName, Database, GeckoRuntime, RunListOpts, RuntimeError};
 
 fn runtime_at(address: &str) -> GeckoRuntime {
-    GeckoRuntime::new(
-        GeckoConfig::default(),
-        ConnectionOpts {
-            address: Some(address.to_string()),
-            username: "admin".into(),
-            password: "password".into(),
-            tls: TlsMode::Disabled,
-        },
-    )
+    GeckoRuntime::new(config(None), conn(address))
 }
 
-fn as_actor(db: &Database, actor: &str) -> Database {
-    db.with_actor(ActorName::try_from(actor.to_string()).unwrap())
-}
-
-async fn derive_as(db: &Database, actor: &str, text: &str) -> String {
-    as_actor(db, actor)
-        .mem_session()
-        .derive(DeriveOpts {
-            visibility: None,
-            text: text.into(),
-            evidence: vec![],
-            method: DerivationMethod::HumanAssertion,
-            confidence: Some(0.5),
-            valid_from: None,
-            valid_to: None,
-            source: ProvenanceSource::Tool {
-                name: "derive".into(),
-            },
-        })
-        .await
-        .expect("derive")
-        .run_id
-}
-
-/// The envelope with `id` replaced, so envelopes for different ids compare.
-fn shape(envelope: ErrorEnvelope, id: &str) -> String {
-    serde_json::to_string(&envelope)
-        .unwrap()
-        .replace(id, "<id>")
+/// A private belief by `actor` in a run of its own; the run's id.
+async fn assert_as(db: &Database, actor: &str, text: &str) -> String {
+    let s = person(db, actor);
+    assert(&s, text, &[]).await;
+    s.run_id().to_string()
 }
 
 fn some_ulid() -> String {
@@ -99,16 +28,24 @@ async fn run_list_and_detail_answer_as_view_as() {
     let _cleanup = Cleanup(name.clone());
     let db = runtime_at(LIVE).database(&name);
     db.schema_init(None).await.expect("schema");
-    let run = derive_as(&db, "alice", "alice's view").await;
+    let run = assert_as(&db, "alice", "alice's view").await;
 
     let alice = as_actor(&db, "alice");
     let listed = alice.run_list(RunListOpts::default()).await.unwrap();
     assert_eq!(listed.actor, "alice");
     assert_eq!(listed.page.runs.len(), 1);
     assert_eq!(listed.page.runs[0].facts.run_id, run);
-    assert_eq!(listed.page.runs[0].facts.tools, vec!["derive".to_string()]);
+    assert_eq!(listed.page.runs[0].facts.tools, vec!["assert".to_string()]);
     let detail = alice.run_detail(&run).await.unwrap();
     assert_eq!(detail.run.beliefs.items.len(), 1);
+    let class = Some(gecko_runtime::ActorClass::Human);
+    assert_eq!(
+        (
+            listed.page.runs[0].facts.actor_class,
+            detail.run.facts.actor_class
+        ),
+        (class, class)
+    );
     assert_eq!(detail.database, name);
 
     let bob = as_actor(&db, "bob");
@@ -132,7 +69,7 @@ async fn a_hidden_run_errors_like_a_missing_one() {
     let _cleanup = Cleanup(name.clone());
     let db = runtime_at(LIVE).database(&name);
     db.schema_init(None).await.expect("schema");
-    let hidden = derive_as(&db, "alice", "private").await;
+    let hidden = assert_as(&db, "alice", "private").await;
     let missing = some_ulid();
     let bob = as_actor(&db, "bob");
     let a = shape(
@@ -230,7 +167,7 @@ async fn three_runs(rt: &GeckoRuntime, name: &str) -> (Database, Vec<String>) {
     db.schema_init(None).await.expect("schema");
     let mut runs = Vec::new();
     for i in 0..3 {
-        runs.push(derive_as(&db, "alice", &format!("view {i}")).await);
+        runs.push(assert_as(&db, "alice", &format!("view {i}")).await);
     }
     (db, runs)
 }

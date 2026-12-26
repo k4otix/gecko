@@ -3,173 +3,50 @@
 //! sealed cursors. Each test uses a throwaway database; the real
 //! `gecko` database is never reached.
 
+mod common;
+
 use std::num::NonZeroUsize;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{Duration, Utc};
-use gecko_engine::db::router::{DbConfig, SharedConnection, TlsMode};
-use gecko_engine::db::run_graph_writes;
-use gecko_extension_api::{GraphValue, GraphWrite};
+use common::*;
 use gecko_runtime::{
-    ActorName, AddedCause, AnomalyListOpts, AnomalyStatus, ConnectionOpts, ContestOpts, Database,
-    DerivationMethod, DeriveOpts, DiffOpts, GeckoConfig, GeckoRuntime, ProvenanceSource,
-    RemovedCause, RetractOpts, RuntimeError, SupersedeMode, SupersedeOpts, TimelineEvent,
-    TimelineOpts,
+    AddedCause, AnomalyListOpts, AnomalyStatus, Database, DiffOpts, EndOpts, GeckoRuntime, Method,
+    RemovedCause, TimelineEvent, TimelineOpts,
 };
 
-const LIVE: &str = "127.0.0.1:1729";
-
-fn unique(prefix: &str) -> String {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("{prefix}_{ts}_{}", std::process::id())
-}
-
-fn shared() -> Arc<SharedConnection> {
-    Arc::new(SharedConnection::new(DbConfig {
-        address: LIVE.to_string(),
-        database: String::new(),
-        username: "admin".to_string(),
-        password: "password".to_string(),
-        tls: TlsMode::Disabled,
-    }))
-}
-
-struct Cleanup(String);
-
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        let name = self.0.clone();
-        let _ = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Runtime::new().expect("runtime");
-            runtime.block_on(async {
-                let _ = shared().router(&name).delete_database(&name).await;
-            });
-        })
-        .join();
-    }
-}
-
 fn runtime_at(address: &str) -> GeckoRuntime {
-    GeckoRuntime::new(
-        GeckoConfig::default(),
-        ConnectionOpts {
-            address: Some(address.to_string()),
-            username: "admin".into(),
-            password: "password".into(),
-            tls: TlsMode::Disabled,
-        },
-    )
+    GeckoRuntime::new(config(None), conn(address))
 }
 
-fn as_actor(db: &Database, actor: &str) -> Database {
-    db.with_actor(ActorName::try_from(actor.to_string()).unwrap())
-}
-
-/// Makes belief `id` visible to the team.
-async fn share(db: &str, id: &str) {
-    let tql = "given $id: string;
-               match $b isa belief, has concept-id == $id;
-                     $o isa ownership, links (owned: $b);
-               update $o has visibility \"team\";";
-    let mut router = shared().router(db);
-    let tx = router.begin_write().await.expect("write tx");
-    run_graph_writes(
-        &tx,
-        &[GraphWrite::single(
-            tql,
-            vec!["id".into()],
-            vec![GraphValue::String(id.to_string())],
-        )],
-    )
-    .await
-    .unwrap_or_else(|e| panic!("sharing {id} failed: {e}"));
-    tx.commit().await.expect("commit");
-}
-
-fn tool(name: &str) -> ProvenanceSource {
-    ProvenanceSource::Tool { name: name.into() }
-}
-
-/// A new private belief by `alice`; its id.
-async fn derive(db: &Database, text: &str) -> String {
-    as_actor(db, "alice")
-        .mem_session()
-        .derive(DeriveOpts {
-            visibility: None,
-            text: text.into(),
-            evidence: vec![],
-            method: DerivationMethod::HumanAssertion,
-            confidence: Some(0.5),
-            valid_from: None,
-            valid_to: None,
-            source: tool("derive"),
-        })
-        .await
-        .expect("derive")
-        .id
-}
-
-/// `alice` replaces `old` with a private belief; the new belief's id.
-async fn supersede(db: &Database, old: &str) -> String {
-    as_actor(db, "alice")
-        .mem_session()
-        .supersede(SupersedeOpts {
-            visibility: None,
-            same_claim: false,
-            old: old.into(),
-            text: format!("after {old}"),
-            reason: Some("changed".into()),
-            confidence: Some(0.5),
-            valid_from: None,
-            valid_to: None,
-            mode: SupersedeMode::WorldChange,
-            tier: gecko_runtime::SupersedeTier::Inherit,
-            source: tool("supersede"),
-        })
-        .await
-        .expect("supersede")
-        .id
-}
-
-async fn retract(db: &Database, id: &str) {
-    as_actor(db, "alice")
-        .mem_session()
-        .retract(RetractOpts {
-            id: id.into(),
-            reason: Some("wrong".into()),
-            max_entrenchment: None,
-            source: tool("retract"),
-        })
-        .await
-        .expect("retract");
-}
-
-/// `alice` contests `a` and `b`; the anomaly's id.
-async fn contest(db: &Database, a: &str, b: &str) -> String {
-    as_actor(db, "alice")
-        .mem_session()
-        .contest(ContestOpts {
-            claims: vec![a.into(), b.into()],
-            source: tool("contest"),
-        })
-        .await
-        .expect("contest")
-        .anomaly
-}
-
-fn field(e: RuntimeError) -> String {
-    match e {
-        RuntimeError::InvalidInput { field, .. } => field,
-        other => panic!("expected InvalidInput, got {other:?}"),
+/// A new belief by `alice`, for herself or for the `team`; its id.
+async fn claim(db: &Database, text: &str, team: bool) -> String {
+    let alice = person(db, "alice");
+    if team {
+        assert_team(&alice, text).await
+    } else {
+        assert(&alice, text, &[]).await
     }
+}
+
+/// `alice` replaces `old` from now on; the new belief's id.
+async fn replace(db: &Database, old: &str) -> String {
+    let successor = draft(&format!("after {old}"), &[], Some(Method::HumanAssertion));
+    let ended = person(db, "alice")
+        .end(EndOpts {
+            effective_at: Some(Utc::now()),
+            successor: Some(successor),
+            ..end_opts(old)
+        })
+        .await
+        .expect("end");
+    ended.successor.expect("a successor")
 }
 
 fn subject(e: &TimelineEvent) -> String {
-    e.key().belief
+    match e {
+        TimelineEvent::End { belief, .. } => belief.clone(),
+        TimelineEvent::Withdrawal { edge_id, .. } => edge_id.clone(),
+    }
 }
 
 fn page(limit: usize) -> Option<NonZeroUsize> {
@@ -178,31 +55,26 @@ fn page(limit: usize) -> Option<NonZeroUsize> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn audit_reads_answer_as_view_as() {
-    let name = unique("gecko_audit_viewas");
-    let _cleanup = Cleanup(name.clone());
-    let db = runtime_at(LIVE).database(&name);
-    db.schema_init(None).await.expect("schema");
+    let (db, _cleanup) = fresh(&runtime(None), "gecko_audit_viewas").await;
+    let name = db.name().to_string();
 
-    let moved = derive(&db, "the office is in Leeds").await;
-    let wrong = derive(&db, "the build is green").await;
-    let left = derive(&db, "the cache is warm").await;
-    let right = derive(&db, "the cache is cold").await;
-    let private = derive(&db, "alice's draft").await;
-    let mine_a = derive(&db, "alice thinks yes").await;
-    let mine_b = derive(&db, "alice thinks no").await;
-    for id in [&moved, &wrong, &left, &right] {
-        share(&name, id).await;
-    }
+    let moved = claim(&db, "the office is in Leeds", true).await;
+    let wrong = claim(&db, "the build is green", true).await;
+    let left = claim(&db, "the cache is warm", true).await;
+    let right = claim(&db, "the cache is cold", true).await;
+    let private = claim(&db, "alice's draft", false).await;
+    let mine_a = claim(&db, "alice thinks yes", false).await;
+    let mine_b = claim(&db, "alice thinks no", false).await;
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     let from = Utc::now();
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
-    let moved_to = supersede(&db, &moved).await;
-    share(&name, &moved_to).await;
-    let _private_to = supersede(&db, &private).await;
-    retract(&db, &wrong).await;
-    let team_anomaly = contest(&db, &left, &right).await;
-    let _private_anomaly = contest(&db, &mine_a, &mine_b).await;
+    let moved_to = replace(&db, &moved).await;
+    let _private_to = replace(&db, &private).await;
+    let alice = person(&db, "alice");
+    let ending = end(&alice, &wrong).await.edge_id;
+    let team_anomaly = contest(&alice, &left, &right).await.anomaly;
+    let _private_anomaly = contest(&alice, &mine_a, &mine_b).await;
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     let to = Utc::now();
 
@@ -307,6 +179,38 @@ async fn audit_reads_answer_as_view_as() {
         .await
         .unwrap();
     assert_eq!(mine.page.anomalies.len(), 2);
+
+    // A withdrawn ending keeps its event and gains one, and the belief is back.
+    let writer = person(&db, "alice");
+    for id in [&ending, &team_anomaly] {
+        writer.withdraw(withdraw_opts(id)).await.unwrap();
+    }
+    let theirs = bob.memory_timeline(TimelineOpts::default()).await.unwrap();
+    let events = &theirs.page.events;
+    let withdrawn = |e: &&TimelineEvent| matches!(e, TimelineEvent::Withdrawal { .. });
+    assert_eq!(
+        (events.len(), events.iter().filter(withdrawn).count()),
+        (4, 2)
+    );
+    assert!(events.iter().any(|e| subject(e) == wrong), "{events:?}");
+    let diff = bob
+        .memory_diff(DiffOpts {
+            from: to,
+            to: Utc::now() + Duration::seconds(1),
+            as_of: None,
+        })
+        .await
+        .unwrap()
+        .diff;
+    let added: Vec<_> = diff.added.iter().map(|a| (&a.row.id, a.cause)).collect();
+    assert_eq!(added, vec![(&wrong, AddedCause::Restored)]);
+    let dismissed = AnomalyListOpts {
+        status: Some(AnomalyStatus::Dismissed),
+        ..AnomalyListOpts::default()
+    };
+    let queue = bob.anomaly_list(dismissed).await.unwrap().page.anomalies;
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].id, team_anomaly);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -338,7 +242,10 @@ async fn bad_inputs_are_refused_before_io() {
             "cursor",
         ),
     ] {
-        assert_eq!(field(db.memory_timeline(opts).await.unwrap_err()), want);
+        assert_eq!(
+            refused_field(db.memory_timeline(opts).await.unwrap_err()),
+            want
+        );
     }
     for (opts, want) in [
         (
@@ -363,7 +270,10 @@ async fn bad_inputs_are_refused_before_io() {
             "cursor",
         ),
     ] {
-        assert_eq!(field(db.anomaly_list(opts).await.unwrap_err()), want);
+        assert_eq!(
+            refused_field(db.anomaly_list(opts).await.unwrap_err()),
+            want
+        );
     }
     let now = Utc::now();
     let e = db
@@ -375,15 +285,12 @@ async fn bad_inputs_are_refused_before_io() {
         .await
         .unwrap_err();
     assert!(e.to_string().contains("to must not be before from"), "{e}");
-    assert_eq!(field(e), "to");
+    assert_eq!(refused_field(e), "to");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_empty_memory_gives_empty_results() {
-    let name = unique("gecko_audit_empty");
-    let _cleanup = Cleanup(name.clone());
-    let db = runtime_at(LIVE).database(&name);
-    db.schema_init(None).await.expect("schema");
+    let (db, _cleanup) = fresh(&runtime(None), "gecko_audit_empty").await;
     let timeline = db.memory_timeline(TimelineOpts::default()).await.unwrap();
     assert!(timeline.page.events.is_empty());
     let now = Utc::now();
@@ -400,27 +307,26 @@ async fn an_empty_memory_gives_empty_results() {
     assert!(anomalies.page.anomalies.is_empty());
 }
 
-/// A fresh database where `alice` retracted three beliefs and contested three pairs.
-async fn three_of_each(name: &str) -> (Database, Vec<String>) {
-    let db = runtime_at(LIVE).database(name);
-    db.schema_init(None).await.expect("schema");
+/// A fresh database where `alice` ended three beliefs and contested three pairs, and the ids
+/// of the beliefs and of the endings.
+async fn three_of_each(prefix: &str) -> (Database, Cleanup, Vec<String>) {
+    let (db, cleanup) = fresh(&runtime(None), prefix).await;
+    let alice = person(&db, "alice");
     let mut ids = Vec::new();
     for i in 0..3 {
-        let a = derive(&db, &format!("claim {i}")).await;
-        let b = derive(&db, &format!("counter-claim {i}")).await;
-        contest(&db, &a, &b).await;
-        let gone = derive(&db, &format!("mistake {i}")).await;
-        retract(&db, &gone).await;
-        ids.extend([a, b, gone]);
+        let a = claim(&db, &format!("claim {i}"), false).await;
+        let b = claim(&db, &format!("counter-claim {i}"), false).await;
+        contest(&alice, &a, &b).await;
+        let gone = claim(&db, &format!("mistake {i}"), false).await;
+        let ending = end(&alice, &gone).await.edge_id;
+        ids.extend([a, b, gone, ending]);
     }
-    (as_actor(&db, "alice"), ids)
+    (as_actor(&db, "alice"), cleanup, ids)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn timeline_pages_follow_sealed_cursors() {
-    let name = unique("gecko_audit_timeline_pages");
-    let _cleanup = Cleanup(name.clone());
-    let (alice, ids) = three_of_each(&name).await;
+    let (alice, _cleanup, ids) = three_of_each("gecko_audit_timeline_pages").await;
     let all = alice
         .memory_timeline(TimelineOpts::default())
         .await
@@ -454,9 +360,7 @@ async fn timeline_pages_follow_sealed_cursors() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_timeline_cursor_is_refused_on_anomalies() {
-    let name = unique("gecko_audit_cross_cursor");
-    let _cleanup = Cleanup(name.clone());
-    let (alice, _) = three_of_each(&name).await;
+    let (alice, _cleanup, _) = three_of_each("gecko_audit_cross_cursor").await;
     let cursor = alice
         .memory_timeline(TimelineOpts {
             limit: page(1),
@@ -474,14 +378,12 @@ async fn a_timeline_cursor_is_refused_on_anomalies() {
         })
         .await
         .unwrap_err();
-    assert_eq!(field(e), "cursor");
+    assert_eq!(refused_field(e), "cursor");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_anomaly_cursor_is_bound_to_its_filters() {
-    let name = unique("gecko_audit_anomaly_cursor");
-    let _cleanup = Cleanup(name.clone());
-    let (alice, ids) = three_of_each(&name).await;
+    let (alice, _cleanup, ids) = three_of_each("gecko_audit_anomaly_cursor").await;
     let known_at = Some(Utc::now());
     let first = AnomalyListOpts {
         limit: page(1),
@@ -522,13 +424,13 @@ async fn an_anomaly_cursor_is_bound_to_its_filters() {
         },
     ] {
         assert_eq!(
-            field(alice.anomaly_list(changed).await.unwrap_err()),
+            refused_field(alice.anomaly_list(changed).await.unwrap_err()),
             "cursor"
         );
     }
     let bob = as_actor(&alice, "bob");
     assert_eq!(
-        field(
+        refused_field(
             bob.anomaly_list(AnomalyListOpts {
                 cursor: Some(cursor),
                 ..first

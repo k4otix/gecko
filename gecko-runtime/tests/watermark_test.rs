@@ -3,86 +3,36 @@
 //! trail does. The test uses a throwaway database; the real `gecko` database is
 //! never reached.
 
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+mod common;
 
-use gecko_engine::db::router::{DbConfig, SharedConnection, TlsMode};
-use gecko_runtime::config::{ExtSel, SemanticIndexConfig};
-use gecko_runtime::{
-    ConnectionOpts, ContestOpts, Database, DerivationMethod, DeriveOpts, Entrenchment, GeckoConfig,
-    GeckoRuntime, ProvenanceSource, RecallOpts, RememberOpts, RestsOnOpts, RetractOpts,
-    SupersedeMode, SupersedeOpts,
-};
+use std::path::{Path, PathBuf};
+
+use common::*;
+use gecko_runtime::config::ExtSel;
+use gecko_runtime::{Database, EndOpts, GeckoConfig, GeckoRuntime, Method, RecallOpts, Surface};
 
 #[cfg(feature = "cyber")]
 #[path = "../../gecko-bin/tests/common/walkthrough.rs"]
 mod walkthrough;
 
-const LIVE: &str = "127.0.0.1:1729";
-
-fn unique(prefix: &str) -> String {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("{prefix}_{ts}_{}", std::process::id())
-}
-
-/// Deletes the database `0` when dropped, so a failing test leaves none behind.
-struct Cleanup(String);
-
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        let name = self.0.clone();
-        let _ = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Runtime::new().expect("runtime");
-            runtime.block_on(async {
-                let conn = Arc::new(SharedConnection::new(DbConfig {
-                    address: LIVE.to_string(),
-                    database: String::new(),
-                    username: "admin".to_string(),
-                    password: "password".to_string(),
-                    tls: TlsMode::Disabled,
-                }));
-                let _ = conn.router(&name).delete_database(&name).await;
-            });
-        })
-        .join();
-    }
-}
-
-fn runtime() -> GeckoRuntime {
+/// A runtime with semantic recall and the check `passes`, run in `cwd`.
+fn checking(cwd: &Path) -> GeckoRuntime {
+    let toml = format!("[check.passes]\ncommand = [\"true\"]\ncwd = {cwd:?}\nenv = [\"PATH\"]\n");
+    let checks = GeckoConfig::parse(&toml, "gecko.toml".as_ref()).expect("a config");
     let enabled = if cfg!(feature = "cyber") {
         vec!["cyber".to_string()]
     } else {
         vec![]
     };
-    GeckoRuntime::new(
-        GeckoConfig {
-            extensions: ExtSel { enabled },
-            semantic_index: SemanticIndexConfig {
-                enabled: true,
-                embedder: "stub".to_string(),
-                ..SemanticIndexConfig::default()
-            },
-            ..GeckoConfig::default()
-        },
-        ConnectionOpts {
-            address: Some(LIVE.to_string()),
-            username: "admin".into(),
-            password: "password".into(),
-            tls: TlsMode::Disabled,
-        },
-    )
+    runtime_of(GeckoConfig {
+        extensions: ExtSel { enabled },
+        checks: checks.checks,
+        ..config(Some("stub"))
+    })
 }
 
 fn repo(path: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(path)
-}
-
-fn tool(name: &str) -> ProvenanceSource {
-    ProvenanceSource::Tool { name: name.into() }
 }
 
 async fn token(db: &Database) -> String {
@@ -102,116 +52,51 @@ async fn moved(db: &Database, before: &str, what: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn every_knowledge_change_moves_the_watermark_and_a_recall_does_not() {
-    let name = unique("gecko_watermark");
-    let _cleanup = Cleanup(name.clone());
     let tmp = tempfile::tempdir().expect("tempdir");
-    let db = runtime().database(&name);
-    db.schema_init(None).await.expect("schema");
-    let s = db.mem_session();
+    let (db, _cleanup) = fresh(&checking(tmp.path()), "gecko_watermark").await;
+    let s = db.mem_session(Surface::Http);
 
     let mut t = token(&db).await;
-    let a = s
-        .remember(RememberOpts {
-            text: "host a beacons at night".into(),
-            event_time: None,
-            source: tool("remember"),
+    let a = observe(&s, "host a beacons at night").await;
+    t = moved(&db, &t, "observe").await;
+    let b = assert(&s, "host a is compromised", &[&a]).await;
+    t = moved(&db, &t, "assert").await;
+    let c = assert(&s, "host b is compromised", &[&a]).await;
+    t = moved(&db, &t, "a second assert").await;
+    let ended = s
+        .end(EndOpts {
+            successor: Some(draft(
+                "host a was compromised",
+                &[],
+                Some(Method::HumanAssertion),
+            )),
+            ..end_opts(&b)
         })
         .await
-        .expect("remember")
-        .id;
-    t = moved(&db, &t, "remember").await;
-
-    let derive = |text: &str, evidence: Vec<String>| DeriveOpts {
-        visibility: None,
-        text: text.into(),
-        evidence,
-        method: DerivationMethod::LlmSynthesis,
-        confidence: Some(0.5),
-        valid_from: None,
-        valid_to: None,
-        source: tool("derive"),
-    };
-    let b = s
-        .derive(derive("host a is compromised", vec![a.clone()]))
-        .await
-        .expect("derive")
-        .id;
-    t = moved(&db, &t, "derive").await;
-    let c = s
-        .derive(derive("host b is compromised", vec![a.clone()]))
-        .await
-        .expect("derive")
-        .id;
-    t = moved(&db, &t, "a second derive").await;
-
-    let sup = s
-        .supersede(SupersedeOpts {
-            visibility: None,
-            same_claim: false,
-            old: b.clone(),
-            text: "host a was compromised".into(),
-            reason: Some("cleaned".into()),
-            confidence: Some(0.6),
-            valid_from: None,
-            valid_to: None,
-            mode: SupersedeMode::Correction,
-            tier: gecko_runtime::SupersedeTier::Entrenchment(Entrenchment::Llm),
-            source: tool("supersede"),
-        })
-        .await
-        .expect("supersede")
-        .id;
-    t = moved(&db, &t, "supersede").await;
-
-    let d = s
-        .derive(derive("host c is compromised", vec![a.clone()]))
-        .await
-        .expect("derive")
-        .id;
-    t = moved(&db, &t, "a third derive").await;
-    s.supersede(SupersedeOpts {
-        visibility: None,
-        same_claim: false,
-        old: d,
-        text: "host b was compromised until the rebuild".into(),
-        reason: Some("world changed".into()),
-        confidence: Some(0.6),
-        valid_from: None,
-        valid_to: None,
-        mode: SupersedeMode::WorldChange,
-        tier: gecko_runtime::SupersedeTier::Entrenchment(Entrenchment::Llm),
-        source: tool("supersede"),
-    })
-    .await
-    .expect("a world-change supersede");
-    t = moved(&db, &t, "a world-change supersede").await;
-
-    s.contest(ContestOpts {
-        claims: vec![sup.clone(), c.clone()],
-        source: tool("contest"),
-    })
-    .await
-    .expect("contest");
+        .expect("end with a successor");
+    let successor = ended.successor.expect("a successor");
+    t = moved(&db, &t, "end with a successor").await;
+    let contested = contest(&s, &successor, &c).await;
     t = moved(&db, &t, "contest").await;
-
-    s.rests_on(RestsOnOpts {
-        resting: c.clone(),
-        assumptions: vec![sup.clone()],
-        source: tool("rests_on"),
-    })
-    .await
-    .expect("rests_on");
+    rests_on(&s, &c, &successor).await;
     t = moved(&db, &t, "rests_on").await;
-
-    s.retract(RetractOpts {
-        id: sup.clone(),
-        reason: Some("wrong".into()),
-        max_entrenchment: Some(Entrenchment::ToolDerived),
-        source: tool("retract"),
-    })
-    .await
-    .expect("retract");
-    t = moved(&db, &t, "retract").await;
+    let gone = end(&s, &successor).await;
+    t = moved(&db, &t, "end").await;
+    for (id, what) in [
+        (&gone.edge_id, "an ending"),
+        (&contested.anomaly, "a contradiction"),
+    ] {
+        s.withdraw(withdraw_opts(id)).await.expect("withdraw");
+        t = moved(&db, &t, &format!("withdrawing {what}")).await;
+    }
+    #[cfg(unix)]
+    {
+        let checked = s
+            .check("passes", tool("check"), std::future::pending())
+            .await;
+        checked.expect("check");
+        t = moved(&db, &t, "check").await;
+    }
 
     let sample = repo("sample-bundle");
     db.sync_okf(&sample).await.expect("sync the sample bundle");
@@ -236,10 +121,10 @@ async fn every_knowledge_change_moves_the_watermark_and_a_recall_does_not() {
         s.claim(gecko_runtime::ClaimOpts {
             logic_id: "detections/encoded_powershell".into(),
             technique_id: "T1059.001".into(),
-            method: DerivationMethod::LlmSynthesis,
+            method: Some(Method::LlmSynthesis),
             confidence: 0.8,
             evidence: vec![a.clone()],
-            visibility: gecko_runtime::Visibility::Private,
+            visibility: gecko_runtime::Audience::Private,
             source: tool("cyber_claim"),
         })
         .await
@@ -248,9 +133,9 @@ async fn every_knowledge_change_moves_the_watermark_and_a_recall_does_not() {
         s.disposition(gecko_runtime::DispositionOpts {
             logic_id: "detections/encoded_powershell".into(),
             verdict: gecko_runtime::DetectionVerdict::TruePositive,
-            method: DerivationMethod::ExternalTool,
+            method: Some(Method::ExternalTool),
             evidence: vec![],
-            visibility: gecko_runtime::Visibility::Private,
+            visibility: gecko_runtime::Audience::Private,
             source: tool("cyber_disposition"),
         })
         .await
@@ -258,16 +143,22 @@ async fn every_knowledge_change_moves_the_watermark_and_a_recall_does_not() {
         t = moved(&db, &t, "disposition").await;
     }
 
-    // Audit records are not knowledge: a recall writes a retrieval event and
-    // surfaced edges, and a run that writes nothing writes a run record.
+    // Audit records are not knowledge: a recall writes its own record and
+    // what it surfaced, and a run that writes nothing writes a run record.
     let recalled = db
-        .recall(RecallOpts {
-            text: Some("host a".into()),
-            as_of: None,
-            known_at: None,
-            max_chunks: std::num::NonZeroUsize::new(10),
-            source: tool("recall"),
-        })
+        .recall(
+            Surface::Http,
+            RecallOpts {
+                text: Some("host a".into()),
+                as_of: None,
+                known_at: None,
+                max_chunks: std::num::NonZeroUsize::new(10),
+                min_tier: None,
+                edge_kind: None,
+                exclude_contested: false,
+                source: tool("recall"),
+            },
+        )
         .await
         .expect("recall");
     assert!(!recalled.chunks.is_empty(), "the recall surfaced nothing");
@@ -284,7 +175,10 @@ async fn every_knowledge_change_moves_the_watermark_and_a_recall_does_not() {
     .unwrap();
     db.sync_okf(&okf).await.expect("sync the quiet bundle");
     t = moved(&db, &t, "syncing the quiet bundle").await;
-    let run = db.run_playbook("playbooks/quiet", None).await.expect("run");
+    let run = db
+        .run_playbook("playbooks/quiet", gecko_runtime::RunOpts::cli(false))
+        .await
+        .expect("run");
     assert!(run.execution.success(), "{run:?}");
     assert_eq!(token(&db).await, t, "a read-only run moved the watermark");
 }

@@ -1,111 +1,20 @@
 //! The belief read views over a live TypeDB: one not-found, "view as", and a
 //! missing database.
 
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+mod common;
 
-use gecko_engine::db::router::{DbConfig, SharedConnection, TlsMode};
-use gecko_runtime::{
-    ActorName, ConnectionOpts, Database, DerivationMethod, DeriveOpts, ErrorEnvelope, GeckoConfig,
-    GeckoRuntime, ProvenanceOpts, ProvenanceSource, RememberOpts,
-};
-
-const LIVE: &str = "127.0.0.1:1729";
-
-fn unique(prefix: &str) -> String {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("{prefix}_{ts}_{}", std::process::id())
-}
-
-struct Cleanup(String);
-
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        let name = self.0.clone();
-        let _ = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Runtime::new().expect("runtime");
-            runtime.block_on(async {
-                let conn = Arc::new(SharedConnection::new(DbConfig {
-                    address: LIVE.to_string(),
-                    database: String::new(),
-                    username: "admin".to_string(),
-                    password: "password".to_string(),
-                    tls: TlsMode::Disabled,
-                }));
-                let _ = conn.router(&name).delete_database(&name).await;
-            });
-        })
-        .join();
-    }
-}
-
-fn runtime() -> GeckoRuntime {
-    GeckoRuntime::new(
-        GeckoConfig::default(),
-        ConnectionOpts {
-            address: Some(LIVE.to_string()),
-            username: "admin".into(),
-            password: "password".into(),
-            tls: TlsMode::Disabled,
-        },
-    )
-}
-
-fn as_actor(db: &Database, actor: &str) -> Database {
-    db.with_actor(ActorName::try_from(actor.to_string()).unwrap())
-}
-
-fn tool() -> ProvenanceSource {
-    ProvenanceSource::Tool {
-        name: "test".into(),
-    }
-}
+use common::*;
+use gecko_runtime::{Database, ErrorEnvelope, ProvenanceOpts, Tier};
 
 async fn private_belief(db: &Database, actor: &str) -> String {
-    as_actor(db, actor)
-        .mem_session()
-        .derive(DeriveOpts {
-            visibility: None,
-            text: format!("{actor}'s view"),
-            evidence: vec![],
-            method: DerivationMethod::HumanAssertion,
-            confidence: Some(0.5),
-            valid_from: None,
-            valid_to: None,
-            source: tool(),
-        })
-        .await
-        .expect("derive")
-        .id
-}
-
-/// The envelope with the id it names replaced, so envelopes for different ids compare.
-fn shape(envelope: ErrorEnvelope, id: &str) -> String {
-    serde_json::to_string(&envelope)
-        .unwrap()
-        .replace(id, "<id>")
+    assert(&person(db, actor), &format!("{actor}'s view"), &[]).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn not_found_is_identical_across_views() {
-    let name = unique("gecko_beliefs_nf");
-    let _cleanup = Cleanup(name.clone());
-    let db = runtime().database(&name);
-    db.schema_init(None).await.expect("schema");
+    let (db, _cleanup) = fresh(&runtime(None), "gecko_beliefs_nf").await;
     let hidden = private_belief(&db, "alice").await;
-    let episode = as_actor(&db, "alice")
-        .mem_session()
-        .remember(RememberOpts {
-            text: "seen".into(),
-            event_time: None,
-            source: tool(),
-        })
-        .await
-        .expect("remember")
-        .id;
+    let episode = observe(&person(&db, "alice"), "seen").await;
     let bob = as_actor(&db, "bob");
 
     let mut shapes = Vec::new();
@@ -137,24 +46,28 @@ async fn not_found_is_identical_across_views() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn view_as_reads_another_actors_scope() {
-    let name = unique("gecko_beliefs_viewas");
-    let _cleanup = Cleanup(name.clone());
-    let db = runtime().database(&name);
-    db.schema_init(None).await.expect("schema");
+    let (db, _cleanup) = fresh(&runtime(None), "gecko_beliefs_viewas").await;
     let private = private_belief(&db, "alice").await;
 
     let alice = as_actor(&db, "alice");
     let listed = alice.belief_list(Default::default()).await.expect("list");
     assert_eq!(listed.actor, "alice");
-    assert!(listed.page.beliefs.iter().any(|b| b.id == private));
+    assert!(listed.page.beliefs.iter().any(|b| b.row.id == private));
     assert_eq!(
-        alice.belief_card(&private).await.expect("card").card.row.id,
+        alice
+            .belief_card(&private)
+            .await
+            .expect("card")
+            .card
+            .row
+            .row
+            .id,
         private
     );
 
     let bob = as_actor(&db, "bob");
     let listed = bob.belief_list(Default::default()).await.expect("list");
-    assert!(!listed.page.beliefs.iter().any(|b| b.id == private));
+    assert!(!listed.page.beliefs.iter().any(|b| b.row.id == private));
     assert!(bob.belief_card(&private).await.is_err());
 }
 
@@ -162,7 +75,7 @@ async fn view_as_reads_another_actors_scope() {
 async fn a_missing_database_answers_as_query_does() {
     let name = unique("gecko_beliefs_missing");
     let _cleanup = Cleanup(name.clone());
-    let db = runtime().database(&name);
+    let db = runtime(None).database(&name);
     let queried = db
         .query("match $x isa entity;", gecko_runtime::QueryOpts::default())
         .await
@@ -205,37 +118,21 @@ async fn a_missing_database_answers_as_query_does() {
 #[cfg(feature = "cyber")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cyber_claim_card_shows_the_technique_by_its_attack_id() {
-    use gecko_engine::db::RouterGraphStore;
     use gecko_extension_api::{GraphStore, GraphValue, GraphWrite};
 
     let name = unique("gecko_beliefs_cyber");
     let _cleanup = Cleanup(name.clone());
-    let rt = GeckoRuntime::new(
-        GeckoConfig {
-            extensions: gecko_runtime::config::ExtSel {
-                enabled: vec!["cyber".into()],
-            },
-            ..GeckoConfig::default()
+    let rt = runtime_of(gecko_runtime::GeckoConfig {
+        extensions: gecko_runtime::config::ExtSel {
+            enabled: vec!["cyber".into()],
         },
-        ConnectionOpts {
-            address: Some(LIVE.to_string()),
-            username: "admin".into(),
-            password: "password".into(),
-            tls: TlsMode::Disabled,
-        },
-    );
+        ..config(None)
+    });
     let db = rt.database(&name);
     db.schema_init(None).await.expect("schema with cyber");
     let claim = private_belief(&db, "system").await;
 
-    let conn = Arc::new(SharedConnection::new(DbConfig {
-        address: LIVE.to_string(),
-        database: String::new(),
-        username: "admin".to_string(),
-        password: "password".to_string(),
-        tls: TlsMode::Disabled,
-    }));
-    let store = RouterGraphStore::from_handle(conn.router(&name).graph_handle().await.unwrap());
+    let store = store(&name).await;
     store
         .write(&[GraphWrite::single(
             "given $bid: string;
@@ -278,19 +175,13 @@ async fn a_cyber_claim_card_shows_the_technique_by_its_attack_id() {
 async fn a_graph_read_on_an_empty_database_is_schema_missing() {
     let name = unique("gecko_beliefs_empty");
     let _cleanup = Cleanup(name.clone());
-    let conn = Arc::new(SharedConnection::new(DbConfig {
-        address: LIVE.to_string(),
-        database: String::new(),
-        username: "admin".to_string(),
-        password: "password".to_string(),
-        tls: TlsMode::Disabled,
-    }));
-    conn.router(&name)
+    shared()
+        .router(&name)
         .ensure_database()
         .await
         .expect("an empty database");
 
-    let err = runtime()
+    let err = runtime(None)
         .database(&name)
         .belief_list(Default::default())
         .await
@@ -304,4 +195,63 @@ async fn a_graph_read_on_an_empty_database_is_schema_missing() {
         "{}",
         env.message
     );
+}
+
+/// catches: a filter that is dropped on its way to the list, or one of the ledger's own
+/// relations answered as if it were an extension's.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_filters_by_tier_and_refuses_a_relation_of_the_ledger() {
+    let (db, _cleanup) = fresh(&runtime(None), "gecko_beliefs_filters").await;
+    let s = person(&db, "alice");
+    let said = assert(&s, "alice says so", &[]).await;
+    let mut by_tier = vec![said];
+    for method in [
+        gecko_runtime::Method::ExternalTool,
+        gecko_runtime::Method::LlmSynthesis,
+    ] {
+        by_tier.push(assert_by(&s, method.as_str(), &[], Some(method)).await);
+    }
+    let alice = as_actor(&db, "alice");
+    for (tier, count) in [
+        (Tier::UserStated, 1),
+        (Tier::ToolDerived, 2),
+        (Tier::Llm, 3),
+    ] {
+        let listed = alice
+            .belief_list(gecko_runtime::BeliefListOpts {
+                min_tier: Some(tier),
+                ..Default::default()
+            })
+            .await
+            .expect("list");
+        let mut ids: Vec<_> = listed.page.beliefs.into_iter().map(|b| b.row.id).collect();
+        ids.sort();
+        let mut want = by_tier[..count].to_vec();
+        want.sort();
+        assert_eq!(ids, want, "{tier:?}");
+    }
+    let own = gecko_runtime::BeliefListOpts {
+        edge_kind: Some("rests-on".into()),
+        ..Default::default()
+    };
+    let err = alice.belief_list(own).await.unwrap_err();
+    assert_eq!(refused_field(err), "edge_kind");
+}
+
+/// catches: a preview that says nothing of a belief's dependents, or names one that the
+/// reader cannot see.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_blast_radius_names_the_visible_dependents() {
+    let (db, _cleanup) = fresh(&runtime(None), "gecko_beliefs_blast").await;
+    let (alice, bob) = (person(&db, "alice"), person(&db, "bob"));
+    let base = assert_team(&alice, "the base").await;
+    let hers = assert(&alice, "alice builds on it", &[&base]).await;
+    let theirs = assert(&bob, "so does bob", &[&base]).await;
+    for (session, dependent) in [(&alice, hers), (&bob, theirs)] {
+        let preview = session.database().blast_radius_preview(&base).await;
+        let preview = preview.expect("a preview").preview;
+        let ids: Vec<_> = preview.dependents.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, [dependent.as_str()]);
+        assert_eq!(preview.dependents_total, 1);
+    }
 }
