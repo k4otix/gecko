@@ -24,8 +24,9 @@ The `mem.*` namespace is ergonomic sugar over the host memory bridge:
   **same** doc-run, GECKO links the new belief to the recall it was built from — you
   don't wire that up yourself.
 - With semantic recall enabled, `mem.assert` writes nothing when a belief that holds
-  already says nearly the same. It then returns `{ near_duplicates }` instead of an
-  `id`, so running this playbook twice does not store its belief twice.
+  already says nearly the same, or when a person retracted one that did. It then returns
+  `{ near_duplicates }` instead of an `id`, so running this playbook twice does not store
+  its belief twice, and it does not bring back a belief that a person rejected.
 
 The host decides who the run is and with what authority it acts; the sandbox cannot
 supply either. The playbook runs as an agent, so it does not say how it came to its
@@ -46,9 +47,16 @@ const asserted = mem.assert(
     "the host was likely compromised via SMB lateral movement",
     chunks.map((c) => c.id),
 );
-const known = asserted.near_duplicates;
-const belief = known ? known[0].id : asserted.id;
-console.log(known ? `already believed as ${belief}` : `asserted belief ${belief}`);
+const near = asserted.near_duplicates || [];
+const known = near.find((belief) => !belief.retracted);
+const belief = asserted.id || (known ? known.id : null);
+if (asserted.id) {
+    console.log(`asserted belief ${belief}`);
+} else if (known) {
+    console.log(`already believed as ${belief}`);
+} else {
+    console.log(`not asserted: ${near[0].retracted.ender} retracted ${near[0].id}`);
+}
 
 // The final evaluated expression becomes the run's structured output.
 ({

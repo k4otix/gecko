@@ -8,10 +8,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use gecko_extension_api::ledger::{Method, NearDuplicate, NearDuplicates, RecallRequest};
+use gecko_extension_api::ledger::{
+    ActorClass, Method, NearDuplicate, NearDuplicates, RecallRequest, Retraction,
+};
 use gecko_extension_api::{
-    BitemporalPoint, Chunk, ConceptId, DateTime, Embedder, EpistemicError, GraphReader, MemId,
-    RunContext, validate_vector,
+    ActorId, BitemporalPoint, Chunk, ConceptId, DateTime, Embedder, EpistemicError, GraphReader,
+    MemId, RunContext, validate_vector,
 };
 use serde_json::Value;
 use tracing::info;
@@ -76,11 +78,13 @@ impl Thresholds {
 }
 
 impl Default for Thresholds {
-    /// Recalls any belief, however dissimilar, and takes 0.95 for a near duplicate.
+    /// Recalls any belief, however dissimilar, and takes 0.92 for a near duplicate:
+    /// for `bge-large-en-v1.5`, more than two beliefs that say different things were found to
+    /// have, and less than most beliefs and those that replaced them.
     fn default() -> Self {
         Self {
             recall: -1.0,
-            near_duplicate: 0.95,
+            near_duplicate: 0.92,
         }
     }
 }
@@ -230,9 +234,10 @@ impl Ledger {
         Ok(())
     }
 
-    /// The beliefs that hold, that the actor of `ctx` can see and whose text is nearly the one
-    /// `embedding` was computed from; `None` when there are none, and when the embedder's
-    /// similarities say nothing about meaning.
+    /// The beliefs that the actor of `ctx` can see and whose text is nearly the one `embedding`
+    /// was computed from: those that hold and, for an agent, those that a person retracted.
+    /// `None` when there are none, and when the embedder's similarities say nothing about
+    /// meaning.
     pub(crate) async fn near_duplicates(
         &self,
         snapshot: &dyn GraphReader,
@@ -256,17 +261,24 @@ impl Ledger {
             uncontested: false,
         };
         // One past the list says whether there are more.
-        let mut found = first_passing(snapshot, &candidates, &filter, MAX_DUPLICATES + 1).await?;
-        let more = found.len() > MAX_DUPLICATES;
-        found.truncate(MAX_DUPLICATES);
-        let beliefs: Vec<NearDuplicate> = found
+        let holding = first_passing(snapshot, &candidates, &filter, MAX_DUPLICATES + 1).await?;
+        let mut beliefs: Vec<NearDuplicate> = holding
             .into_iter()
             .map(|(candidate, text)| NearDuplicate {
                 id: candidate.id.clone(),
                 text,
                 similarity: candidate.similarity.unwrap_or(0.0),
+                retracted: None,
             })
             .collect();
+        if ctx.class == ActorClass::Agent {
+            beliefs.extend(retracted(snapshot, &ctx.actor, &candidates).await?);
+            beliefs.sort_by(|a, b| {
+                (b.similarity.total_cmp(&a.similarity)).then_with(|| a.id.cmp(&b.id))
+            });
+        }
+        let more = beliefs.len() > MAX_DUPLICATES;
+        beliefs.truncate(MAX_DUPLICATES);
         Ok((!beliefs.is_empty()).then_some(NearDuplicates { beliefs, more }))
     }
 }
@@ -463,6 +475,42 @@ async fn first_passing<'a>(
         step *= STEP_GROWTH;
     }
     Ok(found)
+}
+
+/// Those of `candidates` that a person retracted and `actor` can see, in no order.
+async fn retracted(
+    snapshot: &dyn GraphReader,
+    actor: &ActorId,
+    candidates: &[Candidate],
+) -> Result<Vec<NearDuplicate>> {
+    let similarities: HashMap<&str, f64> = candidates
+        .iter()
+        .map(|c| (c.id.as_str(), c.similarity.unwrap_or(0.0)))
+        .collect();
+    let ids = candidates.iter().map(|candidate| &candidate.id);
+    tql::recall::retracted_read(actor, ids)
+        .run(snapshot)
+        .await?
+        .iter()
+        .map(|doc| {
+            let id = row::string(doc, "id")?;
+            Ok(NearDuplicate {
+                id: id.into(),
+                text: row::string(doc, "text")?.to_owned(),
+                similarity: similarities.get(id).copied().unwrap_or(0.0),
+                retracted: Some(Retraction {
+                    edge: row::string(doc, "edge")?.into(),
+                    ender: row::string(doc, "ender")?.into(),
+                    at: row::datetime(doc, "at")?,
+                    reason: row::optional(doc, "reason", row::string)?.map(str::to_owned),
+                    successor: row::list(doc, "successor")?
+                        .first()
+                        .map(|successor| row::string(successor, "id").map(MemId::from))
+                        .transpose()?,
+                }),
+            })
+        })
+        .collect()
 }
 
 /// The first `max` characters of `text`, and whether there are more.

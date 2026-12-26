@@ -42,7 +42,7 @@ granted by a scope of its host name:
 | Guest | Scope | Returns |
 |---|---|---|
 | `mem.observe(text, { eventTime })` | `mem:observe` | `{ id }` |
-| `mem.assert(text, evidence, { confidence, validFrom, validTo, visibility, proceed, replaces, method })` | `mem:assert` | `{ id }`, or `{ near_duplicates, near_duplicates_more }` when nothing was written |
+| `mem.assert(text, evidence, { confidence, validFrom, validTo, visibility, proceed, replaces, method })` | `mem:assert` | `{ id }`, or `{ near_duplicates, near_duplicates_more }` when nothing was written; an entry whose `retracted` is not null is a belief that a person rejected |
 | `mem.end(id, successor, { reason, effectiveAt, sameClaim })` | `mem:end` | `{ id, edge_id, successor, effective_at, undermined, undermined_more }` |
 | `mem.withdraw(id, reason)` | `mem:withdraw` | `{ edge_id, kind, restored, ended_successor, undermined, undermined_more }` |
 | `mem.contest(claims)` | `mem:contest` | `{ anomaly, edge_id }` |

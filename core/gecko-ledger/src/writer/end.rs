@@ -3,7 +3,9 @@
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
-use gecko_extension_api::ledger::{Audience, Draft, EndRequest, Ended, Tier, UnderminedBeliefs};
+use gecko_extension_api::ledger::{
+    ActorClass, Audience, Draft, EndRequest, Ended, Tier, UnderminedBeliefs,
+};
 use gecko_extension_api::validation::{restatement_refusal, successor_start_refusal};
 use gecko_extension_api::{
     DateTime, EdgeId, EndedBelief, EndedState, EpistemicError, GraphReader, GraphWrite, MemId,
@@ -260,8 +262,10 @@ impl Attempt for End<'_> {
             },
         ));
         // One that held until some time keeps its pair: a run that began before then still
-        // recalls it, whenever the ending is written.
-        if effective_at.is_none() {
+        // recalls it, whenever the ending is written. So does one that a person retracted, and
+        // did not only reword: an agent that says it again is told.
+        let retracted = ctx.class == ActorClass::Human && !self.same_claim;
+        if effective_at.is_none() && !retracted {
             ops.push(tql::end::remove_embedding_op(&self.id));
         }
         let ended = Ended {

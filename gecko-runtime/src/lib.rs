@@ -119,7 +119,8 @@ pub use ops::lifecycle::{
 pub use ops::memory::{
     AssertOpts, AssertOutcome, BeliefDraft, ContestOpts, ContestOutcome, EndOpts, EndOutcome,
     EndedSuccessor, NearDuplicateRow, ObserveOpts, ObserveOutcome, Replaced, RestsOnEdge,
-    RestsOnOpts, RestsOnOutcome, UndermineRef, UnderminedList, WithdrawOpts, WithdrawOutcome,
+    RestsOnOpts, RestsOnOutcome, RetractionView, UndermineRef, UnderminedList, WithdrawOpts,
+    WithdrawOutcome,
 };
 pub use ops::observations::{
     DEFAULT_OBSERVATION_PAGE, MAX_OBSERVATION_PAGE, ObservationDetail, ObservationListOpts,

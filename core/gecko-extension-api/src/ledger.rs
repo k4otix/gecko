@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::belief_edge::BeliefEdge;
 use crate::epistemic::Chunk;
 use crate::error::EpistemicError;
-use crate::ids::{AnomalyId, DateTime, EdgeId, MemId};
+use crate::ids::{ActorId, AnomalyId, DateTime, EdgeId, MemId};
 use crate::provenance::RunContext;
 use crate::semantic::kebab_enum;
 
@@ -151,12 +151,12 @@ pub enum Asserted {
     Written(MemId),
     /// It ended the belief to replace; the new one is the successor.
     Replaced(Ended),
-    /// It wrote nothing at all, because these beliefs nearly say the same.
+    /// It wrote nothing at all, because these beliefs say, or said, nearly the same.
     NearDuplicates(NearDuplicates),
 }
 
-/// Beliefs that hold, that the caller can see, and whose text is nearly identical to that
-/// of a draft.
+/// Beliefs that the caller can see and whose text is nearly identical to that of a draft:
+/// those that hold and, when the caller is an agent, those that a person retracted.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NearDuplicates {
     /// The most similar first, then by id.
@@ -172,6 +172,20 @@ pub struct NearDuplicate {
     pub text: String,
     /// The cosine similarity of the two texts' embeddings.
     pub similarity: f64,
+    /// `None` for a belief that holds.
+    pub retracted: Option<Retraction>,
+}
+
+/// How a person ended a belief as never having held, with or without a successor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Retraction {
+    pub edge: EdgeId,
+    /// The person who ended it.
+    pub ender: ActorId,
+    pub at: DateTime,
+    pub reason: Option<String>,
+    /// The belief that replaced it, when there is one and the caller can see it.
+    pub successor: Option<MemId>,
 }
 
 /// A request to end a belief (SPEC 4.6).

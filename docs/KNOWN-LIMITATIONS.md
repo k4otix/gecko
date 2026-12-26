@@ -320,8 +320,11 @@ command, `databases`, `drop` and `status` included, with guidance to remove the 
 - **An ending with an effective time keeps the embedding,** as does a belief whose window
   closes. Neither is recalled once it has stopped holding, but a run that began before then
   still recalls it, until `gecko index rebuild` prunes the pair; each one left adds to the
-  cost of a recall. A correction or a retraction removes the pair at once, and withdrawing it
-  computes the pair again.
+  cost of a recall. A correction or a retraction by an agent removes the pair at once, and
+  withdrawing it computes the pair again.
+- **A belief that a person retracted keeps its embedding for good,** so that an agent that
+  says it again can be told. A rebuild makes one that is missing. Recall never returns it, but
+  compares with it.
 - **Rebuild is one database at a time.** `gecko index rebuild` resolves one database like
   other single-database commands (`gecko` unless `--database` names another), in batches of
   64, each in its own transaction, so a failure part-way keeps the finished batches and a
@@ -476,6 +479,9 @@ table leaves them off. The switch does not affect `run` (gated per playbook by i
   retrieval still held that surfaced one of its evidence ids, and not to older ones.
 - **Near duplicates are refused only with `candle`.** The stub embedder's vectors carry no
   meaning, so `assert` writes beside a copy.
+- **A claim in entirely other words is no near duplicate.** With `bge-large-en-v1.5` such
+  pairs score below pairs of beliefs that say different things, so no threshold finds them.
+  The threshold, 0.92, was chosen on some 40 beliefs of one database.
 - **Closing stdin ends the session.** If the client closes stdin while a `run` is in flight,
   `gecko-mcp` waits up to five seconds for its reply and then shuts down without waiting for
   the run to finish: writes the run already committed stay in TypeDB.
@@ -964,7 +970,9 @@ moves it back.
   check to their caller; `mem.*`, the MCP tools, the CLI and the server make it.
 - **A replaced belief whose successor carries an extension's edge cannot be brought back.**
   The withdrawal would have to end that successor, and its edge with it.
-- **A retraction does not stop the same text being asserted again,** by an agent either.
+- **A retraction does not stop the same text being asserted again.** An agent that asserts what
+  a person retracted is shown the retraction and writes nothing unless it sends `proceed`. It
+  is not told without `candle`, by `end` with a successor, or by an extension's own writes.
 - **A recall over embeddings compares its text with every embedded belief.** The vector index
   leaves out matches when there are many and does not say so, so the ledger does not ask it to
   choose. The cost grows with the number of beliefs; `spikes/ledger-probe/README.md` has the

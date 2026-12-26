@@ -186,7 +186,18 @@ fn asserted(asserted: Asserted) -> Value {
             let beliefs: Vec<Value> = near
                 .beliefs
                 .into_iter()
-                .map(|b| json!({ "id": b.id, "text": b.text, "similarity": b.similarity }))
+                .map(|b| {
+                    let retracted = b.retracted.map(|r| {
+                        json!({
+                            "edge_id": r.edge, "ender": r.ender, "at": r.at,
+                            "reason": r.reason, "successor": r.successor,
+                        })
+                    });
+                    json!({
+                        "id": b.id, "text": b.text, "similarity": b.similarity,
+                        "retracted": retracted,
+                    })
+                })
                 .collect();
             json!({ "near_duplicates": beliefs, "near_duplicates_more": near.more })
         }

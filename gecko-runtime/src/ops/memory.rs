@@ -218,7 +218,8 @@ pub enum AssertOutcome {
         /// The belief it replaced, when the call named one.
         replaced: Option<Replaced>,
     },
-    /// It wrote nothing, because beliefs that hold say nearly the same.
+    /// It wrote nothing, because of beliefs that say nearly the same: those that hold and,
+    /// when an agent asserts, those that a person retracted.
     NearDuplicate {
         /// The database asked.
         database: String,
@@ -253,6 +254,22 @@ pub struct NearDuplicateRow {
     pub belief: BeliefRow,
     /// The cosine similarity of the two texts' embeddings.
     pub similarity: f64,
+    /// How a person ended it as never having held; `null` for a belief that holds.
+    pub retracted: Option<RetractionView>,
+}
+
+/// How a person ended a belief that an agent is about to say again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RetractionView {
+    /// The ending.
+    pub edge_id: String,
+    /// The person who ended it.
+    pub ender: String,
+    pub at: DateTime<Utc>,
+    pub reason: Option<String>,
+    /// The belief that replaced it, when there is one and the actor can see it.
+    pub successor: Option<String>,
 }
 
 /// What an `end` wrote. The ending committed whenever this is returned.
@@ -526,6 +543,13 @@ impl MemSession {
             .map(|(belief, near)| NearDuplicateRow {
                 belief,
                 similarity: near.similarity,
+                retracted: near.retracted.map(|r| RetractionView {
+                    edge_id: r.edge.0,
+                    ender: r.ender.0,
+                    at: r.at,
+                    reason: r.reason,
+                    successor: r.successor.map(|id| id.0),
+                }),
             })
             .collect())
     }
