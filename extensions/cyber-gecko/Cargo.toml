@@ -23,11 +23,4 @@ tokio.workspace = true
 schemars = { workspace = true, optional = true, features = ["chrono04"] }
 
 [dev-dependencies]
-futures-util = "0.3"
-# The live tests write claims through the ledger, on the engine's store. In production
-# this crate reaches both through the extension API's traits alone.
-gecko-engine = { path = "../../core/gecko-engine" }
-gecko-ledger = { path = "../../core/gecko-ledger" }
 proptest.workspace = true
-tempfile = "3.27.0"
-uuid.workspace = true

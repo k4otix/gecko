@@ -4,14 +4,15 @@
 //! Included with `#[path = "common/stix_objects.rs"] mod stix_objects;` beside
 //! `mod common;` by every test that includes a fixture built from it.
 
-use cyber_gecko::CyberGecko;
+use std::sync::Arc;
+
 use cyber_gecko::stix::{cyber_post_sync, to_okf};
-use gecko_engine::db::CORE_SCHEMA;
-use gecko_engine::extension::GeckoExtension;
+use gecko_engine::db::graph_store::RouterGraphStore;
 use gecko_engine::syncer::bundle::sync_bundle;
 use serde_json::{Value, json};
+use tokio::sync::Mutex;
 
-use super::common::TestDb;
+use super::common::{TestDb, apply_schemas, ledger};
 
 /// A log-source reference to `component`.
 pub fn source(component: &str, name: &str, channel: Option<&str>) -> Value {
@@ -43,17 +44,21 @@ pub fn analytic(stix_id: &str, attack_id: &str, platform: &str, sources: Vec<Val
     a
 }
 
-/// Applies the core, ledger and cyber schemas to `db`, then syncs the STIX bundle
-/// `stix` with its post-sync writes; `what` names the bundle in a failure.
-pub async fn sync_stix_fixture(db: &TestDb, stix: &str, what: &str) {
+/// Makes `db` ready to write claims to: applies the schemas and gives the ledger its head.
+pub async fn prepare(db: &TestDb) {
     let mut router = db.router();
-    let cyber = CyberGecko::new();
-    for schema in [CORE_SCHEMA, gecko_ledger::SCHEMA, cyber.schema()] {
-        router.apply_schema(schema).await.expect("a schema applies");
-    }
+    apply_schemas(&mut router).await.expect("apply the schemas");
+    let store = RouterGraphStore::new(Arc::new(Mutex::new(router)));
+    ledger(Arc::new(store)).init().await.expect("the head");
+}
+
+/// [Prepares](prepare) `db`, then syncs the STIX bundle `stix` with its post-sync writes;
+/// `what` names the bundle in a failure.
+pub async fn sync_stix_fixture(db: &TestDb, stix: &str, what: &str) {
+    prepare(db).await;
     let (manifest, rels) = to_okf(stix).expect("fixture converts");
     sync_bundle(
-        &mut router,
+        &mut db.router(),
         &manifest,
         &cyber_post_sync(&rels),
         gecko_ledger::TIER_ROOTS,

@@ -1,18 +1,19 @@
-//! The memory write tools over an in-process transport, against live TypeDB
-//! (`localhost:1729`): each tool's success shape in one session run, the
-//! entrenchment refusals an agent meets, and the read tools. Each test
-//! uses a throwaway database; the real `gecko` database is never reached.
+//! The memory write tools and `check` over an in-process transport, against live
+//! TypeDB (`localhost:1729`): each tool's success shape in one session run, the
+//! refusals an agent meets, and the read tools. Each test uses a throwaway
+//! database; the real `gecko` database is never reached.
 
-use std::num::NonZeroUsize;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use gecko_mcp::{GeckoMcp, ToolPolicy};
+use gecko_mcp::{GeckoMcp, McpConfig, validate_startup};
+use gecko_runtime::config::PathEnv;
 use gecko_runtime::{
-    ConnectionOpts, DerivationMethod, DeriveOpts, GeckoConfig, GeckoRuntime, ProvenanceSource,
-    TlsMode,
+    AssertOpts, BeliefDraft, ConnectionOpts, GeckoConfig, GeckoRuntime, Method,
+    ObservationListOpts, ProvenanceSource, Surface, TlsMode,
 };
-use rmcp::model::{CallToolRequestParams, CallToolResult};
-use rmcp::service::RunningService;
+use rmcp::model::{CallToolRequest, CallToolRequestParams, CallToolResult, ClientRequest};
+use rmcp::service::{PeerRequestOptions, RunningService};
 use rmcp::{RoleClient, ServiceExt};
 use serde_json::{Value, json};
 
@@ -46,8 +47,14 @@ impl Drop for TestDb {
 
 /// A runtime on the live server with the default config.
 fn runtime() -> GeckoRuntime {
+    configured("")
+}
+
+/// A runtime on the live server with the config `toml`.
+fn configured(toml: &str) -> GeckoRuntime {
+    let cfg = GeckoConfig::parse(toml, Path::new("/gecko.toml")).expect("a config");
     GeckoRuntime::new(
-        GeckoConfig::default(),
+        cfg,
         ConnectionOpts {
             address: Some(LIVE.to_string()),
             username: "admin".into(),
@@ -57,8 +64,13 @@ fn runtime() -> GeckoRuntime {
     )
 }
 
-fn writes() -> ToolPolicy {
-    ToolPolicy::new(false, true, Vec::new(), NonZeroUsize::new(4).unwrap()).unwrap()
+/// A `[check.<name>]` table running the shell `script` in `cwd`.
+fn check_table(name: &str, script: &str, cwd: &Path) -> String {
+    format!(
+        "[check.{name}]\ncommand = [\"/bin/sh\", \"-c\", {}]\ncwd = {}\n",
+        Value::from(script),
+        Value::from(cwd.to_str().expect("a utf-8 path"))
+    )
 }
 
 async fn connect(server: GeckoMcp) -> RunningService<RoleClient, ()> {
@@ -70,16 +82,18 @@ async fn connect(server: GeckoMcp) -> RunningService<RoleClient, ()> {
     ().serve(client_half).await.expect("client connects")
 }
 
+fn params(name: &'static str, arguments: Value) -> CallToolRequestParams {
+    CallToolRequestParams::new(name)
+        .with_arguments(arguments.as_object().expect("an object").clone())
+}
+
 async fn call(
     client: &RunningService<RoleClient, ()>,
     name: &'static str,
     arguments: Value,
 ) -> CallToolResult {
     client
-        .call_tool(
-            CallToolRequestParams::new(name)
-                .with_arguments(arguments.as_object().expect("an object").clone()),
-        )
+        .call_tool(params(name, arguments))
         .await
         .expect("a tool result")
 }
@@ -92,37 +106,54 @@ fn success(result: &CallToolResult) -> Value {
         .expect("structured content")
 }
 
-fn error_code(result: &CallToolResult) -> String {
+/// The `error` envelope of a failed tool result.
+fn error(result: &CallToolResult) -> Value {
     assert_eq!(result.is_error, Some(true), "{result:?}");
     let text = &result.content[0].as_text().expect("text").text;
     let body: Value = serde_json::from_str(text).expect("json");
-    body["error"]["code"].as_str().expect("a code").to_string()
+    body["error"].clone()
 }
 
-/// A server on a fresh database with its schema, and a client onto it.
+fn error_code(result: &CallToolResult) -> String {
+    error(result)["code"].as_str().expect("a code").to_string()
+}
+
+/// A server on a fresh database with its schema, offering the writes and the checks of
+/// `rt`'s config, and a client onto it.
 async fn serve(rt: &GeckoRuntime, db: &TestDb) -> RunningService<RoleClient, ()> {
     let handle = rt.database(db.0.clone());
     handle.schema_init(None).await.expect("schema");
-    connect(GeckoMcp::new(handle, writes())).await
+    let mcp = McpConfig {
+        allow_writes: true,
+        ..McpConfig::default()
+    };
+    let policy = validate_startup(rt.config(), &mcp, &PathEnv::default()).expect("a policy");
+    connect(GeckoMcp::new(handle, policy)).await
 }
 
 /// A human-stated belief written under the server's actor, outside MCP.
 async fn human_belief(rt: &GeckoRuntime, db: &TestDb) -> String {
-    rt.database(db.0.clone())
-        .mem_session()
-        .derive(DeriveOpts {
-            visibility: None,
+    let opts = AssertOpts {
+        draft: BeliefDraft {
             text: "a human said so".into(),
-            evidence: vec![],
-            method: DerivationMethod::HumanAssertion,
+            method: Some(Method::HumanAssertion),
             confidence: Some(0.9),
-            valid_from: None,
-            valid_to: None,
-            source: ProvenanceSource::Manual,
-        })
+            ..BeliefDraft::default()
+        },
+        proceed: false,
+        replaces: None,
+        source: ProvenanceSource::Manual,
+    };
+    let written = rt
+        .database(db.0.clone())
+        .mem_session(Surface::Http)
+        .assert(opts)
         .await
-        .expect("derive")
-        .id
+        .expect("assert");
+    serde_json::to_value(written).expect("json")["id"]
+        .as_str()
+        .expect("an id")
+        .to_string()
 }
 
 fn keys(value: &Value) -> Vec<String> {
@@ -131,138 +162,353 @@ fn keys(value: &Value) -> Vec<String> {
     keys
 }
 
+fn ids(list: &Value, field: &str) -> Vec<String> {
+    list.as_array()
+        .expect("a list")
+        .iter()
+        .map(|row| row[field].as_str().expect("an id").to_string())
+        .collect()
+}
+
+/// catches: a tool wired to another operation, a reply that loses a field, or a write
+/// outside the session's run.
 #[tokio::test(flavor = "multi_thread")]
 async fn each_write_tool_round_trips() {
     let db = TestDb::new("mcp_writes_round");
     let rt = runtime();
     let client = serve(&rt, &db).await;
 
-    let ep = success(&call(&client, "remember", json!({"text": "saw a beacon"})).await);
+    let ep = success(&call(&client, "observe", json!({"text": "saw a beacon"})).await);
     assert_eq!(keys(&ep), ["actor", "database", "id", "run_id"]);
     let run_id = ep["run_id"].clone();
     let mine = success(
         &call(
             &client,
-            "derive",
+            "assert",
             json!({"text": "host a is compromised", "evidence": [ep["id"]], "confidence": 0.5}),
         )
         .await,
     );
-    assert_eq!(mine["run_id"], run_id);
-    let replaced = success(
+    assert_eq!(
+        keys(&mine),
+        ["actor", "database", "id", "outcome", "replaced", "run_id"]
+    );
+    assert_eq!(mine["outcome"], "written");
+    let other = success(&call(&client, "assert", json!({"text": "port 22 is open"})).await);
+    let ended = success(
         &call(
             &client,
-            "supersede",
-            json!({"old": mine["id"], "text": "host a was compromised", "mode": "correction"}),
+            "end",
+            json!({"id": mine["id"], "successor": {"text": "host a was compromised"}}),
         )
         .await,
     );
     assert_eq!(
-        keys(&replaced),
-        ["actor", "database", "id", "mode", "run_id"]
+        keys(&ended),
+        [
+            "actor",
+            "database",
+            "edge_id",
+            "effective_at",
+            "id",
+            "run_id",
+            "successor",
+            "undermined",
+            "undermined_more"
+        ]
     );
-    assert_eq!(replaced["mode"], "correction");
-
-    let tool = success(
-        &call(
-            &client,
-            "derive",
-            json!({"text": "port 22 open", "method": "external-tool", "confidence": 0.9}),
-        )
-        .await,
-    );
-    let revised = success(
-        &call(
-            &client,
-            "supersede",
-            json!({"old": tool["id"], "text": "port 22 closed", "method": "external-tool",
-                   "mode": "correction"}),
-        )
-        .await,
-    );
+    assert_eq!(ended["id"], mine["id"]);
     let contest = success(
         &call(
             &client,
             "contest",
-            json!({"claims": [replaced["id"], revised["id"]]}),
-        )
-        .await,
-    );
-    assert_eq!(keys(&contest), ["actor", "anomaly", "database", "run_id"]);
-    let rests = success(
-        &call(
-            &client,
-            "rests_on",
-            json!({"resting": revised["id"], "assumptions": [replaced["id"]]}),
-        )
-        .await,
-    );
-    assert_eq!(rests["assumptions"], json!([replaced["id"]]));
-    let gone = success(
-        &call(
-            &client,
-            "retract",
-            json!({"id": replaced["id"], "reason": "cleaned"}),
+            json!({"claims": [ended["successor"], other["id"]]}),
         )
         .await,
     );
     assert_eq!(
-        keys(&gone),
-        ["actor", "blast_radius", "database", "id", "run_id"]
+        keys(&contest),
+        ["actor", "anomaly", "database", "edge_id", "run_id"]
     );
-    assert_eq!(gone["blast_radius"], json!([revised["id"]]));
-    for result in [&mine, &replaced, &tool, &revised, &contest, &rests, &gone] {
+    let rests = success(
+        &call(
+            &client,
+            "rests_on",
+            json!({"resting": other["id"], "assumptions": [ended["successor"]]}),
+        )
+        .await,
+    );
+    assert_eq!(rests["edges"][0]["assumption"], ended["successor"]);
+    assert!(rests["edges"][0]["edge_id"].is_string(), "{rests}");
+    let gone = success(
+        &call(
+            &client,
+            "end",
+            json!({"id": ended["successor"], "reason": "cleaned"}),
+        )
+        .await,
+    );
+    assert_eq!(gone["successor"], Value::Null);
+    assert_eq!(
+        ids(&gone["undermined"], "id"),
+        [other["id"].as_str().unwrap()]
+    );
+    let back = success(&call(&client, "withdraw", json!({"id": gone["edge_id"]})).await);
+    assert_eq!(back["kind"], "ending", "{back}");
+    assert_eq!(back["restored"], ended["successor"], "{back}");
+    for result in [&mine, &other, &ended, &contest, &rests, &gone, &back] {
         assert_eq!(result["run_id"], run_id);
     }
 }
 
+/// catches: `effective_at` or `same_claim` dropped on the way to the ledger, or `replaces`
+/// writing a belief without ending the named one.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_default_method_cannot_replace_a_tool_derived_belief() {
-    let db = TestDb::new("mcp_writes_tool");
+async fn end_and_assert_forward_how_the_old_belief_ended() {
+    let db = TestDb::new("mcp_writes_end");
     let rt = runtime();
     let client = serve(&rt, &db).await;
-    let tool = success(
+    let assert = async |text: &str| {
+        success(&call(&client, "assert", json!({"text": text})).await)["id"].clone()
+    };
+    let card = async |id: &Value| success(&call(&client, "belief", json!({"id": id})).await);
+
+    let reworded = assert("the disk is full").await;
+    let ended = success(
         &call(
             &client,
-            "derive",
-            json!({"text": "port 22 open", "method": "external-tool"}),
+            "end",
+            json!({"id": reworded, "same_claim": true,
+                   "successor": {"text": "the disk has no free space"}}),
         )
         .await,
     );
-    let refused = call(
-        &client,
-        "supersede",
-        json!({"old": tool["id"], "text": "closed"}),
-    )
-    .await;
-    assert_eq!(error_code(&refused), "ENTRENCHMENT_VIOLATION");
+    assert_eq!(card(&reworded).await["ending"]["same_claim"], true);
+
+    let at = "2031-01-01T00:00:00Z";
+    let timed = success(
+        &call(
+            &client,
+            "end",
+            json!({"id": ended["successor"], "effective_at": at}),
+        )
+        .await,
+    );
+    assert_eq!(timed["effective_at"], at, "{timed}");
+
+    let wrong = assert("the gateway is patched").await;
+    let replaced = success(
+        &call(
+            &client,
+            "assert",
+            json!({"text": "the gateway is unpatched", "replaces": wrong}),
+        )
+        .await,
+    );
+    assert_eq!(replaced["replaced"]["id"], wrong, "{replaced}");
+    assert!(replaced["replaced"]["edge_id"].is_string(), "{replaced}");
+    let ending = card(&wrong).await["ending"].clone();
+    assert_eq!(ending["successor"], replaced["id"], "{ending}");
 }
 
+/// catches: a session with a person's authority, or a refusal that stops a model from
+/// disputing what it may not end.
 #[tokio::test(flavor = "multi_thread")]
-async fn supersede_of_a_user_stated_belief_is_refused() {
-    let db = TestDb::new("mcp_writes_sup");
+async fn a_humans_belief_can_be_contested_but_not_ended() {
+    let db = TestDb::new("mcp_writes_human");
     let rt = runtime();
     let client = serve(&rt, &db).await;
     let held = human_belief(&rt, &db).await;
-    for method in ["llm-synthesis", "external-tool"] {
-        let result = call(
+    for (tool, arguments) in [
+        ("end", json!({"id": held})),
+        (
+            "end",
+            json!({"id": held, "successor": {"text": "an agent disagrees"}}),
+        ),
+        (
+            "assert",
+            json!({"text": "an agent disagrees", "replaces": held}),
+        ),
+    ] {
+        let result = call(&client, tool, arguments.clone()).await;
+        assert_eq!(
+            error_code(&result),
+            "ENTRENCHMENT_VIOLATION",
+            "{tool} {arguments}"
+        );
+    }
+    let mine = success(&call(&client, "assert", json!({"text": "an agent disagrees"})).await);
+    success(&call(&client, "contest", json!({"claims": [held, mine["id"]]})).await);
+}
+
+/// catches: a check whose receipt the session cannot cite or list, so that no belief over
+/// MCP could be tool-derived, and a failed command reported as a failed call.
+#[tokio::test(flavor = "multi_thread")]
+async fn citing_a_check_of_the_session_makes_a_belief_tool_derived() {
+    let db = TestDb::new("mcp_writes_check");
+    let cwd = tempfile::tempdir().expect("tempdir");
+    let rt = configured(&format!(
+        "{}{}",
+        check_table("unit", "echo passed", cwd.path()),
+        check_table("lint", "echo broken; exit 3", cwd.path()),
+    ));
+    let client = serve(&rt, &db).await;
+    let observed = async || success(&call(&client, "observations", json!({})).await);
+    assert_eq!(observed().await, json!({"observations": []}));
+
+    let unit = success(&call(&client, "check", json!({"name": "unit"})).await);
+    assert_eq!(
+        keys(&unit),
+        [
+            "exit_code",
+            "observation",
+            "outcome",
+            "output_tail",
+            "timed_out"
+        ]
+    );
+    assert_eq!(unit["outcome"], "ok", "{unit}");
+    assert_eq!(unit["output_tail"], "passed\n", "{unit}");
+    let lint = success(&call(&client, "check", json!({"name": "lint"})).await);
+    assert_eq!(lint["outcome"], "error", "{lint}");
+    assert_eq!(lint["exit_code"], 3, "{lint}");
+    let listed = observed().await;
+    assert_eq!(
+        ids(&listed["observations"], "id"),
+        [&unit, &lint].map(|c| c["observation"].as_str().unwrap().to_string()),
+        "{listed}"
+    );
+
+    let tool = success(
+        &call(
             &client,
-            "supersede",
-            json!({"old": held, "text": "an agent disagrees", "method": method}),
+            "assert",
+            json!({"text": "the tests pass", "evidence": [unit["observation"]]}),
         )
-        .await;
-        assert_eq!(error_code(&result), "ENTRENCHMENT_VIOLATION", "{method}");
+        .await,
+    );
+    let card = success(&call(&client, "belief", json!({"id": tool["id"]})).await);
+    assert_eq!(card["entrenchment"], "tool-derived", "{card}");
+
+    let lower = call(
+        &client,
+        "end",
+        json!({"id": tool["id"], "successor": {"text": "the tests fail"}}),
+    )
+    .await;
+    assert_eq!(error_code(&lower), "ENTRENCHMENT_VIOLATION");
+    success(
+        &call(
+            &client,
+            "end",
+            json!({"id": tool["id"],
+                   "successor": {"text": "the tests still pass",
+                                 "evidence": [unit["observation"]]}}),
+        )
+        .await,
+    );
+
+    let unknown = error(&call(&client, "check", json!({"name": "nope"})).await);
+    assert_eq!(unknown["code"], "NOT_FOUND", "{unknown}");
+    assert_eq!(unknown["field"], "name", "{unknown}");
+}
+
+/// Waits until `path` exists, failing after `within`.
+async fn appears(path: &Path, within: Duration) {
+    let deadline = Instant::now() + within;
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "{} never appeared",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
+/// catches: a check that runs on after its client gave up, or whose receipt is stored
+/// all the same.
 #[tokio::test(flavor = "multi_thread")]
-async fn retract_of_a_user_stated_belief_is_refused() {
-    let db = TestDb::new("mcp_writes_ret");
-    let rt = runtime();
+async fn a_cancelled_check_stops_and_records_nothing() {
+    let db = TestDb::new("mcp_writes_cancel");
+    let cwd = tempfile::tempdir().expect("tempdir");
+    let rt = configured(&format!(
+        "{}{}",
+        check_table(
+            "slow",
+            "trap 'touch stopped; exit 1' TERM; touch started; sleep 60 & wait",
+            cwd.path()
+        ),
+        check_table("quick", "true", cwd.path()),
+    ));
     let client = serve(&rt, &db).await;
-    let held = human_belief(&rt, &db).await;
-    let result = call(&client, "retract", json!({"id": held})).await;
-    assert_eq!(error_code(&result), "ENTRENCHMENT_VIOLATION");
+
+    let request = CallToolRequest::new(params("check", json!({"name": "slow"})));
+    let pending = client
+        .peer()
+        .send_cancellable_request(
+            ClientRequest::CallToolRequest(request),
+            PeerRequestOptions::no_options(),
+        )
+        .await
+        .expect("sent");
+    appears(&cwd.path().join("started"), Duration::from_secs(20)).await;
+    pending.cancel(None).await.expect("cancelled");
+    appears(&cwd.path().join("stopped"), Duration::from_secs(20)).await;
+
+    // A later check is recorded after anything the cancelled one would have written.
+    let quick = success(&call(&client, "check", json!({"name": "quick"})).await);
+    let stored = rt
+        .database(db.0.clone())
+        .observation_list(ObservationListOpts::default())
+        .await
+        .expect("observations");
+    let stored = serde_json::to_value(stored).expect("json");
+    assert_eq!(
+        ids(&stored["observations"], "id"),
+        [quick["observation"].as_str().unwrap()],
+        "{stored}"
+    );
+}
+
+/// catches: a filter of `recall` accepted and dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn recall_forwards_its_filters() {
+    let db = TestDb::new("mcp_writes_recall");
+    let cwd = tempfile::tempdir().expect("tempdir");
+    let rt = configured(&check_table("unit", "true", cwd.path()));
+    let client = serve(&rt, &db).await;
+    let unit = success(&call(&client, "check", json!({"name": "unit"})).await);
+    let assert = async |arguments: Value| {
+        success(&call(&client, "assert", arguments).await)["id"]
+            .as_str()
+            .expect("an id")
+            .to_string()
+    };
+    let tool = assert(json!({"text": "a", "evidence": [unit["observation"]]})).await;
+    let left = assert(json!({"text": "b"})).await;
+    let right = assert(json!({"text": "c"})).await;
+    success(&call(&client, "contest", json!({"claims": [left, right]})).await);
+
+    let recalled = async |filter: Value| {
+        let mut arguments = json!({"text": "x"});
+        for (key, value) in filter.as_object().expect("an object") {
+            arguments[key] = value.clone();
+        }
+        let out = success(&call(&client, "recall", arguments).await);
+        let mut found = ids(&out["chunks"], "id");
+        found.sort();
+        found
+    };
+    let mut all = vec![tool.clone(), left, right];
+    all.sort();
+    assert_eq!(recalled(json!({})).await, all);
+    assert_eq!(
+        recalled(json!({"min_tier": "tool-derived"})).await,
+        std::slice::from_ref(&tool)
+    );
+    assert_eq!(recalled(json!({"exclude_contested": true})).await, [tool]);
+    assert!(recalled(json!({"edge_kind": "nope"})).await.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -270,21 +516,15 @@ async fn the_read_tools_answer() {
     let rt = runtime();
     let db = TestDb::new("mcp_reads_inproc");
     let client = serve(&rt, &db).await;
-    let derived = success(
-        &call(
-            &client,
-            "derive",
-            json!({"text": "the sky is blue", "method": "external-tool"}),
-        )
-        .await,
-    );
-    let id = derived["id"].clone();
+    let written = success(&call(&client, "assert", json!({"text": "the sky is blue"})).await);
+    let id = written["id"].clone();
 
     let listed = success(&call(&client, "beliefs", json!({"limit": 5})).await);
     assert_eq!(listed["beliefs"][0]["id"], id, "{listed}");
     assert_eq!(listed["has_more"], false, "{listed}");
     let card = success(&call(&client, "belief", json!({"id": id})).await);
-    assert_eq!(card["entrenchment"], "tool-derived", "{card}");
+    assert_eq!(card["entrenchment"], "llm", "{card}");
+    assert_eq!(card["method"], "llm-synthesis", "{card}");
     let prov = success(&call(&client, "provenance", json!({"id": id, "max_depth": 0})).await);
     assert_eq!(prov["root"], id, "{prov}");
     let blast = success(&call(&client, "blast_radius", json!({"id": id})).await);
@@ -303,38 +543,29 @@ async fn the_read_tools_answer() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn derive_and_supersede_take_visibility() {
+async fn assert_and_end_take_visibility() {
     let db = TestDb::new("mcp_writes_vis");
     let rt = runtime();
     let client = serve(&rt, &db).await;
-    let tools = client.list_all_tools().await.expect("tools/list");
-    for name in ["derive", "supersede"] {
-        let tool = tools.iter().find(|t| t.name == name).expect("listed");
-        assert!(
-            tool.input_schema["properties"].get("visibility").is_some(),
-            "{name} lists visibility"
-        );
-    }
 
-    let derived = success(
+    let asserted = success(
         &call(
             &client,
-            "derive",
+            "assert",
             json!({"text": "the gateway is patched", "visibility": "team"}),
         )
         .await,
     );
-    let id = derived["id"].as_str().expect("an id").to_string();
-    let superseded = success(
+    let ended = success(
         &call(
             &client,
-            "supersede",
-            json!({"old": id, "text": "patched and rebooted", "visibility": null,
-                   "mode": "correction"}),
+            "end",
+            json!({"id": asserted["id"],
+                   "successor": {"text": "patched and rebooted", "visibility": null}}),
         )
         .await,
     );
-    let successor = superseded["id"].as_str().expect("an id").to_string();
+    let successor = ended["successor"].clone();
     let team = success(
         &call(
             &client,
@@ -343,78 +574,92 @@ async fn derive_and_supersede_take_visibility() {
         )
         .await,
     );
-    let ids: Vec<&str> = team["beliefs"]
-        .as_array()
-        .expect("beliefs")
-        .iter()
-        .map(|b| b["id"].as_str().unwrap())
-        .collect();
-    assert_eq!(ids, vec![successor.as_str()], "{team}");
+    assert_eq!(
+        ids(&team["beliefs"], "id"),
+        [successor.as_str().unwrap()],
+        "{team}"
+    );
 
-    let narrowed = call(
-        &client,
-        "supersede",
-        json!({"old": successor, "text": "kept to myself", "visibility": "private",
-               "mode": "correction"}),
-    )
-    .await;
-    assert_eq!(error_code(&narrowed), "INVALID_INPUT");
-    let bad = call(
-        &client,
-        "supersede",
-        json!({"old": successor, "text": "x", "visibility": "public"}),
-    )
-    .await;
-    assert_eq!(error_code(&bad), "INVALID_INPUT");
+    let narrowed = error(
+        &call(
+            &client,
+            "end",
+            json!({"id": successor,
+                   "successor": {"text": "kept to myself", "visibility": "private"}}),
+        )
+        .await,
+    );
+    assert_eq!(narrowed["code"], "INVALID_INPUT", "{narrowed}");
+    assert_eq!(narrowed["field"], "successor.visibility", "{narrowed}");
+
+    let private = success(&call(&client, "assert", json!({"text": "mine alone"})).await);
     let widened = success(
         &call(
             &client,
-            "supersede",
-            json!({"old": successor, "text": "for everyone", "visibility": "shared",
-                   "mode": "correction"}),
+            "end",
+            json!({"id": private["id"],
+                   "successor": {"text": "for the team", "visibility": "team"}}),
         )
         .await,
     );
-    let shared = success(
+    let team = success(
         &call(
             &client,
             "beliefs",
-            json!({"visibility": "shared", "state": "asserted"}),
+            json!({"visibility": "team", "state": "asserted"}),
         )
         .await,
     );
-    assert_eq!(shared["beliefs"][0]["id"], widened["id"], "{shared}");
+    assert!(
+        ids(&team["beliefs"], "id").contains(&widened["successor"].as_str().unwrap().to_string()),
+        "{team}"
+    );
+}
 
-    let bad = call(
-        &client,
-        "derive",
-        json!({"text": "x", "visibility": "public"}),
-    )
-    .await;
-    assert_eq!(error_code(&bad), "INVALID_INPUT");
+/// catches: an agent's own conclusion stored as certain, which nothing before the write
+/// can refuse: only its evidence says how it came about.
+#[tokio::test(flavor = "multi_thread")]
+async fn certainty_without_a_cited_call_is_refused() {
+    let db = TestDb::new("mcp_writes_certain");
+    let rt = runtime();
+    let client = serve(&rt, &db).await;
+    let held = success(&call(&client, "assert", json!({"text": "maybe"})).await);
+    for (tool, arguments) in [
+        ("assert", json!({"text": "surely", "confidence": 1.0})),
+        (
+            "end",
+            json!({"id": held["id"], "successor": {"text": "surely", "confidence": 1.0}}),
+        ),
+    ] {
+        let refused = error(&call(&client, tool, arguments).await);
+        assert_eq!(refused["code"], "INVALID_INPUT", "{tool}: {refused}");
+        let message = refused["message"].as_str().expect("a message");
+        assert!(
+            message.contains("confidence below 1.0"),
+            "{tool}: {refused}"
+        );
+    }
 }
 
 /// catches: another surface's field name in a tool's answer, or a missing belief
 /// reported as one above the agent's tier.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unknown_belief_is_not_found_by_the_tools_own_name() {
+async fn an_unknown_id_is_not_found_by_the_tools_own_name() {
     let db = TestDb::new("mcp_writes_gone");
     let rt = runtime();
     let client = serve(&rt, &db).await;
     let gone = "mem/bel/NOPE";
     for (tool, arguments, field) in [
         (
-            "supersede",
-            json!({"old": gone, "text": "a revision"}),
-            "old",
+            "assert",
+            json!({"text": "a revision", "replaces": gone}),
+            "replaces",
         ),
-        ("retract", json!({"id": gone}), "id"),
+        ("end", json!({"id": gone}), "id"),
+        ("withdraw", json!({"id": gone}), "id"),
     ] {
-        let result = call(&client, tool, arguments).await;
-        assert_eq!(result.is_error, Some(true), "{tool}: {result:?}");
-        let text = &result.content[0].as_text().expect("text").text;
-        let body: Value = serde_json::from_str(text).expect("json");
-        assert_eq!(body["error"]["code"], "NOT_FOUND", "{tool}: {body}");
-        assert_eq!(body["error"]["field"], field, "{tool}: {body}");
+        let refused = error(&call(&client, tool, arguments).await);
+        assert_eq!(refused["code"], "NOT_FOUND", "{tool}: {refused}");
+        assert_eq!(refused["field"], field, "{tool}: {refused}");
     }
 }

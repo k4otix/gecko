@@ -37,7 +37,7 @@ source's directory segments unchecked, trusting `file_to_concept_id`.
   `MemHostFn::ALL` index (`\x00`–`\x07`) for an agent's run, and that plus 8 for a
   human's.
 - `cyber_guest_args`: one call per detect function, in the shapes of
-  `extensions/cyber-gecko/tests/cyber_detect_test.rs` and the sample playbooks, plus a misspelt
+  `gecko-bin/tests/cyber_detect_test.rs` and the sample playbooks, plus a misspelt
   `visiblity`. Byte 0 is the raw `DETECT_FNS` index (`\x00`–`\x05`).
 - `sensor_file`: the sensor files of `gecko-bin/tests/cyber_sensors_sync_test.rs`, and one
   using a YAML anchor.

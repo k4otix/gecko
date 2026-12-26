@@ -10,7 +10,8 @@ use chrono::{SecondsFormat, Utc};
 use serde_json::{Map, Number, Value};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
-use tracing::{Event, Subscriber};
+use tracing::{Event, Level, Metadata, Subscriber};
+use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -33,8 +34,16 @@ pub fn open_log_file(path: &Path) -> Result<File, RuntimeError> {
         })
 }
 
+/// Whether an event may be logged at all. `rmcp` traces whole protocol messages, and
+/// those carry what the tools read and reply with: belief text and a check's output.
+fn carries_no_payload(metadata: &Metadata<'_>) -> bool {
+    let rmcp = metadata.target().split("::").next() == Some("rmcp");
+    !(rmcp && *metadata.level() == Level::TRACE)
+}
+
 /// Installs the stderr `fmt` layer and, when `log_file` is given, an append-only
 /// JSONL file layer behind one shared `RUST_LOG` filter (defaulting to `info`).
+/// `rmcp`'s trace events are never logged.
 pub fn init_subscriber(log_file: Option<&Path>) -> Result<(), RuntimeError> {
     let jsonl = log_file
         .map(open_log_file)
@@ -46,6 +55,7 @@ pub fn init_subscriber(log_file: Option<&Path>) -> Result<(), RuntimeError> {
         .with_ansi(false);
     tracing_subscriber::registry()
         .with(filter)
+        .with(filter_fn(carries_no_payload))
         .with(stderr_layer)
         .with(jsonl)
         .try_init()

@@ -5,8 +5,7 @@ use std::sync::{Arc, Mutex};
 use gecko_runtime::{
     BeliefCard, BeliefListOutcome, BlastRadiusPreview, ErrorEnvelope, ExecutionFailure,
     ExecutionOutcome, Observer, PlaybookDetail, PlaybookListOutcome, ProvenanceOutcome,
-    QueryOutcome, RecallOutcome, RetractOutcome, RunOutcome, RuntimeError, RuntimeEvent,
-    SyncOkfOutcome,
+    QueryOutcome, RecallOutcome, RunOutcome, RuntimeError, RuntimeEvent, SyncOkfOutcome,
 };
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde::Serialize;
@@ -75,99 +74,59 @@ pub(crate) struct McpRunResult {
     notes: Vec<String>,
 }
 
-/// A retract outcome as an MCP result: the cut to the result limit, when one was
-/// needed, and notes saying what was cut or could not be read.
-#[derive(Serialize)]
-struct McpRetractResult {
-    #[serde(flatten)]
-    outcome: RetractOutcome,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    blast_radius_truncated: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    blast_radius_total: Option<usize>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    notes: Vec<String>,
+/// The note on a write whose follow-up read of what it undermined failed.
+const UNDERMINED_UNREAD: &str =
+    "the write committed; what it undermined could not be read (see `undermined_error`)";
+
+/// The tool result of a write. One over [`MAX_RESULT_BYTES`] is cut, never an error:
+/// an error would say that a committed write did not happen.
+pub(crate) fn written_result<T: Serialize>(outcome: &T) -> CallToolResult {
+    match fit_written(outcome) {
+        Ok(value) => ok_result(&value),
+        Err(e) => err_result(&e, vec![]),
+    }
 }
 
-/// The note saying a committed retraction's blast radius was cut by `dropped` ids.
-fn radius_cut(dropped: usize) -> String {
-    format!(
-        "the retraction committed; {dropped} blast-radius ids were left out to fit the \
-         {MAX_RESULT_BYTES}-byte result limit"
-    )
-}
-
-/// The tool result of a committed retraction: a blast radius that could not be read
-/// is `null` with a note, an oversized `blast_radius_error` is cut to its head with a
-/// note, and a radius whose result would exceed [`MAX_RESULT_BYTES`] keeps the
-/// leading ids that fit, with `blast_radius_truncated`, `blast_radius_total` and a
-/// note. Only an id the caller sent over the limit can still make it an error.
-pub(crate) fn retract_result(outcome: RetractOutcome) -> CallToolResult {
-    let mut notes = Vec::new();
-    if outcome.blast_radius.is_none() {
-        notes.push("the retraction committed; its blast radius could not be read".to_string());
-    }
-    let mut result = McpRetractResult {
-        outcome,
-        blast_radius_truncated: None,
-        blast_radius_total: None,
-        notes,
-    };
-    let mut json = match serialize(&result, "serializing the retract result") {
-        Ok(json) => json,
-        Err(e) => return err_result(&e, vec![]),
-    };
-    if json.len() > MAX_RESULT_BYTES
-        && let Some(error) = result.outcome.blast_radius_error.take()
-    {
-        let original = error.len();
-        result.notes.push(format!(
-            "blast_radius_error of {original} bytes exceeds the {MAX_RESULT_BYTES}-byte \
-             result limit and was cut to the head that fits"
-        ));
-        let with_note = match serialize(&result, "serializing the retract result") {
-            Ok(json) => json,
-            Err(e) => return err_result(&e, vec![]),
+fn fit_written<T: Serialize>(outcome: &T) -> Result<Value, RuntimeError> {
+    let size = |v: &Value| serialize(v, "serializing the result").map(|json| json.len());
+    let mut value = serde_json::to_value(outcome)
+        .map_err(|e| RuntimeError::internal("serializing the result", e))?;
+    // An `assert` that replaced a belief reports what that undermined under `replaced`.
+    let replaced = value["replaced"].is_object();
+    let unread = |value: &mut Value| {
+        let holder = if replaced {
+            &mut value["replaced"]
+        } else {
+            value
         };
-        let budget = MAX_RESULT_BYTES
-            .saturating_sub(with_note.len())
-            .saturating_sub(",\"blast_radius_error\":\"\"".len());
-        result.outcome.blast_radius_error = Some(cut_head(error, budget));
-        json = match serialize(&result, "serializing the retract result") {
-            Ok(json) => json,
-            Err(e) => return err_result(&e, vec![]),
-        };
-    }
-    let Some(ids) = result
-        .outcome
-        .blast_radius
-        .take_if(|ids| !ids.is_empty() && json.len() > MAX_RESULT_BYTES)
-    else {
-        return structured(json);
-    };
-    let total = ids.len();
-    // Measured with no ids kept and the longest note the cut can give.
-    result.outcome.blast_radius = Some(Vec::new());
-    result.blast_radius_truncated = Some(true);
-    result.blast_radius_total = Some(total);
-    result.notes.insert(0, radius_cut(total));
-    let mut used = match serialize(&result, "serializing the retract result") {
-        Ok(json) => json.len(),
-        Err(e) => return err_result(&e, vec![]),
-    };
-    let mut kept = Vec::new();
-    for id in ids {
-        // The id's quotes and the comma before the next element.
-        let add = escaped_len(&id) + 3;
-        if used + add > MAX_RESULT_BYTES {
-            break;
+        match holder.get_mut("undermined_error") {
+            Some(Value::String(error)) => Some(std::mem::take(error)),
+            _ => None,
         }
-        used += add;
-        kept.push(id);
+    };
+    if let Some(error) = unread(&mut value) {
+        value["notes"] = Value::from(vec![UNDERMINED_UNREAD]);
+        let budget = MAX_RESULT_BYTES.saturating_sub(size(&value)?);
+        let holder = if replaced {
+            &mut value["replaced"]
+        } else {
+            &mut value
+        };
+        holder["undermined_error"] = Value::String(cut_head(error, budget));
     }
-    result.notes[0] = radius_cut(total - kept.len());
-    result.outcome.blast_radius = Some(kept);
-    ok_result(&result)
+    if size(&value)? <= MAX_RESULT_BYTES {
+        return Ok(value);
+    }
+    if value.get("near_duplicates").is_some() {
+        // Nothing was written; the reply's own flag says that the list goes on.
+        value["near_duplicates_more"] = Value::Bool(true);
+        return fit_lists(value, &["near_duplicates"]);
+    }
+    if value.get("edges").is_some() {
+        value["notes"] = Value::from(vec!["the write committed; its reply was cut"]);
+        return fit_lists(value, &["edges"]);
+    }
+    Ok(value)
 }
 
 /// `value` as a tool result, or, over [`MAX_RESULT_BYTES`], an `INVALID_INPUT` on
@@ -409,10 +368,6 @@ pub(crate) fn provenance_result(outcome: &ProvenanceOutcome) -> CallToolResult {
 struct McpBlastResult {
     #[serde(flatten)]
     outcome: BlastRadiusPreview,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    dependents_truncated: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    dependents_total: Option<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     notes: Vec<String>,
 }
@@ -423,13 +378,10 @@ fn dependents_cut(dropped: usize) -> String {
 }
 
 /// A blast-radius preview; one whose result would exceed [`MAX_RESULT_BYTES`] keeps
-/// the leading dependents that fit, with `dependents_truncated`,
-/// `dependents_total` and a note.
+/// the leading dependents that fit, with `truncated` and a note.
 pub(crate) fn blast_radius_result(outcome: BlastRadiusPreview) -> CallToolResult {
     let mut result = McpBlastResult {
         outcome,
-        dependents_truncated: None,
-        dependents_total: None,
         notes: Vec::new(),
     };
     let json = match serialize(&result, "serializing the blast-radius preview") {
@@ -444,8 +396,7 @@ pub(crate) fn blast_radius_result(outcome: BlastRadiusPreview) -> CallToolResult
     let dependents = std::mem::take(&mut result.outcome.preview.dependents);
     let total = dependents.len();
     // Measured with none kept and the longest note the cut can give.
-    result.dependents_truncated = Some(true);
-    result.dependents_total = Some(total);
+    result.outcome.preview.truncated = true;
     result.notes.push(dependents_cut(total));
     let mut used = match serialize(&result, "serializing the blast-radius preview") {
         Ok(json) => json.len(),
@@ -500,7 +451,6 @@ pub(crate) fn listed_result(value: Value, lists: &[&str]) -> CallToolResult {
     }
 }
 
-#[cfg(feature = "cyber")]
 fn fit_lists(mut value: Value, lists: &[&str]) -> Result<Value, RuntimeError> {
     let size = |v: &Value| serialize(v, "serializing the result").map(|json| json.len());
     if size(&value)? <= MAX_RESULT_BYTES {
@@ -522,7 +472,7 @@ fn fit_lists(mut value: Value, lists: &[&str]) -> Result<Value, RuntimeError> {
             order.reverse();
         }
     }
-    let mut notes: Vec<String> = Vec::new();
+    let mut notes: Vec<Value> = value["notes"].as_array().cloned().unwrap_or_default();
     for list in order {
         let Some(items) = value
             .get_mut(list)
@@ -537,7 +487,7 @@ fn fit_lists(mut value: Value, lists: &[&str]) -> Result<Value, RuntimeError> {
         value[format!("{list}_truncated")] = Value::Bool(true);
         value[format!("{list}_total")] = Value::from(total);
         // Measured with none kept and the longest note the cut can give.
-        notes.push(left_out(total, &noun));
+        notes.push(Value::from(left_out(total, &noun)));
         value["notes"] = Value::from(notes.clone());
         let mut used = size(&value)?;
         let mut kept = Vec::new();
@@ -551,7 +501,7 @@ fn fit_lists(mut value: Value, lists: &[&str]) -> Result<Value, RuntimeError> {
             kept.push(item);
         }
         if let Some(note) = notes.last_mut() {
-            *note = left_out(total - kept.len(), &noun);
+            *note = Value::from(left_out(total - kept.len(), &noun));
         }
         value[list] = Value::Array(kept);
         value["notes"] = Value::from(notes.clone());
@@ -1295,48 +1245,16 @@ mod tests {
         }
     }
 
-    fn retracted(radius: Option<Vec<String>>, error: Option<&str>) -> RetractOutcome {
-        RetractOutcome {
-            database: "d".into(),
-            actor: "system".into(),
-            run_id: "r".into(),
-            id: "mem/bel/x".into(),
-            blast_radius: radius,
-            blast_radius_error: error.map(str::to_string),
-        }
-    }
-
-    #[test]
-    fn an_oversized_blast_radius_is_truncated_not_an_error() {
-        let ids = lines(200_000, |i| format!("mem/bel/{i:026}"));
-        let result = retract_result(retracted(Some(ids), None));
-        assert_eq!(result.is_error, Some(false), "{result:?}");
-        let body = result.structured_content.clone().expect("structured");
-        assert!(body.to_string().len() <= MAX_RESULT_BYTES);
-        assert_eq!(body["blast_radius_truncated"], json!(true));
-        assert_eq!(body["blast_radius_total"], json!(200_000));
-        let kept = body["blast_radius"].as_array().unwrap().len();
-        assert!(kept > 0 && kept < 200_000, "{kept}");
-        let note = body["notes"][0].as_str().unwrap();
-        assert!(
-            note.contains("the retraction committed")
-                && note.contains(&format!(
-                    "{} blast-radius ids were left out",
-                    200_000 - kept
-                )),
-            "{note}"
-        );
-    }
-
     fn big_row(i: usize) -> gecko_runtime::BeliefRow {
         gecko_runtime::BeliefRow {
             id: format!("mem/bel/{i:026}"),
             text: Some("x".repeat(4096)),
+            method: gecko_runtime::Method::LlmSynthesis,
             state: gecko_runtime::BeliefState::Asserted,
             holds_now: true,
             confidence: None,
-            entrenchment: None,
-            visibility: gecko_runtime::Visibility::Team,
+            entrenchment: gecko_runtime::Tier::Llm,
+            visibility: gecko_runtime::Audience::Team,
             owners: vec!["a".into()],
             contested: false,
             recorded_from: Some(chrono::Utc::now()),
@@ -1351,7 +1269,8 @@ mod tests {
                 gecko_runtime::BlastDependent {
                     id: row.id,
                     text: row.text,
-                    entrenchment: None,
+                    method: row.method,
+                    entrenchment: row.entrenchment,
                     visibility: row.visibility,
                     owners: row.owners,
                 }
@@ -1365,16 +1284,19 @@ mod tests {
                     id: "mem/bel/t".into(),
                     state: gecko_runtime::BeliefState::Asserted,
                     holds_now: true,
-                    entrenchment: None,
+                    method: gecko_runtime::Method::LlmSynthesis,
+                    entrenchment: gecko_runtime::Tier::Llm,
                 },
                 dependents,
+                dependents_total: 1000,
+                truncated: false,
             },
         };
         let result = blast_radius_result(preview);
         assert_eq!(result.is_error, Some(false), "{result:?}");
         let body = result.structured_content.clone().expect("structured");
         assert!(body.to_string().len() <= MAX_RESULT_BYTES);
-        assert_eq!(body["dependents_truncated"], json!(true));
+        assert_eq!(body["truncated"], json!(true));
         assert_eq!(body["dependents_total"], json!(1000));
         let kept = body["dependents"].as_array().unwrap().len();
         assert!(kept > 0 && kept < 1000, "{kept}");
@@ -1396,9 +1318,12 @@ mod tests {
                     id: "i".repeat(2 * MAX_RESULT_BYTES),
                     state: gecko_runtime::BeliefState::Asserted,
                     holds_now: true,
-                    entrenchment: None,
+                    method: gecko_runtime::Method::LlmSynthesis,
+                    entrenchment: gecko_runtime::Tier::Llm,
                 },
                 dependents: vec![],
+                dependents_total: 0,
+                truncated: false,
             },
         };
         let size = serde_json::to_string(&preview).unwrap().len();
@@ -1421,7 +1346,13 @@ mod tests {
             database: "d".into(),
             actor: "a".into(),
             page: gecko_runtime::BeliefPage {
-                beliefs: (0..400).map(big_row).collect(),
+                beliefs: (0..400)
+                    .map(|i| gecko_runtime::BeliefListRow {
+                        row: big_row(i),
+                        supported: None,
+                        undermined: None,
+                    })
+                    .collect(),
                 has_more: false,
                 next_cursor: None,
             },
@@ -1431,60 +1362,90 @@ mod tests {
         assert_eq!(text(&result)["error"]["field"], json!("limit"));
     }
 
+    use gecko_runtime::AssertOutcome;
+
+    fn end_outcome(undermined: gecko_runtime::UnderminedList) -> gecko_runtime::EndOutcome {
+        gecko_runtime::EndOutcome {
+            database: "d".into(),
+            actor: "system".into(),
+            run_id: "r".into(),
+            id: "mem/bel/x".into(),
+            edge_id: "mem/edge/e".into(),
+            successor: None,
+            effective_at: None,
+            undermined,
+        }
+    }
+
+    /// catches: a committed ending whose follow-up read failed reported without saying so,
+    /// or as a failure.
     #[test]
-    fn an_unread_blast_radius_is_success_with_a_note() {
-        let result = retract_result(retracted(None, Some("reading failed")));
+    fn an_unread_undermined_list_is_a_success_with_a_note() {
+        let unread = gecko_runtime::UnderminedList {
+            undermined: None,
+            undermined_more: false,
+            undermined_error: Some("reading failed".into()),
+        };
+        let result = written_result(&end_outcome(unread));
         assert_eq!(result.is_error, Some(false), "{result:?}");
         let body = result.structured_content.clone().expect("structured");
-        assert!(body["blast_radius"].is_null());
-        assert_eq!(body["blast_radius_error"], json!("reading failed"));
-        let notes = body["notes"].as_array().unwrap();
-        assert!(
-            notes[0]
-                .as_str()
-                .unwrap()
-                .contains("the retraction committed; its blast radius could not be read")
-        );
+        assert_eq!(body["undermined_error"], json!("reading failed"));
+        let note = body["notes"][0].as_str().unwrap_or_default();
+        assert!(note.contains("the write committed"), "{body}");
     }
 
+    /// catches: a committed assert that replaced a belief turned into an error by the
+    /// failure of the read after it, nested in `replaced`.
     #[test]
-    fn an_oversized_radius_error_is_cut_not_an_error() {
+    fn an_oversized_error_of_a_replaced_belief_is_cut_not_an_error() {
         let huge = "x".repeat(2 * MAX_RESULT_BYTES);
-        let result = retract_result(retracted(None, Some(&huge)));
-        assert_eq!(result.is_error, Some(false), "the retraction committed");
+        let outcome = AssertOutcome::Written {
+            database: "d".into(),
+            actor: "system".into(),
+            run_id: "r".into(),
+            id: "mem/bel/y".into(),
+            replaced: Some(gecko_runtime::Replaced {
+                id: "mem/bel/x".into(),
+                edge_id: "mem/edge/e".into(),
+                undermined: gecko_runtime::UnderminedList {
+                    undermined: None,
+                    undermined_more: false,
+                    undermined_error: Some(huge.clone()),
+                },
+            }),
+        };
+        let result = written_result(&outcome);
+        assert_eq!(result.is_error, Some(false), "the assert committed");
         let body = result.structured_content.clone().expect("structured");
         assert!(body.to_string().len() <= MAX_RESULT_BYTES);
-        assert!(body["blast_radius"].is_null());
-        let error = body["blast_radius_error"].as_str().unwrap();
-        assert!(!error.is_empty() && error.len() < huge.len());
-        assert!(
-            body["notes"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|n| n.as_str().unwrap().contains("was cut")),
-            "{}",
-            body["notes"]
-        );
+        assert_eq!(body["id"], "mem/bel/y");
+        let kept = body["replaced"]["undermined_error"].as_str().unwrap();
+        assert!(!kept.is_empty() && huge.starts_with(kept) && kept.len() < huge.len());
     }
 
+    /// catches: a near-duplicate reply too large to send refused, which would hide that
+    /// nothing was written, or cut without saying there are more.
     #[test]
-    fn an_empty_radius_is_never_reported_as_cut() {
-        let huge_id = "i".repeat(2 * MAX_RESULT_BYTES);
-        let mut outcome = retracted(Some(vec![]), None);
-        outcome.id = huge_id;
-        let result = retract_result(outcome);
-        let text = format!("{result:?}");
-        assert!(!text.contains("blast-radius ids were left out"));
-        assert!(!text.contains("blast_radius_truncated"));
-    }
-
-    #[test]
-    fn a_small_blast_radius_is_returned_whole_without_notes() {
-        let result = retract_result(retracted(Some(vec!["mem/bel/y".into()]), None));
+    fn an_oversized_near_duplicate_reply_is_cut_and_says_there_are_more() {
+        let outcome = AssertOutcome::NearDuplicate {
+            database: "d".into(),
+            actor: "system".into(),
+            run_id: "r".into(),
+            near_duplicates: (0..400)
+                .map(|i| gecko_runtime::NearDuplicateRow {
+                    belief: big_row(i),
+                    similarity: 0.99,
+                })
+                .collect(),
+            near_duplicates_more: false,
+        };
+        let result = written_result(&outcome);
+        assert_eq!(result.is_error, Some(false), "{result:?}");
         let body = result.structured_content.clone().expect("structured");
-        assert_eq!(body["blast_radius"], json!(["mem/bel/y"]));
-        assert!(body.get("notes").is_none() && body.get("blast_radius_truncated").is_none());
+        assert!(body.to_string().len() <= MAX_RESULT_BYTES);
+        assert_eq!(body["outcome"], "near-duplicate");
+        assert_eq!(body["near_duplicates_more"], true);
+        assert!(!body["near_duplicates"].as_array().unwrap().is_empty());
     }
 
     fn lines(n: usize, f: impl Fn(usize) -> String) -> Vec<String> {
@@ -2182,88 +2143,69 @@ mod prop_tests {
             #![proptest_config(crate::prop::prop_config(4))]
 
             #[test]
-            fn retract_result_fits_the_limit(
+            fn a_committed_rests_on_reply_fits_the_limit(
                 unit in unit(),
                 rep in 1usize..=40,
                 delta in delta(),
-                // A radius read fails, with its error, about one case in ten.
-                error in prop_oneof![9 => Just(None), 1 => (0usize..=2).prop_map(Some)],
             ) {
-                let read = error.is_none();
-                let id = |i: usize| format!("mem/bel/{i}-{}", unit.repeat(rep));
-                let n = count_near(escaped_len(&id(0)) + 3, delta);
-                let ids: Vec<String> = (0..n).map(id).collect();
-                let error = error.map(|e| unit.repeat(e * MAX_RESULT_BYTES / unit.len() / 2 + 1));
-                let outcome = RetractOutcome {
+                let edge = |i: usize| gecko_runtime::RestsOnEdge {
+                    edge_id: format!("mem/edge/{i}"),
+                    assumption: format!("mem/bel/{i}-{}", unit.repeat(rep)),
+                };
+                let item = serde_json::to_string(&edge(0)).unwrap().len() + 1;
+                let n = count_near(item, delta);
+                let r = written_result(&gecko_runtime::RestsOnOutcome {
                     database: "d".into(),
                     actor: "a".into(),
                     run_id: "r".into(),
-                    id: "mem/bel/x".into(),
-                    blast_radius: read.then(|| ids.clone()),
-                    blast_radius_error: error.clone(),
-                };
-                let r = retract_result(outcome);
+                    resting: "mem/bel/x".into(),
+                    edges: (0..n).map(edge).collect(),
+                });
                 let v = fitted(&r)?;
-                let notes = notes(&v);
-                if !read {
-                    prop_assert!(v["blast_radius"].is_null());
-                    prop_assert!(notes.iter().any(|n| n.contains("could not be read")));
+                let kept = v["edges"].as_array().unwrap();
+                for (i, row) in kept.iter().enumerate() {
+                    prop_assert_eq!(&row["edge_id"], &json!(format!("mem/edge/{i}")));
                 }
-                if let Some(error) = &error {
-                    let got = v["blast_radius_error"].as_str().unwrap();
-                    prop_assert!(error.starts_with(got));
-                    prop_assert_eq!(
-                        got.len() < error.len(),
-                        notes.iter().any(|n| n.starts_with("blast_radius_error of"))
-                    );
-                }
-                if read {
-                    let kept = strs(&v["blast_radius"]);
-                    prop_assert_eq!(&kept[..], &ids[..kept.len()]);
-                    match v.get("blast_radius_truncated") {
-                        Some(t) => {
-                            prop_assert_eq!(t, &json!(true));
-                            prop_assert_eq!(&v["blast_radius_total"], &json!(n));
-                            let cut = format!("; {} blast-radius ids were left out", n - kept.len());
-                            prop_assert!(notes[0].contains(&cut), "{}", notes[0]);
-                            prop_assert!(kept.len() < n);
-                            let (_, len) = body(&r);
-                            prop_assert!(needed(len, escaped_len(&ids[kept.len()]) + 3), "over-cut at {}", len);
-                        }
-                        None => {
-                            prop_assert_eq!(kept.len(), n);
-                            prop_assert!(v.get("blast_radius_total").is_none());
-                            prop_assert!(!notes.iter().any(|n| n.contains("blast-radius ids")));
-                        }
+                match v.get("edges_truncated") {
+                    Some(_) => {
+                        prop_assert_eq!(&v["edges_total"], &json!(n));
+                        prop_assert!(kept.len() < n);
+                        prop_assert!(notes(&v)[0].contains("the write committed"), "{:?}", notes(&v));
+                        // The next edge's id may be a few digits longer than the first's.
+                        prop_assert!(needed(body(&r).1, item + 16), "over-cut at {}", body(&r).1);
+                    }
+                    None => {
+                        prop_assert_eq!(kept.len(), n);
+                        prop_assert!(v.get("notes").is_none());
                     }
                 }
             }
 
             #[test]
-            fn retract_result_cuts_an_unread_radius_error_to_the_head_that_fits(
+            fn an_unread_undermined_error_is_cut_to_the_head_that_fits(
                 unit in unit(),
                 over in 0i64..65_536,
             ) {
                 let error = unit.repeat(count_near(escaped_len(&unit), over));
-                let outcome = RetractOutcome {
+                let r = written_result(&gecko_runtime::EndOutcome {
                     database: "d".into(),
                     actor: "a".into(),
                     run_id: "r".into(),
                     id: "mem/bel/x".into(),
-                    blast_radius: None,
-                    blast_radius_error: Some(error.clone()),
-                };
-                let r = retract_result(outcome);
+                    edge_id: "mem/edge/e".into(),
+                    successor: None,
+                    effective_at: None,
+                    undermined: gecko_runtime::UnderminedList {
+                        undermined: None,
+                        undermined_more: false,
+                        undermined_error: Some(error.clone()),
+                    },
+                });
                 let v = fitted(&r)?;
                 let (_, len) = body(&r);
-                let notes = notes(&v);
-                prop_assert!(v["blast_radius"].is_null());
-                prop_assert!(notes.iter().any(|n| n.contains("could not be read")));
-                let got = v["blast_radius_error"].as_str().unwrap();
+                let got = v["undermined_error"].as_str().unwrap();
                 prop_assert!(error.starts_with(got));
-                let cut = got.len() < error.len();
-                prop_assert_eq!(cut, notes.iter().any(|n| n.starts_with("blast_radius_error of")));
-                if cut {
+                if got.len() < error.len() {
                     let next = error[got.len()..].chars().next().unwrap();
                     prop_assert!(needed(len, escaped_char_len(next)), "over-cut at {}", len);
                 }
@@ -2279,8 +2221,9 @@ mod prop_tests {
                 let dependent = |i: usize| gecko_runtime::BlastDependent {
                     id: format!("mem/bel/{i}"),
                     text: Some(text.clone()),
-                    entrenchment: None,
-                    visibility: gecko_runtime::Visibility::Team,
+                    method: gecko_runtime::Method::LlmSynthesis,
+                    entrenchment: gecko_runtime::Tier::Llm,
+                    visibility: gecko_runtime::Audience::Team,
                     owners: vec!["a".into()],
                 };
                 let item = serde_json::to_string(&dependent(0)).unwrap().len() + 1;
@@ -2293,9 +2236,12 @@ mod prop_tests {
                             id: "mem/bel/t".into(),
                             state: gecko_runtime::BeliefState::Asserted,
                             holds_now: true,
-                            entrenchment: None,
+                            method: gecko_runtime::Method::LlmSynthesis,
+                    entrenchment: gecko_runtime::Tier::Llm,
                         },
                         dependents: (0..n).map(dependent).collect(),
+                        dependents_total: n as u64,
+                        truncated: false,
                     },
                 };
                 let r = blast_radius_result(preview);
@@ -2308,8 +2254,8 @@ mod prop_tests {
                     .collect();
                 let want: Vec<String> = (0..kept.len()).map(|i| format!("mem/bel/{i}")).collect();
                 prop_assert_eq!(&kept, &want);
-                match v.get("dependents_truncated") {
-                    Some(_) => {
+                match v["truncated"].as_bool() {
+                    Some(true) => {
                         prop_assert_eq!(&v["dependents_total"], &json!(n));
                         prop_assert!(kept.len() < n);
                         prop_assert!(needed(body(&r).1, item), "over-cut at {}", body(&r).1);
@@ -2318,7 +2264,7 @@ mod prop_tests {
                             &vec![format!("{} dependents were left out to fit the {MAX_RESULT_BYTES}-byte result limit", n - kept.len())]
                         );
                     }
-                    None => {
+                    _ => {
                         prop_assert_eq!(kept.len(), n);
                         prop_assert!(v.get("notes").is_none());
                     }

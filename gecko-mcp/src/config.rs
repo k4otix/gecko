@@ -21,11 +21,11 @@ pub struct McpConfig {
     /// Whether the `query` tool is offered.
     #[serde(default)]
     pub allow_query: bool,
-    /// Whether the memory write tools (`remember`, `derive`, `supersede`, `contest`,
-    /// `retract`, `rests_on`) are offered, and the cyber writes (`cyber_claim`,
-    /// `cyber_disposition`, `cyber_promote_claim`, `cyber_revise_disposition`) when the
-    /// config enables cyber. It does not affect `run`, `sync`, `recall` or the cyber
-    /// reads.
+    /// Whether the memory write tools (`observe`, `assert`, `end`, `withdraw`, `contest`,
+    /// `rests_on`) are offered, `check` when a check is configured, and the cyber writes
+    /// (`cyber_claim`, `cyber_disposition`, `cyber_promote_claim`,
+    /// `cyber_revise_disposition`) when the config enables cyber. It does not affect
+    /// `run`, `sync`, `recall` or the other reads.
     #[serde(default)]
     pub allow_writes: bool,
     /// The directories `sync` may read bundles from; empty disables `sync`.
@@ -75,6 +75,7 @@ pub struct ToolPolicy {
     allow_writes: bool,
     sync_roots: AllowedRoots,
     max_concurrent_runs: NonZeroUsize,
+    checks: Vec<String>,
 }
 
 impl ToolPolicy {
@@ -93,6 +94,7 @@ impl ToolPolicy {
             allow_writes,
             sync_roots,
             max_concurrent_runs,
+            checks: Vec::new(),
         })
     }
 
@@ -116,6 +118,12 @@ impl ToolPolicy {
         &self.sync_roots
     }
 
+    /// The names of the configured checks, sorted; only [`validate_startup`], which
+    /// reads the config, sets any.
+    pub fn checks(&self) -> &[String] {
+        &self.checks
+    }
+
     /// How many `run` calls may execute at once.
     pub fn max_concurrent_runs(&self) -> NonZeroUsize {
         self.max_concurrent_runs
@@ -123,19 +131,22 @@ impl ToolPolicy {
 }
 
 /// Checks that every configured path is absolute and every sync root is an existing
-/// directory, and returns the policy with the roots canonicalized.
+/// directory, and returns the policy with the roots canonicalized and the names of the
+/// configured checks.
 pub fn validate_startup(
     cfg: &GeckoConfig,
     mcp: &McpConfig,
     env: &PathEnv,
 ) -> Result<ToolPolicy, RuntimeError> {
     validate_absolute_paths(cfg, env)?;
-    ToolPolicy::new(
+    let mut policy = ToolPolicy::new(
         mcp.allow_query,
         mcp.allow_writes,
         mcp.sync_roots.clone(),
         mcp.max_concurrent_runs,
-    )
+    )?;
+    policy.checks = cfg.checks.keys().cloned().collect();
+    Ok(policy)
 }
 
 #[cfg(test)]
