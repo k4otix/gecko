@@ -1159,3 +1159,47 @@ async fn a_cyber_route_without_the_cyber_schema_is_409_schema_missing() {
         "{message}"
     );
 }
+
+/// catches: a cyber write that flattens the refusal of its evidence to a 500.
+#[tokio::test(flavor = "multi_thread")]
+async fn cyber_writes_name_unusable_evidence() {
+    let db = seeded().await;
+    let claim = claim_by(&db.0, "external-tool").await;
+    let disposition = json!({
+        "logic_id": PROMOTE_LOGIC,
+        "verdict": "false-positive",
+        "method": "external-tool",
+    });
+    let (status, verdict) = cyber(
+        Method::POST,
+        &db.0,
+        "disposition",
+        Some(disposition.clone()),
+    )
+    .await;
+    assert_eq!(status, 200, "{verdict}");
+    let revision = json!({
+        "belief_id": verdict["belief_id"],
+        "verdict": "true-positive",
+        "method": "external-tool",
+        "reason": "reopened",
+    });
+    let gone = "mem/ep/NOPE";
+    for (route, mut body) in [
+        ("claim", claim_body(None)),
+        ("claim/promote", promote_body(&claim, "external-tool")),
+        ("disposition", disposition),
+        ("disposition/revise", revision),
+    ] {
+        body["evidence"] = json!([gone]);
+        let (status, out) = cyber(Method::POST, &db.0, route, Some(body)).await;
+        assert_eq!(status, 404, "{route}: {out}");
+        assert_eq!(out["error"]["code"], "NOT_FOUND", "{route}: {out}");
+        assert_eq!(out["error"]["field"], "evidence", "{route}: {out}");
+        assert_eq!(
+            out["error"]["details"],
+            json!({"resource": "memory-item", "id": gone, "ids": [gone]}),
+            "{route}"
+        );
+    }
+}

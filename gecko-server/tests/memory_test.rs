@@ -847,3 +847,163 @@ async fn same_claim_with_a_world_change_is_refused() {
     let (_, card) = get_as(&state, &name, &format!("memory/belief?id={id}")).await;
     assert_eq!(card["state"], "asserted", "{card}");
 }
+
+/// A write naming an id its caller cannot use says which input named it, by the name
+/// the route gives that input, and which ids are at fault.
+///
+/// catches: a route with another surface's field name, or a detail lost on the way out.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unusable_id_is_named() {
+    let guard = created().await;
+    let name = guard.0.clone();
+    let state = state(ServerConfig::default());
+    let belief = async |text: &str| {
+        let body = json!({"text": text, "evidence": [], "method": "human-assertion"});
+        let out = write(&state, &name, "memory/beliefs", body).await;
+        out["id"].as_str().unwrap().to_string()
+    };
+    let real = belief("held").await;
+    let superseded = belief("replaced").await;
+    let successor = write(
+        &state,
+        &name,
+        &format!("memory/supersede?id={superseded}"),
+        json!({"text": "the replacement", "mode": "correction"}),
+    )
+    .await["id"]
+        .clone();
+    let retracted = belief("withdrawn").await;
+    write(
+        &state,
+        &name,
+        &format!("memory/retract?id={retracted}"),
+        json!({}),
+    )
+    .await;
+    let gone = "mem/bel/NOPE";
+    let spaced = format!(" {real}");
+    let derive = |evidence: Value| json!({"text": "derived", "evidence": evidence, "method": "llm-synthesis"});
+    let none = |resource: &str, id: &str| json!({"resource": resource, "id": id, "ids": [id]});
+    let supersede = json!({"text": "a revision", "mode": "correction"});
+
+    for (tail, body, status, field, details) in [
+        (
+            "memory/beliefs".to_string(),
+            derive(json!([real, gone])),
+            404,
+            "evidence",
+            none("memory-item", gone),
+        ),
+        (
+            "memory/beliefs".to_string(),
+            derive(json!([spaced])),
+            404,
+            "evidence",
+            none("memory-item", &spaced),
+        ),
+        (
+            "memory/anomalies".to_string(),
+            json!({"claims": [real, gone]}),
+            404,
+            "claims",
+            none("belief", gone),
+        ),
+        (
+            "memory/rests-on".to_string(),
+            json!({"resting": gone, "assumptions": [real]}),
+            404,
+            "resting",
+            none("memory-item", gone),
+        ),
+        (
+            "memory/rests-on".to_string(),
+            json!({"resting": real, "assumptions": [gone]}),
+            404,
+            "assumptions",
+            none("memory-item", gone),
+        ),
+        (
+            format!("memory/retract?id={gone}"),
+            json!({}),
+            404,
+            "id",
+            none("belief", gone),
+        ),
+        (
+            format!("memory/retract?id={gone}"),
+            json!({"max_entrenchment": "tool-derived"}),
+            404,
+            "id",
+            none("belief", gone),
+        ),
+        (
+            format!("memory/supersede?id={gone}"),
+            supersede.clone(),
+            404,
+            "id",
+            none("belief", gone),
+        ),
+        (
+            format!("memory/retract?id={superseded}"),
+            json!({}),
+            400,
+            "id",
+            json!({"id": superseded, "state": "superseded", "successor": successor}),
+        ),
+        (
+            format!("memory/supersede?id={retracted}"),
+            supersede.clone(),
+            400,
+            "id",
+            json!({"id": retracted, "state": "retracted"}),
+        ),
+    ] {
+        let (got, out) = post(state.clone(), &name, &tail, body.clone()).await;
+        let case = format!("{tail} {body}: {out}");
+        assert_eq!(got, status, "{case}");
+        let code = if status == 404 {
+            "NOT_FOUND"
+        } else {
+            "INVALID_INPUT"
+        };
+        assert_eq!(out["error"]["code"], code, "{case}");
+        assert_eq!(out["error"]["field"], field, "{case}");
+        assert_eq!(out["error"]["details"], details, "{case}");
+    }
+}
+
+/// catches: blaming an input the caller never sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_world_change_outside_the_beliefs_window_names_its_input() {
+    let guard = created().await;
+    let name = guard.0.clone();
+    let state = state(ServerConfig::default());
+    let january = write(
+        &state,
+        &name,
+        "memory/beliefs",
+        json!({"text": "true in january", "evidence": [], "method": "human-assertion",
+               "valid_from": "2026-01-01T00:00:00Z", "valid_to": "2026-02-01T00:00:00Z"}),
+    )
+    .await;
+    let id = january["id"].as_str().unwrap();
+    for (valid_from, field) in [
+        (Value::Null, "mode"),
+        (json!("2026-03-01T00:00:00Z"), "valid_from"),
+    ] {
+        let (status, out) = post(
+            state.clone(),
+            &name,
+            &format!("memory/supersede?id={id}"),
+            json!({"text": "it changed", "mode": "world-change", "valid_from": valid_from}),
+        )
+        .await;
+        assert_eq!(status, 400, "{out}");
+        assert_eq!(out["error"]["code"], "INVALID_INPUT", "{out}");
+        assert_eq!(out["error"]["field"], field, "{out}");
+        assert!(
+            out["error"].get("details").is_none_or(Value::is_null),
+            "{out}"
+        );
+    }
+}

@@ -24,10 +24,24 @@ use crate::state::AppState;
 
 const TAG: &str = "memory";
 
-/// Errors a write through the semantic index can answer with.
-const INDEXED_WRITE_ERRORS: [&str; 9] = [
+/// Errors an episode write, which names no id, can answer with.
+const EPISODE_WRITE_ERRORS: [&str; 9] = [
     "INVALID_INPUT",
     "INVALID_JSON",
+    "DATABASE_NOT_FOUND",
+    "CONFLICT",
+    "CONFIG_ERROR",
+    "SCHEMA_MISSING",
+    "STORAGE_ERROR",
+    "TYPEDB_AUTH_FAILED",
+    "TYPEDB_CONNECTION_CONFIG",
+];
+
+/// Errors a write through the semantic index that names ids can answer with.
+const INDEXED_WRITE_ERRORS: [&str; 10] = [
+    "INVALID_INPUT",
+    "INVALID_JSON",
+    "NOT_FOUND",
     "DATABASE_NOT_FOUND",
     "CONFLICT",
     "CONFIG_ERROR",
@@ -39,9 +53,10 @@ const INDEXED_WRITE_ERRORS: [&str; 9] = [
 
 /// Errors a write through the semantic index that checks a belief's entrenchment
 /// tier can answer with.
-const TIERED_WRITE_ERRORS: [&str; 10] = [
+const TIERED_WRITE_ERRORS: [&str; 11] = [
     "INVALID_INPUT",
     "INVALID_JSON",
+    "NOT_FOUND",
     "DATABASE_NOT_FOUND",
     "CONFLICT",
     "ENTRENCHMENT_VIOLATION",
@@ -53,9 +68,10 @@ const TIERED_WRITE_ERRORS: [&str; 10] = [
 ];
 
 /// Errors a write that never touches the semantic index can answer with.
-const GRAPH_WRITE_ERRORS: [&str; 8] = [
+const GRAPH_WRITE_ERRORS: [&str; 9] = [
     "INVALID_INPUT",
     "INVALID_JSON",
+    "NOT_FOUND",
     "DATABASE_NOT_FOUND",
     "CONFLICT",
     "SCHEMA_MISSING",
@@ -172,7 +188,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
             id: "rememberEpisode",
             summary: "Record an episode",
             tag: TAG,
-            errors: &INDEXED_WRITE_ERRORS,
+            errors: &EPISODE_WRITE_ERRORS,
         },
         remember,
     )
@@ -296,7 +312,14 @@ async fn supersede(
         source: ProvenanceSource::Manual,
     };
     let session = db.0.mem_session();
-    run_held(guard, async move { session.supersede(opts).await }).await
+    run_held(guard, async move {
+        // The route names the old belief `id`.
+        session
+            .supersede(opts)
+            .await
+            .map_err(|e| e.with_field_renamed("old", "id"))
+    })
+    .await
 }
 
 async fn retract(
