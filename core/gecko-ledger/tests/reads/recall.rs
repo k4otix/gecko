@@ -272,6 +272,40 @@ async fn a_match_behind_many_that_do_not_answer_is_found() {
     .await;
 }
 
+/// catches: an answer the most similar matches settle that comes back empty or out of order,
+/// or that is taken from the least similar matches.
+#[tokio::test]
+async fn the_most_similar_of_many_settle_a_recall() {
+    with_ledger(async |db| {
+        // With the four below them, more than the 512 a recall reads first.
+        let others: Vec<String> = (0..600).map(|i| format!("other-{i:03}")).collect();
+        let mut rows: Vec<Row<'_>> = others
+            .iter()
+            .map(|id| Row::Belief(written(id, LONG_AGO, None)))
+            .collect();
+        for id in ["first", "second", "third", "least"] {
+            rows.push(Row::Belief(written(id, LONG_AGO, None)));
+        }
+        // New and certain: 0.87 + 0.05 is past "second" and short of "first".
+        rows.push(Row::Belief(written("boosted", RUN_TIME, Some(1.0))));
+        db.seed(&rows).await;
+        let mut similarities: Vec<(&str, f64)> =
+            others.iter().map(|id| (id.as_str(), 0.5)).collect();
+        similarities.extend([
+            ("first", 0.95),
+            ("second", 0.9),
+            ("third", 0.8),
+            ("boosted", 0.87),
+            ("least", 0.1),
+        ]);
+        db.embed(MODEL, &similarities).await;
+
+        let chunks = recall(&db.ledger_with(&[]), request(4)).await;
+        assert_eq!(ids(&chunks), ["first", "boosted", "second", "third"]);
+    })
+    .await;
+}
+
 /// catches: a filter that lets the wrong side through or is missing from one form of recall, a
 /// scope read from the loaded extension instead of the graph, a named edge still left out by
 /// its scope, and a contradiction with a hidden claim told by what is left out.
