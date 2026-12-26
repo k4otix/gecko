@@ -12,8 +12,8 @@ use std::fs;
 use std::sync::Arc;
 
 use cyber_gecko::detect::{
-    self, ClaimRequest, DetectError, MatrixRequest, NeighborhoodRequest, PrecisionWindow,
-    PromoteClaimRequest, cyber_extension_callback,
+    self, ClaimRequest, DetectError, DetectionVerdict, MatrixRequest, NeighborhoodRequest,
+    PrecisionWindow, PromoteClaimRequest, ReviseDispositionRequest, cyber_extension_callback,
 };
 use cyber_gecko::sensors;
 use gecko_engine::db::graph_store::RouterGraphStore;
@@ -3156,6 +3156,80 @@ async fn a_promotion_and_a_revision_name_the_ending_and_keep_the_assumptions() {
         ),
         "{refused:?}"
     );
+}
+
+/// catches: a revision that reads a claim or verdict its actor may not see, or one already
+/// ended, before refusing it, so that its refusal says more than "no current claim"; or
+/// one that still refuses it once the ending is withdrawn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revision_finds_only_a_visible_target_with_no_ending_in_force() {
+    let rig = Rig::new("gecko_test_detect_revise_target", &[LOGIC_ID]).await;
+    let (store, edges) = detect_store(&rig.test_db);
+    let ledger = ledger(&rig.test_db);
+    let verdict = call(
+        &rig.cb,
+        "disposition",
+        json!({ "logic_id": LOGIC_ID, "verdict": "true-positive" }),
+    )
+    .expect("a private verdict");
+    let verdict = MemId::new(verdict["belief_id"].as_str().unwrap());
+    let claim = rig.claims[0].clone();
+
+    let method = Some(Method::HumanAssertion);
+    let promote = async |ctx: &RunContext| {
+        let req =
+            PromoteClaimRequest::new(claim.0.clone(), method, 1.0, vec![], None, "tested".into())
+                .expect("a request");
+        detect::promote_claim(&*store, &*edges, ctx, req).await
+    };
+    let revise = async |ctx: &RunContext| {
+        let req = ReviseDispositionRequest::new(
+            verdict.0.clone(),
+            DetectionVerdict::FalsePositive,
+            method,
+            vec![],
+            None,
+            "reviewed".into(),
+        )
+        .expect("a request");
+        detect::revise_disposition(&*store, &*edges, ctx, req).await
+    };
+    let assert_absent = async |ctx: &RunContext, why: &str| {
+        let refused = promote(ctx).await;
+        assert!(
+            matches!(&refused, Err(DetectError::NotFound { resource, id, .. })
+                if resource == "claim" && *id == claim.0),
+            "{why}: {refused:?}"
+        );
+        let refused = revise(ctx).await;
+        assert!(
+            matches!(&refused, Err(DetectError::NotFound { resource, id, .. })
+                if resource == "disposition" && *id == verdict.0),
+            "{why}: {refused:?}"
+        );
+    };
+
+    let other = run_ctx_of("nobody", ActorClass::Human, LOGIC_ID);
+    assert_absent(&other, "another actor's").await;
+
+    let owner = run_ctx(LOGIC_ID);
+    let mut endings = vec![];
+    for id in [&claim, &verdict] {
+        let ended = ledger.end(&owner, end_of(id, None)).await;
+        endings.push(ended.expect("retract it").edge);
+    }
+    assert_absent(&owner, "already ended").await;
+
+    for ending in endings {
+        ledger
+            .withdraw(&owner, &ending.0, Some("it was right"))
+            .await
+            .expect("withdraw the ending");
+    }
+    let promoted = promote(&owner).await.expect("promote the restored claim");
+    assert_eq!(promoted.replaced, claim.0);
+    let revised = revise(&owner).await.expect("revise the restored verdict");
+    assert_eq!(revised.replaced, verdict.0);
 }
 
 /// catches: an agent's claim whose method is not decided by its evidence, or one that
