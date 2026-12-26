@@ -5,5 +5,6 @@ mod common;
 
 mod assert;
 mod head;
+mod links;
 mod observe;
 mod run;

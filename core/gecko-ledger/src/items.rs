@@ -2,7 +2,9 @@
 
 use std::collections::HashSet;
 
-use gecko_extension_api::{ActorId, EpistemicError, GraphReader, MemId, MissingIds};
+use gecko_extension_api::{
+    ActorId, EpistemicError, GraphReader, MemId, MissingIds, PendingObservation,
+};
 
 use crate::{Result, row, tql};
 
@@ -25,6 +27,13 @@ impl Kind {
         resource: "memory-item",
         noun: "belief, episode or observation",
     };
+
+    /// A belief.
+    pub(crate) const BELIEF: Kind = Kind {
+        types: &["belief"],
+        resource: "belief",
+        noun: "belief",
+    };
 }
 
 /// Which of `ids`, all distinct, name an item of `kind` that `actor` can see. An actor with
@@ -41,6 +50,33 @@ pub(crate) async fn visible(
         .iter()
         .map(|doc| row::string(doc, "id").map(MemId::from))
         .collect()
+}
+
+/// Checks that each of `ids`, all distinct and given in the input `field`, can be cited or
+/// assumed by `actor`: it is visible in `reader`, or the run holds it in `pending`. Returns
+/// those of `pending` that `reader` does not show, which the batch has to write.
+///
+/// `pending` is what [`RunContext::observations`](gecko_extension_api::RunContext::observations)
+/// returned before `reader`'s snapshot was opened. Asked later, it could lack an observation
+/// that another call of the run has stored since, and that the snapshot does not show either.
+pub(crate) async fn support(
+    reader: &dyn GraphReader,
+    actor: &ActorId,
+    field: &'static str,
+    ids: &[MemId],
+    pending: &[PendingObservation],
+) -> Result<Vec<PendingObservation>> {
+    let stored = visible(reader, actor, Kind::SUPPORT, ids).await?;
+    // One that is both is stored: another call of the run has just written it.
+    let unwritten: Vec<PendingObservation> = pending
+        .iter()
+        .filter(|o| ids.contains(&o.id) && !stored.contains(&o.id))
+        .cloned()
+        .collect();
+    require(field, Kind::SUPPORT, ids, |id| {
+        stored.contains(id) || unwritten.iter().any(|o| o.id == *id)
+    })?;
+    Ok(unwritten)
 }
 
 /// Whether any of `ids` names an observation of a call that succeeded.

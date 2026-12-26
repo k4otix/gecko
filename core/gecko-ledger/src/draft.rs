@@ -11,7 +11,7 @@ use gecko_extension_api::{
 
 use crate::Result;
 use crate::embed::Embedding;
-use crate::items::{self, Kind};
+use crate::items;
 use crate::tql;
 
 /// A window of world time, `[from, to)`; without a `to` it is unbounded.
@@ -71,11 +71,8 @@ pub(crate) fn check(ctx: &RunContext, draft: Draft, default_start: DateTime) -> 
 }
 
 impl Checked {
-    /// Checks B1 and B2 on `snapshot`, and decides the method.
-    ///
-    /// `pending` is what [`RunContext::observations`] returned before the snapshot was
-    /// opened. Asked later, it could lack an observation that another call of the run has
-    /// stored since, and that the snapshot does not show either.
+    /// Checks B1 and B2 on `snapshot`, and decides the method. `pending` is as
+    /// [`items::support`] takes it.
     pub(crate) async fn support(
         &self,
         snapshot: &dyn GraphReader,
@@ -83,16 +80,7 @@ impl Checked {
         pending: &[PendingObservation],
     ) -> Result<Support> {
         let evidence = &self.draft.evidence;
-        let stored = items::visible(snapshot, &ctx.actor, Kind::SUPPORT, evidence).await?;
-        // One that is both is stored: another call of the run has just written it.
-        let unwritten: Vec<PendingObservation> = pending
-            .iter()
-            .filter(|o| evidence.contains(&o.id) && !stored.contains(&o.id))
-            .cloned()
-            .collect();
-        items::require("evidence", Kind::SUPPORT, evidence, |id| {
-            stored.contains(id) || unwritten.iter().any(|o| o.id == *id)
-        })?;
+        let unwritten = items::support(snapshot, &ctx.actor, "evidence", evidence, pending).await?;
 
         let method = match self.draft.method {
             Some(named) => named,
