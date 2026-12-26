@@ -188,7 +188,7 @@ async fn a_refused_draft_is_not_compared() {
             (
                 "certain without a receipt",
                 certain,
-                Refusal::Invalid("confidence"),
+                Refusal::Refused("confidence", "confidence"),
             ),
         ] {
             let err = ledger.assert_request(&ctx, request(refused)).await;
