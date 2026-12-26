@@ -7,7 +7,7 @@ use gecko_extension_api::{ActorId, BeliefState, DateTime, EpistemicError};
 use serde::{Deserialize, Serialize};
 
 use super::rows::{BeliefListRow, list_rows};
-use super::{ReadScope, ids};
+use super::{ReadScope, ids, page_size};
 use crate::{Result, schema, tql};
 
 /// The page size of a [`BeliefQuery::default`].
@@ -76,12 +76,7 @@ pub struct BeliefPage {
 ///
 /// Its number of queries does not depend on the size of the page.
 pub async fn belief_list(scope: &ReadScope<'_>, query: &BeliefQuery) -> Result<BeliefPage> {
-    let limit = query.limit.get();
-    if limit > MAX_PAGE {
-        return Err(EpistemicError::InvalidInput(format!(
-            "limit: a page has at most {MAX_PAGE} beliefs, not {limit}"
-        )));
-    }
+    let limit = page_size(query.limit, "beliefs")?;
     if let Some(kind) = &query.edge_kind
         && schema::is_own_relation(kind)
     {

@@ -111,7 +111,12 @@ mod tests {
             ("src/tql/items.rs", include_str!("tql/items.rs")),
             ("src/tql/links.rs", include_str!("tql/links.rs")),
             ("src/tql/reads.rs", include_str!("tql/reads.rs")),
+            (
+                "src/tql/reads/anomalies.rs",
+                include_str!("tql/reads/anomalies.rs"),
+            ),
             ("src/tql/reads/card.rs", include_str!("tql/reads/card.rs")),
+            ("src/tql/reads/diff.rs", include_str!("tql/reads/diff.rs")),
             (
                 "src/tql/reads/domain_edges.rs",
                 include_str!("tql/reads/domain_edges.rs"),
@@ -122,6 +127,14 @@ mod tests {
             ),
             ("src/tql/reads/list.rs", include_str!("tql/reads/list.rs")),
             ("src/tql/reads/rows.rs", include_str!("tql/reads/rows.rs")),
+            (
+                "src/tql/reads/timeline.rs",
+                include_str!("tql/reads/timeline.rs"),
+            ),
+            (
+                "src/tql/reads/watermark.rs",
+                include_str!("tql/reads/watermark.rs"),
+            ),
             ("src/tql/run.rs", include_str!("tql/run.rs")),
         ] {
             let lines = deprecated_relation_lines(text);

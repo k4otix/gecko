@@ -753,14 +753,14 @@ impl Model {
 
 // ── reads (SPEC 5) ───────────────────────────────────────────────────────────
 
-struct Ending<'a> {
-    successor: Option<&'a MemId>,
+pub struct Ending<'a> {
+    pub successor: Option<&'a MemId>,
     effective: Option<T>,
 }
 
 impl Model {
     /// The ending of `b` in force at `c`, or by all that is recorded.
-    fn ending(&self, b: &MemId, c: Option<T>) -> Option<(&EdgeId, Ending<'_>)> {
+    pub fn ending(&self, b: &MemId, c: Option<T>) -> Option<(&EdgeId, Ending<'_>)> {
         self.edges.iter().find_map(|e| match &e.link {
             Link::Ending {
                 ended,

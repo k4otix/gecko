@@ -5,11 +5,15 @@ use gecko_extension_api::{ActorId, DateTime, MemId};
 
 use super::{Params, Read, visible_to_actor};
 
+pub(crate) mod anomalies;
 pub(crate) mod card;
+pub(crate) mod diff;
 pub(crate) mod domain_edges;
 pub(crate) mod linked;
 pub(crate) mod list;
 pub(crate) mod rows;
+pub(crate) mod timeline;
+pub(crate) mod watermark;
 
 /// The match clause requiring edge `var` to be in force, by all that is recorded now.
 pub(crate) fn in_force(var: &str) -> String {
@@ -103,21 +107,24 @@ pub(crate) fn believed_as_of_read(actor: &ActorId, t: DateTime, c: DateTime) -> 
     believed_read(params, &held("$b", "b"))
 }
 
-/// Reads the `id` of each belief in the blast radius of belief `root`, itself left out, that
-/// `actor` can see and that holds at `t`, sorted.
-pub(crate) fn blast_radius_read(actor: &ActorId, root: &MemId, t: DateTime) -> Read {
+/// Reads, for each of the beliefs `roots`, the `id` of each belief in its blast radius that
+/// `actor` can see and that holds at `t`, with the `root`, which is itself left out.
+pub(crate) fn blast_radii_read(actor: &ActorId, roots: &[MemId], t: DateTime) -> Read {
     Params::default()
         .string("aid", actor.as_str())
-        .string("root", root.as_str())
         .datetime("t", t)
-        .read(&format!(
-            "match
-  $r isa belief, has concept-id == $root;
+        .read_each(
+            "root",
+            roots.iter().map(|id| id.0.clone()),
+            &format!(
+                "match
+  $r isa belief, has concept-id $rc; $rc == $root;
+match
   let $b, $depends in blast-walk($r); $depends == true;
-  $b has concept-id $id; $id != $root;
-  {}{}sort $id asc;
-fetch {{ \"id\": $id }};",
-            holds("$b", "b"),
-            visible_to_actor("$b", "b")
-        ))
+  $b has concept-id $id; $id != $rc;
+  {}{}fetch {{ \"root\": $rc, \"id\": $id }};",
+                holds("$b", "b"),
+                visible_to_actor("$b", "b")
+            ),
+        )
 }

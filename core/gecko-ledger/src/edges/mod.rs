@@ -13,7 +13,7 @@ mod writer;
 pub use registry::{BeliefEdgeRegistry, ExtensionFragment, RegistryError};
 pub(crate) use request::{Handover, NewEdges, require_none_lost};
 pub(crate) use scan::statements;
-pub(crate) use scope::store as store_scopes;
+pub(crate) use scope::{store as store_scopes, stored as stored_scopes};
 
 /// The extension edges a ledger may write.
 #[derive(Default)]
