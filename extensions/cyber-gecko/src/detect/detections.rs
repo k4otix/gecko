@@ -3,25 +3,23 @@
 //! batched reads.
 
 use std::cmp::Ordering;
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDateTime;
+use gecko_extension_api::ledger::{Audience, Tier};
 use gecko_extension_api::visibility::visible_to_actor;
-use gecko_extension_api::{
-    ActorId, BitemporalPoint, DateTime, DerivationMethod, Entrenchment, GraphReader, GraphValue,
-    Visibility,
-};
+use gecko_extension_api::{ActorId, BitemporalPoint, DateTime, GraphReader, GraphValue};
 use serde_json::Value;
 
-use super::matrix::{NO_SENSOR_FILE, roll_up};
+use super::matrix::{NO_SENSOR_FILE, roll_up, strongest_first};
+use super::point::{exists, holds, in_force};
 use super::telemetry::{self, AnalyticCheck, PairTelemetry, PlatformStatus, RequirementStatus};
 use super::{
     ActiveClaim, AnalyticReport, CellStatus, DetectError, DetectionBasis, DetectionDetail,
     DetectionVerdict, Detections, Disposition, EndReason, EndedClaim, Pair, PlatformCheckStatus,
     PlatformTelemetry, PrecisionWindow, ReferenceBasis, RequirementMet, RequirementReport,
     RuleClaimCell, RuleStatus, RuleSummary, SensorRef, TechniqueBrief, TechniqueRef,
-    TechniqueTelemetry, entrenchment, field, is_human_verified, live, live_replacements, opt_str,
+    TechniqueTelemetry, field, is_human_verified, live, live_replacements, method, opt_str,
     parse_verdict, rule_precision,
 };
 
@@ -54,8 +52,8 @@ const TECHNIQUE_FETCH: &str = "\"technique_concept_id\": $t.concept-id, \
      \"attack_id\": $t.attack-id, \"name\": $t.title, \"retired\": $t.retired-attack-id, \
      \"revoked\": $t.revoked, \"deprecated\": $t.deprecated, \"retired_at\": $t.retired-at";
 
-/// The fetch entries of belief `$b`'s owners, visibility and runs.
-const BELIEF_FETCH: &str = "\"entrenchment\": $b.entrenchment, \
+/// The fetch entries of belief `$b`'s method, owners, visibility and runs.
+const BELIEF_FETCH: &str = "\"method\": $b.method, \
      \"owners\": [ match $ow isa ownership, links (owned: $b, owner: $owa); \
                    $owa has agent-id $owid; fetch { \"a\": $owid }; ], \
      \"vis\": [ match $ov isa ownership, links (owned: $b), has visibility $ovv; \
@@ -126,7 +124,7 @@ pub async fn detections(
                        $d has concept-id $lid; \
                  select $lid; distinct; \
                  fetch {{ \"logic_id\": $lid }};",
-                point.recorded_by_clause("$b", "e"),
+                exists(point, "$b", "e"),
                 visible_to_actor("$b", "c", "actor")
             ),
         )
@@ -141,8 +139,8 @@ pub async fn detections(
                 "match technique-detection (detecting-logic: $d, detected-technique: $t, \
                                             detection-claim: $b); {} {} \
                  fetch {{ \"logic_id\": $d.concept-id, \"belief_id\": $b.concept-id, {}, \
-                         \"entrenchment\": $b.entrenchment, \"confidence\": $b.confidence }};",
-                point.holds_clause("$b"),
+                         \"method\": $b.method, \"confidence\": $b.confidence }};",
+                holds(point, "$b", "h"),
                 visible_to_actor("$b", "c", "actor"),
                 TECHNIQUE_FETCH
             ),
@@ -165,7 +163,7 @@ pub async fn detections(
                        $d has concept-id $lid; \
                  select $lid; distinct; \
                  fetch {{ \"logic_id\": $lid }};",
-                point.recorded_by_clause("$b", "e"),
+                exists(point, "$b", "e"),
                 visible_to_actor("$b", "c", "actor")
             ),
         )
@@ -181,20 +179,21 @@ pub async fn detections(
             &format!(
                 "match $dl isa alert-disposition, \
                          links (dispositioned-logic: $d, disposition-belief: $b), \
-                         has detection-verdict $v; {} {} \
+                         has detection-verdict $v; \
+                       $b has valid-from $since; $since >= $cut; {} {} \
                  fetch {{ \"logic_id\": $d.concept-id, \"belief_id\": $b.concept-id, \
-                         \"verdict\": $v, \"entrenchment\": $b.entrenchment }};",
-                point.held_in_window_clause("$b", "w"),
+                         \"verdict\": $v, \"method\": $b.method }};",
+                holds(point, "$b", "h"),
                 visible_to_actor("$b", "c", "actor")
             ),
         )
         .await?;
-    let mut verdicts: BTreeMap<String, BTreeMap<String, (DetectionVerdict, Option<Entrenchment>)>> =
+    let mut verdicts: BTreeMap<String, BTreeMap<String, (DetectionVerdict, Tier)>> =
         BTreeMap::new();
     for row in &in_window {
         verdicts.entry(field(row, "logic_id")?).or_default().insert(
             field(row, "belief_id")?,
-            (parse_verdict(row)?, entrenchment(row)?),
+            (parse_verdict(row)?, method(row)?.tier()),
         );
     }
     let attack = !graph.read(&attack_probe(), &[], &[]).await?.is_empty();
@@ -253,21 +252,15 @@ pub async fn detection(
             graph,
             &format!(
                 "{on_logic} {} {} \
-                 fetch {{ \"belief_id\": $b.concept-id, \"valid_from\": $hwa_vf, {}, \
-                         \"confidence\": $b.confidence, {}, \
-                         \"methods\": [ match $dv isa derivation, links (derived: $b), \
-                                        has derivation-method $dm; fetch {{ \"m\": $dm }}; ] }};",
-                point.held_at_clause("$b", "a"),
+                 fetch {{ \"belief_id\": $b.concept-id, \"valid_from\": $b.valid-from, {}, \
+                         \"confidence\": $b.confidence, {} }};",
+                holds(point, "$b", "h"),
                 visible_to_actor("$b", "c", "actor"),
                 TECHNIQUE_FETCH,
                 BELIEF_FETCH
             ),
         )
         .await?;
-    let edge_bound = |var: &str| match point {
-        BitemporalPoint::AsRecorded { .. } => format!(" {var} <= $pt_tt;"),
-        _ => String::new(),
-    };
     let ended_rows = params
         .read(
             graph,
@@ -275,21 +268,19 @@ pub async fn detection(
                 "{on_logic} {} not {{ {} }}; {} \
                  fetch {{ \"belief_id\": $b.concept-id, {}, \
                          \"confidence\": $b.confidence, {}, \
-                         \"rows\": [ match $iv isa belief-validity, links (subject: $b), \
-                                       has valid-from $ivf, has recorded-from $irf; \
-                                     fetch {{ \"vf\": $ivf, \"vt\": $iv.valid-to, \
-                                             \"rf\": $irf, \"rt\": $iv.recorded-to }}; ], \
-                         \"ret\": [ match $rx isa retraction, links (retracted: $b), \
-                                      has created-at $rxa;{} fetch {{ \"at\": $rxa }}; ], \
-                         \"sup\": [ match $sx isa supersession, links (superseded: $b), \
-                                      has created-at $sxa;{} fetch {{ \"at\": $sxa }}; ] }};",
-                point.recorded_by_clause("$b", "e"),
-                point.holds_clause("$b"),
+                         \"valid_from\": $b.valid-from, \"valid_to\": $b.valid-to, \
+                         \"endings\": [ match $e isa ending, links (ended: $b); {} \
+                                        fetch {{ \"edge_id\": $e.edge-id, \"at\": $e.created-at, \
+                                                \"effective_at\": $e.effective-at, \
+                                                \"successors\": [ \
+                                                  match $e links (successor: $s); \
+                                                  fetch {{ \"id\": $s.concept-id }}; ] }}; ] }};",
+                exists(point, "$b", "e"),
+                holds(point, "$b", "h"),
                 visible_to_actor("$b", "c", "actor"),
                 TECHNIQUE_FETCH,
                 BELIEF_FETCH,
-                edge_bound("$rxa"),
-                edge_bound("$sxa")
+                in_force(point, "$e", "e")
             ),
         )
         .await?;
@@ -297,16 +288,11 @@ pub async fn detection(
     let mut active: BTreeMap<String, ActiveClaim> = BTreeMap::new();
     for row in &active_rows {
         let claim = active_claim(row)?;
-        match active.get(&claim.belief_id) {
-            Some(kept) if kept.valid_from >= claim.valid_from => {}
-            _ => {
-                active.insert(claim.belief_id.clone(), claim);
-            }
-        }
+        active.insert(claim.belief_id.clone(), claim);
     }
     let mut ended: BTreeMap<String, EndedClaim> = BTreeMap::new();
     for row in &ended_rows {
-        let claim = ended_claim(row, point)?;
+        let claim = ended_claim(row)?;
         ended.insert(claim.belief_id.clone(), claim);
     }
 
@@ -358,7 +344,7 @@ pub async fn detection(
 
     let mut claims: Vec<ActiveClaim> = active.into_values().collect();
     claims.sort_by(|a, b| {
-        rule_claim_order(
+        strongest_first(
             (
                 a.entrenchment,
                 a.confidence,
@@ -394,28 +380,25 @@ pub async fn detection(
                 "match $d isa concept, has concept-id $dcid; $dcid == $l; \
                        $dl isa alert-disposition, \
                          links (dispositioned-logic: $d, disposition-belief: $b), \
-                         has detection-verdict $v; {} {} \
-                 fetch {{ \"belief_id\": $b.concept-id, \"verdict\": $v, \"at\": $hww_vf, \
-                         \"entrenchment\": $b.entrenchment }};",
-                point.held_in_window_clause("$b", "w"),
+                         has detection-verdict $v; \
+                       $b has valid-from $since; $since >= $cut; {} {} \
+                 fetch {{ \"belief_id\": $b.concept-id, \"verdict\": $v, \"at\": $since, \
+                         \"method\": $b.method }};",
+                holds(point, "$b", "h"),
                 visible_to_actor("$b", "c", "actor")
             ),
         )
         .await?;
-    let mut held: BTreeMap<String, (DetectionVerdict, Option<Entrenchment>, DateTime)> =
-        BTreeMap::new();
+    let mut held: BTreeMap<String, (DetectionVerdict, Tier, DateTime)> = BTreeMap::new();
     for row in &step1 {
-        let at = required_dt(row, "at")?;
-        let entry = (parse_verdict(row)?, entrenchment(row)?, at);
-        match held.entry(field(row, "belief_id")?) {
-            Entry::Occupied(kept) if kept.get().2 >= at => {}
-            Entry::Occupied(mut kept) => {
-                kept.insert(entry);
-            }
-            Entry::Vacant(slot) => {
-                slot.insert(entry);
-            }
-        }
+        held.insert(
+            field(row, "belief_id")?,
+            (
+                parse_verdict(row)?,
+                method(row)?.tier(),
+                required_dt(row, "at")?,
+            ),
+        );
     }
     let precision = rule_precision(held.values().map(|(v, e, _)| (*v, *e)));
     let mut listed: Vec<(String, DetectionVerdict, DateTime)> = held
@@ -445,7 +428,7 @@ pub async fn detection(
     })
 }
 
-/// The second step of the verdict read: each kept verdict's entrenchment, owners,
+/// The second step of the verdict read: each kept verdict's tier, owners,
 /// visibility, run and visible assumptions, read for the kept ids only.
 async fn enrich(
     graph: &dyn GraphReader,
@@ -459,12 +442,10 @@ async fn enrich(
     let mut decls = "$actor: string".to_string();
     let mut names = vec!["actor".to_string()];
     let mut fixed = vec![GraphValue::from(actor.0.as_str())];
-    let mut created_bound = String::new();
     if let Some(tt) = point.recorded_at() {
         decls.push_str(", $pt_tt: datetime");
         names.push("pt_tt".into());
         fixed.push(GraphValue::Datetime(tt));
-        created_bound = " $roa <= $pt_tt;".into();
     }
     decls.push_str(", $bid: string");
     names.push("bid".into());
@@ -483,10 +464,10 @@ async fn enrich(
                  match $b isa belief, has concept-id $bcid; $bcid == $bid; \
                  fetch {{ \"belief_id\": $bcid, {BELIEF_FETCH}, \
                          \"rests_on\": [ match $ro isa rests-on, \
-                                           links (resting: $b, assumption: $as), \
-                                           has created-at $roa;{created_bound} {} \
+                                           links (resting: $b, assumption: $as); {} {} \
                                          $as has concept-id $asid; \
                                          fetch {{ \"id\": $asid }}; ] }};",
+                in_force(point, "$ro", "r"),
                 visible_to_actor("$as", "r", "actor")
             ),
             &names,
@@ -509,7 +490,7 @@ async fn enrich(
                 belief_id: id,
                 verdict,
                 at,
-                entrenchment: entrenchment(doc)?,
+                entrenchment: method(doc)?.tier(),
                 visibility: visibility(doc)?,
                 owners: owners(doc)?,
                 run_id: run_id(doc)?,
@@ -532,7 +513,7 @@ impl HoldingClaim {
             cell: RuleClaimCell {
                 belief_id: field(row, "belief_id")?,
                 technique: technique.concept_id.clone(),
-                entrenchment: entrenchment(row)?,
+                entrenchment: method(row)?.tier(),
                 confidence: opt_f64(row, "confidence")?,
             },
             technique,
@@ -560,11 +541,11 @@ fn summary(
     claims: &[&HoldingClaim],
     declared: &[String],
     evaluated: &BTreeMap<Pair, PairTelemetry>,
-    verdicts: Option<impl Iterator<Item = (DetectionVerdict, Option<Entrenchment>)>>,
+    verdicts: Option<impl Iterator<Item = (DetectionVerdict, Tier)>>,
 ) -> RuleSummary {
     let mut cells: Vec<&RuleClaimCell> = claims.iter().map(|c| &c.cell).collect();
     cells.sort_by(|a, b| {
-        rule_claim_order(
+        strongest_first(
             (
                 a.entrenchment,
                 a.confidence,
@@ -631,25 +612,6 @@ fn rule_status<'a>(
         CellStatus::Blind => RuleStatus::Blind,
         CellStatus::Unassessed | CellStatus::Undetected => RuleStatus::Unassessed,
     }
-}
-
-/// Strongest first: by entrenchment strength (none below `llm`), then higher
-/// confidence (none last), then technique concept id, then belief id.
-fn rule_claim_order(
-    a: (Option<Entrenchment>, Option<f64>, &str, &str),
-    b: (Option<Entrenchment>, Option<f64>, &str, &str),
-) -> Ordering {
-    let strength = |e: Option<Entrenchment>| e.map_or(-1, |e| i16::from(e.strength()));
-    strength(b.0)
-        .cmp(&strength(a.0))
-        .then_with(|| match (a.1, b.1) {
-            (Some(x), Some(y)) => y.total_cmp(&x),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => Ordering::Equal,
-        })
-        .then_with(|| a.2.cmp(b.2))
-        .then_with(|| a.3.cmp(b.3))
 }
 
 /// Descending, with `None` after every value.
@@ -746,66 +708,12 @@ fn platform_telemetry(
     }
 }
 
-/// One `belief-validity` row of a belief.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Interval {
-    vf: DateTime,
-    vt: Option<DateTime>,
-    rf: DateTime,
-    rt: Option<DateTime>,
-}
-
-/// The row an ended claim reports: among the rows the point can see (recorded by its
-/// recorded time, not zero-width), the open ones first, preferring one starting at
-/// or before the point, then the latest start, then the latest recording; with none
-/// open, the latest recorded row.
-fn reference_row(rows: &[Interval], point: &BitemporalPoint) -> Option<Interval> {
-    let tt = point.recorded_at();
-    let seen: Vec<Interval> = rows
-        .iter()
-        .copied()
-        .filter(|r| tt.is_none_or(|tt| r.rf <= tt))
-        .filter(|r| r.rt != Some(r.rf))
-        .collect();
-    let open = |r: &Interval| match (r.rt, tt) {
-        (None, _) => true,
-        (Some(rt), Some(tt)) => rt > tt,
-        (Some(_), None) => false,
-    };
-    let vt = point.valid_at();
-    seen.iter()
-        .copied()
-        .filter(open)
-        .max_by_key(|r| (r.vf <= vt, r.vf, r.rf))
-        .or_else(|| seen.iter().copied().max_by_key(|r| (r.rf, r.vf)))
-}
-
-/// Why a claim ended, from its retraction and supersession stamps the point can
-/// see: the earlier edge, a supersession on a tie, else expiry; with the edge's time.
-fn end_reason(retracted: &[DateTime], superseded: &[DateTime]) -> (EndReason, Option<DateTime>) {
-    let r = retracted.iter().min().copied();
-    let s = superseded.iter().min().copied();
-    match (s, r) {
-        (Some(s), Some(r)) if r < s => (EndReason::Retracted, Some(r)),
-        (Some(s), _) => (EndReason::Superseded, Some(s)),
-        (None, Some(r)) => (EndReason::Retracted, Some(r)),
-        (None, None) => (EndReason::Expired, None),
-    }
-}
-
 fn active_claim(row: &Value) -> Result<ActiveClaim, DetectError> {
-    let mut methods = sub_strings(row, "methods", "m")?;
-    methods.sort();
-    let method = match methods.first() {
-        None => None,
-        Some(m) => Some(DerivationMethod::from_str(m).ok_or_else(|| {
-            DetectError::Malformed(format!("an unknown derivation method `{m}`: {row}"))
-        })?),
-    };
+    let method = method(row)?;
     Ok(ActiveClaim {
         belief_id: field(row, "belief_id")?,
         technique: technique(row)?,
-        entrenchment: entrenchment(row)?,
+        entrenchment: method.tier(),
         confidence: opt_f64(row, "confidence")?,
         visibility: visibility(row)?,
         owners: owners(row)?,
@@ -815,39 +723,41 @@ fn active_claim(row: &Value) -> Result<ActiveClaim, DetectError> {
     })
 }
 
-fn ended_claim(row: &Value, point: &BitemporalPoint) -> Result<EndedClaim, DetectError> {
-    let rows = row
-        .get("rows")
-        .and_then(Value::as_array)
-        .ok_or_else(|| DetectError::Malformed(format!("an ended claim has no rows: {row}")))?
-        .iter()
-        .map(|r| {
-            Ok(Interval {
-                vf: required_dt(r, "vf")?,
-                vt: parse_dt(r, "vt")?,
-                rf: required_dt(r, "rf")?,
-                rt: parse_dt(r, "rt")?,
-            })
-        })
-        .collect::<Result<Vec<_>, DetectError>>()?;
-    let reference = reference_row(&rows, point).ok_or_else(|| {
-        DetectError::Malformed(format!(
-            "an ended claim has no row the point can see: {row}"
-        ))
-    })?;
-    let (reason, ended_recorded_at) = end_reason(&sub_dts(row, "ret")?, &sub_dts(row, "sup")?);
+fn ended_claim(row: &Value) -> Result<EndedClaim, DetectError> {
+    let ending = match list(row, "endings")? {
+        [] => None,
+        [ending] => Some(ending),
+        several => {
+            return Err(DetectError::Malformed(format!(
+                "a claim has {} endings in force, not one: {row}",
+                several.len()
+            )));
+        }
+    };
+    let (reason, effective_at) = match ending {
+        None => (EndReason::Expired, None),
+        Some(ending) => (
+            if list(ending, "successors")?.is_empty() {
+                EndReason::Retracted
+            } else {
+                EndReason::Superseded
+            },
+            parse_dt(ending, "effective_at")?,
+        ),
+    };
     Ok(EndedClaim {
         belief_id: field(row, "belief_id")?,
         technique: technique(row)?,
-        entrenchment: entrenchment(row)?,
+        entrenchment: method(row)?.tier(),
         confidence: opt_f64(row, "confidence")?,
         visibility: visibility(row)?,
         owners: owners(row)?,
         run_id: run_id(row)?,
-        valid_from: reference.vf,
-        valid_to: reference.vt,
+        valid_from: required_dt(row, "valid_from")?,
+        valid_to: effective_at.map_or_else(|| parse_dt(row, "valid_to"), |at| Ok(Some(at)))?,
         reason,
-        ended_recorded_at,
+        edge_id: ending.map(|e| field(e, "edge_id")).transpose()?,
+        ended_recorded_at: ending.map(|e| required_dt(e, "at")).transpose()?,
     })
 }
 
@@ -881,26 +791,17 @@ fn opt_f64(row: &Value, name: &str) -> Result<Option<f64>, DetectError> {
     }
 }
 
-/// The strings `inner` of the documents in the list `key` of `row`.
-fn sub_strings(row: &Value, key: &str, inner: &str) -> Result<Vec<String>, DetectError> {
-    match row.get(key) {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(items)) => items.iter().map(|d| field(d, inner)).collect(),
-        Some(_) => Err(DetectError::Malformed(format!(
-            "a row's `{key}` is not a list: {row}"
-        ))),
-    }
+/// The documents in the list `key` of `row`; an absent list is malformed.
+fn list<'a>(row: &'a Value, key: &str) -> Result<&'a [Value], DetectError> {
+    row.get(key)
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .ok_or_else(|| DetectError::Malformed(format!("a row's `{key}` is not a list: {row}")))
 }
 
-/// The datetimes `at` of the documents in the list `key` of `row`.
-fn sub_dts(row: &Value, key: &str) -> Result<Vec<DateTime>, DetectError> {
-    match row.get(key) {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(items)) => items.iter().map(|d| required_dt(d, "at")).collect(),
-        Some(_) => Err(DetectError::Malformed(format!(
-            "a row's `{key}` is not a list: {row}"
-        ))),
-    }
+/// The strings `inner` of the documents in the list `key` of `row`.
+fn sub_strings(row: &Value, key: &str, inner: &str) -> Result<Vec<String>, DetectError> {
+    list(row, key)?.iter().map(|d| field(d, inner)).collect()
 }
 
 fn owners(row: &Value) -> Result<Vec<String>, DetectError> {
@@ -914,25 +815,15 @@ fn run_id(row: &Value) -> Result<Option<String>, DetectError> {
     Ok(sub_strings(row, "runs", "r")?.into_iter().min())
 }
 
-/// A belief's visibility from its ownership row; none recorded is private.
-fn visibility(row: &Value) -> Result<Visibility, DetectError> {
-    let values = sub_strings(row, "vis", "v")?;
-    let mut widest = Visibility::Private;
-    for v in &values {
-        let parsed = Visibility::from_str(v)
-            .ok_or_else(|| DetectError::Malformed(format!("an unknown visibility `{v}`: {row}")))?;
-        if rank(parsed) > rank(widest) {
-            widest = parsed;
-        }
-    }
-    Ok(widest)
-}
-
-fn rank(v: Visibility) -> u8 {
-    match v {
-        Visibility::Private => 0,
-        Visibility::Team => 1,
-        Visibility::Shared => 2,
+/// A belief's visibility, from its one ownership.
+fn visibility(row: &Value) -> Result<Audience, DetectError> {
+    match sub_strings(row, "vis", "v")?.as_slice() {
+        [v] => Audience::from_str(v)
+            .ok_or_else(|| DetectError::Malformed(format!("an unknown visibility `{v}`: {row}"))),
+        several => Err(DetectError::Malformed(format!(
+            "a belief has {} visibilities, not one: {row}",
+            several.len()
+        ))),
     }
 }
 
@@ -984,14 +875,14 @@ mod tests {
         format!("2026-05-31T{:02}:{:02}:00.000000000", m / 60, m % 60)
     }
 
-    fn claim(logic: &str, belief: &str, tech: &str, entrenchment: Value) -> Value {
+    fn claim(logic: &str, belief: &str, tech: &str, method: &str) -> Value {
         json!({
             "logic_id": logic, "belief_id": belief, "technique_concept_id": tech,
             "attack_id": "T1059.001", "name": "PowerShell", "retired": null,
             "revoked": false, "deprecated": false, "retired_at": null,
-            "entrenchment": entrenchment, "confidence": 0.9,
+            "method": method, "confidence": 0.9,
             "valid_from": ts(0), "owners": [{ "a": "alice" }], "vis": [{ "v": "team" }],
-            "runs": [], "methods": []
+            "runs": [], "valid_to": null, "endings": []
         })
     }
 
@@ -1004,7 +895,7 @@ mod tests {
         let graph = ScriptedReader::new(vec![
             vec![json!({ "id": "detections/a" })],
             vec![json!({ "logic_id": "playbooks/p" })],
-            vec![claim("playbooks/p", "b1", "techniques/t", Value::Null)],
+            vec![claim("playbooks/p", "b1", "techniques/t", "llm-synthesis")],
             vec![],
             vec![],
             probe(),
@@ -1068,7 +959,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_dead_technique_claim_is_unassessed() {
-        let mut dead = claim("detections/a", "b1", "techniques/old", json!("user-stated"));
+        let mut dead = claim("detections/a", "b1", "techniques/old", "human-assertion");
         dead["revoked"] = json!(true);
         let graph = ScriptedReader::new(vec![
             vec![json!({ "id": "detections/a" })],
@@ -1113,13 +1004,13 @@ mod tests {
             vec![json!({ "logic_id": "detections/a" })],
             vec![
                 json!({ "logic_id": "detections/a", "belief_id": "v1", "verdict": "true-positive",
-                        "entrenchment": "user-stated" }),
+                        "method": "human-assertion" }),
                 json!({ "logic_id": "detections/a", "belief_id": "v1", "verdict": "true-positive",
-                        "entrenchment": "user-stated" }),
+                        "method": "human-assertion" }),
                 json!({ "logic_id": "detections/a", "belief_id": "v2", "verdict": "false-positive",
-                        "entrenchment": "llm" }),
+                        "method": "llm-synthesis" }),
                 json!({ "logic_id": "detections/a", "belief_id": "v3", "verdict": "benign-true",
-                        "entrenchment": "llm" }),
+                        "method": "llm-synthesis" }),
             ],
             probe(),
             vec![],
@@ -1156,10 +1047,7 @@ mod tests {
             .iter()
             .map(|t| t.entrenchment)
             .collect();
-        assert_eq!(
-            tiers,
-            [Some(Entrenchment::UserStated), Some(Entrenchment::Llm)]
-        );
+        assert_eq!(tiers, [Tier::UserStated, Tier::Llm]);
     }
 
     /// The list's replies with one verdict row in the window and no claims.
@@ -1176,17 +1064,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_list_refuses_an_unknown_tier() {
+    async fn the_list_refuses_an_unknown_method() {
         let graph = list_script(json!({ "logic_id": "detections/a", "belief_id": "v1",
-                                        "verdict": "true-positive", "entrenchment": "guru" }));
+                                        "verdict": "true-positive", "method": "guru" }));
         let out = detections(&graph, &alice(), &present(), PrecisionWindow::DEFAULT).await;
         graph.discard_rest();
         assert!(matches!(out, Err(DetectError::Malformed(_))), "{out:?}");
     }
 
     #[tokio::test]
-    async fn the_detail_refuses_an_unknown_tier() {
-        let graph = verdict_script(vec![tiered("v1", "true-positive", 1, "guru")], vec![]);
+    async fn the_detail_refuses_an_unknown_method() {
+        let graph = verdict_script(vec![stated("v1", "true-positive", 1, "guru")], vec![]);
         let out = detection(
             &graph,
             &alice(),
@@ -1199,10 +1087,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_reads_fetch_the_verdict_belief_tier() {
-        let fetch = "\"entrenchment\": $b.entrenchment";
+    async fn the_reads_fetch_the_method_of_the_verdict() {
+        let fetch = "\"method\": $b.method";
         let list = list_script(json!({ "logic_id": "detections/a", "belief_id": "v1",
-                                       "verdict": "true-positive", "entrenchment": "llm" }));
+                                       "verdict": "true-positive", "method": "llm-synthesis" }));
         detections(&list, &alice(), &present(), PrecisionWindow::DEFAULT)
             .await
             .expect("detections");
@@ -1210,7 +1098,7 @@ mod tests {
         assert!(in_window.contains(fetch), "{in_window}");
 
         let detail = verdict_script(
-            vec![tiered("v1", "true-positive", 1, "llm")],
+            vec![stated("v1", "true-positive", 1, "llm-synthesis")],
             vec![enrichment("v1")],
         );
         detection(
@@ -1235,17 +1123,17 @@ mod tests {
     }
 
     fn verdict(id: &str, verdict: &str, m: u32) -> Value {
-        json!({ "belief_id": id, "verdict": verdict, "at": ts(m) })
+        json!({ "belief_id": id, "verdict": verdict, "at": ts(m), "method": "llm-synthesis" })
     }
 
-    fn tiered(id: &str, verdict: &str, m: u32, tier: &str) -> Value {
-        json!({ "belief_id": id, "verdict": verdict, "at": ts(m), "entrenchment": tier })
+    fn stated(id: &str, verdict: &str, m: u32, method: &str) -> Value {
+        json!({ "belief_id": id, "verdict": verdict, "at": ts(m), "method": method })
     }
 
     fn enrichment(id: &str) -> Vec<Value> {
         vec![json!({
-            "belief_id": id, "entrenchment": null, "owners": [{ "a": "alice" }],
-            "vis": [], "runs": [{ "r": "run-1" }], "rests_on": []
+            "belief_id": id, "method": "llm-synthesis", "owners": [{ "a": "alice" }],
+            "vis": [{ "v": "private" }], "runs": [{ "r": "run-1" }], "rests_on": []
         })]
     }
 
@@ -1258,8 +1146,12 @@ mod tests {
                     90..110 => "false-positive",
                     _ => "benign-true",
                 };
-                let tier = if i < 10 { "user-stated" } else { "llm" };
-                tiered(&format!("v{i:03}"), v, i, tier)
+                let method = if i < 10 {
+                    "human-assertion"
+                } else {
+                    "llm-synthesis"
+                };
+                stated(&format!("v{i:03}"), v, i, method)
             })
             .collect();
         let kept: Vec<String> = (20..120u32).rev().map(|i| format!("v{i:03}")).collect();
@@ -1303,10 +1195,7 @@ mod tests {
             .iter()
             .map(|t| t.entrenchment)
             .collect();
-        assert_eq!(
-            tiers,
-            [Some(Entrenchment::UserStated), Some(Entrenchment::Llm)]
-        );
+        assert_eq!(tiers, [Tier::UserStated, Tier::Llm]);
         assert_eq!(d.dispositions[0].run_id.as_deref(), Some("run-1"));
         let calls = graph.calls();
         let step2: Vec<String> = calls[calls.len() - 100..]
@@ -1347,8 +1236,8 @@ mod tests {
     async fn two_claims_on_one_technique_share_one_checklist() {
         let graph = ScriptedReader::new(vec![
             vec![
-                claim("detections/a", "b1", "techniques/t", json!("llm")),
-                claim("detections/a", "b2", "techniques/t", json!("user-stated")),
+                claim("detections/a", "b1", "techniques/t", "llm-synthesis"),
+                claim("detections/a", "b2", "techniques/t", "human-assertion"),
             ],
             vec![],
             probe(),
@@ -1395,38 +1284,30 @@ mod tests {
             }
         );
         assert_eq!(d.status, RuleStatus::Covered);
-        assert_eq!(
-            d.claims[0].visibility,
-            gecko_extension_api::Visibility::Team
-        );
+        assert_eq!(d.claims[0].visibility, Audience::Team);
     }
 
-    fn ended(id: &str, rows: Vec<Value>, ret: &[u32], sup: &[u32]) -> Value {
-        let mut c = claim("detections/a", id, "techniques/t", json!("llm"));
-        c["rows"] = Value::Array(rows);
-        c["ret"] = ret.iter().map(|m| json!({ "at": ts(*m) })).collect();
-        c["sup"] = sup.iter().map(|m| json!({ "at": ts(*m) })).collect();
+    /// An ended claim with the window `[0, valid_to)` and its endings in force.
+    fn ended(id: &str, valid_to: Option<u32>, endings: Vec<Value>) -> Value {
+        let mut c = claim("detections/a", id, "techniques/t", "llm-synthesis");
+        c["valid_to"] = json!(valid_to.map(ts));
+        c["endings"] = Value::Array(endings);
         c
     }
 
-    fn row(vf: u32, vt: Option<u32>, rf: u32, rt: Option<u32>) -> Value {
-        json!({ "vf": ts(vf), "vt": vt.map(ts), "rf": ts(rf), "rt": rt.map(ts) })
+    fn ending(at: u32, effective_at: Option<u32>, successors: &[&str]) -> Value {
+        json!({ "edge_id": format!("mem/edge/{at}"), "at": ts(at),
+                "effective_at": effective_at.map(ts),
+                "successors": successors.iter().map(|s| json!({ "id": s })).collect::<Vec<_>>() })
     }
 
     #[tokio::test]
     async fn ended_claims_cap_at_100_newest_first() {
         let mut rows: Vec<Value> = (0..100u32)
-            .map(|i| {
-                ended(
-                    &format!("r{i:03}"),
-                    vec![row(0, None, 0, Some(i + 1))],
-                    &[i + 1],
-                    &[],
-                )
-            })
+            .map(|i| ended(&format!("r{i:03}"), None, vec![ending(i + 1, None, &[])]))
             .collect();
-        rows.push(ended("x1", vec![row(0, Some(5), 0, None)], &[], &[]));
-        rows.push(ended("x2", vec![row(0, Some(6), 0, None)], &[], &[]));
+        rows.push(ended("x1", Some(5), vec![]));
+        rows.push(ended("x2", Some(6), vec![]));
         let graph = ScriptedReader::new(vec![vec![], rows, probe(), vec![], vec![]]);
         let d = detection(
             &graph,
@@ -1448,8 +1329,8 @@ mod tests {
         );
 
         let few = vec![
-            ended("x1", vec![row(0, Some(5), 0, None)], &[], &[]),
-            ended("r1", vec![row(0, None, 0, Some(3))], &[3], &[]),
+            ended("x1", Some(5), vec![]),
+            ended("r1", None, vec![ending(3, None, &[])]),
         ];
         let graph = ScriptedReader::new(vec![vec![], few, probe(), vec![], vec![]]);
         let d = detection(
@@ -1471,23 +1352,60 @@ mod tests {
         assert_eq!(d.ended_claims[1].ended_recorded_at, None);
     }
 
+    /// catches: a reason that ignores the successor, an edge id left out, and a `valid_to`
+    /// that ignores the effective time or loses the end of the window.
     #[test]
-    fn end_reason_is_the_earliest_edge_and_supersession_wins_a_tie() {
-        let t = |m| dt(&ts(m));
-        assert_eq!(
-            end_reason(&[t(600)], &[t(660)]),
-            (EndReason::Retracted, Some(t(600)))
-        );
-        assert_eq!(
-            end_reason(&[t(600)], &[t(600)]),
-            (EndReason::Superseded, Some(t(600)))
-        );
-        assert_eq!(end_reason(&[], &[]), (EndReason::Expired, None));
+    fn an_ended_claim_says_how_it_ended_and_until_when_it_held() {
+        let cases = [
+            (Some(90), vec![], EndReason::Expired, Some(90)),
+            (
+                Some(90),
+                vec![ending(50, None, &[])],
+                EndReason::Retracted,
+                Some(90),
+            ),
+            (
+                None,
+                vec![ending(50, None, &[])],
+                EndReason::Retracted,
+                None,
+            ),
+            (
+                None,
+                vec![ending(50, None, &["b2"])],
+                EndReason::Superseded,
+                None,
+            ),
+            (
+                Some(90),
+                vec![ending(50, Some(40), &["b2"])],
+                EndReason::Superseded,
+                Some(40),
+            ),
+            (
+                Some(90),
+                vec![ending(50, Some(40), &[])],
+                EndReason::Retracted,
+                Some(40),
+            ),
+        ];
+        for (window_end, endings, reason, valid_to) in cases {
+            let row = ended("b1", window_end, endings.clone());
+            let claim = ended_claim(&row).expect("an ended claim");
+            assert_eq!(claim.reason, reason, "{row}");
+            assert_eq!(claim.valid_to, valid_to.map(|m| dt(&ts(m))), "{row}");
+            let recorded = (!endings.is_empty()).then(|| dt(&ts(50)));
+            assert_eq!(claim.ended_recorded_at, recorded, "{row}");
+            let edge = (!endings.is_empty()).then_some("mem/edge/50");
+            assert_eq!(claim.edge_id.as_deref(), edge, "{row}");
+        }
+        let two = ended("b1", None, vec![ending(3, None, &[]), ending(4, None, &[])]);
+        assert!(matches!(ended_claim(&two), Err(DetectError::Malformed(_))));
     }
 
     #[test]
     fn a_technique_retired_at_must_be_a_datetime() {
-        let mut row = claim("detections/a", "b1", "techniques/t", Value::Null);
+        let mut row = claim("detections/a", "b1", "techniques/t", "llm-synthesis");
         assert!(technique(&row).expect("a technique").live);
         row["retired_at"] = json!(ts(5));
         assert!(!technique(&row).expect("a technique").live);
@@ -1497,43 +1415,6 @@ mod tests {
 
     fn dt(s: &str) -> gecko_extension_api::DateTime {
         parse_dt(&json!({ "x": s }), "x").unwrap().unwrap()
-    }
-
-    fn iv(vf: u32, vt: Option<u32>, rf: u32, rt: Option<u32>) -> Interval {
-        Interval {
-            vf: dt(&ts(vf)),
-            vt: vt.map(|m| dt(&ts(m))),
-            rf: dt(&ts(rf)),
-            rt: rt.map(|m| dt(&ts(m))),
-        }
-    }
-
-    #[test]
-    fn ended_claim_valid_to_comes_from_the_reference_row() {
-        let point = BitemporalPoint::AsRecorded {
-            valid_at: dt(&ts(100)),
-            recorded_at: dt(&ts(50)),
-        };
-        // Closed at 60, after the recorded time: it reads as open at the point.
-        let rows = [iv(0, Some(90), 0, Some(60)), iv(0, Some(40), 60, None)];
-        let r = reference_row(&rows, &point).expect("a row");
-        assert_eq!(r.vt, Some(dt(&ts(90))));
-    }
-
-    #[test]
-    fn reference_row_prefers_the_open_row_holding_at_the_point() {
-        let point = BitemporalPoint::Present { now: dt(&ts(100)) };
-        let rows = [
-            iv(200, None, 10, None),
-            iv(20, Some(80), 10, None),
-            iv(10, Some(90), 10, None),
-            iv(0, None, 5, Some(5)),
-        ];
-        let r = reference_row(&rows, &point).expect("a row");
-        assert_eq!((r.vf, r.vt), (dt(&ts(20)), Some(dt(&ts(80)))));
-        let closed = [iv(0, None, 5, Some(7)), iv(0, None, 8, Some(9))];
-        assert_eq!(reference_row(&closed, &point).unwrap().rf, dt(&ts(8)));
-        assert!(reference_row(&[iv(0, None, 5, Some(5))], &point).is_none());
     }
 
     #[tokio::test]

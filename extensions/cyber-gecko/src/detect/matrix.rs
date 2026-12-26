@@ -6,16 +6,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use std::cmp::Ordering;
 
+use gecko_extension_api::ledger::Tier;
 use gecko_extension_api::visibility::visible_to_actor;
-use gecko_extension_api::{ActorId, BitemporalPoint, Entrenchment, GraphReader, GraphValue};
+use gecko_extension_api::{ActorId, BitemporalPoint, GraphReader, GraphValue};
 use serde_json::Value;
 
 use super::overlay;
+use super::point::holds;
 use super::telemetry::{self, PlatformStatus, strings};
 use super::{
     CellStatus, ClaimCell, DetectError, Matrix, MatrixBasis, MatrixCell, MatrixRow, MatrixTactic,
     MatrixTotals, Pair, PlatformCell, ReferenceBasis, RetiredClaim, StatusCounts, field,
-    is_human_verified, live, opt_str, read,
+    is_human_verified, live, method, opt_str, read,
 };
 
 /// What a matrix read asks for beyond the point.
@@ -246,20 +248,28 @@ fn cell_status(status: PlatformStatus) -> CellStatus {
     }
 }
 
-/// Strongest first: by entrenchment strength (none below `llm`), then higher
-/// confidence (none last), then logic id, then belief id.
-pub(crate) fn claim_order(a: &ClaimCell, b: &ClaimCell) -> Ordering {
-    let strength = |c: &ClaimCell| c.entrenchment.map_or(-1, |e| i16::from(e.strength()));
-    strength(b)
-        .cmp(&strength(a))
-        .then_with(|| match (a.confidence, b.confidence) {
+/// Strongest first: by tier, then higher confidence (none last), then the two ids in turn.
+pub(crate) fn strongest_first(
+    a: (Tier, Option<f64>, &str, &str),
+    b: (Tier, Option<f64>, &str, &str),
+) -> Ordering {
+    b.0.cmp(&a.0)
+        .then_with(|| match (a.1, b.1) {
             (Some(x), Some(y)) => y.total_cmp(&x),
             (Some(_), None) => Ordering::Less,
             (None, Some(_)) => Ordering::Greater,
             (None, None) => Ordering::Equal,
         })
-        .then_with(|| a.logic_id.cmp(&b.logic_id))
-        .then_with(|| a.belief_id.cmp(&b.belief_id))
+        .then_with(|| a.2.cmp(b.2))
+        .then_with(|| a.3.cmp(b.3))
+}
+
+/// [`strongest_first`] over cells, by logic id and then belief id.
+pub(crate) fn claim_order(a: &ClaimCell, b: &ClaimCell) -> Ordering {
+    strongest_first(
+        (a.entrenchment, a.confidence, &a.logic_id, &a.belief_id),
+        (b.entrenchment, b.confidence, &b.logic_id, &b.belief_id),
+    )
 }
 
 fn count<'a>(cells: impl Iterator<Item = &'a MatrixCell>) -> StatusCounts {
@@ -320,9 +330,9 @@ async fn point_claims(
                          \"technique_concept_id\": $t.concept-id, \
                          \"retired\": $t.retired-attack-id, \"revoked\": $t.revoked, \
                          \"deprecated\": $t.deprecated, \"retired_at\": $t.retired-at, \
-                         \"entrenchment\": $b.entrenchment, \"confidence\": $b.confidence }};",
+                         \"method\": $b.method, \"confidence\": $b.confidence }};",
                 point.given_decls(),
-                point.holds_clause("$b"),
+                holds(point, "$b", "h"),
                 visible_to_actor("$b", "c", "actor")
             ),
             &names,
@@ -334,17 +344,11 @@ async fn point_claims(
             let flag =
                 |name: &str| Ok::<_, DetectError>(typed(row, name, Value::as_bool)? == Some(true));
             let retired_at = typed(row, "retired_at", Value::as_str)?.is_some();
-            let entrenchment = match opt_str(row, "entrenchment") {
-                None => None,
-                Some(e) => Some(Entrenchment::from_str(&e).ok_or_else(|| {
-                    DetectError::Malformed(format!("an unknown entrenchment `{e}`: {row}"))
-                })?),
-            };
             Ok(PointClaim {
                 cell: ClaimCell {
                     belief_id: field(row, "belief_id")?,
                     logic_id: field(row, "logic_id")?,
-                    entrenchment,
+                    entrenchment: method(row)?.tier(),
                     confidence: typed(row, "confidence", Value::as_f64)?,
                 },
                 technique: field(row, "technique_concept_id")?,
@@ -961,7 +965,7 @@ mod tests {
     // ── matrix(): claims, strength, status and counts ──
 
     use chrono::TimeZone;
-    use gecko_extension_api::{ActorId, BitemporalPoint, ClaimsBasis, Entrenchment};
+    use gecko_extension_api::{ActorId, BitemporalPoint, ClaimsBasis};
 
     fn now() -> chrono::DateTime<chrono::Utc> {
         chrono::Utc.with_ymd_and_hms(2026, 12, 6, 0, 0, 0).unwrap()
@@ -971,16 +975,10 @@ mod tests {
         BitemporalPoint::Present { now: now() }
     }
 
-    fn claim(
-        belief: &str,
-        logic: &str,
-        technique: &str,
-        ent: Option<&str>,
-        conf: Option<f64>,
-    ) -> Value {
+    fn claim(belief: &str, logic: &str, technique: &str, method: &str, conf: Option<f64>) -> Value {
         json!({ "belief_id": belief, "logic_id": logic, "technique_concept_id": technique,
                 "retired": null, "revoked": null, "deprecated": null, "retired_at": null,
-                "entrenchment": ent, "confidence": conf })
+                "method": method, "confidence": conf })
     }
 
     fn platform(p: &str) -> Value {
@@ -1041,30 +1039,27 @@ mod tests {
     #[tokio::test]
     async fn strength_does_not_depend_on_row_order() {
         let rows = vec![
-            claim("b1", "logic/a", "t", Some("llm"), Some(0.9)),
-            claim("b2", "logic/b", "t", Some("user-stated"), Some(0.6)),
-            claim("b3", "logic/c", "t", None, None),
+            claim("b1", "logic/a", "t", "llm-synthesis", Some(0.9)),
+            claim("b2", "logic/b", "t", "human-assertion", Some(0.6)),
+            claim("b3", "logic/c", "t", "llm-synthesis", None),
         ];
         for rows in [rows.clone(), rows.into_iter().rev().collect()] {
             let m = run(&script(one_column(), rows, vec![], vec![]), &present()).await;
             let t = cell(&m, "t");
             assert_eq!(beliefs(t), ["b2", "b1", "b3"]);
             assert_eq!(t.strongest.as_ref(), t.claims.first());
-            assert_eq!(
-                t.strongest.as_ref().unwrap().entrenchment,
-                Some(Entrenchment::UserStated)
-            );
+            assert_eq!(t.strongest.as_ref().unwrap().entrenchment, Tier::UserStated);
             assert!(t.human_verified);
             assert_eq!(t.rule_count, 3);
         }
     }
 
     #[tokio::test]
-    async fn none_entrenchment_and_confidence_rank_last() {
+    async fn a_claim_without_confidence_ranks_last_within_its_tier() {
         let rows = vec![
-            claim("b1", "logic/a", "t", None, Some(0.9)),
-            claim("b2", "logic/b", "t", Some("llm"), None),
-            claim("b3", "logic/c", "t", Some("llm"), Some(0.5)),
+            claim("b1", "logic/a", "t", "llm-synthesis", Some(0.9)),
+            claim("b2", "logic/b", "t", "external-tool", None),
+            claim("b3", "logic/c", "t", "external-tool", Some(0.5)),
         ];
         let m = run(&script(one_column(), rows, vec![], vec![]), &present()).await;
         assert_eq!(beliefs(cell(&m, "t")), ["b3", "b2", "b1"]);
@@ -1073,10 +1068,10 @@ mod tests {
     #[tokio::test]
     async fn equal_strength_ranks_by_confidence_then_logic_then_belief_id() {
         let rows = vec![
-            claim("b1", "logic/a", "t", Some("user-stated"), Some(0.5)),
-            claim("b2", "logic/b", "t", Some("user-stated"), Some(0.9)),
-            claim("b4", "logic/a", "t", Some("user-stated"), Some(0.5)),
-            claim("b3", "logic/a", "t", Some("user-stated"), Some(0.5)),
+            claim("b1", "logic/a", "t", "human-assertion", Some(0.5)),
+            claim("b2", "logic/b", "t", "human-assertion", Some(0.9)),
+            claim("b4", "logic/a", "t", "human-assertion", Some(0.5)),
+            claim("b3", "logic/a", "t", "human-assertion", Some(0.5)),
         ];
         for rows in [rows.clone(), rows.into_iter().rev().collect()] {
             let m = run(&script(one_column(), rows, vec![], vec![]), &present()).await;
@@ -1089,7 +1084,7 @@ mod tests {
 
     #[tokio::test]
     async fn tactic_counts_include_sub_techniques() {
-        let rows = vec![claim("b1", "logic/a", "sub", Some("llm"), None)];
+        let rows = vec![claim("b1", "logic/a", "sub", "llm-synthesis", None)];
         let m = run(&script(one_column(), rows, vec![], vec![]), &present()).await;
         assert_eq!(
             m.tactics[0].counts,
@@ -1105,7 +1100,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_claimed_cell_lists_its_platform_statuses() {
-        let rows = vec![claim("b1", "logic/a", "t", Some("llm"), None)];
+        let rows = vec![claim("b1", "logic/a", "t", "llm-synthesis", None)];
         // The evaluator finds no live analytic for either pair (the scripted
         // reader answers a batched read once per row).
         let m = run(
@@ -1140,8 +1135,8 @@ mod tests {
     #[tokio::test]
     async fn ai_only_is_not_human_verified() {
         let rows = vec![
-            claim("b1", "logic/a", "t", Some("llm"), Some(0.4)),
-            claim("b2", "logic/b", "t", Some("llm"), Some(0.3)),
+            claim("b1", "logic/a", "t", "llm-synthesis", Some(0.4)),
+            claim("b2", "logic/b", "t", "llm-synthesis", Some(0.3)),
         ];
         let m = run(&script(one_column(), rows, vec![], vec![]), &present()).await;
         let t = cell(&m, "t");
@@ -1160,7 +1155,7 @@ mod tests {
 
     #[tokio::test]
     async fn no_declared_platforms_is_unassessed_with_a_note() {
-        let rows = vec![claim("b1", "logic/a", "t", Some("llm"), None)];
+        let rows = vec![claim("b1", "logic/a", "t", "llm-synthesis", None)];
         let m = run(&script(one_column(), rows, vec![], vec![]), &present()).await;
         assert_eq!(cell(&m, "t").status, CellStatus::Unassessed);
         assert!(m.declared_platforms.is_empty());
@@ -1187,7 +1182,7 @@ mod tests {
     #[tokio::test]
     async fn a_claim_on_a_retired_technique_is_counted_not_celled() {
         let retired = |belief: &str| {
-            let mut c = claim(belief, "logic/a", "old", Some("llm"), None);
+            let mut c = claim(belief, "logic/a", "old", "llm-synthesis", None);
             c["revoked"] = json!(true);
             c["retired"] = json!("T9999");
             c
@@ -1231,7 +1226,7 @@ mod tests {
             ("confidence", json!("high")),
             ("retired_at", json!(true)),
         ] {
-            let mut row = claim("b1", "logic/a", "t", Some("llm"), Some(0.5));
+            let mut row = claim("b1", "logic/a", "t", "llm-synthesis", Some(0.5));
             row[name] = value;
             let graph = script(one_column(), vec![row], vec![], vec![]);
             let got = matrix(
@@ -1259,7 +1254,7 @@ mod tests {
             technique_tactics: vec![tt("t", "ta1"), tt("t", "ta2")],
             ..Fx::default()
         };
-        let rows = vec![claim("b1", "logic/a", "t", Some("llm"), None)];
+        let rows = vec![claim("b1", "logic/a", "t", "llm-synthesis", None)];
         let m = run(&script(fx, rows, vec![], vec![]), &present()).await;
         assert_eq!(
             m.totals.counts,

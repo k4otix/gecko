@@ -1,6 +1,7 @@
 # TypeDB functions backing the detect host imports. This file is concatenated
 # after cyber_schema.tql under the same `define`, so it may reference every type
-# declared there (and the core mem `belief` and its `holds-at`).
+# declared there, and the ledger's `belief`. Before that, src/lib.rs replaces each
+# `<holds: ...>` with the ledger's clause for a belief that holds.
 
 # live techniques with NO detection claim holding at $now — the coverage gap list
 fun undetected-techniques($now: datetime) -> { attack-pattern } @doc("The coverage-gap list: live ATT&CK techniques with no detection claim holding at world time $now against them."):
@@ -10,7 +11,7 @@ fun undetected-techniques($now: datetime) -> { attack-pattern } @doc("The covera
         not { $t has deprecated true; };
         not { $t has retired-at $tra; };
         not { technique-detection (detected-technique: $t, detection-claim: $b);
-              true == holds-at($b, $now); };
+              <holds: $b at $now> };
     return { $t };
 
 # Liveness: every function below skips a strategy, analytic, data component or
@@ -68,7 +69,7 @@ fun has-live-requirement($a: analytic) -> boolean @doc("True iff analytic $a has
 fun claim-platforms($now: datetime) -> { concept, attack-pattern, string, string } @doc("One row per detection claim holding at world time $now and declared platform: the detecting logic, its technique, the platform, and whether the technique's live analytic there is blind, covered or absent (unassessed)."):
     match
         technique-detection (detecting-logic: $d, detected-technique: $t, detection-claim: $b);
-        true == holds-at($b, $now);
+        <holds: $b at $now>
         $e isa monitored-environment, has platform $p;
         not { $e has revoked true; };
         not { $e has deprecated true; };

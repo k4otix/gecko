@@ -1,13 +1,11 @@
-//! A scripted [`GraphReader`] and a recording [`BeliefEdgeWriter`] for detect's
+//! A scripted [`GraphReader`] and a recording [`LedgerEdgeWriter`] for detect's
 //! unit tests.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
-use gecko_extension_api::{
-    BeliefDraft, BeliefEdge, BeliefEdgeWriter, Carry, DerivationMethod, EpistemicError,
-    GraphReader, GraphValue, MemId, RunContext, SupersedeMode, Superseded,
-};
+use gecko_extension_api::ledger::{Draft, EdgedEnd, Ended, LedgerEdgeWriter};
+use gecko_extension_api::{BeliefEdge, EpistemicError, GraphReader, GraphValue, MemId, RunContext};
 use serde_json::Value;
 
 /// Answers each read with the next scripted rows, and panics on a read past the
@@ -71,84 +69,52 @@ impl GraphReader for ScriptedReader {
     }
 }
 
-/// One `supersede_belief_with_edges` call, as [`RecordingEdges`] saw it.
-#[derive(Debug, Clone)]
-pub(crate) struct SupersedeCall {
-    pub(crate) old: MemId,
-    pub(crate) draft: BeliefDraft,
-    pub(crate) reason: String,
-    pub(crate) mode: SupersedeMode,
-    pub(crate) method: DerivationMethod,
-    pub(crate) evidence: Vec<MemId>,
-    pub(crate) edges: Vec<BeliefEdge>,
-    pub(crate) dropped: Vec<String>,
-    pub(crate) carry: Carry,
-}
-
-/// A belief-edge writer that records each supersede and answers it with the
-/// successor id [`RecordingEdges::SUCCESSOR`] in the mode asked for. An assert
+/// An edge writer that records each ending and answers it with the successor id
+/// [`RecordingEdges::SUCCESSOR`] and the edge id [`RecordingEdges::EDGE`]. An assert
 /// panics: no test using it expects one.
 #[derive(Default)]
 pub(crate) struct RecordingEdges {
-    supersedes: Mutex<Vec<SupersedeCall>>,
+    ended: Mutex<Vec<EdgedEnd>>,
 }
 
 impl RecordingEdges {
-    /// The id every recorded supersede returns for its new belief.
+    /// The id every recorded ending returns for its new belief.
     pub(crate) const SUCCESSOR: &'static str = "mem/belief/successor";
+    /// The id every recorded ending returns for its edge.
+    pub(crate) const EDGE: &'static str = "mem/edge/ending";
 
-    /// Every supersede so far, in order.
-    pub(crate) fn supersedes(&self) -> Vec<SupersedeCall> {
-        self.supersedes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+    /// Every ending so far, in order.
+    pub(crate) fn ended(&self) -> Vec<EdgedEnd> {
+        self.ended.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
 #[async_trait::async_trait]
-impl BeliefEdgeWriter for RecordingEdges {
-    async fn assert_belief_with_edges(
+impl LedgerEdgeWriter for RecordingEdges {
+    async fn assert_with_edges(
         &self,
         _ctx: &RunContext,
-        _draft: BeliefDraft,
-        _evidence: &[MemId],
-        _method: DerivationMethod,
+        _draft: Draft,
         _edges: &[BeliefEdge],
     ) -> Result<MemId, EpistemicError> {
         panic!("no assert expected")
     }
 
-    async fn supersede_belief_with_edges(
+    async fn end_with_edges(
         &self,
         _ctx: &RunContext,
-        old: MemId,
-        draft: BeliefDraft,
-        reason: &str,
-        mode: SupersedeMode,
-        method: DerivationMethod,
-        evidence: &[MemId],
-        edges: &[BeliefEdge],
-        dropped: &[&str],
-        carry: Carry,
-    ) -> Result<Superseded, EpistemicError> {
-        self.supersedes
+        req: EdgedEnd,
+    ) -> Result<Ended, EpistemicError> {
+        let id = req.end.id.clone();
+        self.ended
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(SupersedeCall {
-                old,
-                draft,
-                reason: reason.to_string(),
-                mode,
-                method,
-                evidence: evidence.to_vec(),
-                edges: edges.to_vec(),
-                dropped: dropped.iter().map(|d| d.to_string()).collect(),
-                carry,
-            });
-        Ok(Superseded {
-            id: MemId::new(Self::SUCCESSOR),
-            mode,
+            .push(req);
+        Ok(Ended {
+            id,
+            edge: Self::EDGE.into(),
+            successor: Some(MemId::new(Self::SUCCESSOR)),
+            effective_at: None,
         })
     }
 }
