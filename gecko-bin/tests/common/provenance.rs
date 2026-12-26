@@ -1,19 +1,11 @@
-//! The ownership and provenance a raw-seeded memory item needs to commit. Included
-//! with `#[path = "common/provenance.rs"] mod provenance;`.
+//! What a raw-seeded memory item needs to commit. Included with
+//! `#[path = "common/provenance.rs"] mod provenance;`.
 //!
-//! The schema requires every memory item to play `ownership:owned` exactly once and
-//! `source-link:memory` at least once. [`seed_provenance`] matches the whole
-//! database, not only the items the open transaction inserted: every memory item
-//! that lacks an ownership gets one by the seed agent, always with `private`
-//! visibility (production writers set a visibility only on beliefs), and every one
-//! that lacks a source-link gets one to the seed `doc-run` tagged with an
-//! `origin-kind`. The schema also requires every belief to own `salience`,
-//! `base-activation` and `last-access`, and to have a `belief-validity` interval;
-//! each belief lacking one gets the value of [`SEED_TIME`] or the writer's default,
-//! and each belief with no interval gets one open interval valid and recorded from
-//! [`SEED_TIME`].
-//!
-//! Its twin is `core/mem-gecko/tests/common/provenance.rs`; keep the two files identical.
+//! The schema requires of every memory item a stamp, one owner and a source, and of every
+//! belief a text, a method and the start of its window. [`seed_provenance`] matches the whole
+//! database, not only the items the open transaction inserted, and gives each item what it
+//! lacks: [`SEED_TIME`], a `private` ownership by [`SEED_AGENT`], and a source-link to
+//! [`SEED_RUN`].
 
 use gecko_extension_api::{GraphValue, GraphWrite};
 
@@ -23,29 +15,13 @@ pub const SEED_AGENT: &str = "seed-agent";
 /// The run every raw-seeded memory item is sourced from.
 pub const SEED_RUN: &str = "seed-run";
 
-/// The `last-access` of a raw-seeded belief that has none, and the start of its
-/// seeded interval on both time axes.
+/// The stamp of a raw-seeded item, and the start of a raw-seeded belief's window.
 pub const SEED_TIME: &str = "2026-01-01T00:00:00";
 
-/// Writes that give every memory item in the database lacking an ownership a
-/// `private` one by [`SEED_AGENT`], every one lacking a source-link one to
-/// [`SEED_RUN`], and every belief its missing required fields and, when it has none,
-/// an interval. Run them in the transaction that inserts the raw items, before its
-/// commit. The twin of this function is in `core/mem-gecko/tests/common/provenance.rs`.
+/// Writes that complete every memory item in the database. Run them in the transaction that
+/// inserts the raw items, before its commit.
 pub fn seed_provenance() -> Vec<GraphWrite> {
-    let mut writes = seed_fields();
-    writes.push(GraphWrite::single(
-        "given $t: datetime; \
-         match $b isa belief; not { belief-validity (subject: $b); }; \
-         insert belief-validity (subject: $b), has valid-from == $t, has recorded-from == $t;",
-        vec!["t".into()],
-        vec![GraphValue::Datetime(seed_time())],
-    ));
-    writes
-}
-
-/// The ownership, source-link and required belief fields of [`seed_provenance`].
-fn seed_fields() -> Vec<GraphWrite> {
+    let time = || GraphValue::Datetime(seed_time());
     vec![
         GraphWrite::single(
             "given $aid: string; put $ag isa agent, has agent-id == $aid;",
@@ -53,9 +29,13 @@ fn seed_fields() -> Vec<GraphWrite> {
             vec![GraphValue::from(SEED_AGENT)],
         ),
         GraphWrite::single(
-            "given $rid: string; put $run isa doc-run, has run-id == $rid;",
-            vec!["rid".into()],
-            vec![GraphValue::from(SEED_RUN)],
+            "given $rid: string, $aid: string, $class: string, $kind: string; \
+             put $run isa doc-run, has run-id == $rid, has run-actor == $aid, \
+                 has actor-class == $class, has run-kind == $kind;",
+            vec!["rid".into(), "aid".into(), "class".into(), "kind".into()],
+            [SEED_RUN, SEED_AGENT, "agent", "test-seed"]
+                .map(GraphValue::from)
+                .to_vec(),
         ),
         GraphWrite::single(
             "given $aid: string, $vis: string; \
@@ -75,9 +55,15 @@ fn seed_fields() -> Vec<GraphWrite> {
             vec!["rid".into(), "kind".into()],
             vec![GraphValue::from(SEED_RUN), GraphValue::from("test-seed")],
         ),
-        belief_default("salience", "double", GraphValue::Double(0.5)),
-        belief_default("base-activation", "double", GraphValue::Double(1.0)),
-        belief_default("last-access", "datetime", GraphValue::Datetime(seed_time())),
+        default("memory-item", "created-at", "datetime", time()),
+        default("belief", "valid-from", "datetime", time()),
+        default("belief", "title", "string", GraphValue::from("a seed")),
+        default(
+            "belief",
+            "method",
+            "string",
+            GraphValue::from("llm-synthesis"),
+        ),
     ]
 }
 
@@ -88,13 +74,13 @@ fn seed_time() -> gecko_extension_api::DateTime {
         .and_utc()
 }
 
-/// A write giving every belief that lacks `attr` the value `value` of type `ty`.
-fn belief_default(attr: &str, ty: &str, value: GraphValue) -> GraphWrite {
+/// A write giving every `kind` that lacks `attr` the value `value` of type `ty`.
+fn default(kind: &str, attr: &str, ty: &str, value: GraphValue) -> GraphWrite {
     GraphWrite::single(
         format!(
             "given $v: {ty}; \
-             match $b isa belief; not {{ $b has {attr} $x; }}; \
-             insert $b has {attr} == $v;"
+             match $m isa {kind}; not {{ $m has {attr} $x; }}; \
+             insert $m has {attr} == $v;"
         ),
         vec!["v".into()],
         vec![value],

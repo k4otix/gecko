@@ -45,7 +45,7 @@ async-trait = "0.1"
 gecko-engine = { path = "../core/gecko-engine" }
 gecko-semantic-index = { path = "../core/gecko-semantic-index" }
 gecko-extension-api = { path = "../core/gecko-extension-api" }
-mem-gecko = { path = "../core/mem-gecko" }
+gecko-ledger = { path = "../core/gecko-ledger" }
 serde_yaml.workspace = true
 tempfile = "3.27.0"
 uuid = { workspace = true, features = ["v4"] }

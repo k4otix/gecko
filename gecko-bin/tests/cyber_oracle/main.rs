@@ -1,25 +1,27 @@
 //! A live-TypeDB parity oracle for cyber detection: random whole detection graphs and
 //! bitemporal claims are written to TypeDB, and a pure-Rust reference evaluator
 //! predicts `claim-platforms`, `undetected-techniques`, `claim_platform_statuses`,
-//! `coverage_gaps`, `blinded` and `recommend_sources` (design:
-//! `2026-12-08-n38b-cyber-parity-oracle-design.md`).
+//! `coverage_gaps`, `blinded`, `recommend_sources` and the beliefs in the workbench reads.
 //!
 //! One throwaway database on `localhost:1729` (admin/password) holds every case; it is
 //! wiped before each one and dropped when the binary's tests end. The real `gecko`
 //! database is never touched.
+
 #![cfg(feature = "cyber")]
 
 mod check;
+#[path = "../common/cyber_ledger.rs"]
+mod common;
 mod coverage;
 mod graph;
 mod harness;
 mod model;
 mod plan_check;
+mod workbench;
 
 use chrono::{DateTime, TimeZone, Utc};
-use gecko_extension_api::{
-    BeliefDraft, DerivationMethod, GraphStore, GraphValue, ProvenanceSource, RunContext,
-};
+use gecko_extension_api::ledger::{ActorClass, Draft, Method};
+use gecko_extension_api::{GraphStore, GraphValue, ProvenanceSource, RunContext};
 use proptest::test_runner::{Config, RngSeed};
 
 use harness::Db;
@@ -31,9 +33,8 @@ const ORACLE_SEED: u64 = 0x6e33_3862_6379_6265;
 pub const DEFAULT_CASES: u32 = 64;
 
 /// The oracle's proptest config: a fixed seed, no regression files, and
-/// `default_cases` unless `PROPTEST_CASES` is set (the rule of the memory oracle's
-/// `oracle_config` in `core/mem-gecko/tests/memory_oracle/main.rs`), with shrinking
-/// bounded so a failure against live TypeDB stays short.
+/// `default_cases` unless `PROPTEST_CASES` is set, with shrinking bounded so a failure
+/// against live TypeDB stays short.
 pub fn oracle_config(default_cases: u32) -> Config {
     let mut cfg = Config {
         rng_seed: RngSeed::Fixed(ORACLE_SEED),
@@ -67,29 +68,20 @@ fn the_reset_leaves_no_instances() {
             )])
             .await
             .expect("a concept");
-        let (_, edges) = db.claim_writer_at(now()).await.expect("a writer");
+        db.init().await.expect("the head");
+        let (ledger, _) = db.claim_writer_at(now()).await.expect("a writer");
         let ctx = RunContext::new(
             gecko_extension_api::ActorId::new("oracle-w0"),
             ProvenanceSource::Manual,
             now(),
-        );
-        edges
-            .assert_belief_with_edges(
-                &ctx,
-                BeliefDraft {
-                    text: "a belief".into(),
-                    visibility: None,
-                    confidence: Some(0.9),
-                    entrenchment: None,
-                    valid_from: None,
-                    valid_to: None,
-                },
-                &[],
-                DerivationMethod::HumanAssertion,
-                &[],
-            )
-            .await
-            .expect("assert");
+        )
+        .with_class(ActorClass::Human);
+        let draft = Draft {
+            text: "a belief".into(),
+            method: Some(Method::HumanAssertion),
+            ..Draft::default()
+        };
+        ledger.assert(&ctx, draft).await.expect("assert");
         let (entities, relations) = db.counts().await.expect("counts");
         assert!(entities > 0 && relations > 0, "the write left instances");
         db.reset().await.expect("reset");
@@ -115,9 +107,10 @@ fn the_guard_drops_the_database_after_a_panic() {
 }
 
 /// A small graph holding one claim in every state, on a live technique and on one
-/// retired after the claims.
+/// retired after the claims, and one verdict in every state, resting on them.
 pub fn hand_graph() -> graph::GenGraph {
-    use gecko_extension_api::Visibility as V;
+    use cyber_gecko::detect::DetectionVerdict;
+    use gecko_extension_api::ledger::Audience as A;
     use graph::*;
     let states = [
         ClaimState::Holding { bounded: false },
@@ -128,6 +121,16 @@ pub fn hand_graph() -> graph::GenGraph {
         ClaimState::Corrected,
         ClaimState::WorldChangePast,
         ClaimState::WorldChangeFuture,
+        ClaimState::RetractionWithdrawn,
+        ClaimState::CorrectionWithdrawn,
+        ClaimState::WorldChangeWithdrawn,
+    ];
+    let verdicts = [
+        VerdictState::Holding,
+        VerdictState::Old,
+        VerdictState::Future,
+        VerdictState::Retracted,
+        VerdictState::RetractionWithdrawn,
     ];
     let technique = |lifecycle| GenTechnique {
         lifecycle,
@@ -186,8 +189,30 @@ pub fn hand_graph() -> graph::GenGraph {
                 writer: i % 2,
                 logic: i % 2,
                 technique: i % 2,
-                visibility: [V::Private, V::Team, V::Shared][i % 3],
+                visibility: [A::Private, A::Team, A::Team][i % 3],
                 state,
+            })
+            .collect(),
+        // Claims 0 and 1 are the writers' own, and claim 2 a team's.
+        verdicts: verdicts
+            .iter()
+            .enumerate()
+            .map(|(i, &state)| GenVerdict {
+                writer: i % 2,
+                logic: 0,
+                visibility: A::Team,
+                verdict: DetectionVerdict::ALL[i % 3],
+                state,
+                assumptions: vec![
+                    GenAssumption {
+                        claim: i % 2,
+                        withdrawn: false,
+                    },
+                    GenAssumption {
+                        claim: 2,
+                        withdrawn: true,
+                    },
+                ],
             })
             .collect(),
         motif: Motif::StaleFallback,
@@ -211,8 +236,10 @@ fn an_inserted_graph_reads_back() {
     let rt = db.rt.clone();
     let g = hand_graph();
     rt.block_on(async {
+        db.init().await.expect("the head");
         db.insert_structure(&g).await.expect("structure");
-        let beliefs = db.write_claims(&g).await.expect("claims");
+        let claims = db.write_claims(&g).await.expect("claims");
+        let verdicts = db.write_verdicts(&g, &claims).await.expect("verdicts");
         db.retire_after_claims(&g).await.expect("retire");
         let store = db.store();
         let read = |q: &'static str| {
@@ -231,7 +258,9 @@ fn an_inserted_graph_reads_back() {
             ("strategy-detects", 2),
             ("strategy-analytic", 1),
             ("technique-tactic", 2),
-            ("technique-detection", 8),
+            ("technique-detection", 11),
+            ("alert-disposition", 5),
+            ("rests-on", 10),
         ] {
             let q = format!("match $t label {kind}; $x isa $t; fetch {{ \"t\": $t }};");
             let rows = store.read(&q, &[], &[]).await.expect("count");
@@ -246,37 +275,59 @@ fn an_inserted_graph_reads_back() {
             retired,
             vec![serde_json::json!({ "aid": null, "rid": "T0001", "rev": true })]
         );
-        for (i, c) in g.claims.iter().enumerate() {
+        let claims = g
+            .claims
+            .iter()
+            .enumerate()
+            .map(|(i, c)| model::BeliefModel::claim(i, c.state))
+            .zip(&claims);
+        let verdicts = g
+            .verdicts
+            .iter()
+            .enumerate()
+            .map(|(i, v)| model::BeliefModel::verdict(i, v.state))
+            .zip(&verdicts);
+        for (want, written) in claims.chain(verdicts) {
             let rows = store
                 .read(
                     "given $id: string; \
                      match $b isa belief, has concept-id $bc; $bc == $id; \
-                           $v isa belief-validity, links (subject: $b); \
-                     fetch { \"vf\": $v.valid-from, \"vt\": $v.valid-to, \"rt\": $v.recorded-to };",
+                     fetch { \"stamp\": $b.created-at, \"vf\": $b.valid-from, \"vt\": $b.valid-to, \
+                       \"endings\": [ match $e isa ending, links (ended: $b); \
+                         fetch { \"at\": $e.created-at, \"eff\": $e.effective-at, \
+                           \"withdrawn\": [ match $w isa withdrawal, links (withdrawn: $e); \
+                             fetch { \"at\": $w.created-at }; ] }; ] };",
                     &["id".into()],
-                    &[GraphValue::from(beliefs[i].0.as_str())],
+                    &[GraphValue::from(written.id.0.as_str())],
                 )
                 .await
-                .expect("validity rows");
-            let mut got: Vec<(DateTime<Utc>, Option<DateTime<Utc>>, bool)> = rows
+                .expect("a belief");
+            let [got] = rows.as_slice() else {
+                panic!("one belief: {rows:?}")
+            };
+            assert_eq!(parse_time(&got["stamp"]), Some(want.stamp), "{want:?}");
+            assert_eq!(parse_time(&got["vf"]), Some(want.valid_from), "{want:?}");
+            assert_eq!(parse_time(&got["vt"]), want.valid_to, "{want:?}");
+            let endings: Vec<_> = got["endings"]
+                .as_array()
+                .expect("endings")
                 .iter()
-                .map(|r| {
+                .map(|e| {
                     (
-                        parse_time(&r["vf"]).expect("valid-from"),
-                        (!r["vt"].is_null()).then(|| parse_time(&r["vt"]).expect("valid-to")),
-                        !r["rt"].is_null(),
+                        parse_time(&e["at"]),
+                        parse_time(&e["eff"]),
+                        parse_time(&e["withdrawn"][0]["at"]),
                     )
                 })
                 .collect();
-            let mut want: Vec<(DateTime<Utc>, Option<DateTime<Utc>>, bool)> =
-                model::ClaimModel::new(i, c.state)
-                    .rows
-                    .iter()
-                    .map(|r| (r.valid_from, r.valid_to, r.recorded_to.is_some()))
-                    .collect();
-            got.sort();
-            want.sort();
-            assert_eq!(got, want, "claim {i} {:?}", c.state);
+            let ending = want.ending.map(|e| {
+                let eff = match e.how {
+                    model::FollowUp::WorldChange { eff } => Some(eff),
+                    _ => None,
+                };
+                (Some(e.at), eff, e.withdrawn_at)
+            });
+            assert_eq!(endings, Vec::from_iter(ending), "{want:?}");
         }
     });
 }
@@ -435,7 +486,6 @@ fn dead_db() -> Db {
             "cyberoracle_unreachable",
         ))),
         name: "cyberoracle_unreachable".to_string(),
-        registry: harness::registry(),
     }
 }
 

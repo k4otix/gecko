@@ -19,11 +19,11 @@ use serde_json::{Value, json};
 mod common;
 use common::TestDb;
 
-/// A playbook that derives one belief with `text` and outputs its id.
+/// A playbook that asserts one belief with `text` and outputs its id.
 fn derive_playbook(text: &str) -> String {
     format!(
-        "---\ntype: playbook\ntitle: Rig derive\nengine: quickjs\nscopes: [mem:derive]\n---\n\n\
-         # Rig derive\n\n```javascript\nconst b = mem.derive({}, []);\n({{ id: b.id }})\n```\n",
+        "---\ntype: playbook\ntitle: Rig derive\nengine: quickjs\nscopes: [mem:assert]\n---\n\n\
+         # Rig derive\n\n```javascript\nconst b = mem.assert({}, []);\n({{ id: b.id }})\n```\n",
         serde_json::to_string(text).expect("a string serializes")
     )
 }

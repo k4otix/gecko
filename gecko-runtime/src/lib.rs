@@ -66,26 +66,26 @@ pub use gecko_engine::sandbox::RunCancel;
 pub use gecko_engine::sandbox::engine::FailureKind;
 pub use gecko_engine::sandbox::wasm_executor::MAX_RUN_ARGS_LEN;
 pub use gecko_engine::syncer::bundle::SyncResult;
-pub use gecko_extension_api::{BeliefState, ClaimsBasis, Visibility};
-pub use gecko_extension_api::{
-    DerivationMethod, Entrenchment, ProvenanceSource, SupersedeMode, SupersedeTier, WritePolicy,
-    shown,
+pub use gecko_extension_api::ledger::{
+    ActorClass, Audience, CallOutcome, Method, Tier, Undermined, WithdrawnKind,
 };
-pub use mem_gecko::reads::{
+pub use gecko_extension_api::{BeliefState, ClaimsBasis, ObservedCall, ProvenanceSource, shown};
+pub use gecko_ledger::reads::{
     AddedBelief, AddedCause, AnomalyPage, AnomalyRow, AnomalyStatus, BeliefDiff, DIFF_CAP,
-    RemovedBelief, RemovedCause, SupersedeEffect, TimelineEvent, TimelinePage,
+    RemovedBelief, RemovedCause, TimelineEvent, TimelinePage,
 };
-pub use mem_gecko::reads::{
-    BeliefCardView, BeliefPage, BeliefRow, BlastDependent, BlastPreviewView, BlastTarget,
-    ContradictionView, DerivationEdge, DomainEdge, DomainEdgePlayer, IntervalView, LinkedBelief,
-    NodeKind, Origin, OriginLink, ProvNode, ProvenanceView, RetractionView, RetrievalView,
-    SupersessionLink, SurfacedView,
+pub use gecko_ledger::reads::{
+    AssumptionView, BeliefCardView, BeliefListRow, BeliefPage, BeliefRow, BlastDependent,
+    BlastPreviewView, BlastTarget, ContradictionView, DerivationEdge, DomainEdge, DomainEdgePlayer,
+    EndingView, IntervalView, LinkedBelief, NodeKind, Origin, OriginLink, ProvNode, ProvenanceView,
+    ReplacedView, RetrievalView, SurfacedView,
 };
-pub use mem_gecko::reads::{
-    ConceptStatus, RunBelief, RunConcept, RunContradiction, RunCounts, RunEpisode, RunFacts,
-    RunPage, RunRestsOn, RunRetraction, RunRetrieval, RunRow, RunSupersession, RunView, Section,
+pub use gecko_ledger::reads::{
+    ConceptStatus, RunBelief, RunConcept, RunContradiction, RunCounts, RunEnding, RunEpisode,
+    RunFacts, RunPage, RunRestsOn, RunRetrieval, RunRow, RunView, RunWithdrawal, Section,
 };
-pub use mem_gecko::{EmbeddingRebuild, EmbeddingStatus};
+pub use gecko_ledger::reads::{ObservationPage, ObservationSummary, ObservationView};
+pub use gecko_ledger::{EmbeddingRebuild, EmbeddingStatus};
 pub use observer::{BundleKind, NoopObserver, Observer, RuntimeEvent, RuntimeEventView};
 pub use ops::audit::{
     AnomalyListOpts, AnomalyListOutcome, DEFAULT_AUDIT_PAGE, DiffOpts, DiffOutcome, MAX_AUDIT_PAGE,
@@ -96,6 +96,7 @@ pub use ops::beliefs::{
     DEFAULT_PROVENANCE_DEPTH, DEFAULT_PROVENANCE_NODES, MAX_BELIEF_PAGE, MAX_PROVENANCE_DEPTH,
     MAX_PROVENANCE_NODES, ProvenanceOpts, ProvenanceOutcome,
 };
+pub use ops::check::{CheckExit, CheckOutcome, CheckReport};
 #[cfg(feature = "cyber")]
 pub use ops::cyber::{
     BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DetectionOpts, DetectionOutcome,
@@ -116,8 +117,13 @@ pub use ops::lifecycle::{
     ModelFetchStatus, SchemaInitOutcome, UpReport, UpStatus, bundle_name, init_config,
 };
 pub use ops::memory::{
-    ContestOpts, ContestOutcome, DeriveOpts, DeriveOutcome, RememberOpts, RememberOutcome,
-    RestsOnOpts, RestsOnOutcome, RetractOpts, RetractOutcome, SupersedeOpts, SupersedeOutcome,
+    AssertOpts, AssertOutcome, BeliefDraft, ContestOpts, ContestOutcome, EndOpts, EndOutcome,
+    EndedSuccessor, NearDuplicateRow, ObserveOpts, ObserveOutcome, Replaced, RestsOnEdge,
+    RestsOnOpts, RestsOnOutcome, UndermineRef, UnderminedList, WithdrawOpts, WithdrawOutcome,
+};
+pub use ops::observations::{
+    DEFAULT_OBSERVATION_PAGE, MAX_OBSERVATION_PAGE, ObservationDetail, ObservationListOpts,
+    ObservationListOutcome,
 };
 #[doc(hidden)]
 pub use ops::playbooks::NON_BLANK;
@@ -131,13 +137,14 @@ pub use ops::query::{
 };
 pub use ops::recall::{MAX_RECALL_CHUNKS, RecallChunk, RecallOpts, RecallOutcome, RecallRanking};
 pub use ops::run::{
-    ExecutionFailure, ExecutionOutcome, PlaybookRunExit, RunOutcome, check_run_args, parse_run_args,
+    ExecutionFailure, ExecutionOutcome, PlaybookRunExit, RunOpts, RunOutcome, check_run_args,
+    parse_run_args,
 };
 pub use ops::runs::{
     DEFAULT_RUN_PAGE, MAX_RUN_ID_LEN, MAX_RUN_PAGE, RunDetail, RunListOpts, RunListOutcome,
     valid_run_id,
 };
-pub use ops::session::{MEM_SESSION_SCRATCH_CAP, MemSession};
+pub use ops::session::{MEM_SESSION_SCRATCH_CAP, MemSession, Surface};
 pub use ops::status::{BundleStatus, StatusOutcome};
 pub use ops::sync::{
     PreparedOkfSync, STIX_DEFAULT_BUNDLE_NAME, SyncOkfOutcome, SyncSensorsOutcome, SyncStixOutcome,
@@ -145,7 +152,8 @@ pub use ops::sync::{
 pub use ops::watermark::Watermark;
 #[cfg(feature = "schema")]
 pub use schema::{
-    KebabBeliefState, KebabDerivationMethod, KebabEntrenchment, KebabVisibility, kebab,
+    KebabActorClass, KebabAudience, KebabBeliefState, KebabCallOutcome, KebabMethod, KebabTier,
+    KebabUndermined, KebabWithdrawnKind, kebab,
 };
 
 /// The activated extensions, in registration (schema-application) order.
@@ -163,9 +171,9 @@ pub(crate) struct RuntimeInner {
     pub(crate) extensions: OnceLock<Extensions>,
     /// The belief-edge registry the extensions' schemas declare, validated on the
     /// first run.
-    belief_edges: OnceLock<mem_gecko::BeliefEdgeRegistry>,
+    belief_edges: OnceLock<gecko_ledger::BeliefEdgeRegistry>,
     /// The declared key of each domain-edge player role, collected on first use.
-    key_hints: OnceLock<Vec<mem_gecko::reads::KeyHint>>,
+    key_hints: OnceLock<Vec<gecko_ledger::reads::KeyHint>>,
     #[cfg(test)]
     pub(crate) edge_checks: std::sync::atomic::AtomicUsize,
     /// What playbook runs share, each part built on first use.
@@ -200,12 +208,12 @@ impl RuntimeInner {
     /// extension's. Collected once, on first use, by calling each registered factory
     /// once, whether or not `[extensions] enabled` lists it; building a runtime calls
     /// none, and `[extensions] enabled` is never read.
-    pub(crate) fn key_hints(&self) -> &[mem_gecko::reads::KeyHint] {
+    pub(crate) fn key_hints(&self) -> &[gecko_ledger::reads::KeyHint] {
         self.key_hints.get_or_init(|| {
             let mut hints = Vec::new();
             let mut push = |decls: &[gecko_extension_api::BeliefEdgeDecl]| {
                 for d in decls {
-                    hints.extend(d.roles.iter().map(|r| mem_gecko::reads::KeyHint {
+                    hints.extend(d.roles.iter().map(|r| gecko_ledger::reads::KeyHint {
                         relation: d.relation.to_string(),
                         role: r.role.to_string(),
                         key: r.key.to_string(),
@@ -234,7 +242,7 @@ impl RuntimeInner {
     /// The belief-edge registry of the activated extensions, validated against the
     /// core schema on the first call; both are fixed for the runtime's life. A
     /// refused declaration is not kept, so every run reports it.
-    pub(crate) fn belief_edges(&self) -> Result<mem_gecko::BeliefEdgeRegistry, RuntimeError> {
+    pub(crate) fn belief_edges(&self) -> Result<gecko_ledger::BeliefEdgeRegistry, RuntimeError> {
         if let Some(edges) = self.belief_edges.get() {
             return Ok(edges.clone());
         }
@@ -268,8 +276,9 @@ impl RuntimeInner {
     /// `database`, `context` naming the failing operation: a lost graph server is
     /// [`RuntimeError::TypeDbUnreachable`] with the run mode's hint; ids the caller
     /// cannot use are [`RuntimeError::InputNotFound`] and a belief that cannot be acted
-    /// on is [`RuntimeError::InputRefused`], each on the writer's field; any other
-    /// refused input is [`RuntimeError::InvalidInput`] on the field `input`; a write that
+    /// on is [`RuntimeError::InputRefused`], each on the ledger's field; any other
+    /// refused input is [`RuntimeError::InvalidInput`] on the field its message names, or
+    /// else on `input`; a write that
     /// kept losing to others is [`RuntimeError::LedgerContended`]; a schema mismatch is
     /// [`RuntimeError::SchemaMissing`]; and anything else is a storage error.
     pub(crate) fn epistemic_error(
@@ -289,7 +298,7 @@ impl RuntimeInner {
             }
             E::Unreachable(message) => self.db_error(DbError::Unreachable(message), context),
             E::InvalidInput(message) => RuntimeError::InvalidInput {
-                field: "input".to_string(),
+                field: named_field(&message).unwrap_or("input").to_string(),
                 message: worded(message),
             },
             E::NotFound {
@@ -344,6 +353,34 @@ impl RuntimeInner {
                 self.db_error(DbError::Unreachable(message), Some(context))
             }
             other => RuntimeError::storage(context, other),
+        }
+    }
+
+    /// Classifies an error from a view of `database` that the caller's `id`, or filters,
+    /// chose: an item the reader cannot open is [`RuntimeError::NotFound`], the same whether
+    /// it is hidden or missing; a filter the view refuses by name is
+    /// [`RuntimeError::InvalidInput`]; and anything else is as
+    /// [`graph_error`](Self::graph_error) says.
+    pub(crate) fn view_error(
+        &self,
+        err: gecko_extension_api::EpistemicError,
+        database: &str,
+        context: &str,
+    ) -> RuntimeError {
+        use gecko_extension_api::EpistemicError as E;
+        match err {
+            E::NotFound { resource, ids, .. } => {
+                let id = ids.first().to_string();
+                RuntimeError::NotFound {
+                    resource: resource.to_string(),
+                    message: format!("{resource} `{id}` not found"),
+                    id,
+                }
+            }
+            E::InvalidInput(message) if named_field(&message).is_some() => {
+                self.epistemic_error(E::InvalidInput(message), database, None)
+            }
+            other => self.graph_error(other, database, context),
         }
     }
 
@@ -429,6 +466,13 @@ pub struct GeckoRuntime {
 }
 
 impl GeckoRuntime {
+    /// Embeds with `embedder` instead of the one `[semantic_index] embedder` names. False,
+    /// changing nothing, once that one is built.
+    #[doc(hidden)]
+    pub fn set_embedder(&self, embedder: Arc<dyn gecko_extension_api::Embedder>) -> bool {
+        self.inner.resources.set_embedder(embedder)
+    }
+
     /// A runtime over `cfg` reaching the server through `conn`, reporting to a
     /// [`NoopObserver`], with only the extensions compiled into this crate.
     pub fn new(cfg: GeckoConfig, conn: ConnectionOpts) -> Self {
@@ -528,7 +572,6 @@ impl GeckoRuntime {
             name: name.into(),
             actor: self.inner.cfg.identity.actor.clone(),
             observer: Arc::clone(&self.observer),
-            write_policy: WritePolicy::Unrestricted,
         }
     }
 }
@@ -541,8 +584,6 @@ pub struct Database {
     /// The actor this handle's runs are stamped with.
     pub(crate) actor: ActorName,
     pub(crate) observer: Arc<dyn Observer>,
-    /// The belief writes this handle's runs and sessions may make.
-    pub(crate) write_policy: WritePolicy,
 }
 
 impl Database {
@@ -575,21 +616,6 @@ impl Database {
         }
     }
 
-    /// This handle under `policy` as well as its current write policy. It only
-    /// tightens: an [`Agent`](WritePolicy::Agent) handle stays one whatever is passed
-    /// later, so a scoped handle can be handed on without being widened.
-    pub fn with_write_policy(&self, policy: WritePolicy) -> Self {
-        Database {
-            write_policy: self.write_policy.tighten(policy),
-            ..self.clone()
-        }
-    }
-
-    /// The belief writes this handle's runs and sessions may make.
-    pub fn write_policy(&self) -> WritePolicy {
-        self.write_policy
-    }
-
     /// This handle reporting to `observer` instead.
     pub fn with_observer(&self, observer: Arc<dyn Observer>) -> Self {
         Database {
@@ -620,6 +646,34 @@ impl fmt::Debug for ConnectionOpts {
     }
 }
 
+/// The field a refusal worded `field: why` names.
+fn named_field(message: &str) -> Option<&str> {
+    let (field, _) = message.split_once(": ")?;
+    let is_name = |c: char| c.is_ascii_lowercase() || c == '_' || c == '.';
+    (!field.is_empty() && field.chars().all(is_name)).then_some(field)
+}
+
+/// The entity type of the ledger's head.
+const LEDGER_HEAD: &str = "ledger-head";
+
+/// The error for a `database` with no ledger, a new one and one that holds the earlier memory
+/// alike.
+pub(crate) fn ledger_missing(database: &str, context: Option<&str>) -> RuntimeError {
+    let message = format!(
+        "database `{database}` holds no memory ledger; run `gecko schema-init --database \
+         {database}` if it is new; if it holds the memory of an earlier version, it stays as it \
+         is: move its memory into a new database with `gecko-ledger-import`"
+    );
+    RuntimeError::SchemaMissing {
+        database: database.to_string(),
+        label: Some(LEDGER_HEAD.to_string()),
+        message: match context {
+            Some(context) => format!("{context}: {message}"),
+            None => message,
+        },
+    }
+}
+
 /// The error for `database`'s schema not matching what `context` needed, naming
 /// the mismatch the graph reported and the remedy.
 fn schema_missing(
@@ -628,6 +682,9 @@ fn schema_missing(
     mismatch: &str,
     context: Option<&str>,
 ) -> RuntimeError {
+    if label.as_deref() == Some(LEDGER_HEAD) {
+        return ledger_missing(database, context);
+    }
     let message = format!(
         "the schema of database `{database}` does not match this operation ({mismatch}); \
          run `gecko schema-init --database {database}` with the operation's extensions enabled"
@@ -711,34 +768,23 @@ pub(crate) mod tests {
         assert!(Arc::ptr_eq(&db.observer, &observer));
     }
 
+    /// catches: a session that acts as another surface, or as nobody in particular. The
+    /// class is the surface's whatever the handle was made of.
     #[test]
-    fn an_agent_handle_cannot_be_widened() {
+    fn a_session_has_the_class_of_its_surface() {
         let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
-        assert_eq!(rt.database("d").write_policy(), WritePolicy::Unrestricted);
-        let db = rt
-            .database("d")
-            .with_write_policy(WritePolicy::Agent)
-            .with_write_policy(WritePolicy::Unrestricted);
-        assert_eq!(db.write_policy(), WritePolicy::Agent);
-    }
-
-    #[test]
-    fn actor_and_observer_keep_the_write_policy() {
-        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
-        let observer: Arc<dyn Observer> = Arc::new(NoopObserver);
-        let before = rt
-            .database("d")
-            .with_actor(actor("human:tester"))
-            .with_observer(Arc::clone(&observer))
-            .with_write_policy(WritePolicy::Agent);
-        let after = rt
-            .database("d")
-            .with_write_policy(WritePolicy::Agent)
-            .with_observer(Arc::clone(&observer))
-            .with_actor(actor("human:tester"));
-        for db in [before, after] {
-            assert_eq!(db.write_policy(), WritePolicy::Agent);
-            assert_eq!(db.actor().as_str(), "human:tester");
+        for (surface, class) in [
+            (Surface::Cli, ActorClass::Human),
+            (Surface::Http, ActorClass::Human),
+            (Surface::Mcp, ActorClass::Agent),
+        ] {
+            let db = rt.database("d").with_actor(actor("human:tester"));
+            let session = db.mem_session(surface);
+            assert_eq!(session.class(), class, "{surface:?}");
+            let ctx = session.context(ProvenanceSource::Manual);
+            assert_eq!(ctx.class, class, "{surface:?}");
+            assert_eq!(ctx.actor.as_str(), "human:tester");
+            assert_eq!(ctx.run_id, session.run_id());
         }
     }
 
@@ -769,7 +815,7 @@ pub(crate) mod tests {
         assert!(Arc::ptr_eq(&first, &again));
         let db = rt.database("d");
         assert!(Arc::ptr_eq(&first, &db.inner.extensions().unwrap()));
-        assert_eq!(first[0].name(), "mem-gecko");
+        assert_eq!(first[0].name(), "mem");
     }
 
     /// Regression test: the server operations and the read-only database
@@ -833,57 +879,60 @@ pub(crate) mod tests {
         );
         assert_no_extension_error(
             "recall",
-            db.recall(crate::RecallOpts {
-                text: None,
-                as_of: Some(chrono::Utc::now()),
-                known_at: None,
-                max_chunks: None,
-                source: crate::ProvenanceSource::Manual,
-            })
+            db.recall(
+                Surface::Http,
+                crate::RecallOpts {
+                    text: None,
+                    as_of: Some(chrono::Utc::now()),
+                    known_at: None,
+                    max_chunks: None,
+                    min_tier: None,
+                    edge_kind: None,
+                    exclude_contested: false,
+                    source: crate::ProvenanceSource::Manual,
+                },
+            )
             .await,
         );
         assert_no_extension_error("watermark", db.watermark().await);
-        let session = db.mem_session();
+        let session = db.mem_session(Surface::Http);
         let manual = || crate::ProvenanceSource::Manual;
         assert_no_extension_error(
-            "remember",
+            "observe",
             session
-                .remember(crate::RememberOpts {
+                .observe(crate::ObserveOpts {
                     text: "t".into(),
                     event_time: None,
                     source: manual(),
                 })
                 .await,
         );
+        let draft = || crate::BeliefDraft {
+            text: "t".into(),
+            method: Some(Method::LlmSynthesis),
+            ..Default::default()
+        };
         assert_no_extension_error(
-            "derive",
+            "assert",
             session
-                .derive(crate::DeriveOpts {
-                    visibility: None,
-                    text: "t".into(),
-                    evidence: vec![],
-                    method: crate::DerivationMethod::LlmSynthesis,
-                    confidence: None,
-                    valid_from: None,
-                    valid_to: None,
+                .assert(crate::AssertOpts {
+                    draft: draft(),
+                    proceed: false,
+                    replaces: None,
                     source: manual(),
                 })
                 .await,
         );
         assert_no_extension_error(
-            "supersede",
+            "end",
             session
-                .supersede(crate::SupersedeOpts {
-                    visibility: None,
-                    same_claim: false,
-                    old: "o".into(),
-                    text: "t".into(),
+                .end(crate::EndOpts {
+                    id: "o".into(),
                     reason: None,
-                    confidence: None,
-                    valid_from: None,
-                    valid_to: None,
-                    mode: crate::SupersedeMode::WorldChange,
-                    tier: crate::SupersedeTier::Inherit,
+                    effective_at: None,
+                    successor: Some(draft()),
+                    same_claim: false,
+                    max_entrenchment: None,
                     source: manual(),
                 })
                 .await,
@@ -898,16 +947,26 @@ pub(crate) mod tests {
                 .await,
         );
         assert_no_extension_error(
-            "retract",
+            "withdraw",
             session
-                .retract(crate::RetractOpts {
+                .withdraw(crate::WithdrawOpts {
                     id: "a".into(),
                     reason: None,
-                    max_entrenchment: None,
                     source: manual(),
                 })
                 .await,
         );
+        assert_no_extension_error(
+            "check",
+            session
+                .check("unit", manual(), std::future::pending())
+                .await,
+        );
+        assert_no_extension_error(
+            "observation_list",
+            db.observation_list(Default::default()).await,
+        );
+        assert_no_extension_error("observation", db.observation("mem/obs/x").await);
         assert_no_extension_error(
             "rests_on",
             session
@@ -1097,6 +1156,61 @@ pub(crate) mod tests {
         );
     }
 
+    /// catches: a refusal that names its field answered on `input`, and prose that has a
+    /// colon taken for a field.
+    #[test]
+    fn a_refusal_that_names_its_field_keeps_it() {
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        for (message, field) in [
+            (
+                "successor.valid_from: it starts too early",
+                "successor.valid_from",
+            ),
+            ("edge_kind: `x` is no relation", "edge_kind"),
+            ("not a time: noon", "input"),
+            (": nothing", "input"),
+        ] {
+            let refused = || gecko_extension_api::EpistemicError::InvalidInput(message.into());
+            let write = rt.inner.epistemic_error(refused(), "d", Some("ending"));
+            assert!(
+                matches!(&write, RuntimeError::InvalidInput { field: f, .. } if f == field),
+                "{write:?}"
+            );
+            // A view that refuses something it does not name was asked wrongly by GECKO.
+            let view = rt.inner.view_error(refused(), "d", "listing").to_envelope();
+            let code = if field == "input" {
+                ErrorCode::StorageError
+            } else {
+                ErrorCode::InvalidInput
+            };
+            assert_eq!(view.code, code, "{message}");
+        }
+    }
+
+    /// catches: a database without a ledger told only to run schema-init, which an old one
+    /// refuses in turn.
+    #[test]
+    fn a_missing_ledger_names_both_ways_to_one() {
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        let headless = gecko_extension_api::EpistemicError::SchemaMismatch {
+            label: Some("ledger-head".into()),
+            message: "no head".into(),
+        };
+        let env = rt
+            .inner
+            .graph_error(headless, "d", "reading x")
+            .to_envelope();
+        assert_eq!(env.code, ErrorCode::SchemaMissing);
+        assert!(env.message.starts_with("reading x: "), "{}", env.message);
+        for way in ["`gecko schema-init --database d`", "`gecko-ledger-import`"] {
+            assert!(env.message.contains(way), "{}", env.message);
+        }
+        assert_eq!(
+            env.details,
+            Some(serde_json::json!({"database": "d", "label": "ledger-head"}))
+        );
+    }
+
     /// An invariant-7 refusal from the epistemic layer keeps its own code.
     #[test]
     fn epistemic_entrenchment_maps_to_its_code() {
@@ -1199,7 +1313,7 @@ pub(crate) mod tests {
             ended: Some(EndedBelief {
                 id: MemId::new("x"),
                 state: EndedState::Retracted,
-                edge: None,
+                edge: Some(gecko_extension_api::EdgeId("e".into())),
             }),
         };
         let env = rt
@@ -1211,7 +1325,7 @@ pub(crate) mod tests {
         assert_eq!(env.message, "retracting: it was retracted");
         assert_eq!(
             env.details,
-            Some(serde_json::json!({"id": "x", "state": "retracted"}))
+            Some(serde_json::json!({"id": "x", "state": "retracted", "edge_id": "e"}))
         );
 
         let read = rt.inner.graph_error(missing(), "d", "reading");

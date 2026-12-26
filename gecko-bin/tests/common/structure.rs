@@ -180,7 +180,7 @@ pub fn fixture_json() -> String {
     .to_string()
 }
 
-/// Applies the core, mem and cyber schemas to `db`, then syncs [`fixture_json`]
+/// Applies the core, ledger and cyber schemas to `db`, then syncs [`fixture_json`]
 /// with its post-sync writes.
 pub async fn sync_fixture(db: &TestDb) {
     sync_stix_fixture(db, &fixture_json(), "the structure fixture").await;

@@ -11,8 +11,7 @@ use gecko_engine::db::surface::{
     belief_tier_surface,
 };
 use gecko_engine::db::{CORE_SCHEMA, run_graph_writes};
-use gecko_extension_api::GeckoExtension;
-use mem_gecko::{BELIEF_TIER_ROOTS, MemGecko};
+use gecko_ledger::TIER_ROOTS;
 use typedb_driver::concept::Value;
 use typedb_driver::given::{GivenRowEntry, GivenRows};
 
@@ -21,19 +20,19 @@ mod common;
 mod provenance;
 use common::TestDb;
 
-/// A fresh database with the core schema and, when `with_mem`, mem's schema.
-async fn schema_db(prefix: &str, with_mem: bool) -> TestDb {
+/// A fresh database with the core schema and, when `with_ledger`, the ledger's schema.
+async fn schema_db(prefix: &str, with_ledger: bool) -> TestDb {
     let db = TestDb::new(prefix);
     let mut router = db.router();
     router
         .apply_schema(CORE_SCHEMA)
         .await
         .expect("core schema applies");
-    if with_mem {
+    if with_ledger {
         router
-            .apply_schema(MemGecko::new().schema())
+            .apply_schema(gecko_ledger::SCHEMA)
             .await
-            .expect("mem substrate schema applies");
+            .expect("ledger schema applies");
     }
     db
 }
@@ -43,23 +42,25 @@ fn set(labels: &[&str]) -> BTreeSet<String> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn surface_of_the_mem_schema_has_the_root_closure_and_its_belief_edges() {
+async fn surface_of_the_ledger_schema_has_the_root_closure_and_its_belief_edges() {
     let db = schema_db("gecko_test_surface", true).await;
     let mut router = db.router();
     let tx = router.begin_read().await.expect("read tx");
-    let surface = belief_tier_surface(&tx, BELIEF_TIER_ROOTS)
+    let surface = belief_tier_surface(&tx, TIER_ROOTS)
         .await
-        .expect("surface of the mem schema");
+        .expect("surface of the ledger schema");
 
     let entities = set(&[
         "memory-item",
         "belief",
         "episode",
+        "observation",
         "anomaly",
-        "resolution",
         "retrieval-event",
         "agent",
         "doc-run",
+        "ledger-head",
+        "edge-scope",
     ]);
     assert!(
         surface.entities.is_superset(&entities),
@@ -67,16 +68,15 @@ async fn surface_of_the_mem_schema_has_the_root_closure_and_its_belief_edges() {
         surface.entities
     );
     let relations = set(&[
-        "supersession",
-        "retraction",
+        "ending",
+        "withdrawal",
+        "contradiction",
         "derivation",
         "ownership",
         "source-link",
         "rests-on",
         "surfaced",
         "informs-synthesis",
-        "resolves",
-        "belief-validity",
     ]);
     assert!(
         surface.relations.is_superset(&relations),
@@ -112,9 +112,9 @@ async fn surface_keeps_a_belief_edge_and_its_subtype() {
         .await
         .expect("test subtype of rests-on applies");
     let tx = router.begin_read().await.expect("read tx");
-    let surface = belief_tier_surface(&tx, BELIEF_TIER_ROOTS)
+    let surface = belief_tier_surface(&tx, TIER_ROOTS)
         .await
-        .expect("surface of the mem schema with a rests-on subtype");
+        .expect("surface of the ledger schema with a rests-on subtype");
     for label in ["rests-on", "test-rests-on"] {
         assert!(
             surface.relations.contains(label),
@@ -174,9 +174,7 @@ async fn fingerprint_of_an_empty_belief_tier_is_all_zero() {
     let db = schema_db("gecko_test_surface", true).await;
     let mut router = db.router();
     let tx = router.begin_read().await.expect("read tx");
-    let surface = belief_tier_surface(&tx, BELIEF_TIER_ROOTS)
-        .await
-        .expect("surface");
+    let surface = belief_tier_surface(&tx, TIER_ROOTS).await.expect("surface");
     let fp = belief_tier_fingerprint(&tx, &surface)
         .await
         .expect("fingerprint of the empty belief tier");
@@ -210,9 +208,7 @@ async fn fingerprint_counts_instances_attributes_and_links() {
 
     let surface = {
         let tx = router.begin_read().await.expect("read tx");
-        belief_tier_surface(&tx, BELIEF_TIER_ROOTS)
-            .await
-            .expect("surface")
+        belief_tier_surface(&tx, TIER_ROOTS).await.expect("surface")
     };
     let f0 = {
         let tx = router.begin_read().await.expect("read tx");
@@ -222,25 +218,21 @@ async fn fingerprint_counts_instances_attributes_and_links() {
     };
 
     let tx = router.begin_write().await.expect("write tx");
-    let mut given = GivenRows::new(
-        vec!["a".to_string(), "b".to_string(), "state".to_string()],
-        1,
-    );
+    let mut given = GivenRows::new(vec!["a".to_string(), "b".to_string()], 1);
     given
         .push_row(vec![
             GivenRowEntry::Value(Value::String("mem/bel/a".to_string())),
             GivenRowEntry::Value(Value::String("mem/bel/b".to_string())),
-            GivenRowEntry::Value(Value::String("asserted".to_string())),
         ])
         .expect("given row");
     tx.query_with_rows(
-        "given $a: string, $b: string, $state: string; \
-         insert $ba isa belief, has concept-id == $a, has belief-state == $state; \
-                $bb isa belief, has concept-id == $b, has belief-state == $state; \
-                $ag isa agent, has agent-id \"surface-agent\"; \
-                $run isa doc-run, has run-id \"surface-run\"; \
-                rests-on (resting: $ba, assumption: $bb, declarer: $ag, run: $run), \
-                    has created-at 2026-01-01T00:00:00;",
+        "given $a: string, $b: string; \
+         insert $ba isa belief, has concept-id == $a; \
+                $bb isa belief, has concept-id == $b; \
+                $run isa doc-run, has run-id \"surface-run\", has run-actor \"surface-agent\", \
+                    has actor-class \"agent\", has run-kind \"manual\"; \
+                rests-on (resting: $ba, assumption: $bb, run: $run), \
+                    has edge-id \"mem/edge/surface\", has created-at 2026-01-01T00:00:00;",
         given,
     )
     .await
@@ -264,25 +256,22 @@ async fn fingerprint_counts_instances_attributes_and_links() {
         after,
     };
     let got: BTreeSet<String> = f0.changes_to(&f1).iter().map(|c| c.to_string()).collect();
-    // Two agents and two runs: the rests-on's own and the seeded owner and source.
+    // Two runs: the rests-on's own and the seeded source.
     let want: BTreeSet<String> = [
-        change("agent", BeliefTierMeasure::Instances, 0, 2),
-        change("agent", BeliefTierMeasure::Attributes, 0, 2),
+        change("agent", BeliefTierMeasure::Instances, 0, 1),
+        change("agent", BeliefTierMeasure::Attributes, 0, 1),
         change("belief", BeliefTierMeasure::Instances, 0, 2),
         change("belief", BeliefTierMeasure::Attributes, 0, 10),
-        change("belief-validity", BeliefTierMeasure::Instances, 0, 2),
-        change("belief-validity", BeliefTierMeasure::Attributes, 0, 4),
-        change("belief-validity", BeliefTierMeasure::Links, 0, 2),
         change("doc-run", BeliefTierMeasure::Instances, 0, 2),
-        change("doc-run", BeliefTierMeasure::Attributes, 0, 2),
+        change("doc-run", BeliefTierMeasure::Attributes, 0, 8),
         change("memory-item", BeliefTierMeasure::Instances, 0, 2),
         change("memory-item", BeliefTierMeasure::Attributes, 0, 10),
         change("ownership", BeliefTierMeasure::Instances, 0, 2),
         change("ownership", BeliefTierMeasure::Attributes, 0, 2),
         change("ownership", BeliefTierMeasure::Links, 0, 4),
         change("rests-on", BeliefTierMeasure::Instances, 0, 1),
-        change("rests-on", BeliefTierMeasure::Attributes, 0, 1),
-        change("rests-on", BeliefTierMeasure::Links, 0, 4),
+        change("rests-on", BeliefTierMeasure::Attributes, 0, 2),
+        change("rests-on", BeliefTierMeasure::Links, 0, 3),
         change("source-link", BeliefTierMeasure::Instances, 0, 2),
         change("source-link", BeliefTierMeasure::Attributes, 0, 2),
         change("source-link", BeliefTierMeasure::Links, 0, 4),

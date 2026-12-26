@@ -1,21 +1,21 @@
 //! The cyber detection routes. Reads count only the claims and verdicts the actor
-//! may see, as the configured actor or as `view_as`; the two writes run as the
-//! configured actor with a `manual` source in a fresh memory session, under a shared
-//! hold on the database, and write the visibility the body names (`private` when it
-//! names none). Every route is `403 FEATURE_DISABLED` unless the config enables the
-//! cyber extension.
+//! may see, as the configured actor or as `view_as`; the writes run as the configured
+//! actor with a `manual` source and a person's authority, in a fresh memory session
+//! under a shared hold on the database, and write the visibility the body names
+//! (`private` when it names none). Every route is `403 FEATURE_DISABLED` unless the
+//! config enables the cyber extension.
 
 use axum::extract::{FromRequestParts, State};
 use axum::http::request::Parts;
 use chrono::{DateTime, Utc};
 use gecko_runtime::{
-    BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DerivationMethod, DetectionOpts,
+    Audience, BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DetectionOpts,
     DetectionOutcome, DetectionVerdict, DetectionsOutcome, DispositionOpts, DispositionOutcome,
-    KebabDerivationMethod, KebabVisibility, MatrixOpts, MatrixOutcome, NavigatorLayer,
+    KebabAudience, KebabMethod, MatrixOpts, MatrixOutcome, Method, NavigatorLayer,
     NeighborhoodOpts, NeighborhoodOutcome, PrecisionOpts, PrecisionOutcome, PrecisionWindow,
     PromoteClaimOpts, PromoteClaimOutcome, ProvenanceSource, ReviseDispositionOpts,
     ReviseDispositionOutcome, SensorsOutcome, SourceRecommendationOutcome, StixCatalogOpts,
-    StixCatalogOutcome, Visibility, kebab,
+    StixCatalogOutcome, kebab,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -58,7 +58,7 @@ const JUDGED_READ_ERRORS: [&str; 9] = [
 ];
 
 /// Errors a cyber write can answer with.
-const WRITE_ERRORS: [&str; 13] = [
+const WRITE_ERRORS: [&str; 14] = [
     "INVALID_INPUT",
     "INVALID_JSON",
     "ENTRENCHMENT_VIOLATION",
@@ -66,6 +66,7 @@ const WRITE_ERRORS: [&str; 13] = [
     "FEATURE_DISABLED",
     "CONFIG_ERROR",
     "CONFLICT",
+    "LEDGER_CONTENDED",
     "NOT_FOUND",
     "SCHEMA_ERROR",
     "SCHEMA_MISSING",
@@ -218,8 +219,8 @@ pub struct ClaimBody {
     pub technique_id: String,
     /// How the claim was established.
     #[serde(with = "kebab")]
-    #[schemars(with = "KebabDerivationMethod")]
-    pub method: DerivationMethod,
+    #[schemars(with = "KebabMethod")]
+    pub method: Method,
     /// How sure the writer is, in `[0, 1]`.
     pub confidence: f64,
     /// The memory ids the claim is derived from, each named once; empty when absent.
@@ -227,8 +228,8 @@ pub struct ClaimBody {
     pub evidence: Vec<String>,
     /// Who may see the claim; `private` when absent.
     #[serde(default, with = "kebab::option")]
-    #[schemars(with = "Option<KebabVisibility>")]
-    pub visibility: Option<Visibility>,
+    #[schemars(with = "Option<KebabAudience>")]
+    pub visibility: Option<Audience>,
 }
 
 /// A verdict on a detection's alert.
@@ -241,15 +242,15 @@ pub struct DispositionBody {
     pub verdict: DetectionVerdict,
     /// How the verdict was reached.
     #[serde(with = "kebab")]
-    #[schemars(with = "KebabDerivationMethod")]
-    pub method: DerivationMethod,
+    #[schemars(with = "KebabMethod")]
+    pub method: Method,
     /// The memory ids the verdict is derived from, each named once; empty when absent.
     #[serde(default)]
     pub evidence: Vec<String>,
     /// Who may see the verdict; `private` when absent.
     #[serde(default, with = "kebab::option")]
-    #[schemars(with = "Option<KebabVisibility>")]
-    pub visibility: Option<Visibility>,
+    #[schemars(with = "Option<KebabAudience>")]
+    pub visibility: Option<Audience>,
 }
 
 /// A claim to replace by a revised one.
@@ -260,8 +261,8 @@ pub struct PromoteClaimBody {
     pub belief_id: String,
     /// How the revised claim was established.
     #[serde(with = "kebab")]
-    #[schemars(with = "KebabDerivationMethod")]
-    pub method: DerivationMethod,
+    #[schemars(with = "KebabMethod")]
+    pub method: Method,
     /// How sure the writer is, in `[0, 1]`.
     pub confidence: f64,
     /// The memory ids the revised claim is derived from, each named once; empty when absent.
@@ -269,8 +270,8 @@ pub struct PromoteClaimBody {
     pub evidence: Vec<String>,
     /// Who may see the revised claim; the replaced claim's visibility when absent.
     #[serde(default, with = "kebab::option")]
-    #[schemars(with = "Option<KebabVisibility>")]
-    pub visibility: Option<Visibility>,
+    #[schemars(with = "Option<KebabAudience>")]
+    pub visibility: Option<Audience>,
     /// Why the claim is replaced; required and not blank.
     pub reason: String,
 }
@@ -285,15 +286,15 @@ pub struct ReviseDispositionBody {
     pub verdict: DetectionVerdict,
     /// How the revised verdict was reached.
     #[serde(with = "kebab")]
-    #[schemars(with = "KebabDerivationMethod")]
-    pub method: DerivationMethod,
+    #[schemars(with = "KebabMethod")]
+    pub method: Method,
     /// The memory ids the revised verdict is derived from, each named once; empty when absent.
     #[serde(default)]
     pub evidence: Vec<String>,
     /// Who may see the revised verdict; the replaced verdict's visibility when absent.
     #[serde(default, with = "kebab::option")]
-    #[schemars(with = "Option<KebabVisibility>")]
-    pub visibility: Option<Visibility>,
+    #[schemars(with = "Option<KebabAudience>")]
+    pub visibility: Option<Audience>,
     /// Why the verdict is replaced; required and not blank.
     pub reason: String,
 }
@@ -301,7 +302,7 @@ pub struct ReviseDispositionBody {
 /// Adds the cyber routes to `r`.
 pub fn routes(r: ApiRouter) -> ApiRouter {
     r.get(
-        "/api/v0/db/{db}/cyber/coverage-gaps",
+        "/api/v1/db/{db}/cyber/coverage-gaps",
         Op {
             id: "cyberCoverageGaps",
             summary: "The live techniques no claim visible to the reader covers, and coverage by tactic",
@@ -311,7 +312,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         coverage_gaps,
     )
     .get(
-        "/api/v0/db/{db}/cyber/blinded",
+        "/api/v1/db/{db}/cyber/blinded",
         Op {
             id: "cyberBlinded",
             summary: "The claims visible to the reader that are blind or unassessed on a declared platform",
@@ -321,7 +322,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         blinded,
     )
     .get(
-        "/api/v0/db/{db}/cyber/recommend-sources",
+        "/api/v1/db/{db}/cyber/recommend-sources",
         Op {
             id: "cyberRecommendSources",
             summary: "The log sources to add, in order, to unblind the most claims visible to the reader",
@@ -331,7 +332,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         recommend_sources,
     )
     .get(
-        "/api/v0/db/{db}/cyber/precision",
+        "/api/v1/db/{db}/cyber/precision",
         Op {
             id: "cyberPrecision",
             summary: "A detection's true-positive precision over a trailing window, from the verdicts visible to the reader, split by entrenchment tier",
@@ -341,7 +342,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         precision,
     )
     .get(
-        "/api/v0/db/{db}/cyber/sensors",
+        "/api/v1/db/{db}/cyber/sensors",
         Op {
             id: "cyberSensors",
             summary: "The declared platforms, the live sensors and their fallback components that match no data component",
@@ -351,7 +352,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         sensors,
     )
     .get(
-        "/api/v0/db/{db}/cyber/matrix",
+        "/api/v1/db/{db}/cyber/matrix",
         Op {
             id: "cyberMatrix",
             summary: "The ATT&CK matrix: every live technique, its status from the claims visible to the reader at a point, and an optional threat overlay",
@@ -361,7 +362,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         matrix,
     )
     .get(
-        "/api/v0/db/{db}/cyber/matrix/navigator",
+        "/api/v1/db/{db}/cyber/matrix/navigator",
         Op {
             id: "cyberMatrixNavigator",
             summary: "The ATT&CK matrix as an ATT&CK Navigator layer (format 4.5), with no envelope",
@@ -371,7 +372,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         navigator,
     )
     .get(
-        "/api/v0/db/{db}/cyber/detections",
+        "/api/v1/db/{db}/cyber/detections",
         Op {
             id: "cyberDetections",
             summary: "Every detection rule with its status, holding claims and precision over a window, from the claims and verdicts visible to the reader at a point",
@@ -381,7 +382,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         detections,
     )
     .get(
-        "/api/v0/db/{db}/cyber/detection",
+        "/api/v1/db/{db}/cyber/detection",
         Op {
             id: "cyberDetection",
             summary: "One detection rule in full: its document, holding and ended claims, telemetry checklists, verdicts in a window and precision, as visible to the reader at a point",
@@ -391,7 +392,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         detection,
     )
     .get(
-        "/api/v0/db/{db}/cyber/stix",
+        "/api/v1/db/{db}/cyber/stix",
         Op {
             id: "cyberStix",
             summary: "A page of the synced STIX objects, filtered by kind, text, platform and tactic",
@@ -401,7 +402,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         stix,
     )
     .get(
-        "/api/v0/db/{db}/cyber/stix/neighborhood",
+        "/api/v1/db/{db}/cyber/stix/neighborhood",
         Op {
             id: "cyberStixNeighborhood",
             summary: "The typed ego-graph around one concept, with detection edges from the claims visible to the reader at a point",
@@ -411,7 +412,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         stix_neighborhood,
     )
     .post(
-        "/api/v0/db/{db}/cyber/claim",
+        "/api/v1/db/{db}/cyber/claim",
         Op {
             id: "cyberClaim",
             summary: "Claim that a detection logic detects a technique",
@@ -421,7 +422,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         claim,
     )
     .post(
-        "/api/v0/db/{db}/cyber/disposition",
+        "/api/v1/db/{db}/cyber/disposition",
         Op {
             id: "cyberDisposition",
             summary: "Record a verdict on a detection's alert",
@@ -431,7 +432,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         disposition,
     )
     .post(
-        "/api/v0/db/{db}/cyber/claim/promote",
+        "/api/v1/db/{db}/cyber/claim/promote",
         Op {
             id: "cyberPromoteClaim",
             summary: "Promote or revise a detection claim",
@@ -441,7 +442,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         promote_claim,
     )
     .post(
-        "/api/v0/db/{db}/cyber/disposition/revise",
+        "/api/v1/db/{db}/cyber/disposition/revise",
         Op {
             id: "cyberReviseDisposition",
             summary: "Revise a verdict on a detection's alert",
@@ -603,13 +604,13 @@ async fn claim(
     let opts = ClaimOpts {
         logic_id: body.logic_id,
         technique_id: body.technique_id,
-        method: body.method,
+        method: Some(body.method),
         confidence: body.confidence,
         evidence: body.evidence,
-        visibility: body.visibility.unwrap_or(Visibility::Private),
+        visibility: body.visibility.unwrap_or(Audience::Private),
         source: ProvenanceSource::Manual,
     };
-    let session = db.0.mem_session();
+    let session = db.session();
     run_held(guard, async move { session.claim(opts).await }).await
 }
 
@@ -623,12 +624,12 @@ async fn disposition(
     let opts = DispositionOpts {
         logic_id: body.logic_id,
         verdict: body.verdict,
-        method: body.method,
+        method: Some(body.method),
         evidence: body.evidence,
-        visibility: body.visibility.unwrap_or(Visibility::Private),
+        visibility: body.visibility.unwrap_or(Audience::Private),
         source: ProvenanceSource::Manual,
     };
-    let session = db.0.mem_session();
+    let session = db.session();
     run_held(guard, async move { session.disposition(opts).await }).await
 }
 
@@ -641,14 +642,14 @@ async fn promote_claim(
     let guard = hold(&state, &db)?;
     let opts = PromoteClaimOpts {
         belief_id: body.belief_id,
-        method: body.method,
+        method: Some(body.method),
         confidence: body.confidence,
         evidence: body.evidence,
         visibility: body.visibility,
         reason: body.reason,
         source: ProvenanceSource::Manual,
     };
-    let session = db.0.mem_session();
+    let session = db.session();
     run_held(guard, async move { session.promote_claim(opts).await }).await
 }
 
@@ -662,12 +663,12 @@ async fn revise_disposition(
     let opts = ReviseDispositionOpts {
         belief_id: body.belief_id,
         verdict: body.verdict,
-        method: body.method,
+        method: Some(body.method),
         evidence: body.evidence,
         visibility: body.visibility,
         reason: body.reason,
         source: ProvenanceSource::Manual,
     };
-    let session = db.0.mem_session();
+    let session = db.session();
     run_held(guard, async move { session.revise_disposition(opts).await }).await
 }

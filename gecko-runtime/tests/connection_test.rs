@@ -379,9 +379,8 @@ async fn a_cut_connection_mid_view_is_unreachable_and_drops_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cut_store_fails_a_sensor_check_and_a_recall_as_unreachable() {
     use cyber_gecko::sensors::{self, SensorError};
-    use gecko_extension_api::{
-        ActorId, ContextBudget, EpistemicReader, ProvenanceSource, RecallQuery, RunContext,
-    };
+    use gecko_extension_api::ledger::RecallRequest;
+    use gecko_extension_api::{ActorId, ProvenanceSource, RunContext};
     use gecko_semantic_index::StubEmbedder;
 
     let relay = Relay::start(0).await;
@@ -405,16 +404,20 @@ async fn a_cut_store_fails_a_sensor_check_and_a_recall_as_unreachable() {
         "{err:?}"
     );
 
-    let writer = mem_gecko::MemWriter::new(store, Some(Arc::new(StubEmbedder::new(1024))));
+    let embedder = Arc::new(StubEmbedder::new(1024));
+    let ledger = gecko_ledger::Ledger::new(store, Some(embedder));
     let ctx = RunContext::new(
         ActorId::new("system"),
         ProvenanceSource::Manual,
         chrono::Utc::now(),
     );
-    let recall = writer.recall(
+    let recall = ledger.recall(
         &ctx,
-        RecallQuery::now("beacon"),
-        ContextBudget { max_chunks: 5 },
+        RecallRequest {
+            text: "beacon".into(),
+            max_chunks: 5,
+            ..RecallRequest::default()
+        },
     );
     let err = tokio::time::timeout(Duration::from_secs(60), recall)
         .await
@@ -569,10 +572,15 @@ async fn a_runtime_reuses_its_connection_and_reconnects_after_a_disconnect() {
 
     db.sync_okf(&bundle(tmp.path())).await.expect("sync");
     assert!(rt.is_connected());
-    let run = db.run_playbook("playbooks/hello", None).await.expect("run");
+    let run = db
+        .run_playbook("playbooks/hello", gecko_runtime::RunOpts::cli(false))
+        .await
+        .expect("run");
     assert!(run.execution.success(), "{run:?}");
 
-    db.run_playbook("playbooks/hello", None).await.expect("run");
+    db.run_playbook("playbooks/hello", gecko_runtime::RunOpts::cli(false))
+        .await
+        .expect("run");
     rt.drop_database(&name).await.expect("drop");
 
     rt.disconnect();

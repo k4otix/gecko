@@ -301,7 +301,7 @@ async fn a_blank_first_code_block_still_runs() {
     let (_tmp, name, _cleanup, db) = rig_db("gecko_pb_blank_first").await;
     insert_concept(&name, "t/blank_first", &["  ", "({ ok: true })"]).await;
     let run = db
-        .run_playbook("t/blank_first", None)
+        .run_playbook("t/blank_first", gecko_runtime::RunOpts::cli(false))
         .await
         .expect("the concept runs");
     assert!(run.execution.success(), "{run:?}");
@@ -406,7 +406,8 @@ async fn assert_listing_matches_run(db: &Database) {
             .collect();
     for id in all {
         let refused = matches!(
-            db.run_playbook(&id, None).await,
+            db.run_playbook(&id, gecko_runtime::RunOpts::cli(false))
+                .await,
             Err(RuntimeError::NotFound { .. }
                 | RuntimeError::ConceptRetired { .. }
                 | RuntimeError::NotExecutable { .. })
@@ -639,10 +640,10 @@ impl gecko_runtime::Observer for Recorder {
 }
 
 /// A playbook that logs, writes one episode, then spins until it is stopped.
-const REMEMBER_THEN_LOOP: PlaybookFile<'static> = (
-    "remember_then_loop",
-    "scopes: [mem:remember]\ntimeout-ms: 60000\n",
-    r#"console.log("looping"); mem.remember("before the cancel"); while (true) {}"#,
+const OBSERVE_THEN_LOOP: PlaybookFile<'static> = (
+    "observe_then_loop",
+    "scopes: [mem:observe]\ntimeout-ms: 60000\n",
+    r#"console.log("looping"); mem.observe("before the cancel"); while (true) {}"#,
 );
 
 /// How many episodes `db` holds.
@@ -657,14 +658,14 @@ async fn episodes(db: &Database) -> usize {
     }
 }
 
-/// A synced database holding `remember_then_loop` and `echo`.
+/// A synced database holding `observe_then_loop` and `echo`.
 async fn cancel_bundle(tmp: &Path) -> (Database, Cleanup) {
     let name = unique("gecko_cancel");
     let cleanup = Cleanup(name.clone());
     let okf = write_bundle(
         tmp,
         &name,
-        &[REMEMBER_THEN_LOOP, ("echo", "", "({ echoed: 1 })")],
+        &[OBSERVE_THEN_LOOP, ("echo", "", "({ echoed: 1 })")],
     );
     let db = runtime().database(&name);
     db.sync_okf(&okf).await.expect("sync");
@@ -680,7 +681,11 @@ async fn a_cancel_raised_before_the_run_returns_cancelled_without_resolving() {
     cancel.request();
     let exit = db
         .with_observer(recorder.clone())
-        .run_playbook_cancellable("playbooks/remember_then_loop", None, &cancel)
+        .run_playbook_cancellable(
+            "playbooks/observe_then_loop",
+            gecko_runtime::RunOpts::cli(false),
+            &cancel,
+        )
         .await
         .expect("run");
     assert!(
@@ -714,7 +719,11 @@ async fn a_playbook_cancelled_mid_run_returns_cancelled_with_its_logs() {
         let (db, cancel, recorder) = (db.clone(), Arc::clone(&cancel), recorder.clone());
         tokio::spawn(async move {
             db.with_observer(recorder)
-                .run_playbook_cancellable("playbooks/remember_then_loop", None, &cancel)
+                .run_playbook_cancellable(
+                    "playbooks/observe_then_loop",
+                    gecko_runtime::RunOpts::cli(false),
+                    &cancel,
+                )
                 .await
         })
     };
@@ -751,7 +760,10 @@ async fn a_playbook_cancelled_mid_run_returns_cancelled_with_its_logs() {
 async fn run_playbook_is_unchanged_for_a_normal_run() {
     let tmp = tempfile::tempdir().unwrap();
     let (db, _cleanup) = cancel_bundle(tmp.path()).await;
-    let run = db.run_playbook("playbooks/echo", None).await.expect("run");
+    let run = db
+        .run_playbook("playbooks/echo", gecko_runtime::RunOpts::cli(false))
+        .await
+        .expect("run");
     assert!(run.execution.success(), "{run:?}");
 }
 
@@ -975,7 +987,7 @@ async fn summaries_carry_lifecycle() {
 async fn a_run_reports_its_lifecycle_and_still_runs() {
     let (_tmp, _name, _cleanup, db) = lifecycle_rig("pb_run_life").await;
     let old = db
-        .run_playbook("playbooks/old", None)
+        .run_playbook("playbooks/old", gecko_runtime::RunOpts::cli(false))
         .await
         .expect("run old");
     assert!(old.execution.success(), "{old:?}");
@@ -993,12 +1005,12 @@ async fn a_run_reports_its_lifecycle_and_still_runs() {
         })
     );
     let new = db
-        .run_playbook("playbooks/new", None)
+        .run_playbook("playbooks/new", gecko_runtime::RunOpts::cli(false))
         .await
         .expect("run new");
     assert_eq!(new.lifecycle, None);
     let broken = db
-        .run_playbook("playbooks/broken", None)
+        .run_playbook("playbooks/broken", gecko_runtime::RunOpts::cli(false))
         .await
         .expect("run broken");
     assert!(!broken.execution.success(), "{broken:?}");

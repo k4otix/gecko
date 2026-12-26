@@ -32,3 +32,5 @@ gecko-semantic-index = { path = "../gecko-semantic-index" }
 # The store the conformance tests compare with.
 mem-gecko = { path = "../mem-gecko" }
 proptest.workspace = true
+sha2 = { workspace = true }
+uuid = { workspace = true }

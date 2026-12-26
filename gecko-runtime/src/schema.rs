@@ -3,7 +3,8 @@
 
 pub use gecko_extension_api::kebab;
 pub use gecko_extension_api::kebab::{
-    KebabBeliefState, KebabDerivationMethod, KebabEntrenchment, KebabVisibility,
+    KebabActorClass, KebabAudience, KebabBeliefState, KebabCallOutcome, KebabMethod, KebabTier,
+    KebabUndermined, KebabWithdrawnKind,
 };
 
 #[cfg(test)]
@@ -54,7 +55,10 @@ mod tests {
         let schema = schema_of::<BeliefRow>();
         let state = &properties(&schema)["state"];
         let expected: Vec<&str> = BeliefState::ALL.map(|s| s.as_str()).to_vec();
-        assert_eq!(state, &json!({ "type": "string", "enum": expected }));
+        assert_eq!(
+            (&state["type"], &state["enum"]),
+            (&json!("string"), &json!(expected))
+        );
     }
 
     #[test]

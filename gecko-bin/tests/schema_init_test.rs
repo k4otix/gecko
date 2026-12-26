@@ -1,4 +1,4 @@
-// Verifies core + mem schema initialization on every push, including the
+// Verifies core and ledger schema initialization on every push, including the
 // candle-free Tier-2 command (`cargo test --test '*' --no-default-features`).
 // Only the `cyber-entity` assertion is gated behind the `cyber` feature, since
 // that type only exists when the `cyber` extension is compiled in.
@@ -6,8 +6,8 @@ use futures_util::StreamExt;
 
 #[cfg(feature = "cyber")]
 use cyber_gecko::CyberGecko;
+#[cfg(feature = "cyber")]
 use gecko_engine::extension::GeckoExtension;
-use mem_gecko::MemGecko;
 
 mod common;
 use common::TestDb;
@@ -27,23 +27,16 @@ async fn test_schema_initialization() {
         .await
         .expect("Failed to apply core schema");
 
-    // 3. Assemble extensions
-    #[allow(unused_mut)]
-    let mut extensions: Vec<Box<dyn GeckoExtension>> = vec![Box::new(MemGecko::new())];
+    // 3. Apply the ledger schema and the extension's
+    db.apply_schema(gecko_ledger::SCHEMA)
+        .await
+        .expect("Failed to apply the ledger schema");
     #[cfg(feature = "cyber")]
-    extensions.push(Box::new(CyberGecko::new()));
+    db.apply_schema(CyberGecko::new().schema())
+        .await
+        .expect("Failed to apply the cyber schema");
 
-    // 4. Apply extension schemas
-    for ext in extensions {
-        let schema = ext.schema();
-        if !schema.trim().is_empty() {
-            db.apply_schema(schema)
-                .await
-                .unwrap_or_else(|e| panic!("Failed to apply {} schema: {}", ext.name(), e));
-        }
-    }
-
-    // 5. Verify schemas were applied by querying the defined types
+    // 4. Verify schemas were applied by querying the defined types
     let tx = db
         .begin_read()
         .await
@@ -73,15 +66,15 @@ async fn test_schema_initialization() {
         );
     }
 
-    // Check for a mem extension type
+    // Check for a ledger type
     let answer = tx
-        .query("match $t sub execution-episode;")
+        .query("match $t sub ledger-head;")
         .await
-        .expect("Failed to query mem type");
-    let mem_rows: Vec<_> = answer.into_rows().collect::<Vec<_>>().await;
+        .expect("Failed to query ledger type");
+    let ledger_rows: Vec<_> = answer.into_rows().collect::<Vec<_>>().await;
     assert!(
-        !mem_rows.is_empty(),
-        "Mem schema 'execution-episode' type not found"
+        !ledger_rows.is_empty(),
+        "Ledger schema 'ledger-head' type not found"
     );
 }
 
@@ -107,9 +100,9 @@ async fn a_changed_function_doc_reaches_an_existing_database() {
     let test_db = TestDb::new("gecko_test_function_doc_redefine");
     let mut db = test_db.router();
     db.apply_schema(CORE_SCHEMA).await.expect("core schema");
-    db.apply_schema(MemGecko::new().schema())
+    db.apply_schema(gecko_ledger::SCHEMA)
         .await
-        .expect("mem schema");
+        .expect("ledger schema");
     db.apply_schema(&previous)
         .await
         .expect("the previous cyber schema applies");
@@ -141,6 +134,11 @@ async fn a_changed_function_signature_reaches_an_existing_database() {
     use gecko_engine::db::CORE_SCHEMA;
 
     let shipped = CyberGecko::new();
+    let holds = gecko_extension_api::ledger::clauses::holds("$b", "b", "now");
+    assert!(
+        shipped.schema().contains(&holds),
+        "the functions ask what holds at $now"
+    );
     let previous = shipped
         .schema()
         .replace(
@@ -151,18 +149,15 @@ async fn a_changed_function_signature_reaches_an_existing_database() {
             "fun claim-platforms($now: datetime)",
             "fun claim-platforms()",
         )
-        .replace(
-            "true == holds-at($b, $now);",
-            "$b has belief-state \"asserted\";",
-        );
+        .replace(&holds, "$b isa belief;");
     assert_ne!(previous, shipped.schema());
 
     let test_db = TestDb::new("gecko_test_function_signature_redefine");
     let mut db = test_db.router();
     db.apply_schema(CORE_SCHEMA).await.expect("core schema");
-    db.apply_schema(MemGecko::new().schema())
+    db.apply_schema(gecko_ledger::SCHEMA)
         .await
-        .expect("mem schema");
+        .expect("ledger schema");
     db.apply_schema(&previous)
         .await
         .expect("the previous cyber schema applies");

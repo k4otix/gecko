@@ -1,54 +1,24 @@
-# Known limitations (gecko-core-substrate-refactor)
+# Known limitations
 
-Short, load-bearing caveats so nothing in this branch is described as shipped
-end-to-end when it is not.
+Short, load-bearing caveats, so that nothing is taken as doing more than it does.
 
-## `mem.*` sandbox namespace — RESOLVED (recall proven end-to-end)
+## The sandbox and `mem.*`
 
-**Status: shipped end-to-end.** The guest binding landed, so the full `mem.*`
-surface (`recall`/`remember`/`derive`/`supersede`/`contest`/`retract`/`restsOn`) is now callable from
-exec-doc JS in a live `gecko run`, and A5.7 retrieval-provenance correlation is
-proven through the real sandbox against live TypeDB.
-
-- `EpistemicReader::recall` (present-state, vector-seeded, and as-of-T paths) and the
-  A5.7 retrieval-provenance write path (`retrieval-event` stamping +
-  `informs-synthesis` correlation on a later `assert_belief`) are implemented in
-  `core/mem-gecko` and covered by that crate's tests (`writer_reader_integration`).
-- The host reader bridge (`core/gecko-engine/src/sandbox/mem_host.rs`):
-  `dispatch_mem_recall` binds the host `RunContext`, parses the payload into a
-  `RecallQuery`/`ContextBudget`, calls the injected `EpistemicReader`, and serializes
-  the chunks; `epistemic_extension_callback` routes `MemHostFn::Recall` to it through
-  the same async→sync bridge and the SAME per-run scratch as the writer. `MemWriter`
-  is handed over as the reader via `EpistemicWriter::as_epistemic_reader`.
-- **The guest binding now exists** (`core/js-sandbox/src/main.rs`, compiled into the
-  committed `core/gecko-engine/src/sandbox/quickjs.wasm`): a `mem` global exposes the
-  functions, each marshalling the exact payload the host parses and (for
-  `recall`) unwrapping the `{ chunks }` envelope to hand JS the array directly. Every
-  call is S3 default-deny gated on the concept's granted `mem:<fn>` scope.
-- **Proven live:** `gecko-bin/tests/mem_recall_e2e_test.rs` drives a real guest
-  program (`mem.recall(...)` → `mem.derive(..., chunks.map(c => c.id))`) through
-  `WasmExecutor` against live TypeDB and asserts the synthesized belief carries
-  `retrieval-provenance = "semantic"`, an `informs-synthesis` edge, and a `surfaced`
-  link with `was-used = true` — the first end-to-end demonstration of A5.7. A
-  negative test proves an un-scoped `mem.recall` is S3-denied before any host
-  dispatch. A worked example ships at `sample-bundle/playbooks/mem_recall_demo.md`.
-
-**Residual caveats (not blocking):**
-- A host call runs its extension callback once and the guest reads the reply into a
-  buffer sized to fit, up to 16 MiB. A reply over 16 MiB is refused with "host response
-  exceeded 16 MiB" after the callback has run, so an effectful call (a write, or a
-  `mem.recall` that mints a `retrieval-event`) has taken effect even though the guest sees
-  an error.
-- The guest is a prebuilt binary CI never rebuilds (it only clippy-checks the source for
+- **A reply over 16 MiB fails after the call ran.** A host call runs its extension callback
+  once and the guest reads the reply into a buffer sized to fit. A larger reply is refused
+  with "host response exceeded 16 MiB" after the callback has run, so an effectful call (a
+  write, or a `mem.recall`, which is recorded) has taken effect although the guest sees an
+  error.
+- **The guest is a prebuilt binary CI never rebuilds** (it only clippy-checks the source for
   `wasm32-wasip1`); after editing the guest you must `just build-guest` and re-commit the
-  wasm with its stamp (see `docs/guest-wasm.md`). The `guest-stamp` check in
-  `just lint`, `just pre-review` and CI fails when the guest's sources, its `Cargo.toml` or
-  the wasm differ from the stamp. It does not see a `Cargo.lock`-only bump of a guest
-  dependency, a root `Cargo.toml` workspace-dependency or profile change, or a
-  `rust-toolchain.toml` bump: after one of those the committed guest stays on the old build
-  until the next `just build-guest`.
-- A playbook fails only by throwing. Whatever it returns, `{"success": false}` included, is
-  its output: the guest wraps it as `{"ok": …}`.
+  wasm with its stamp (see `docs/guest-wasm.md`). The `guest-stamp` check in `just lint`,
+  `just pre-review` and CI fails when the guest's sources, its `Cargo.toml` or the wasm
+  differ from the stamp. It does not see a `Cargo.lock`-only bump of a guest dependency, a
+  root `Cargo.toml` workspace-dependency or profile change, or a `rust-toolchain.toml` bump:
+  after one of those the committed guest stays on the old build until the next
+  `just build-guest`.
+- **A playbook fails only by throwing.** Whatever it returns, `{"success": false}` included,
+  is its output: the guest wraps it as `{"ok": …}`.
 
 ## Sync guard
 
@@ -69,38 +39,32 @@ proven through the real sandbox against live TypeDB.
   and the CLI reports `Concepts retired: <n>` for the concepts that sync newly
   retired. The CLI's `sync` applies the schemas itself; a library caller of
   `sync_bundle` must apply the current schema first.
-- **Guarded types.** The guard counts mem's whole tier: the subtypes of
-  `memory-item`, `agent` and `doc-run` (`mem_gecko::BELIEF_TIER_ROOTS`), and every
-  relation one of whose roles only they play.
+- **Guarded types.** The guard counts the ledger's whole tier: the subtypes of
+  `memory-item`, `agent`, `doc-run`, `ledger-head` and `edge-scope`
+  (`gecko_ledger::TIER_ROOTS`), and every relation one of whose roles only they play.
 - **One writer.** A sync holds the database's single-writer gate for its whole
   transaction, so an in-process belief write on that database waits for it: up to
   about 155 s while an initial Enterprise ATT&CK 20.1 STIX sync runs (about 2.5 s for
   a re-sync). In `gecko-server`, `DbLocks` already refuses such a write with `409`
   while a sync job runs.
-- **Another process's belief write fails a sync with `[STC2]`.** The gate is
-  in-process. A belief write from another process that links a memory item to a
-  concept the sync deletes conflicts at commit in either order: whichever commits
-  second fails with TypeDB's raw `[STC2]` isolation conflict, so the sync (or the
-  belief write) must be retried, and no edge is left on a deleted concept
-  (`a_concept_delete_committed_before_a_racing_source_link`,
-  `a_source_link_committed_before_a_racing_concept_delete`;
-  `verification/quint/sync_vs_beliefs.qnt`).
-- **Cost.** Every sync reads the surface (one closure read per root, then its role
-  players and attribute owners) and takes two fingerprints: eleven reads in all with
-  mem's three roots, since each fingerprint is one grouped count per measure. With mem
-  and cyber composed, in a debug build on near-empty databases, the guard took a
-  median of about 4.3 ms per sync (23 syncs, measured when it read one root). The cost grows with the belief
-  tier, because each read scans its instances.
+- **Another process's belief write can fail a sync with `[STC2]`.** The gate is
+  in-process. A belief write from another process that links to a concept the sync deletes
+  conflicts at commit: a sync that commits second fails with TypeDB's raw `[STC2]`
+  isolation conflict and must be retried. A ledger write that loses runs again against
+  the new state (`verification/quint/sync_vs_beliefs.qnt`).
+- **Cost.** Every sync reads the surface (one closure read per root, then its role players
+  and attribute owners) and takes two fingerprints. The cost grows with the belief tier,
+  because each fingerprint reads its instances.
 
 ## Schema constraints and rebuilds
 
 - **A signature change that another fragment's stored function depends on cannot reach an
-  existing database in place.** Each schema fragment applies in its own transaction, and
-  cyber's functions call mem's `holds-at`. If a fragment changes a function's signature
-  incompatibly while a stored function it does not rewrite still calls the old form,
-  TypeDB refuses the commit and nothing changes; the error names the stored callers
-  (TypeDB's own message names only the changed function), and the remedy is to drop and
-  re-initialize the database. A compatible change, such as a parameter widened to a supertype, applies.
+  existing database in place.** Each schema fragment applies in its own transaction. If a
+  fragment changes a function's signature incompatibly while a stored function it does not
+  rewrite still calls the old form, TypeDB refuses the commit and nothing changes; the error
+  names the stored callers (TypeDB's own message names only the changed function), and the
+  remedy is to drop and re-initialize the database. A compatible change, such as a parameter
+  widened to a supertype, applies.
 - **TypeDB runs a release candidate.** GECKO pins server `3.16.0-rc1` and driver
   `3.16.0-rc0` (`PINNED_TYPEDB`, `Cargo.toml`, CI and `docker-compose.yml`), accepted under
   D-ALPHA ahead of TypeDB 3.16's general release; the move to GA is a deliberate paired bump
@@ -115,7 +79,7 @@ proven through the real sandbox against live TypeDB.
   `gecko schema-init --database <db>` (or a sync, which applies the schema first) and
   repopulate it. `gecko drop` refuses the reserved `gecko` database; delete that one with a
   TypeDB client such as TypeDB Console.
-  Every read and sync assumes the database holds the current core and mem schemas. A
+  Every read and sync assumes the database holds the current core and ledger schemas. A
   graph read or memory write that names a type the database lacks answers `409
   SCHEMA_MISSING`, naming the database, the label and `gecko schema-init --database <db>`;
   the runtime's own `DbError` paths (playbook reads, the bundle and concept lists, the
@@ -137,15 +101,14 @@ proven through the real sandbox against live TypeDB.
 - **A custom core schema must be a superset of the embedded one.** `gecko schema-init
   --schema <file>` applies the file in place of the embedded core schema, and every read
   names the embedded schema's labels. A refused custom core gets no rebuild hint
-  (`a_custom_schema_failure_has_no_rebuild_hint`); a refused mem or extension schema
+  (`a_custom_schema_failure_has_no_rebuild_hint`); a refused ledger or extension schema
   applied after it still does
   (`a_refused_extension_schema_under_a_custom_core_gets_the_hint`).
-- **The schema enforces required roles, ownership and recall fields.** Every relation
-  role the design lists is required (the bare roles of `pivot` and
-  `prediction-resolution` stay optional), a memory item needs one ownership and a
-  source-link, a belief needs a `belief-validity` row, `salience`, `base-activation` and
-  `last-access`, a contradiction needs exactly one `created-at`, and confidence,
-  predicted probability and similarity scores are ranged.
+- **The schema does not enforce every rule of the ledger.** It requires a memory item's one
+  owner and its link to a run, a belief's method and `valid-from`, two or more claims of a
+  contradiction, and ranged confidence and similarity scores. That an ending ends a belief
+  at most once in force, that tiers never fall and that visibility never narrows are checks
+  of the writer, so a write made with a TypeDB client can break them.
 - **Garbage collection deletes every relation a concept plays.** A sync that deletes a
   concept first deletes each relation the concept plays in, of any extension, so a
   relation linking it to a concept another bundle owns is deleted with it rather than
@@ -195,7 +158,7 @@ whatever `okf_version` a bundle declares. Designs:
 - **`scopes` is strict.** It grants S3 capabilities, so it is absent, `[]`, or a YAML list of
   `ext:func` strings: exactly one `:`, each half non-empty with no `:` or whitespace.
   Anything else fails the parse with `InvalidScopes`, naming the file and the value as
-  written: a scalar (`scopes: mem:recall, mem:derive`), a mapping, a bare `scopes:` (null), or
+  written: a scalar (`scopes: mem:recall, mem:assert`), a mapping, a bare `scopes:` (null), or
   a list holding a non-string, a blank, a padded item, or a malformed scope (`mem`,
   `a:b:c`, `mem: recall`). A run given a malformed scope by any other path is refused as a
   `setup` failure before the guest starts, and an extension or host import whose name
@@ -319,76 +282,53 @@ whatever `okf_version` a bundle declares. Designs:
   database each keep their own. A list or mapping value is warned about and not recorded, and a
   blank one is absent. `bundle.json` still names the bundle, and the name keys it.
 
-## Native semantic recall
+## Semantic recall
 
-Present-state recall with `[semantic_index] enabled` runs in TypeDB's vector search. A
-belief's embedding is a `belief-embedding` and `embedding-model` pair on the belief,
-written in the belief's own transaction, so a healthy write is searchable in every
-process the moment it commits. There is no index file, lock or watermark. The pair is
-derived data that `gecko index rebuild` restores (invariant 8). A `gecko.toml` that
-still sets `[semantic_index] dir`, `backend` or `path` fails every command, `databases`,
-`drop` and `status` included, with guidance to remove the key. A leftover
-`cache_dir/index/` directory is inert and can be deleted by hand.
+With `[semantic_index]` enabled, a belief's embedding is a `belief-embedding` and
+`embedding-model` pair on the belief, written in the belief's own transaction, so a healthy
+write is searchable in every process the moment it commits. The pair is derived data that
+`gecko index rebuild` restores (invariant 8). A `gecko.toml` that sets `[semantic_index]`
+`dir`, `backend`, `path`, `recall_mode` or `record_retrieval_provenance` fails every
+command, `databases`, `drop` and `status` included, with guidance to remove the key.
 
-- **The floor is per embedder.** Recall returns only beliefs at or above
-  `recall_floor`, which defaults to `0.55` for `candle` and `-1.0` for `stub`; the stub's
-  similarities for a matching short query sit near 0.3, so a higher stub floor drops real
-  matches. A recall with fewer than `k` beliefs above the floor returns fewer than `k`.
-- **Similarity decides the order.** Recall orders beliefs by the key
-  `similarity + 0.05 * clamp(act / 2, 0, 1)`, then by similarity, then by id, and cuts to
-  `max_chunks` in that order; `act` is salience plus base activation, decayed by age. A
-  belief at least 0.05 closer is never ranked below another. `score` is the raw
-  similarity, so scores can run out of order, by less than 0.05. The weight was checked
-  with `bge-large` only. A belief with no confidence counts as salience 0.5, so a
-  standing one loses close calls to newer, more confident beliefs: it sits 0.047 below a
-  new belief of confidence 0.95 at 30 days old, and at most 0.04875 below.
-- **The ladder costs reads on stock rc1.** The default `recall_mode = "ladder"` asks the
-  search at thresholds 0.80 down to the floor in steps of 0.05, in one read transaction,
-  and stops at the first rung with `k` distinct gated beliefs. An off-topic `candle`
-  query walks every rung down to the floor, and each rung gates what it finds. `topk`
-  asks once with `sort`/`limit` over the floor, which is exact for the `k` most similar
-  beliefs, not for the final order, and gates every match above the floor; it stays opt-in
-  until TypeDB ships a banded top-k. In both modes the boost is added only to the beliefs
-  the search returned, so an omitted belief's key can exceed the last returned one's, by
-  at most 0.05.
+- **A recall compares its text with every embedded belief** that holds and that the reader
+  can see; its cost grows with the number of beliefs (see [The run ledger](#the-run-ledger)).
+- **The floor is per embedder.** Recall returns only beliefs at or above `recall_floor`,
+  which defaults to `0.55` for `candle` and `-1.0` for `stub`; the stub's similarities for a
+  matching short query sit near 0.3, so a higher stub floor drops real matches. A recall with
+  fewer beliefs above the floor than it asks for returns fewer.
+- **Confidence and age decide between close matches.** Recall orders by the similarity plus
+  a boost of at most 0.05, from the belief's confidence (0.5 when it has none) halving every
+  week of age, then by similarity, then by id. `score` is the raw similarity, so scores can
+  run out of order, by less than 0.05.
 - **After an embedder or revision change recall returns fewer or no results** until
   `gecko index rebuild`. Recall skips a belief whose `embedding-model` differs from the
-  configured one, and a pinned-revision bump changes the model id. `doctor` warns
-  with the missing and other-model counts per database (prunable embeddings of beliefs
-  no longer live are noted, not warned), and `gecko index rebuild --dry-run` prints it. `doctor`
-  warns, never fails, when a database's status cannot be read.
-- **A belief written while the model is not staged has no embedding** until a rebuild:
-  the write commits without the pair and logs a warning. A write never downloads the
-  model, and `auto_fetch` applies only to recall, `gecko model fetch` and rebuild.
-- **The first write in a process pays the one-time load of a staged model** from disk,
-  on the blocking pool and before the write transaction opens.
-- **An embedder failure never fails a write.** The belief commits without the pair and
-  logs a warning, and a rebuild fills it in. Recall never falls back to recency or
-  salience for the missing ones.
-- **A refusal decided inside the transaction still pays for one embed.** Prechecks
-  refuse before embedding, but a supersede's visibility or currency check and a missing
-  piece of evidence are decided in the transaction, after the vector is computed.
-- **An embedding is kept until it is pruned.** A retract and an immediate supersede
-  delete the old belief's pair in their own transaction. A world change effective in the
-  future keeps the old belief's pair until it takes effect, and a belief whose window
-  ends keeps its pair; `gate` keeps both out of every recall, and `gecko index rebuild`
-  prunes them.
-- **Rebuild is one database at a time.** `gecko index rebuild` resolves one database
-  like other single-database commands (`gecko` unless `--database` names another), in
-  batches, each in its own transaction, so a failure part-way keeps the finished batches
-  and a rerun does only what is left. It refuses when `[semantic_index]` is disabled, and
-  fails before writing when the configured model is not usable. Its counts are attempted.
-  There is no server or MCP route for it.
-- **Existing databases gain the pair by re-applying the schema.** A database written
-  before native recall has no `belief-embedding`: run `gecko schema-init`, then
-  `gecko index rebuild`. The re-apply is required even with `[semantic_index] enabled =
-  false`: retract and supersede always delete the (possibly absent) pair and reference
-  `belief-embedding`, so an un-reapplied database answers them with `SCHEMA_MISSING`.
-- **The stub ladder is long.** With the stub embedder (floor `-1.0`) the ladder walks
-  every rung down to `-1.0`, 37 gated queries, whenever fewer than `k` beliefs are
-  visible. That is dev and test only; `candle` has 6 rungs.
-- **`doctor` reads every database that has the belief schema,** `gecko` included,
-  read-only, and writes nothing.
+  configured one, and a pinned-revision bump changes the model id. `doctor` warns with the
+  missing and other-model counts per database (stale embeddings, on beliefs that have ended,
+  are noted, not warned), and `gecko index rebuild --dry-run` prints them. `doctor` warns,
+  never fails, when a database's status cannot be read.
+- **A belief written while the model is not staged has no embedding** until a rebuild: the
+  write commits without the pair and logs a warning, and recall does not return it. A write
+  never downloads the model, and `auto_fetch` applies only to recall, `gecko model fetch`
+  and rebuild.
+- **The first write in a process pays the one-time load of a staged model** from disk, on
+  the blocking pool and before the write transaction opens.
+- **An embedder failure never fails a write.** The belief commits without the pair and logs
+  a warning, and a rebuild fills it in.
+- **A refusal decided inside the transaction still pays for one embed,** since the text is
+  embedded before the transaction opens.
+- **An ending removes the embedding unless it lies in the future.** A scheduled ending keeps
+  the pair, and a belief whose window closes keeps it; neither is recalled once it has
+  stopped holding, and `gecko index rebuild` prunes them. Withdrawing an ending computes the
+  pair again.
+- **Rebuild is one database at a time.** `gecko index rebuild` resolves one database like
+  other single-database commands (`gecko` unless `--database` names another), in batches of
+  64, each in its own transaction, so a failure part-way keeps the finished batches and a
+  rerun does only what is left. It refuses when `[semantic_index]` is disabled, and fails
+  before writing when the configured model is not usable. Its counts are attempted. There is
+  no server or MCP route for it.
+- **`doctor` reads every database that has the belief schema,** `gecko` included, read-only,
+  and writes nothing.
 
 ## Sync's bundle-directory check
 
@@ -462,349 +402,116 @@ The first embeds after startup wait, on blocking-pool threads, while the model l
 or downloads when `auto_fetch` is on. If that download fails while runs are waiting,
 each waiting run retries it in turn.
 
-## Bitemporal recall
+## What holds, and time
 
-Recall returns only beliefs visible to the caller; an actor with no agent node yet sees
-team and shared beliefs (`as_of_recall_for_a_fresh_actor_sees_shared_beliefs`,
-`present_recall_for_a_fresh_actor_sees_shared_beliefs`). A belief's validity is a set of
-`belief-validity` rows on two axes: world time `[valid-from, valid-to)` and system time
-`[recorded-from, recorded-to)`. A committed `valid-from`/`valid-to` is never rewritten; an
-ending only closes `recorded-to` (`a_world_change_never_rewrites_a_committed_valid_to`).
+A belief is written once, with one world window `[valid-from, valid-to)`. It stops holding
+when an ending ends it, and a withdrawal of the ending brings it back.
+[`verification/ledger/SPEC.md`](../verification/ledger/SPEC.md) defines every read.
 
-- **Four questions, four reads.**
-
-  | # | Question | Read |
-  |---|---|---|
-  | Q1 | What do we now believe held at world time T? | `believed-at(T)` (`mem.recall` `asOf`) |
-  | Q2 | What did we believe at system time S about world time T? | `believed-as-of(T, S)` (`asOf` with `knownAt`) |
-  | Q3 | What did we believe at T about T? | `believed-as-of(T, T)` (`knownAt` alone) |
-  | Q4 | What has our knowledge about T changed since S? | `knowledge-diff(T, S)` |
-
-  They are pinned by `payroll_q1_believed_at_reads_current_knowledge`,
-  `payroll_q2_believed_as_of_reads_a_past_recording`, `payroll_q3_as_known_then_audit`
-  and `payroll_q4_knowledge_diff_reports_dropped_and_added`. `believed-at` and
-  `believed-as-of` inline the window rather than call `holds-at`/`held-as-of` (a check
-  call in a scan costs more, see TYPEDB-NOTES); they agree with them
-  (`believed_at_agrees_with_holds_at`, `believed_as_of_agrees_with_held_as_of`).
-  `knowledge-diff` is scoped to the caller's visibility
-  (`knowledge_diff_is_scoped_to_the_callers_visibility`). A read at a time before any
-  record is empty, not an error (`an_as_of_read_before_any_record_is_empty_not_an_error`).
-- **`asOf` leaves out retracted beliefs.** `asOf` is current knowledge about world time,
-  so a retracted belief is not returned for times before its retraction. `knownAt`
-  returns it, as recorded
-  (`a_retracted_belief_leaves_believed_at_and_stays_in_believed_as_of`).
-- **World change versus correction.** `supersede` defaults to `world-change`: the old
-  belief held until the effective time `eff`, and its row is truncated there while its
-  recorded history is kept (`a_late_world_change_keeps_the_as_of_record`,
-  `a_world_change_on_a_multi_interval_belief_truncates_only_the_containing_row`). A
-  `correction` says the old belief was never true: it leaves current knowledge and stays in
-  `knownAt` reads (`a_correction_removes_the_old_belief_from_current_knowledge_only`). A
-  world change outside every current row is refused and commits nothing
-  (`a_world_change_outside_the_old_window_is_refused_and_commits_nothing`). That includes a
-  default world change from a long-running run whose `occurred_at` is before the old
-  belief's row starts, as when another run asserted it later: it is refused with "use mode
-  correction", and the caller passes `mode: "correction"` or an explicit `validFrom`. A
-  world change at the containing row's own start, including a same-run
-  assert-then-supersede, is applied as a correction and reported as `mode: "correction"`
-  when no earlier current row remains
-  (`a_same_instant_world_change_is_applied_as_a_correction`,
-  `supersede_reports_correction_for_a_same_instant_world_change`); when an earlier row
-  stays current, it is a world change and the old belief keeps its embedding while
-  that row holds
-  (`a_world_change_at_a_later_rows_start_is_a_world_change_that_keeps_earlier_rows`). An empty or inverted
-  draft window, and a `validTo` alone at or before the default start, are refused
-  (`an_inverted_or_empty_draft_window_is_refused`,
-  `a_valid_to_at_or_before_the_default_start_is_refused`).
-- **`supersede` with `same_claim`** takes the caller's word that the new belief makes the
-  same claim: the texts are not compared. Only `POST /memory/supersede`,
-  `MemSession::supersede` and `promote_claim` can say so; `mem.supersede` and the MCP
-  `supersede` tool replace a belief without its links, and what rested on the old one is
-  not in the new one's blast radius. A supersession without the mark is never crossed.
-- **`same_claim` keeps assumptions, not evidence.** The body takes no evidence, so a belief
-  promoted with `POST /memory/supersede` has no derivation of its own, and
-  `/memory/provenance` does not cross to the one it replaced. An assumption the caller
-  cannot see is left out without a notice; retracting it still reports the new belief, as a
-  later version of the old one.
-- **A database whose schema lacks the `same-claim` mark needs `gecko schema-init`.** Until
-  then a `same_claim` supersede and every `promote_claim` answer `409 SCHEMA_MISSING` and
-  write nothing, and the `blast-radius` stored in that database nests a call per link, so a
-  preview or retract over a chain of about 32 links can end the TypeDB server.
-- **The effect of a supersede is stored, not inferred.** The `supersession` records its
-  mode (`world-change` or `correction`) and effective time, and `timeline` reads them, so a
-  same-stamp correction of a bounded belief reports as a correction
-  (`same_stamp_correction_of_a_bounded_belief_is_a_correction`). A world change over a
-  belief with several open rows commits once
-  (`world_change_over_two_open_rows_commits_once`). A world-change supersede
-  whose pre-read of the old belief's rows went stale before its write is refused as a
-  concurrent change, not as a missing or invisible belief
-  (`stale_pre_read_is_refused_as_concurrent_change`); a retract and a requested correction
-  make no such pre-read.
-- **Native recall reads one snapshot.** The search, the gate and the retrieval score run in
-  one read transaction, so no candidate sees a different supersede state from another;
-  equal keys order by similarity, then id,
-  only the returned chunks get a `retrieval-event`, and a zero-chunk budget reads and
-  writes nothing (`ladder_recall_is_the_gated_ranked_pool`,
-  `recall_orders_by_similarity_then_confidence_then_id`,
-  `recall_records_only_returned_chunks`, `zero_chunk_recall_reads_and_writes_nothing`).
-- **Entity resolution reads the world at now.** `MemWriter::canonical_entity` follows
-  `canonical-entity-at` at the current time, so a resolution whose world change is not yet
-  effective still holds
-  (`canonical_entity_keeps_a_resolution_until_its_world_change_takes_effect`).
-- **Future-effective beliefs and `gate`.** `gate` reads intervals, never `belief-state`. A
-  belief whose window starts later is not returned until it holds
-  (`a_future_effective_belief_is_excluded_from_gate_until_it_holds`), a world change
-  effective later keeps the old belief gated in until `eff`
-  (`a_future_effective_world_change_keeps_the_old_belief_gated_in_until_eff`), and a
-  belief leaves `gate` at its `valid-to` (`an_expiring_belief_leaves_gate_at_its_valid_to`).
-  A run whose `occurred_at` is before `eff` therefore still recalls, and may derive from,
-  the old belief.
-- **A future-effective world change blocks `retract` and `supersede` of the old belief.**
-  The old belief is already superseded, so the write is refused and names its latest
-  successor the caller can see; act on that belief
-  (`a_future_effective_world_change_refuses_retract_of_the_old_belief`). A successor the
-  caller cannot see is never named
-  (`a_refusal_never_names_a_successor_the_caller_cannot_see`).
-- **The write clock.** Every recorded time and every `created-at` on `supersession`,
-  `retraction`, `contradiction` and `rests-on` is one stamp per batch from the host's
-  per-database clock, taken under the writer gate: `max(clock.now(), last + 1µs)`, so
-  stamps strictly increase in commit order
-  (`stamps_strictly_increase_per_database_in_commit_order`,
-  `edges_and_intervals_share_the_write_stamp`). A guest cannot supply them
-  (`a_guest_recorded_from_or_recorded_to_is_refused_naming_the_field`).
-  - **The last stamp is in memory only.** Monotonicity holds per process per database: the
-    runtime's one connection keeps each database's stamper for its life, until the
-    database is deleted, so a run started after every earlier run on that database has
-    ended continues from the last stamp
-    (`stamps_keep_increasing_after_every_router_onto_the_database_is_dropped`). A
-    database deleted and recreated under the same name starts a fresh stamper that reads
-    the clock (`a_recreated_database_starts_a_fresh_stamper`). Any of the five stamped
-    writes (`assert_belief`, `contest`, `rests_on`, `supersede`, `retract`) can be
-    recorded before an instant already stored, each shape a witness of
-    `verification/quint/stamps.qnt` (`S2_noStampBeforeStoredInstant` fails there by
-    design): after a restart whose wall clock went backwards; across two processes whose
-    clocks are skewed; and across two processes with one clock, since a write takes its
-    stamp when it begins and lands when it commits and no gate spans processes, so
-    process B can stamp later and commit before process A commits its earlier stamp.
-    The skew guard on `supersede` and `retract` checks only the closed belief's own open
-    rows: a close stamped before one of them is refused and commits nothing, rather than
-    writing an inverted window
-    (`a_close_stamped_before_an_open_row_is_refused_and_commits_nothing`; the model's
-    `S1_noInvertedWindow` holds and fails without the guard), but a close that passes it
-    can still be recorded before an instant stored on another belief. Two runs in one
-    process never trip it (`two_runs_in_one_process_never_trip_the_skew_guard`). Equal
-    stamps pass the guard. A write recorded at an earlier stamp is recorded from that
-    stamp, so an earlier `believed-as-of` read at or after it can change. The memory
-    oracle generates clock steps and counts each history read they change as excused
-    rather than failing on it (`memory_matches_the_reference_model`). A write-path fix
-    is ledger row **N42**.
-  - **A refusal for both skew and the world-change window reports the window.** The reason
-    is inferred in the order not visible, then window, then concurrent change, then skew,
-    so a write that fails both guards is worded as a window refusal. The wording never
-    reveals a belief the caller cannot see
-    (`the_skew_refusal_does_not_reveal_an_invisible_belief`).
-- **`knownAt = occurred_at` does not see the run's own writes.** A run's writes are stamped
-  after `occurred_at`, so a recall in the same run with `knownAt` equal to it misses them
-  (`known_at_occurred_at_does_not_see_the_runs_own_writes`).
-- **One ending per belief.** `belief plays supersession:superseded @card(0..1)`, and
-  `belief plays retraction:retracted @card(0..1)`. TypeDB 3.16 conflicts overlapping
-  writes to a checked cardinality at commit (`[STC2]`), so two processes racing a supersede,
-  or a supersede and a retract, commit exactly one; the loser fails with an isolation
-  conflict and nothing is written (`two_racing_supersedes_commit_one`,
-  `a_racing_supersede_and_retract_commit_one`). The structural backstop is
-  `a_second_supersession_of_one_belief_is_refused_at_commit` (and
-  `a_belief_with_two_retractions_is_refused_at_commit` for retract).
-- **`belief-state` is a label, not read.** No read function consults it, so a belief
-  raw-written as `retracted` or `superseded` with only closed rows is in no read. The
-  writer keeps the label in step with the intervals
-  (`belief_state_tracks_intervals`).
-- **A contradiction has exactly one `created-at`.** `contest` stamps it
-  (`contest_stamps_created_at_and_contested_as_of_reads_it`), and the schema refuses a
-  contradiction without one (`a_contradiction_has_exactly_one_created_at`).
-
-`assert` writes the entrenchment tier the caller requests, capped by the ceiling of its
-derivation method: a tier above it is refused, not lowered, and `HumanAssertion` may claim
-`axiom` (`assert_refuses_a_tier_above_the_method_ceiling`,
-`human_assertion_may_assert_an_axiom`).
-
-A supersede or a retract requires a currently asserted belief; superseding or retracting a
-retracted or already superseded belief is refused (`superseding_a_retracted_belief_is_refused`,
-`retracting_a_superseded_belief_is_refused`, `retracting_twice_is_refused`).
+- **`asOf` leaves out retracted beliefs.** `asOf` is current knowledge about world time, so
+  a retracted belief is not returned for times before its retraction. `knownAt` returns what
+  was recorded by then. A recall at a past time does not rank by its text.
+- **One ending in force per belief.** A scheduled ending counts at once, so a belief whose
+  world change lies ahead cannot be ended again: the refusal names the ending's edge id, and
+  withdrawing it comes first.
+- **A long run's `occurred_at` can be before what it reads.** A run judges what holds at
+  its own time and sees its own writes, but `knownAt` equal to `occurred_at` does not see
+  them, since they are stamped later.
+- **Stamps follow the database, clocks do not.** A batch is stamped after the ledger head, so
+  stamps strictly increase in commit order across processes; a process whose clock is ahead
+  moves them ahead for every other. `valid-from` defaults to the run's own time, which is
+  its process's clock.
+- **A write can lose and give up.** A batch that finds the head moved runs again; after 8
+  attempts it is refused as `LEDGER_CONTENDED`, having written nothing.
+- **`same_claim` takes the caller's word** that the successor makes the same claim: the
+  texts are not compared. It carries the old belief's assumptions that the caller can see,
+  not its evidence, so `/memory/provenance` does not cross to the replaced belief. An
+  assumption the caller cannot see is left out without a notice.
+- **A successor without `same_claim` starts without the old links.** What rested on the old
+  belief is not in the new one's blast radius.
 
 ## Graph datetimes are UTC
 
-Every graph `datetime` is a UTC instant. A bound a guest passes with an offset
-(`2026-03-01T01:00:00+01:00`) is stored as the same instant, and a value read back is UTC;
-a source's offset is not kept
-(`a_valid_from_with_an_offset_is_stored_as_the_same_utc_instant`).
+Every graph `datetime` is a UTC instant. A bound a caller passes with an offset
+(`2026-03-01T01:00:00+01:00`) is stored as the same instant, and a value read back is UTC; a
+source's offset is not kept.
 
 ## Writes act only on what the caller can see
 
-A caller may only act on beliefs visible to it (team or shared visibility, or owned by the
-caller; one rule, `gecko_extension_api::visibility::visible_to_actor`, inlined in the
-writes and the as-of reads; the schema's `visible-to` expresses it for `gate` and
-`select-for-context`, and so for gated present-state recall). It never needs the caller's
-`agent` node, so a caller that has never written reads team and shared items, and a
-refused write is worded by its real cause
-(`fresh_actor_supersede_of_a_superseded_shared_belief_names_its_successor`,
-`fresh_actor_retract_of_a_superseded_shared_belief_names_its_successor`). The rule binds
-every `MemWriter` caller, not only the guest: the caller is the `RunContext` actor, which
-the host stamps and the sandbox cannot forge, and it covers cyber's belief-edge seam
-(`assert_belief_with_edges`), whose evidence ids come from the guest. Each write enforces
-it inside its own write, so a refused write commits nothing:
+A caller sees a `team` memory item and its own. It never needs an `agent` node for that, so
+a caller that has never written reads team items. A refused write writes nothing.
 
-- **`supersede`** requires the old belief to be asserted and visible to the caller; another
-  agent's private belief is refused like a missing one, and the entrenchment guard reads only
-  a visible belief, so the refusal does not reveal its tier
-  (`superseding_another_agents_private_belief_is_refused_and_commits_nothing`,
-  `superseding_a_team_belief_of_another_agent_is_allowed`).
-- **`retract`** requires the belief to be asserted and visible to the caller; another
-  agent's private belief is refused with the same message as a missing one
-  (`retracting_another_agents_private_belief_is_refused_and_commits_nothing`,
-  `retracting_a_team_belief_of_another_agent_is_allowed`). It has no entrenchment guard:
-  there is no replacement to compare tiers against, so visibility and the `mem:retract`
-  scope are the gate. Its reply lists the blast radius only as the beliefs that rested on the
-  retracted one, or on a belief it was promoted from, that the caller can see and that are
-  still current, read after the retraction commits, so a refused retract reveals nothing
-  (`retract_reports_the_visible_current_beliefs_that_rested_on_it`). Dependents are
-  reported, not retracted.
-- **`contest`** requires every claim to be visible to the caller
-  (`contesting_another_agents_private_belief_is_refused`).
-- **`rests_on`** requires the resting item and every assumption to be visible to the
-  caller, by the same rule as `derive`'s evidence; a refused item gets the same message as
-  a missing one, in either position. The edge records the declaring agent, the run and the
-  time. A repeated assumption, a self-dependency and an empty list are refused
-  (`rests_on_another_agents_private_belief_is_refused_and_commits_nothing`,
-  `rests_on_gates_the_resting_item_and_every_assumption_in_one_call`,
-  `rests_on_stamps_the_declarer_the_run_and_the_time`).
-- **`derive`** (`assert_belief` with evidence) requires every evidence belief to be visible to
-  the caller. Evidence that is not a belief (an episode, an anomaly) is held to the same rule
-  through its `ownership`; those items are written without a visibility, which the substrate
-  treats as private, so only their owners may cite them
-  (`deriving_from_another_agents_private_belief_is_refused`,
-  `deriving_from_another_agents_episode_is_refused`).
-
-A refusal names the input at fault. An id that is missing, hidden from the caller or of the
-wrong kind is `NOT_FOUND` on that input, with every such id in `details.ids` and the same
-answer for all three, so it never tells the caller that a hidden item exists
-(`an_unusable_id_is_named`, `the_cap_tells_absent_from_untiered`). Only a belief the caller
-can see is told how it ended: superseding or retracting one is `INVALID_INPUT`, with its
-`state` in `details` and the latest successor the caller can see, if any
-(`a_refusal_never_names_a_successor_the_caller_cannot_see`). A supersede whose old belief
-the caller cannot see is refused for that before its evidence is looked at; otherwise bad
-evidence is named first (`bad_evidence_and_a_bad_old_belief`). A write refused because
-another write changed the belief meanwhile, or because of clock skew, is `STORAGE_ERROR`.
-Inside a playbook the same refusals reach the guest as an error message.
-
-`record_prediction` and `resolve_prediction` are not reachable from the guest and do not
-check visibility.
-
-Another agent may supersede or retract a team or shared belief. A supersede keeps the
-replaced belief's visibility unless it names one (design:
-`2026-12-13-n46-belief-write-visibility-design.md`),
-so the successor stays in the original owner's recall
-(`supersede_of_a_team_belief_without_visibility_inherits_team`). A supersede never narrows:
-a private successor to a team or shared belief is refused for every caller, the owner
-included, with `INVALID_INPUT` and nothing written; `retract` is how to withdraw a shared
-belief, and it removes the belief from every reader's recall
-(`narrowing_a_team_belief_is_refused_and_commits_nothing`). The narrowing check runs after
-the invariant-7 guard, so an agent barred by tier is told so first
-(`an_agent_barred_by_invariant_7_gets_entrenchment_not_narrowing`). `derive` without a
-visibility is private. Both take an optional `visibility` on every surface: the `mem.*`
-options bag, `DeriveOpts`/`SupersedeOpts`, the MCP `derive` and `supersede` tools, and the
-`POST /memory/beliefs` and `POST /memory/supersede` bodies. Over HTTP and MCP the refusal
-carries `field: "input"`; a value that is not
-`private`, `team` or `shared` is refused when the request is read.
+- **A missing id and a hidden one get the same answer,** `NOT_FOUND` on the input that named
+  it, so a refusal never tells that a hidden item exists. Only a belief the caller can see
+  is told how it ended.
+- **Authority follows tier, not owner.** A human may end any belief it sees. An agent may
+  end any visible belief up to `tool-derived`, another actor's `team` belief included, and
+  can contest the rest. An ending's `undermined` reply lists only visible beliefs that
+  directly cite or rest on the ended one, at most 100; dependents are reported, not ended.
+- **A successor's visibility is the old belief's unless it names one,** and a `team` belief
+  is never replaced by a `private` one. A belief written without `visibility` is private. An
+  end without a successor is how to withdraw a shared belief.
+- **An agent may publish to the team.** Its `llm` or `tool-derived` tier tells its beliefs
+  apart from a human's.
+- **Every playbook is an agent's run unless its human opts in** (`gecko run --as-human`,
+  `"as_human": true` over HTTP), so a playbook that needs a person's authority fails without
+  it, unless it catches the error.
+- **What a human wrote, an agent does not withdraw.** An agent also withdraws only the
+  `rests-on` its actor declared and the contradictions its actor filed.
 
 ## MCP memory writes
 
-`gecko-mcp` offers `remember`, `derive`, `supersede`, `contest`, `retract` and `rests_on`
-only when `[mcp] allow_writes = true`; an absent `[mcp]` table leaves them off. The switch
-does not affect `run` (gated per playbook by its `scopes`), `sync` (gated by
-`sync_roots`) or `recall`: `run` stays listed without it, and the beliefs a run writes
-are held to the agent policy below.
+`gecko-mcp` offers `observe`, `assert`, `end`, `withdraw`, `contest`, `rests_on` and, with a
+`[check.<name>]` table, `check` only when `[mcp] allow_writes = true`; an absent `[mcp]`
+table leaves them off. The switch does not affect `run` (gated per playbook by its
+`scopes`), `sync` (gated by `sync_roots`) or `recall`.
 
-- **One MCP session is one run.** `recall` and the writes share one `MemSession`: one
-  `run_id`, one retrieval scratch, and each call stamped at its own time. The run has no
-  explicit end; it ends when the server process exits. One `GeckoMcp` value is one
-  session and its clones share it, so a host serving several clients builds one per
+- **One MCP session is one run.** `recall`, the writes and the checks share one
+  `MemSession`: one `run_id`, one retrieval scratch, and each call stamped at its own time.
+  The run has no explicit end; it ends when the server process exits. One `GeckoMcp` value
+  is one session and its clones share it, so a host serving several clients builds one per
   client.
-- **Linking needs semantic recall.** A `derive` citing a belief this session recalled
-  is linked to that recall (`informs-synthesis`, `surfaced was-used`) only when the
-  recall ranked by similarity with retrieval recording on, which needs
-  `[semantic_index] enabled`. Without it, evidence is still recorded, but no
-  retrieval is.
-- **The scratch keeps the 64 most recent retrievals.** A derive links to every retrieval
-  still held that surfaced one of its evidence ids, and not to older ones.
-- **An agent may publish to the team.** `derive` and `supersede` take `visibility`, and
-  the agent write policy does not restrict it: an MCP agent, or any playbook granted
-  `mem:derive`/`mem:supersede`, may write a `team` or `shared` belief that every actor
-  then recalls. Its `llm` or `tool-derived` entrenchment tells it apart from a human's.
-- **An agent cannot claim or override a human's belief.** `gecko-mcp` scopes its
-  database handle to the agent write policy (`WritePolicy::Agent`), which mem's writer
-  enforces on every belief its tools and its `run`s write. A belief may claim only
-  `llm-synthesis` (the default) and `external-tool`. Any other method is refused with the
-  same policy message on every path: the MCP tools answer `ENTRENCHMENT_VIOLATION` before
-  connecting, and `mem.*` inside an agent-policy run throws an `entrenchment violation`
-  error before any graph I/O for that write. A name that is no method at all is
-  `INVALID_INPUT` on `method`. A supersede gives the new belief the tier of its method
-  (`llm` when it names none) instead of inheriting the old one's, and refuses an explicit
-  tier above what the method may claim, so
-  replacing a `user-stated` or `axiom` belief is refused with `ENTRENCHMENT_VIOLATION`,
-  and so is replacing a `tool-derived` belief with the default method, or a visible belief
-  that has no readable tier. `retract` refuses a belief above `tool-derived`, and a visible
-  one that has no readable tier, with the same code. A belief that is missing or that the
-  actor cannot see is `NOT_FOUND`, on `old` for `supersede` and `id` for `retract`
-  (`an_unknown_belief_is_not_found_by_the_tools_own_name`). `contest` is the agent's way to
-  dispute such a belief. Inside a run a refused write fails that call: the playbook sees
-  an `entrenchment violation` error, and the run fails unless it catches it. The CLI and
-  any other unscoped handle keep the general rules: any method, and a supersede that
-  names neither a method nor a tier inherits the old tier.
-- **Timing differs from a playbook.** A playbook's calls share one timestamp, so a
-  `supersede` right after a `derive` in `world-change` mode becomes a correction. Over
-  MCP each call has its own time, so the old belief stays valid until the supersede;
-  pass `mode: "correction"` to replace it from its start.
-- **Closing stdin ends the session.** If the client closes stdin while a `run` is in
-  flight, `gecko-mcp` waits up to five seconds for its reply and then shuts down without
-  waiting for the run to finish: writes the run already committed stay in TypeDB, and the
-  beliefs they wrote carry their embeddings.
+- **The scratch keeps the 64 most recent retrievals.** An `assert` is linked to every
+  retrieval still held that surfaced one of its evidence ids, and not to older ones.
+- **Near duplicates are refused only with `candle`.** The stub embedder's vectors carry no
+  meaning, so `assert` writes beside a copy.
+- **Closing stdin ends the session.** If the client closes stdin while a `run` is in flight,
+  `gecko-mcp` waits up to five seconds for its reply and then shuts down without waiting for
+  the run to finish: writes the run already committed stay in TypeDB.
 
 ## Belief read views
 
-`Database::belief_list`, `belief_card`, `provenance` and `blast_radius_preview`, and the
-MCP tools `beliefs`, `belief`, `provenance` and `blast_radius`, answer as one actor from
-one read transaction and write nothing, not even an `agent` node. A missing id, a belief
-the actor cannot see and an id that is not a belief return the same `NOT_FOUND`.
+`Database::belief_list`, `belief_card`, `provenance` and `blast_radius_preview`, and the MCP
+tools `beliefs`, `belief`, `provenance` and `blast_radius`, answer as one actor from one
+read transaction and write nothing, not even an `agent` node. A missing id, a belief the
+actor cannot see and an id that is not a belief return the same `NOT_FOUND`.
 
-- **"View as" is not offered over MCP.** The MCP tools answer as `[identity] actor`. A
-  host embedding `gecko-runtime` gets another actor's view with `Database::with_actor`,
-  for read-only inspection.
-- **`contested` needs a visible peer.** A belief is contested, in the list and on the
-  card, only when a contradiction over it has another claim the actor can see. A
-  contradiction against another actor's private belief is not shown, so the belief
-  reads as uncontested to everyone but that actor. Under `known_at` a contradiction
-  counts only if it was recorded by then
-  (`as_of_contested_ignores_later_contradictions`).
-- **Hidden derivation sources are left out.** A derivation whose sources the actor
-  cannot see is shown with `sources: []`, which is common for a team belief derived from
-  a private episode. The provenance walk stops at a hidden node, so a visible ancestor
-  reached only through it is not shown.
-- **Another actor's recall shows trimmed.** A recall that informed a belief the actor
-  can see is shown with only the surfaced items the actor can see. Its candidate count
-  is shown only to the actor who ran it, and the retrieval event's own id is never shown.
-- **The blast-radius preview can reveal a hidden link.** It reports what `retract` would:
-  beliefs the actor can see that still hold and depend on the target through
-  `rests-on` or `derivation`, through any memory item. With R ← P (hidden) ← D it lists
-  D, so the actor learns that some hidden item links R and D, though not which
-  (`a_dependent_through_a_hidden_belief_is_reported`). It crosses a promotion the same
-  way: retracting a belief also reports what depends on an earlier version of it, and the
-  later versions of each dependent, whether or not the actor can see the versions between.
+- **"View as" is not offered over MCP.** The MCP tools answer as `[identity] actor`. A host
+  embedding `gecko-runtime` gets another actor's view with `Database::with_actor`, for
+  read-only inspection.
+- **`contested` needs a visible peer.** A belief is contested, in the list and on the card,
+  only when a contradiction in force over it has another claim the actor can see. Under
+  `known_at` a contradiction counts only if it was recorded by then.
+- **Hidden derivation sources are left out.** A derivation whose sources the actor cannot
+  see is shown with `sources: []`, which is common for a team belief derived from a private
+  episode. The provenance walk stops at a hidden node, so a visible ancestor reached only
+  through it is not shown.
+- **Another actor's recall shows trimmed.** A recall that informed a belief the actor can
+  see is shown with only the surfaced items the actor can see.
+- **The blast radius can reveal a hidden link.** It lists beliefs the actor can see that
+  still hold and depend on the target, through any belief, visible or not: with R ← P
+  (hidden) ← D it lists D, so the actor learns that some hidden item links R and D, though
+  not which. It crosses same-claim replacements the same way.
+- **The preview reaches further than an `end` reply.** The preview follows dependents at any
+  distance and lists at most 500, with the total and a flag; `end` replies only with the
+  direct ones it undermined.
 - **The list has no total count.** It pages newest first by id with `has_more` and
   `next_cursor`, at most 100 rows a page.
-- **Domain edges show identifying fields only.** A card's domain edges carry each
-  relation's own attributes, and for each other player its type, `concept-id`, `title`
-  and `retired-at` when its type owns them, plus the key a known belief-edge
-  declaration names (cyber's, and those of extensions registered on the builder). An
-  edge whose other player is a memory item the actor cannot see is left out whole.
+- **Domain edges show identifying fields only.** A card's domain edges carry each relation's
+  own attributes, and for each other player its type, `concept-id`, `title` and `retired-at`
+  when its type owns them, plus the key a known belief-edge declaration names (cyber's, and
+  those of extensions registered on the builder). An edge whose other player is a memory item
+  the actor cannot see is left out whole.
 
 ## Playbook discovery over MCP
 
@@ -838,55 +545,41 @@ the actor cannot see and an id that is not a belief return the same `NOT_FOUND`.
 ## Cyber claim and verdict visibility
 
 The cyber detect reads count only the claims and verdicts the reading actor may see, the
-rule the memory reads use: `team` or `shared` visibility, or owned by the actor (design:
-`2026-12-05-n29-pre-cyber-visibility-design.md`).
-A playbook reads as its run's actor, MCP as the configured actor, and the server as the
-configured actor or `view_as`.
+rule the memory reads use: `team` visibility, or owned by the actor. A playbook reads as its
+run's actor, MCP as the configured actor, and the server as the configured actor or
+`view_as`.
 
-- **Writes default to `private`.** `claim` and `disposition` take an optional
-  `visibility` on every surface (playbook arguments, `ClaimOpts`/`DispositionOpts`, the
-  HTTP bodies, the MCP tools); without one the belief is private. An MCP agent may write
-  `team` or `shared`, and its claims then count in every actor's coverage and
-  precision; their `llm` or `tool-derived` entrenchment tells them apart.
-- **Plain `supersede` refuses a belief that carries a domain edge.** A claim or verdict is
-  a belief with a `technique-detection` or `alert-disposition` edge, and a plain
-  `supersede` would write the successor without it, reopening the coverage gap or taking
-  the verdict out of `precision`. On every surface (`mem.supersede`, `MemSession::supersede`,
-  `POST /memory/supersede`, MCP `supersede`) it answers `INVALID_INPUT` naming the edge
-  and writes nothing. The edge is found from the graph, not from the extensions that are
-  enabled, so the refusal holds with cyber disabled or compiled out.
+- **Writes default to `private`.** `claim` and `disposition` take an optional `visibility` on
+  every surface (playbook arguments, HTTP bodies, MCP tools); without one the belief is
+  private. An agent may write `team`, and its claims then count in every actor's coverage
+  and precision; their `llm` or `tool-derived` tier tells them apart.
+- **A plain `end` with a successor refuses a belief that carries a domain edge.** A claim or
+  verdict is a belief with a `technique-detection` or `alert-disposition` edge, and a plain
+  successor would be written without it, reopening the coverage gap or taking the verdict out
+  of `precision`. On every surface it is refused, naming the edge, and writes nothing. The
+  edge is found from the graph, so the refusal holds with cyber disabled or compiled out.
+  An end without a successor is allowed within the caller's authority, and can be withdrawn.
 - **Promote a claim and revise a claim or verdict with the cyber operations.**
-  `promote_claim` and `revise_disposition` (playbook scopes `cyber-gecko:promote_claim`
-  and `cyber-gecko:revise_disposition`; `MemSession`; `POST /cyber/claim/promote` and
-  `POST /cyber/disposition/revise`; MCP `cyber_promote_claim` and
-  `cyber_revise_disposition`) each supersede in `Correction` mode, keep `held-since`,
-  re-supply the edge and record the lineage in one transaction. `reason` is required;
-  an absent `visibility` inherits the old belief's. Any current claim or verdict the
-  caller can see, and whose tier is no higher than the caller's method may write, can be
-  revised, and the lineage records the reviser. Over MCP the method is `llm-synthesis` or
-  `external-tool`.
-- **A revised verdict keeps only the assumptions its reviser can see.** `revise_disposition`
-  copies the old verdict's `rests-on` assumptions to the successor, retracted ones included,
-  so the verdict stays in their blast radius. An assumption the reviser cannot see is left
+  `promote_claim` and `revise_disposition` (playbook scopes `cyber-gecko:promote_claim` and
+  `cyber-gecko:revise_disposition`; `MemSession`; `POST /cyber/claim/promote` and
+  `POST /cyber/disposition/revise`; MCP `cyber_promote_claim` and `cyber_revise_disposition`)
+  each replace the belief, re-supply the edge and record the lineage in one transaction.
+  `reason` is required; an absent `visibility` inherits the old belief's. **The ending they
+  write can never be withdrawn,** since its successor carries an edge.
+- **A revision keeps only the assumptions its reviser can see.** One it cannot see is left
   out without a notice.
 - **A promoted claim keeps its links, but its dependents still name the old claim.**
-  `promote_claim` copies the claim's visible assumptions as a revision does, and marks the
-  supersession as the same claim, so retracting the promoted claim flags the verdicts that
-  rest on the old one (`retracting_a_promoted_claim_flags_its_verdict`). The verdict's own
-  `rests_on` keeps the old claim's id, after a revision too, and `/memory/provenance` does
-  not cross a promotion.
-- **No product surface ends a claim or verdict at a world time.** `retract` withdraws in
-  recorded time only, and the two operations replace a belief with one that still holds.
-  Only the primitive `BeliefEdgeWriter::supersede_belief_with_edges`, through its
-  `dropped` argument, ends an edge with its belief, and no route, tool or playbook
-  function reaches it.
+  `promote_claim` marks the replacement as the same claim, so retracting the promoted claim
+  flags the verdicts that rest on the old one (`retracting_a_promoted_claim_flags_its_verdict`).
+  The verdict's own `rests_on` keeps the old claim's id, and `/memory/provenance` does not
+  cross a promotion.
 - **Provenance across actors.** A `team` claim citing its writer's private evidence is
-  written; another actor reading its provenance sees no sources. A private verdict by B
-  that rests on A's `team` claim is not in A's retract blast radius.
+  written; another actor reading its provenance sees no sources. A private verdict by B that
+  rests on A's `team` claim is not in A's blast radius.
 - **The stored functions stay actor-free.** `undetected-techniques($now)` and
   `claim-platforms($now)` remain in the schema for `gecko query` and playbooks, and count
-  every claim. The detect reads do not call them: blindness is evaluated host-side
-  over the visible claims (`detect/telemetry.rs`), pinned equal to `claim-platforms` by
+  every claim. The detect reads do not call them: blindness is evaluated host-side over the
+  visible claims (`detect/telemetry.rs`), pinned equal to `claim-platforms` by
   `the_evaluator_matches_claim_platforms`.
 
 ## Cyber detection over MCP
@@ -895,18 +588,16 @@ When `[extensions] enabled` lists `"cyber"` (and the build has the `cyber` featu
 `gecko-mcp` lists `cyber_coverage_gaps`, `cyber_blinded`, `cyber_recommend_sources` and
 `cyber_precision`, and with `[mcp] allow_writes` also `cyber_claim`,
 `cyber_promote_claim`, `cyber_disposition` and `cyber_revise_disposition`. They run cyber-gecko's detect operations directly, on the server's
-`MemSession` for the writes, so a claim or verdict citing evidence the session recalled is linked to
-that recall (with semantic recall on, as for `derive`). Over MCP the four writes accept
-only `llm-synthesis` and `external-tool`, so an agent's claim or verdict lands in the
-`llm` or `tool-derived` tier. `cyber_claim` and `cyber_disposition` default `method` to
-`llm-synthesis`; `cyber_promote_claim` and `cyber_revise_disposition` require it.
+`MemSession` for the writes, so a claim or verdict citing evidence the session recalled is
+linked to that recall. None takes a `method`: an agent's claim or verdict is `tool-derived`
+when its evidence cites a successful observation and `llm` otherwise.
 
-- **`precision`'s totals count every visible verdict that holds now, whatever its tier.**
-  An agent's `llm`-tier `team` verdict moves the totals exactly as an analyst's
-  `user-stated` one does. Every precision payload (`cyber_precision`, the playbook import,
-  and the Detection Rules list and detail) also splits the counts. `human_verified` counts
-  `user-stated` and `axiom` verdicts, and `not_human_verified` every other one.
-  `by_entrenchment` has one row per tier. No read filters by tier.
+- **`precision`'s totals count every visible verdict that holds now, whatever its tier.** An
+  agent's `llm`-tier `team` verdict moves the totals exactly as an analyst's `user-stated`
+  one does. Every precision payload (`cyber_precision`, the playbook import, and the
+  Detection Rules list and detail) also splits the counts. `human_verified` counts
+  `user-stated` verdicts, and `not_human_verified` every other one. `by_entrenchment` has one
+  row per tier. No read filters by tier.
 - **A rule's detail lists at most 100 verdicts, newest first.** More than 100 agent
   verdicts in the window can push the human ones off the `dispositions` list, though never
   out of the precision counts.
@@ -919,11 +610,9 @@ only `llm-synthesis` and `external-tool`, so an agent's claim or verdict lands i
   the same way if that is not enough. When the second list alone is over the limit it is
   cut first, so a short main list stays whole. Enterprise ATT&CK fits well under the
   limit.
-- **The sample verdict playbook needs a `method` over MCP.** `record_verdict` records
-  `human-assertion` unless it is given `method`, and a run an MCP agent starts may not
-  write that tier, so over MCP it is run with `"method": "llm-synthesis"` or
-  `"external-tool"`; without one the run fails with an entrenchment violation and records
-  nothing. `claim_detection` and `withdraw_claim` are held to the same policy.
+- **The sample playbooks run over MCP are an agent's.** They name no `method`; a playbook
+  that does fails in an agent's run. An agent cannot withdraw a claim or verdict above
+  `tool-derived`.
 - **Cyber enabled on a database without the cyber schema.** Every cyber read and write
   answers `409 SCHEMA_MISSING`, whose message names the database and `gecko schema-init
   --database <db>` (run it with cyber enabled) and whose `details` carry the database and,
@@ -957,17 +646,17 @@ only `llm-synthesis` and `external-tool`, so an agent's claim or verdict lands i
   jobs are never
   evicted. The size bound counts results and errors, not the up to 1,000 buffered progress
   frames per job.
-- **Only queued jobs and running playbook runs can be cancelled.**
-  `POST /api/v0/jobs/{id}/cancel` ends a queued job of any kind at once, releasing its
-  holds before its `cancelled` frame. A running playbook run stops at its next checkpoint:
-  within one 10 ms tick once its guest runs, or after the host call it is in returns. A
-  run still fetching its playbook, building its host bridge or compiling the guest stops
-  only when that step ends, and a run whose work returns before any checkpoint keeps its
-  outcome (`succeeded` or `failed`), never `cancelled`. What a cancelled run committed
-  before it stopped stays, and its logs so far reach the stream before the `cancelled`
-  frame. A running sync, model fetch, `up` or `down` cannot be cancelled
-  (`409 NOT_CANCELLABLE`): its blocking work could not be stopped, and a sync may already
-  have committed some of its transactions.
+- **Only queued jobs, running playbook runs and running checks can be cancelled.**
+  `POST /api/v1/jobs/{id}/cancel` ends a queued job of any kind at once, releasing its holds
+  before its `cancelled` frame. A running playbook run stops at its next checkpoint: within
+  one 10 ms tick once its guest runs, or after the host call it is in returns. A run still
+  fetching its playbook, building its host bridge or compiling the guest stops only when
+  that step ends, and a run whose work returns before any checkpoint keeps its outcome
+  (`succeeded` or `failed`), never `cancelled`. What a cancelled run committed before it
+  stopped stays, and its logs so far reach the stream before the `cancelled` frame. A running
+  sync, model fetch, `up` or `down` cannot be cancelled (`409 NOT_CANCELLABLE`): its blocking
+  work could not be stopped, and a sync may already have committed some of its
+  transactions.
 - **A burst of log lines can outrun a live stream.** A running playbook's lines reach its
   stream as the guest writes them, and the cut notice as soon as a byte or line is dropped
   at the 1 MiB or 10,000-line cap. A job buffers at most 1,000 frames and a live subscriber's channel holds 256,
@@ -1005,111 +694,75 @@ only `llm-synthesis` and `external-tool`, so an agent's claim or verdict lands i
   the children of a directory with more than 100 of them, since `GET /concepts` has no parent
   or prefix filter. `body` and the lists the concept's own file writes (`links_out`,
   `citations`, `parents`, `superseded_by`, …) are returned whole.
-- **A playbook's derived beliefs are not among its linked beliefs.** mem links a belief
-  derived by a playbook run to its `doc-run`, not to the playbook concept, so it is not in
+- **A playbook's derived beliefs are not among its linked beliefs.** The ledger links a
+  belief a playbook writes to its `doc-run`, not to the playbook concept, so it is not in
   `linked_beliefs`. Today only extension belief edges (cyber's detection claims and
   dispositions) put beliefs there; on a database without such an extension the list is empty
   for every concept. A playbook's runs, and the beliefs they wrote, are listed by
   `GET /runs?concept_id=<id>`.
 ## Run reads
 
-- **A run with no recorded facts shows none.** Its `actor`, `kind` and `concept_id` are
-  `null` and their `tools` empty, nothing is inferred from their items, and no `actor`,
-  `kind` or `concept_id` filter matches them
-  (`filtered_paging_is_complete_and_skips_unrecorded_runs`).
-- **Only runs that wrote memory have a page.** A `doc-run` is created by a run's first memory
-  write, so a read-only or failed-before-writing playbook run, a read-only MCP session and a
-  temporal recall have none, and `GET /runs/{run_id}` answers `404` for them.
+- **Only runs that recorded something have a page.** A `doc-run` is created by a run's first
+  memory write, recorded recall or cited observation, so a playbook run that did none of
+  these has none, and `GET /runs/{run_id}` answers `404` for it.
 - **Run outcomes are not stored.** Duration, args, `console.log` output, the result and the
   error of a playbook run live only in the server's job record, for about an hour.
 - **`started_at` is the run id's mint time.** It is read from the ULID: for an MCP session
   that is when the session opened, which can be long before its writes.
 - **Run ids that are not ULIDs sort first.** The list orders by id, newest first; a
-  lowercase fixture id such as `legacy-run` sorts above every ULID and has no `started_at`
-  (`a_non_ulid_run_id_lists_first_with_no_started_at`).
+  lowercase id such as `legacy-run` sorts above every ULID and has no `started_at`.
 - **A `/runs` page reads at most 1,000 runs.** The list scans run ids newest first, 100 at a
-  time, keeping the runs with an item the reader can see; after ten batches it stops and
+  time, keeping the runs with something the reader can see; after ten batches it stops and
   returns what it found, which can be a short or empty page with `has_more: true` and a
-  `next_cursor` that resumes below the last run it read. A reader who sees few runs
-  (another actor's `view_as`, where every HTTP recall leaves a private run) pages through
-  hidden runs this way: on local TypeDB 3.15, release build, each such page took about
-  1.2 s (`a_scan_stops_after_its_batches_with_a_cursor_past_them`). An empty page with
-  `has_more: true` still tells the reader that at least 1,000 runs they cannot see lie
-  there, and with an `actor`, `kind` or `concept_id` filter, that at least 1,000 such runs
-  match it, though never any run's id or time.
+  `next_cursor` that resumes below the last run it read. An empty page with `has_more: true`
+  still tells the reader that at least 1,000 runs they cannot see lie there, and with an
+  `actor`, `kind` or `concept_id` filter, that at least 1,000 such runs match it, though
+  never any run's id or time.
 - **`/runs` cursors are sealed and expire on restart.** Every `next_cursor` is the resume
   position encrypted with a key the runtime draws on first use, under a random nonce, and
-  bound to the database, the reader and the list's filters, so it names no run and
-  carries no count. A cursor from before a restart, from another database, `view_as` or
-  set of filters, or altered, is a `400` on `cursor`; page again from the first page
+  bound to the database, the reader and the list's filters, so it names no run and carries no
+  count. A cursor from before a restart, from another database, `view_as` or set of filters,
+  or altered, is a `400` on `cursor`; page again from the first page
   (`a_cursor_replayed_elsewhere_is_refused`, `a_cursor_is_bound_to_its_filters`,
   `a_tampered_or_raw_cursor_is_refused`).
 - **A run page section holds 100 items.** Each section says `has_more` past that; the counts
   on a `/runs` row are not capped. There is no paging within a section.
-- **`record_prediction` records no run.** It is on no production path (ledger M2), so it
-  writes no `doc-run` and no run facts.
 
 ## Audit reads
 
-`GET /memory/timeline`, `GET /memory/diff` and `GET /memory/anomalies` (design
-`2026-12-04-epistemic-audit-reads-design.md`).
+`GET /memory/timeline`, `GET /memory/diff` and `GET /memory/anomalies`.
 
-- **The timeline's axis is recorded time.** Each event is placed at its `created_at`, when
-  the system recorded the supersede or retract; a world-change supersede also carries the
-  world time it took effect as `effect.effective_at`. The 2026-11-28 UI design specs call
-  it a validity-time axis; they predate bitemporality, where a retraction or a correction
-  moves nothing on the world-time axis, so stepping the timeline means stepping `known_at`.
-  Stepping to an event's `created_at` shows the state after it (recorded windows are
-  half-open); any earlier time shows the state before it.
-- **A supersede whose successor the reader cannot see is not shown.** A supersede is listed
-  only when both beliefs are visible, a retract when the retracted belief is. The writer
-  never gives a team or shared belief a private successor, so this arises only in a graph
-  written by hand or before that rule: there a reader can see a team belief leave a diff
-  as `superseded` while the timeline shows no event for it
-  (`a_supersede_with_a_private_successor_is_hidden`).
-- **A supersede's `run_id` is the superseding belief's run.** A supersession edge records
-  no run, so the timeline names the run the successor is sourced from, and `null` when it
-  has none (`a_supersede_names_its_successors_run`). A retract's `run_id` is its own.
+- **The timeline's axis is recorded time.** It has one event per ending and one per
+  withdrawal, each placed at the stamp of its batch; a world change also carries the world
+  time it takes effect, `effective_at`. Stepping the timeline means stepping `known_at`. An
+  ending that was withdrawn stays listed.
+- **An ending whose successor the reader cannot see is not shown.** A reader can then see a
+  belief leave a diff while the timeline shows no event for it.
 - **Diff and anomaly claim rows are present state.** A diff entry's and an anomaly claim's
-  `state` and `holds_now` describe now, not `from`, `to` or `known_at`; a diff row's
-  `contested` is read as of `to`. An anomaly `active` at a past `known_at` can list claims
-  with `holds_now: false` or `state: "retracted"`.
+  state describe now, not `from`, `to` or `known_at`; a row's `contested` is as of `to` or
+  `known_at`. An anomaly `active` at a past `known_at` can list claims that hold no more.
 - **A diff `to` after now projects world time forward.** Nothing is recorded after now, so
   such a `to` sees current knowledge; without `as_of` its world time is `to` too, so a
-  belief whose `valid-to` falls between now and `to` is `expired` and one whose
-  `valid-from` does is `became-effective`. With `as_of` both sides are read at that world
-  time and neither cause occurs. Each list holds at most 100 beliefs, id descending;
-  `added_total` and `removed_total` are the exact counts, and `truncated` says a list was
-  cut (`caps_and_exact_totals`).
-- **A diff reads every visible belief id twice.** Exact totals need both full sides, so
-  each request runs two id-only `believed-as-of` scans over the whole belief tier before
-  the 100-row cap; only the kept rows are loaded in full. A scan over 10,000 beliefs takes
-  about 0.16 s (TYPEDB-NOTES). Capping a side would report a false empty diff when an
-  older belief changed, so the bound, when the tier needs one, is a pre-filter to beliefs
-  with a row recorded or closed inside `(from, to]` (ledger **BT-diff**).
-- **Anomaly status is read from intervals, and only `known_at` is accepted.** An anomaly is
-  listed when at least two of its claims are visible, and is `active` when at least two
-  visible claims hold now, or, with `known_at`, held as recorded then; otherwise it is
-  `resolved` (`status_comes_from_intervals`). A future-effective supersede of a claim
-  keeps it `active` until it takes effect. `known_at` counts only contradictions recorded
-  at or before it (`known_at_excludes_later_contradictions`). There is no world-time `as_of`
-  on the queue.
-- **A hub with several contradictions pools them by the run page's rule.** Only a
-  hand-written graph has one (`contest` mints one hub per contradiction). A contradiction
-  with a single visible claim still contributes that claim and its date, so an anomaly can
-  show an earlier `created_at` and `contested: true` claims that the belief list reports
-  uncontested.
-- **Timeline and anomaly cursors are sealed and expire on restart,** as `/runs` cursors
-  are. Each is bound to its route, database, reader and, for anomalies, `status` and
-  `known_at`; one used anywhere else is a `400` on `cursor`
-  (`a_timeline_cursor_is_refused_on_anomalies`, `an_anomaly_cursor_is_bound_to_its_filters`).
+  belief whose `valid-to` falls between now and `to` is `expired` and one whose `valid-from`
+  does is `became-effective`. With `as_of` both sides are read at that world time and neither
+  cause occurs. Each list holds at most 100 beliefs, id descending; `added_total` and
+  `removed_total` are the exact counts, and `truncated` says a list was cut.
+- **An anomaly's status** is `dismissed` when its contradiction is withdrawn, `active` when
+  at least two visible claims hold (now, or as recorded at `known_at`), and `resolved`
+  otherwise. An anomaly is listed only when at least two of its claims are visible. There is
+  no world-time `as_of` on the queue.
+- **Timeline and anomaly cursors are sealed and expire on restart,** as `/runs` cursors are.
+  Each is bound to its route, database, reader and, for anomalies, `status` and `known_at`;
+  one used anywhere else is a `400` on `cursor` (`a_timeline_cursor_is_refused_on_anomalies`,
+  `an_anomaly_cursor_is_bound_to_its_filters`).
 
 ## Checks
 
 `[check.<name>]` tables name commands the owner allows to be run as checks, and
 `gecko_runtime::check::run_check` runs one and returns its receipt.
 
-- **No command, tool or route runs a check.** It is a library call.
+- **There is no CLI command for checks.** They run through the MCP `check` tool and
+  `POST /api/v1/db/{db}/check`; nothing runs one on its own.
 - **A process that leaves the check's process group is not stopped.** A daemon, or a
   background job of a shell with job control on, outlives the check. The check does not
   wait for it.
@@ -1120,13 +773,12 @@ only `llm-synthesis` and `external-tool`, so an agent's claim or verdict lands i
 
 Every run is stamped with the `[identity] actor` of `gecko.toml` (`system` when it is
 absent), unless a program embedding `gecko-runtime` scopes its database handle to another
-actor with `Database::with_actor`; a belief written with no wider visibility is owned by
-the run's actor. Because
-`visible-to` admits a private belief only to its owner, changing the actor makes the private
-beliefs written under the earlier one invisible to recall, and to `supersede`, `retract`,
-`contest`, `rests_on` and `derive` evidence, for runs under the new actor. The beliefs are
-not lost: switching the actor back makes them visible again. Team and shared beliefs are
-unaffected. Keep the actor stable for a database whose private beliefs still matter.
+actor with `Database::with_actor`; a belief written with no wider visibility is owned by the
+run's actor. Because a private belief is visible only to its owner, changing the actor makes
+the private beliefs written under the earlier one invisible to recall, and to `end`,
+`contest`, `rests_on` and `assert` evidence, for runs under the new actor. The beliefs are
+not lost: switching the actor back makes them visible again. Team beliefs are unaffected.
+Keep the actor stable for a database whose private beliefs still matter.
 
 ## A registered extension cannot read its own `gecko.toml` table
 
@@ -1275,33 +927,40 @@ settings parses `gecko.toml`, or its own file, itself.
   no title or tags.
 - **Claims and verdicts move in time; documents, ATT&CK and sensors do not.** `basis` says
   so (`{ claims, verdicts, documents: current, attack: current, sensors: current }`). Under
-  `?known_at=` nothing recorded later shows: not a claim, a verdict, a retraction or a
-  `rests-on` link. A belief with only zero-width intervals is in no list.
+  `?known_at=` nothing recorded later shows: not a claim, a verdict, an ending or a
+  `rests-on` link.
 - **A verdict's time is when it was recorded,** the `valid-from` the host stamps; there is
   no alert timestamp. The trailing window ends at the point's world time.
-- **The verdict list holds only verdicts holding in the window,** newest first, at most
-  100 (`MAX_DISPOSITIONS`) with an exact `dispositions_total`; precision is computed over
-  all of them. A retracted or corrected verdict leaves both the list and precision, so a
-  concept whose only link is a retracted verdict stays listed with no verdicts and
+- **The verdict list holds only verdicts holding in the window,** newest first, at most 100
+  (`MAX_DISPOSITIONS`) with an exact `dispositions_total`; precision is computed over all of
+  them. A retracted or corrected verdict leaves both the list and precision, so a concept
+  whose only link is a retracted verdict stays listed with no verdicts and
   `precision.precision: null`. Older verdicts need a wider `?window=`.
 - **Ended claims** are capped at 100 (`MAX_ENDED_CLAIMS`) with an exact total. Their
-  `reason` follows `GET /memory/diff`: the earliest retraction or supersession recorded by
-  the point (a supersession on a tie), else `expired`.
+  `reason` is `superseded` or `retracted` by the ending recorded by the point, else
+  `expired`.
 - **`/cyber/detections` is unpaged;** its response is bounded by the number of rules in
   the database, and Studio filters it client-side. Its membership reads still evaluate
   every claim and verdict that existed at the point (deduplicated to one row per rule in
   the database), and its precision read every verdict holding in the window, so the cost
   of a list read grows with the verdict history.
 
-## The run ledger is not in use
+## The run ledger
 
-`core/gecko-ledger` is a memory store that no command, route, tool or playbook reaches:
-every surface uses `mem-gecko`. A database holds one of the two schemas, not both, and
-nothing converts one into the other.
+The memory store (`core/gecko-ledger`). A database made by an earlier version, which holds
+the schema of the earlier store, is refused with `SCHEMA_MISSING`; `gecko-ledger-import`
+moves its memory into a new database (README, "Moving from an earlier version"), and nothing
+moves it back.
 
-- **`Ledger::init` has to run once the schema is applied.** Without it the first write that
-  changes what is believed fails with a schema error that says so.
-- **Blank text is accepted.** `observe` and `assert` leave that check to their caller.
+- **An import guesses who a run's writer was.** The earlier store does not record whether a
+  human or an agent ran it. A manual run, and one that wrote or ended a belief above
+  `tool-derived`, is imported as a human's, and any other as an agent's.
+- **An import stops at a link to a concept that the new database lacks,** one the old
+  database keeps as retired included.
+- **An import is one transaction.** A large memory can exceed the server's transaction
+  timeout, and nothing is then written.
+- **The store itself accepts blank text.** `observe` and `assert` of the library leave that
+  check to their caller; `mem.*`, the MCP tools, the CLI and the server make it.
 - **A replaced belief whose successor carries an extension's edge cannot be brought back.**
   The withdrawal would have to end that successor, and its edge with it.
 - **A retraction does not stop the same text being asserted again,** by an agent either.

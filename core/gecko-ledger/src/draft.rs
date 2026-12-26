@@ -3,7 +3,9 @@
 //! [`belief_ops`] builds what the two let through.
 
 use gecko_extension_api::ledger::{ActorClass, Audience, CallOutcome, Draft, Method};
-use gecko_extension_api::validation::{confidence_refusal, duplicate_refusal, window_refusal};
+use gecko_extension_api::validation::{
+    confidence_refusal, duplicate_refusal, method_refusal, window_refusal,
+};
 use gecko_extension_api::{
     DateTime, DerivationMethod, EpistemicError, GraphReader, GraphWrite, MemId, PendingObservation,
     RunContext,
@@ -51,14 +53,8 @@ pub(crate) fn invalid<T>(message: impl Into<String>) -> Result<T> {
 
 /// Checks D1 to D5, in order. `default_start` is where a window with only an end starts.
 pub(crate) fn check(ctx: &RunContext, draft: Draft, default_start: DateTime) -> Result<Checked> {
-    match (ctx.class, draft.method) {
-        (ActorClass::Human, None) => return invalid("a human's belief must name a method"),
-        (ActorClass::Agent | ActorClass::Host, Some(_)) => {
-            return invalid(
-                "an agent names no method: its evidence decides how its belief came about",
-            );
-        }
-        (ActorClass::Human, Some(_)) | (ActorClass::Agent | ActorClass::Host, None) => {}
+    if let Some(refusal) = method_refusal(ctx.class, draft.method) {
+        return invalid(refusal);
     }
     if let Some(refusal) = duplicate_refusal(&draft.evidence, "the draft", "evidence") {
         return invalid(refusal);
@@ -71,7 +67,8 @@ pub(crate) fn check(ctx: &RunContext, draft: Draft, default_start: DateTime) -> 
         to: draft.valid_to,
     });
     if let Some(refusal) = window.and_then(|w| window_refusal(w.from, w.to)) {
-        return invalid(refusal);
+        // Where the draft gives no start, no caller could check the window before.
+        return invalid(format!("valid_to: {refusal}"));
     }
     Ok(Checked { draft, window })
 }
@@ -97,11 +94,17 @@ impl Checked {
             }
             None => Method::LlmSynthesis,
         };
+        // The method of an agent's belief comes from its evidence, so the request alone
+        // does not show this refusal.
         if method == Method::LlmSynthesis
-            && let Some(refusal) =
+            && let Some(message) =
                 confidence_refusal(self.draft.confidence, Some(DerivationMethod::LlmSynthesis))
         {
-            return invalid(refusal);
+            return Err(EpistemicError::Refused {
+                field: "confidence",
+                message,
+                ended: None,
+            });
         }
         Ok(Support { method, unwritten })
     }

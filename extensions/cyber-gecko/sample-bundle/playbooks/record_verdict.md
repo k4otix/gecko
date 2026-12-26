@@ -13,17 +13,18 @@ Records the analyst's `verdict` on an alert from the detection `logic_id`. The v
 one of `true-positive`, `false-positive` or `benign-true`. `evidence`, if given, lists
 memory ids that back the verdict.
 
-`method`, if given, says how the verdict was reached; without it the verdict is recorded as
-`human-assertion`, the analyst's own. Over MCP an agent's run may record only
-`llm-synthesis` or `external-tool`, so an agent passes one of those; `human-assertion` is
-refused there.
+An analyst starts it with `gecko run --as-human`, which runs it with a human's authority.
+Without that a playbook runs as an agent, whoever starts it, and the verdict is an agent's.
 
-`visibility`, if given, says who may see the verdict: `private` (the default), `team` or
-`shared`. Precision counts only the verdicts the reader may see.
+`method`, if given, says how the analyst reached the verdict; without it the verdict is
+recorded as `human-assertion`, the analyst's own. An agent's run names no `method`, and is
+refused if it does: the host decides it from the evidence.
+
+`visibility`, if given, says who may see the verdict: `private` (the default) or `team`.
+Precision counts only the verdicts the reader may see.
 
 `assumes`, if given, lists the beliefs the verdict takes for granted, usually the claim
-that the detection works. Withdrawing one of them then reports this verdict in its blast
-radius. `assumes` must be a non-empty list of distinct ids; anything else is refused before
+that the detection works. Ending one of them then reports this verdict as undermined. `assumes` must be a non-empty list of distinct ids; anything else is refused before
 the verdict is recorded. An id that is missing, or not visible to the caller, is refused
 only after the verdict is recorded: the run fails, but the verdict stands, and the error
 names its `belief_id` so it can be withdrawn or kept.

@@ -34,7 +34,7 @@ async fn get(name: &str, tail: &str) -> (u16, Value) {
     send(
         state(ServerConfig::default()),
         Method::GET,
-        &format!("/api/v0/db/{name}/{tail}"),
+        &format!("/api/v1/db/{name}/{tail}"),
         None,
     )
     .await
@@ -44,7 +44,7 @@ async fn query(cfg: ServerConfig, name: &str, body: Value) -> (u16, Value) {
     send(
         state(cfg),
         Method::POST,
-        &format!("/api/v0/db/{name}/query"),
+        &format!("/api/v1/db/{name}/query"),
         Some(body),
     )
     .await

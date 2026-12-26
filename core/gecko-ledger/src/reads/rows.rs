@@ -75,6 +75,13 @@ pub struct BeliefListRow {
     pub undermined: Option<Undermined>,
 }
 
+/// The rows of beliefs `ids`, all of which the scope's actor can see, in their order and by
+/// what is recorded now. For a caller that a reply of the ledger named them to: it checks no
+/// visibility.
+pub async fn belief_rows(scope: &ReadScope<'_>, ids: &[MemId]) -> Result<Vec<BeliefRow>> {
+    rows(scope, ids, None).await
+}
+
 /// The rows of `ids`, in their order. `contested` is as recorded up to `known_at`, when
 /// given; everything else is as recorded now.
 pub(crate) async fn rows(

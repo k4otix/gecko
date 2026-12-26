@@ -9,6 +9,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gecko_engine::db::router::{DbConfig, TlsMode, TypeDbRouter};
 
+#[cfg(feature = "cyber")]
+#[allow(dead_code)]
+mod cyber_ledger;
+#[cfg(feature = "cyber")]
+#[allow(unused_imports)]
+pub use cyber_ledger::{apply_schemas, ledger};
+
 /// A uniquely-named test database whose `Drop` deletes it from the server.
 ///
 /// Declare it **before** any `TypeDbRouter` used in the test so it is dropped

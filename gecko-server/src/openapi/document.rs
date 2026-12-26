@@ -398,7 +398,7 @@ impl DocBuilder {
         let components = self.schemas.into_components();
         OpenApi(json!({
             "openapi": "3.1.0",
-            "info": { "title": "gecko-server", "version": "v0" },
+            "info": { "title": "gecko-server", "version": "v1" },
             "servers": [{ "url": "http://127.0.0.1:7429" }],
             "security": [{ "bearer": [] }],
             "paths": self.paths,

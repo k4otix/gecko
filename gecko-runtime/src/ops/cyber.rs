@@ -11,14 +11,14 @@ use cyber_gecko::detect::{
     PromoteClaimReply, PromoteClaimRequest, ReviseDispositionReply, ReviseDispositionRequest,
     RuleSummary, Sensors, SourceRecommendation, StixRow, Truncation,
 };
-use gecko_extension_api::{
-    ActorId, BitemporalPoint, DerivationMethod, MemId, ProvenanceSource, Visibility,
-};
+use gecko_extension_api::ledger::{Audience, Method};
+use gecko_extension_api::{ActorId, BitemporalPoint, ProvenanceSource};
 use serde::{Deserialize, Serialize};
 
 use crate::error::RuntimeError;
 use crate::ops::cursor::{CursorDomain, CursorScope, invalid_cursor};
 use crate::ops::knowledge::{ConceptDoc, ConceptRow};
+use crate::ops::memory::mem_ids;
 use crate::ops::non_blank;
 use crate::ops::session::MemSession;
 use crate::ops::sync::require_cyber;
@@ -31,13 +31,14 @@ pub struct ClaimOpts {
     pub logic_id: String,
     /// The ATT&CK id of the technique it detects.
     pub technique_id: String,
-    pub method: DerivationMethod,
+    /// As in [`BeliefDraft`](crate::BeliefDraft).
+    pub method: Option<Method>,
     /// In `[0.0, 1.0]`, below 1.0 for a probabilistic method.
     pub confidence: f64,
     /// Ids of the beliefs or episodes the claim is derived from.
     pub evidence: Vec<String>,
     /// Who may see the claim.
-    pub visibility: Visibility,
+    pub visibility: Audience,
     pub source: ProvenanceSource,
 }
 
@@ -58,11 +59,12 @@ pub struct DispositionOpts {
     /// The detection logic's concept id.
     pub logic_id: String,
     pub verdict: DetectionVerdict,
-    pub method: DerivationMethod,
+    /// As in [`BeliefDraft`](crate::BeliefDraft).
+    pub method: Option<Method>,
     /// Ids of the beliefs or episodes the verdict is derived from.
     pub evidence: Vec<String>,
     /// Who may see the verdict.
-    pub visibility: Visibility,
+    pub visibility: Audience,
     pub source: ProvenanceSource,
 }
 
@@ -82,13 +84,14 @@ pub struct DispositionOutcome {
 pub struct PromoteClaimOpts {
     /// The current detection claim to revise.
     pub belief_id: String,
-    pub method: DerivationMethod,
+    /// As in [`BeliefDraft`](crate::BeliefDraft).
+    pub method: Option<Method>,
     /// In `[0.0, 1.0]`, below 1.0 for a probabilistic method.
     pub confidence: f64,
     /// Ids of the beliefs or episodes the revised claim is derived from.
     pub evidence: Vec<String>,
     /// Who may see the revised claim; `None` keeps the replaced claim's visibility.
-    pub visibility: Option<Visibility>,
+    pub visibility: Option<Audience>,
     /// Why the claim is revised; required and non-blank.
     pub reason: String,
     pub source: ProvenanceSource,
@@ -111,11 +114,12 @@ pub struct ReviseDispositionOpts {
     /// The current verdict to revise.
     pub belief_id: String,
     pub verdict: DetectionVerdict,
-    pub method: DerivationMethod,
+    /// As in [`BeliefDraft`](crate::BeliefDraft).
+    pub method: Option<Method>,
     /// Ids of the beliefs or episodes the revised verdict is derived from.
     pub evidence: Vec<String>,
     /// Who may see the revised verdict; `None` keeps the replaced verdict's visibility.
-    pub visibility: Option<Visibility>,
+    pub visibility: Option<Audience>,
     /// Why the verdict is revised; required and non-blank.
     pub reason: String,
     pub source: ProvenanceSource,
@@ -132,39 +136,37 @@ pub struct ReviseDispositionOutcome {
     pub reply: ReviseDispositionReply,
 }
 
-fn mem_ids(ids: Vec<String>) -> Vec<MemId> {
-    ids.into_iter().map(MemId::new).collect()
-}
-
 impl MemSession {
     /// Claims that a detection logic detects a technique, as a belief committed with
     /// its `technique-detection` edge in this session's run. Evidence this session
     /// recalled links the claim to that recall.
     pub async fn claim(&self, opts: ClaimOpts) -> Result<ClaimOutcome, RuntimeError> {
-        let doing = "claiming a detection";
-        let db = self.database();
-        require_cyber(&db.inner.extensions()?)?;
-        self.check_method(opts.method)?;
-        let req = ClaimRequest::new(
-            opts.logic_id,
-            opts.technique_id,
-            opts.method,
-            opts.confidence,
-            mem_ids(opts.evidence),
-            opts.visibility,
-        )
-        .map_err(|e| db.detect_error(e, doing))?;
-        let (store, edges) = self.cyber_writer(doing).await?;
-        let ctx = self.context(opts.source);
-        let result = detect::claim(store.as_ref(), edges.as_ref(), &ctx, req).await;
-        let reply = result.map_err(|e| db.detect_error(e, doing))?;
-        let (database, actor, run_id) = self.stamp();
-        Ok(ClaimOutcome {
-            database,
-            actor,
-            run_id,
-            reply,
+        self.logged("claim", self.run_id(), async {
+            let doing = "claiming a detection";
+            let db = self.database();
+            require_cyber(&db.inner.extensions()?)?;
+            let req = ClaimRequest::new(
+                opts.logic_id,
+                opts.technique_id,
+                opts.method,
+                opts.confidence,
+                mem_ids(opts.evidence),
+                opts.visibility,
+            )
+            .map_err(|e| db.detect_error(e, doing))?;
+            let (store, edges) = self.cyber_writer(doing).await?;
+            let ctx = self.context(opts.source);
+            let result = detect::claim(store.as_ref(), edges.as_ref(), &ctx, req).await;
+            let reply = result.map_err(|e| db.detect_error(e, doing))?;
+            let (database, actor, run_id) = self.stamp();
+            Ok(ClaimOutcome {
+                database,
+                actor,
+                run_id,
+                reply,
+            })
         })
+        .await
     }
 
     /// Records a verdict on a detection, as a belief committed with its
@@ -174,113 +176,118 @@ impl MemSession {
         &self,
         opts: DispositionOpts,
     ) -> Result<DispositionOutcome, RuntimeError> {
-        let doing = "recording a verdict";
-        let db = self.database();
-        require_cyber(&db.inner.extensions()?)?;
-        self.check_method(opts.method)?;
-        let req = DispositionRequest::new(
-            opts.logic_id,
-            opts.verdict,
-            opts.method,
-            mem_ids(opts.evidence),
-            opts.visibility,
-        )
-        .map_err(|e| db.detect_error(e, doing))?;
-        let (store, edges) = self.cyber_writer(doing).await?;
-        let ctx = self.context(opts.source);
-        let result = detect::disposition(store.as_ref(), edges.as_ref(), &ctx, req).await;
-        let reply = result.map_err(|e| db.detect_error(e, doing))?;
-        let (database, actor, run_id) = self.stamp();
-        Ok(DispositionOutcome {
-            database,
-            actor,
-            run_id,
-            reply,
+        self.logged("disposition", self.run_id(), async {
+            let doing = "recording a verdict";
+            let db = self.database();
+            require_cyber(&db.inner.extensions()?)?;
+            let req = DispositionRequest::new(
+                opts.logic_id,
+                opts.verdict,
+                opts.method,
+                mem_ids(opts.evidence),
+                opts.visibility,
+            )
+            .map_err(|e| db.detect_error(e, doing))?;
+            let (store, edges) = self.cyber_writer(doing).await?;
+            let ctx = self.context(opts.source);
+            let result = detect::disposition(store.as_ref(), edges.as_ref(), &ctx, req).await;
+            let reply = result.map_err(|e| db.detect_error(e, doing))?;
+            let (database, actor, run_id) = self.stamp();
+            Ok(DispositionOutcome {
+                database,
+                actor,
+                run_id,
+                reply,
+            })
         })
+        .await
     }
 
-    /// Revises a current detection claim the session's actor may see, in one
-    /// correction supersede that carries the claim's own logic and technique onto a
-    /// successor at the given method, confidence and visibility. The successor keeps
-    /// the claim's visible assumptions, and retracting it reports what depends on the
-    /// claim. A claim whose
-    /// technique is no longer live is refused on `belief_id`.
+    /// Revises a current detection claim the session's actor may see: ends it as a
+    /// correction, with a successor that has the claim's own logic and technique at the
+    /// given method, confidence and visibility, and keeps the claim's visible assumptions.
+    /// A claim whose technique is retired is refused on `belief_id`.
     pub async fn promote_claim(
         &self,
         opts: PromoteClaimOpts,
     ) -> Result<PromoteClaimOutcome, RuntimeError> {
-        let doing = "promoting a claim";
-        let db = self.database();
-        require_cyber(&db.inner.extensions()?)?;
-        self.check_method(opts.method)?;
-        let req = PromoteClaimRequest::new(
-            opts.belief_id,
-            opts.method,
-            opts.confidence,
-            mem_ids(opts.evidence),
-            opts.visibility,
-            opts.reason,
-        )
-        .map_err(|e| db.detect_error(e, doing))?;
-        let (store, edges) = self.cyber_writer(doing).await?;
-        let ctx = self.context(opts.source);
-        let result = detect::promote_claim(store.as_ref(), edges.as_ref(), &ctx, req).await;
-        let reply = result.map_err(|e| {
-            // The caller named the claim, not its technique.
-            let e = match e {
-                DetectError::RetiredTechnique { message, .. } => DetectError::InvalidInput {
-                    field: "belief_id".into(),
-                    message,
-                },
-                other => other,
-            };
-            db.detect_error(e, doing)
-                .with_field_renamed("old", "belief_id")
-        })?;
-        let (database, actor, run_id) = self.stamp();
-        Ok(PromoteClaimOutcome {
-            database,
-            actor,
-            run_id,
-            reply,
+        self.logged("promote_claim", self.run_id(), async {
+            let doing = "promoting a claim";
+            let db = self.database();
+            require_cyber(&db.inner.extensions()?)?;
+            let req = PromoteClaimRequest::new(
+                opts.belief_id,
+                opts.method,
+                opts.confidence,
+                mem_ids(opts.evidence),
+                opts.visibility,
+                opts.reason,
+            )
+            .map_err(|e| db.detect_error(e, doing))?;
+            let (store, edges) = self.cyber_writer(doing).await?;
+            let ctx = self.context(opts.source);
+            let result = detect::promote_claim(store.as_ref(), edges.as_ref(), &ctx, req).await;
+            let reply = result.map_err(|e| {
+                // The caller named the claim, not its technique.
+                let e = match e {
+                    DetectError::RetiredTechnique { message, .. } => DetectError::InvalidInput {
+                        field: "belief_id".into(),
+                        message,
+                    },
+                    other => other,
+                };
+                db.detect_error(e, doing)
+                    .with_field_renamed("id", "belief_id")
+            })?;
+            let (database, actor, run_id) = self.stamp();
+            Ok(PromoteClaimOutcome {
+                database,
+                actor,
+                run_id,
+                reply,
+            })
         })
+        .await
     }
 
-    /// Revises a current verdict the session's actor may see, in one correction
-    /// supersede that records `verdict` on the verdict's own logic. The successor
+    /// Revises a current verdict the session's actor may see: ends it as a correction, with
+    /// a successor that records `verdict` on the verdict's own logic. The successor
     /// keeps the original's validity, so it stays in the same precision window, and
     /// rests on each of the original's assumptions that the actor may see.
     pub async fn revise_disposition(
         &self,
         opts: ReviseDispositionOpts,
     ) -> Result<ReviseDispositionOutcome, RuntimeError> {
-        let doing = "revising a verdict";
-        let db = self.database();
-        require_cyber(&db.inner.extensions()?)?;
-        self.check_method(opts.method)?;
-        let req = ReviseDispositionRequest::new(
-            opts.belief_id,
-            opts.verdict,
-            opts.method,
-            mem_ids(opts.evidence),
-            opts.visibility,
-            opts.reason,
-        )
-        .map_err(|e| db.detect_error(e, doing))?;
-        let (store, edges) = self.cyber_writer(doing).await?;
-        let ctx = self.context(opts.source);
-        let result = detect::revise_disposition(store.as_ref(), edges.as_ref(), &ctx, req).await;
-        let reply = result.map_err(|e| {
-            db.detect_error(e, doing)
-                .with_field_renamed("old", "belief_id")
-        })?;
-        let (database, actor, run_id) = self.stamp();
-        Ok(ReviseDispositionOutcome {
-            database,
-            actor,
-            run_id,
-            reply,
+        self.logged("revise_disposition", self.run_id(), async {
+            let doing = "revising a verdict";
+            let db = self.database();
+            require_cyber(&db.inner.extensions()?)?;
+            let req = ReviseDispositionRequest::new(
+                opts.belief_id,
+                opts.verdict,
+                opts.method,
+                mem_ids(opts.evidence),
+                opts.visibility,
+                opts.reason,
+            )
+            .map_err(|e| db.detect_error(e, doing))?;
+            let (store, edges) = self.cyber_writer(doing).await?;
+            let ctx = self.context(opts.source);
+            let result =
+                detect::revise_disposition(store.as_ref(), edges.as_ref(), &ctx, req).await;
+            let reply = result.map_err(|e| {
+                db.detect_error(e, doing)
+                    .with_field_renamed("id", "belief_id")
+            })?;
+            let (database, actor, run_id) = self.stamp();
+            Ok(ReviseDispositionOutcome {
+                database,
+                actor,
+                run_id,
+                reply,
+            })
         })
+        .await
     }
 }
 
@@ -897,7 +904,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_window_before_the_earliest_time_is_refused_before_connecting() {
         let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
-        let exts: crate::Extensions = vec![mem_gecko::extension(), cyber_gecko::extension()].into();
+        let exts: crate::Extensions =
+            vec![crate::config::substrate(), cyber_gecko::extension()].into();
         assert!(rt.inner.extensions.set(exts).is_ok());
         let db = rt.database("d");
         let opts = || DetectionOpts {
@@ -917,7 +925,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn bad_stix_read_input_is_refused_before_connecting() {
         let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
-        let exts: crate::Extensions = vec![mem_gecko::extension(), cyber_gecko::extension()].into();
+        let exts: crate::Extensions =
+            vec![crate::config::substrate(), cyber_gecko::extension()].into();
         assert!(rt.inner.extensions.set(exts).is_ok());
         let db = rt.database("d");
         for opts in [
@@ -974,7 +983,7 @@ mod tests {
     async fn a_bad_extension_declaration_fails_a_cyber_write_before_connecting() {
         let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
         let exts: crate::Extensions = vec![
-            mem_gecko::extension(),
+            crate::config::substrate(),
             cyber_gecko::extension(),
             Box::new(crate::config::BadExt) as Box<_>,
         ]
@@ -982,14 +991,14 @@ mod tests {
         assert!(rt.inner.extensions.set(exts).is_ok());
         let err = rt
             .database("d")
-            .mem_session()
+            .mem_session(crate::Surface::Http)
             .claim(ClaimOpts {
                 logic_id: "detections/d".into(),
                 technique_id: "T1059.001".into(),
-                method: DerivationMethod::HumanAssertion,
+                method: Some(Method::HumanAssertion),
                 confidence: 0.5,
                 evidence: vec![],
-                visibility: Visibility::Private,
+                visibility: Audience::Private,
                 source: ProvenanceSource::Manual,
             })
             .await

@@ -2,7 +2,7 @@
 //!
 //! The **extension contract** for the GECKO framework — and nothing else.
 //!
-//! Domain extensions (`cyber-gecko`) and the always-on substrate (`mem-gecko`)
+//! Domain extensions (`cyber-gecko`) and the always-on `mem` substrate
 //! implement [`GeckoExtension`] to contribute a TypeQL schema and host-imported
 //! functions. This crate isolates that contract from the rest of the engine
 //! (parser, sandbox, syncer, router), so an extension needs only this thin
@@ -16,8 +16,8 @@
 //! The host mediates every capability. **Registration is the gate**: an
 //! extension that `gecko-bin` registers gets its [`host_imports`] loaded and its
 //! write-paths opened; an unregistered one gets neither. Extensions never expose
-//! a write-path that bypasses host mediation. The host hands no extension mem's
-//! [`EpistemicWriter`]: `gecko-bin` binds it to mem's own sandbox bridge alone.
+//! a write-path that bypasses host mediation. The host hands no extension the memory's
+//! [`LedgerWriter`](ledger::LedgerWriter): the runtime binds it to mem's own sandbox bridge alone.
 //!
 //! [`host_imports`]: GeckoExtension::host_imports
 
@@ -25,9 +25,9 @@ use serde::{Deserialize, Serialize};
 
 // ── Epistemic substrate contract ──────────────────────────────────────────────
 //
-// `RunContext`/`EpistemicWriter`/`EpistemicReader`/`Embedder` live
-// alongside `GeckoExtension`/`HostImportDef` in this same crate. mem-gecko
-// implements them; `gecko-engine` re-exports them for the sandbox host bridge.
+// `RunContext`, the ledger's traits and `Embedder` live alongside
+// `GeckoExtension`/`HostImportDef` in this same crate. `gecko-ledger` implements the
+// traits; `gecko-engine` uses them for the sandbox host bridge.
 pub mod belief_edge;
 pub mod bitemporal;
 pub mod clock;
@@ -66,8 +66,8 @@ pub use graph::{
 pub use guest_value::{shown, whole_number};
 pub use ids::{ActorId, AnomalyId, ConceptId, DateTime, EdgeId, MemId, RunId};
 pub use provenance::{
-    MAX_PENDING_OBSERVATIONS, PendingObservation, ProvenanceSource, RunContext, RunScratch,
-    SharedScratch,
+    MAX_RUN_OBSERVATIONS, ObservedCall, PendingObservation, ProvenanceSource, RunContext,
+    RunScratch, SharedScratch,
 };
 pub use scope::{Scope, is_scope_part};
 pub use semantic::{BeliefState, Embedder, Entrenchment, Visibility, validate_vector};
@@ -103,7 +103,7 @@ pub type ExtensionCallback = std::sync::Arc<
 /// an IP address, an asset, or a SIEM, the interface is abstracted here,
 /// and the logic is implemented in the extension.
 pub trait GeckoExtension: Send + Sync {
-    /// Extension name (e.g., "cyber-gecko", "mem-gecko").
+    /// Extension name (e.g., "cyber-gecko").
     fn name(&self) -> &str;
 
     /// TypeQL schema to apply additively on top of the core schema.
@@ -137,5 +137,19 @@ pub trait GeckoExtension: Send + Sync {
         _args: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         Err(format!("Import '{name}' not implemented"))
+    }
+
+    /// A few typed facts about one call of `function` that a playbook made and the host
+    /// serviced, kept with the call's observation: a count, a status, a name. `result` is
+    /// what the call returned.
+    ///
+    /// Whoever can see a belief that cites the call reads them, so they hold nothing raw or
+    /// secret. The host keeps an empty summary in place of one that is not small.
+    fn observation_summary(
+        &self,
+        _function: &str,
+        _result: Result<&serde_json::Value, &str>,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        serde_json::Map::new()
     }
 }

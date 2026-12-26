@@ -20,7 +20,7 @@ GECKO is designed to serve as the intelligence and orchestration layer for compl
 
 *   **Workflow Orchestration:** Automate multi-step processes by executing playbooks that interact with host capabilities through a capability-gated WebAssembly sandbox.
 *   **Knowledge Management:** Parse Markdown and YAML documentation bundles to build a dynamic, relational ontology of your organization's infrastructure, policies, and concepts.
-*   **Intelligent Autonomous Agents:** Provide a semantic, contextual graph memory (`mem-gecko`) and a rigorous operational environment (`cyber-gecko`) for AI agents reasoning over complex environments — with belief revision, retrieval-provenance, and as-of-time recall.
+*   **Intelligent Autonomous Agents:** Provide a semantic, contextual graph memory (the run ledger) and a rigorous operational environment (`cyber-gecko`) for AI agents reasoning over complex environments — with belief revision, retrieval-provenance, and as-of-time recall.
 *   **Extensible Domain Logic:** Compose custom capabilities using the Assembler pattern, binding new host functions without sacrificing security or rewriting the core engine.
 
 ## Core Architecture
@@ -30,7 +30,7 @@ GECKO is built around a few fundamental components:
 *   **Open Knowledge Format (OKF) Parser**: Ingests Markdown bundles augmented with YAML frontmatter, parsing hierarchical directories of domain concepts, playbooks, and relationships.
 *   **Knowledge Graph Syncer**: Maps parsed OKF concepts into a TypeDB 3.x database. The syncer is idempotent (content-hashed, parameterized writes) and builds the entity-relation hierarchy (containment, concept links, hierarchy edges, and citations). A sync that would change the belief tier is refused and rolled back; a record a belief references is retired rather than deleted.
 *   **All-WASM Execution Engine**: Executes playbook code blocks in a secure, isolated **Wasmtime** WebAssembly sandbox with deterministic execution limits (epoch timeouts, bounded memory) and a single, JSON-marshalled host-function boundary. JavaScript playbooks run inside a checked-in WASM guest (a Boa JS engine, selected with `engine: quickjs`). Native Rhai was removed in the all-WASM rewrite.
-*   **Epistemic Memory Substrate (`mem-gecko`)**: A bitemporal TypeDB schema of beliefs, episodes, provenance, and reified resolutions, exposed to playbooks through a `mem.*` sandbox namespace (`recall`/`remember`/`derive`/`supersede`/`contest`/`retract`/`restsOn`). Present-state recall runs in TypeDB's native vector search over an embedding stored on each belief; the embedding is derived, rebuildable data (`gecko index rebuild`), never a source of truth.
+*   **Epistemic Memory Substrate (the run ledger)**: A bitemporal TypeDB schema of beliefs, episodes, host-recorded observations and provenance, exposed to playbooks through a `mem.*` sandbox namespace (`observe`/`assert`/`end`/`withdraw`/`contest`/`restsOn`/`recall`/`observations`). A belief is written once; it stops holding when something ends it, and an ending can be withdrawn. Present-state recall compares the query with an embedding stored on each belief; the embedding is derived, rebuildable data (`gecko index rebuild`), never a source of truth.
 *   **The Assembler Pattern**: GECKO uses Rust traits to compose the core engine with domain extensions **at compile time**, producing a single optimized binary. One binary ships every compiled-in extension; `gecko.toml` selects which are *activated* at runtime — registration is the gate for loading host functions and opening write-paths.
 
 ## Repository Structure
@@ -38,8 +38,10 @@ GECKO is built around a few fundamental components:
 The project is divided into core abstractions, domain extensions, and the final assembler binary:
 
 *   **`core/gecko-engine/`**: The core framework library — the OKF parser, the TypeDB router and idempotent sync logic, the foundational TypeQL schema, and the Wasmtime execution sandbox with its host bridges.
-*   **`core/gecko-extension-api/`**: The extension contract — the `GeckoExtension` trait, the `EpistemicWriter`/`EpistemicReader` epistemic-memory traits and shared types, the OKF import types (`gecko_extension_api::okf`), and the `ExtensionCallback` host-bridge type. Extensions depend on this crate alone, never on the engine (CI-enforced by `scripts/check-extension-deps.sh`).
-*   **`core/mem-gecko/`**: The epistemic memory substrate (always-on; not an optional feature). Bitemporal belief/provenance schema, native vector recall, and the retrieval-provenance write path.
+*   **`core/gecko-extension-api/`**: The extension contract — the `GeckoExtension` trait, the `LedgerWriter`/`LedgerReader` memory traits and shared types, the OKF import types (`gecko_extension_api::okf`), and the `ExtensionCallback` host-bridge type. Extensions depend on this crate alone, never on the engine (CI-enforced by `scripts/check-extension-deps.sh`).
+*   **`core/gecko-ledger/`**: The memory store (always-on; not an optional feature): its schema, every operation and read, vector recall and the embedding rebuild. [`verification/ledger/SPEC.md`](verification/ledger/SPEC.md) defines its behaviour.
+*   **`core/gecko-ledger-import/`**: An operator's tool that moves the memory of a database from an earlier version into a new one.
+*   **`core/mem-gecko/`**: The earlier memory store, kept as the reference the ledger is tested against. Only tests depend on it.
 *   **`core/gecko-semantic-index/`**: The embedders and the model fetch (a deterministic stub by default; a candle-backed `bge-large-en-v1.5` embedder behind the `real-embedder` feature).
 *   **`core/js-sandbox/`**: Source for the WebAssembly JS guest (Boa), compiled to `wasm32-wasip1` and checked in as a prebuilt binary. See [`docs/guest-wasm.md`](docs/guest-wasm.md) for rebuilding.
 *   **`extensions/cyber-gecko/`**: A domain extension for detection engineering: it types STIX/ATT&CK objects (techniques, detection strategies, analytics and their log-source requirements) as subtypes of the core schema. It imports STIX/ATT&CK bundles (`gecko sync-stix`), loads a sensor file (`gecko sync-sensors`), and reports blind detections; see [`extensions/cyber-gecko/README.md`](extensions/cyber-gecko/README.md).
@@ -100,11 +102,12 @@ The `gecko` CLI manages the full lifecycle of the knowledge graph and playbook e
 | `gecko up` / `gecko down` | Start/stop TypeDB (orchestrated pinned child, `compose`, or `external` mode). |
 | `gecko schema-init` | Apply the core schema plus every activated extension's schema. |
 | `gecko sync <bundle>` | Parse an OKF bundle directory and sync its concepts, hierarchy, and code blocks. |
-| `gecko run <concept-id> [--args <json>]` | Execute a synced playbook's code block in the sandbox, with an optional JSON object it reads as the frozen `gecko.args`. Exits non-zero when the playbook fails. |
+| `gecko run <concept-id> [--args <json>] [--as-human]` | Execute a synced playbook's code block in the sandbox, with an optional JSON object it reads as the frozen `gecko.args`. It writes memory as an agent unless `--as-human` gives it your authority. Exits non-zero when the playbook fails. |
 | `gecko query '<TypeQL>'` | Run an ad-hoc TypeQL read query. |
 | `gecko status` | List the synced bundles (name and path). |
 | `gecko sync-stix <file>` | Import a STIX 2.1 / ATT&CK bundle (`cyber` builds). |
 | `gecko sync-sensors <file>` | Load a sensor file into an ATT&CK database (`cyber` builds). |
+| `gecko index rebuild` | Re-embed the beliefs of one database whose embedding is missing or from another model. |
 | `gecko databases` / `gecko drop <name>` | List / delete TypeDB databases. |
 | `gecko model fetch` | Pre-stage the embedding model into the cache (one-time ~1.3 GB). |
 | `gecko doctor` | Report every precondition (config, cache, TypeDB, model, index, embedder) as ✓/⚠/✗ with a fix; non-zero exit iff a hard check fails. |
@@ -131,6 +134,32 @@ A playbook takes its inputs from `gecko run <concept-id> --args '<json object>'`
 
 Concept IDs are plain bundle-relative OKF paths, e.g. `playbooks/hello_js`. One bundle per database by default (`sync` picks the database from `bundle.json`'s name); bundles may share a database with `--database`, and a sync whose concept IDs collide with another bundle's is refused.
 
+## Moving from an earlier version
+
+A database that holds the memory of an earlier version is refused with `SCHEMA_MISSING`, and nothing is applied to it. To keep its memory, move it into a new database. `gecko-ledger-import` reads the old database, writes an export file (which must not exist), and imports it into the new one:
+
+```bash
+# 1. Make the new database and sync into it the bundles the old one had.
+gecko schema-init --database <new>
+gecko sync <bundle> --database <new>
+
+# 2. Move the memory.
+cargo run --release -p gecko-ledger-import -- export --from <old> --file memory.jsonl
+cargo run --release -p gecko-ledger-import -- import --file memory.jsonl --to <new> --verify-from <old>
+
+# 3. Embeddings are not exported.
+gecko index rebuild --database <new>
+```
+
+Run the first step with the same `[extensions] enabled` as before. The tool takes `--address`, `--username`, `--password` (or `GECKO_TYPEDB_PASSWORD`), `--tls` and `--ca-cert`; `verify --from <old> --to <new>` runs the comparison alone and exits 1 on a difference. What an import cannot carry over is in [`docs/KNOWN-LIMITATIONS.md`](docs/KNOWN-LIMITATIONS.md#the-run-ledger).
+
+Also change:
+
+- `gecko.toml`: remove `recall_mode` and `record_retrieval_provenance` from `[semantic_index]`. Either one is refused.
+- MCP tools: `remember` is `observe`, `derive` is `assert`, and `supersede` and `retract` are `end` (with or without a `successor`). `withdraw`, `check` and `observations` are new.
+- Playbooks and their `scopes`: `mem.remember` is `mem.observe`, `mem.derive` is `mem.assert`, `mem.supersede` and `mem.retract` are `mem.end`, and `mem.restsOn` keeps its name (scope `mem:rests_on`).
+- HTTP: every route is under `/api/v1`.
+
 ## Use GECKO from an MCP client
 
 `gecko-mcp` serves one database to an MCP client over stdio. Build it with `cargo build -p gecko-mcp`, then register it with the client:
@@ -149,33 +178,35 @@ Concept IDs are plain bundle-relative OKF paths, e.g. `playbooks/hello_js`. One 
 
 `--config` (an existing file) and `--database` are required. `--address`, `--username` (default `admin`), `--tls` and `--ca-cert` (an absolute path, only with `--tls`) reach TypeDB; the password comes from `--password` or `GECKO_TYPEDB_PASSWORD` (default `password`), and the flag wins. `--log-file <abs-path>` (or `GECKO_LOG_FILE`) appends structured JSONL tracing events (tool calls, recall diagnostics, and write metadata without belief text) alongside stderr logs. The actor comes from `gecko.toml` only.
 
-`status`, `run`, `recall`, the two playbook reads (`playbooks`, `playbook`) and the four belief reads (`beliefs`, `belief`, `provenance`, `blast_radius`) are always available. The `[mcp]` table in `gecko.toml` turns on the rest:
+`status`, `run`, `recall`, the two playbook reads (`playbooks`, `playbook`) and the five memory reads (`beliefs`, `belief`, `provenance`, `blast_radius`, `observations`) are always available. The `[mcp]` table in `gecko.toml` turns on the rest:
 
 ```toml
 [mcp]
-allow_query = false          # true lists `query`: it reads every actor's beliefs, bypassing `visible-to`
-allow_writes = false         # true lists remember, derive, supersede, contest, retract and rests_on
+allow_query = false          # true lists `query`: it reads every actor's beliefs, whatever their visibility
+allow_writes = false         # true lists observe, assert, end, withdraw, contest, rests_on and, with a [check.<name>], check
 sync_roots = []              # absolute folders; non-empty lists `sync` for bundle directories inside one
 max_concurrent_runs = 4      # runs beyond this wait for a permit
 ```
 
-`recall` returns the beliefs visible to the configured actor: by `text` (by vector similarity when `[semantic_index]` is enabled, with salience and recency deciding only between close matches, otherwise the most recent and salient), or, with an RFC 3339 `as_of` (world time) and/or `known_at` (recorded time), what was believed then, which `text` does not rank. `max_chunks` is 8 by default and at most 100. The result's `ranking` says how its beliefs were chosen: `similarity` to `text` (semantic recall), `salience` (semantic recall off; `text` is not read) or `time` (a temporal recall). It sees beliefs other processes wrote. With retrieval recording on, a `similarity` recall that returns at least one belief is recorded as a `retrieval-event` stamped with source `tool`; other recalls record nothing. `query` runs in a read transaction with a `limit` of at most 1000.
+`recall` returns the beliefs visible to the configured actor that hold now, ranked by `text` (by vector similarity when `[semantic_index]` is enabled, with confidence and recency deciding only between close matches; otherwise by confidence and recency alone), or, with an RFC 3339 `as_of` (world time) and/or `known_at` (recorded time), what was believed then, which `text` does not rank. `min_tier`, `edge_kind` and `exclude_contested` narrow it. `max_chunks` is 8 by default and at most 100. The result's `ranking` says how its beliefs were chosen: `similarity` to `text` (semantic recall), `salience` (semantic recall off; `text` is not read) or `time` (a temporal recall). It sees beliefs other processes wrote. Every recall that returns at least one belief is recorded. `query` runs in a read transaction with a `limit` of at most 1000.
 
 The playbook reads find what `run` accepts: the concepts that are not retired and have a program. `playbooks` lists them in `concept_id` order, each with its title, description, OKF status, bundles, granted scopes and `timeout_ms` (or `timeout_error` when its stored timeout is one `run` refuses), filtered by `bundle`, with `limit` (50 by default, at most 200) and the previous page's `next_cursor`. `playbook` opens one with its markdown body, which is where a playbook says what it reads from `gecko.args`; it refuses an id as `run` does (`NOT_FOUND`, `CONCEPT_RETIRED`, `NOT_EXECUTABLE`). They read concepts, not beliefs, so visibility does not apply.
 
-The belief reads answer as the configured actor and write nothing; there is no "view as" over MCP. `beliefs` lists the beliefs it can see, newest first, filtered by `state`, `contested`, `entrenchment`, `owner`, `visibility` and `as_of`/`known_at` (read as `recall` reads them), with `limit` (25 by default, at most 100) and the previous page's `next_cursor`. `belief` opens one belief: its validity intervals, what it replaced and what replaced it, what it rests on, the contradictions over it, its retraction, and the domain records it is linked to (identifying fields only). `provenance` walks its derivations back to their roots (`max_depth` 8 by default, at most 32; `max_nodes` 100, at most 500), with each node's origins and, kept apart, the recalls that informed it. `blast_radius` previews a retraction: the beliefs `retract` would report. A belief the actor cannot see, a missing id and an id that is not a belief all return the same `NOT_FOUND`, and nothing the actor cannot see is named or counted.
+The belief reads answer as the configured actor and write nothing; there is no "view as" over MCP. `beliefs` lists the beliefs it can see, newest first, filtered by `state`, `contested`, `entrenchment`, `owner`, `visibility` and `as_of`/`known_at` (read as `recall` reads them), with `limit` (25 by default, at most 100) and the previous page's `next_cursor`. `belief` opens one belief: its intervals, how it ended and what it replaced, what it rests on, the contradictions over it, and the domain records it is linked to (identifying fields only). The edge ids it shows are what `withdraw` takes. `provenance` walks its derivations back to their roots (`max_depth` 8 by default, at most 32; `max_nodes` 100, at most 500), with each node's origins and, kept apart, the recalls that informed it. `blast_radius` previews ending a belief: the beliefs that rest on it or were derived from it, at any distance, and still hold. `observations` lists the receipts of the checks this session ran. A belief the actor cannot see, a missing id and an id that is not a belief all return the same `NOT_FOUND`, and nothing the actor cannot see is named or counted.
 
-`allow_writes` lists six memory writes, stamped with source `tool` and the configured actor: `remember` (an episode), `derive` (a belief from `evidence`), `supersede` (a belief replacing `old`, in `world-change` or `correction` mode), `contest` (an anomaly over at least two beliefs, which it leaves unchanged), `retract` (withdraws a belief and returns the beliefs resting on it as `blast_radius`) and `rests_on`. It does not affect `run`, `sync` or `recall`; `run` stays listed without it. One server process is one run: `recall` and the writes share its `run_id`, so a `derive` citing a belief this session recalled is linked to that recall when semantic recall is enabled. An agent cannot write with a human's authority: `derive` and `supersede` take `method` `llm-synthesis` (the default) or `external-tool` only, a supersede gives the new belief its method's tier and refuses a belief carrying a domain edge (revise it through the owning extension's operation, such as `cyber_promote_claim`, or retract it), and `retract` refuses a belief above `tool-derived`; a belief a human stated is refused with `ENTRENCHMENT_VIOLATION`, and `contest` is the way to dispute it. The same rules hold for every belief a playbook writes in a `run` the server starts: a refused write fails that call in the playbook, so a cyber verdict recorded with `playbooks/record_verdict` over MCP passes `"method": "llm-synthesis"` or `"external-tool"`. `run_id`, `actor`, `source` and the recorded times are refused if sent. `sync` takes an absolute `bundle_path` naming an existing bundle directory inside a `sync_roots` folder; the server's instructions list those folders, and every refusal carries the same message.
+`allow_writes` lists the memory writes, made as the configured actor: `observe` (an episode), `assert` (a belief, with optional `evidence`, `confidence`, window and `visibility`; `replaces` corrects a belief with the new one, and a `near-duplicate` reply wrote nothing), `end` (the one way a belief stops: with `successor` a new belief replaces it, with `effective_at` it held until then, without it never held), `withdraw` (undoes an ending, a rests-on or a contradiction), `contest` (an anomaly over at least two beliefs, which it leaves unchanged) and `rests_on`. When a `[check.<name>]` table is configured it also lists `check`, which runs that command and records its receipt; a belief whose evidence cites a receipt of outcome `ok` is `tool-derived`, and `llm` otherwise. It does not affect `run`, `sync` or `recall`; `run` stays listed without it. One server process is one run: `recall`, the writes and the checks share it, so an `assert` citing a belief this session recalled is linked to that recall.
+
+An MCP agent cannot write with a human's authority. No tool takes a `method` or a tier: the host decides it from the evidence. An `end` of a belief above `tool-derived`, such as one a human stated, is refused with `ENTRENCHMENT_VIOLATION`, and `contest` is the way to dispute it. A successor never has a lower tier than the belief it replaces, and `end` with a successor refuses a belief carrying a domain edge (revise it through the owning extension's operation, such as `cyber_promote_claim`). The same rules hold for every belief a playbook writes in a `run` the server starts: a refused write fails that call in the playbook. `run_id`, `actor`, `source` and the recorded times are refused if sent. A write that keeps losing to other writers answers `LEDGER_CONTENDED` and has written nothing, so send it again. `sync` takes an absolute `bundle_path` naming an existing bundle directory inside a `sync_roots` folder; the server's instructions list those folders, and every refusal carries the same message.
 
 Every configured path that decides a path the server uses must be absolute: the winning source of the cache root (`GECKO_CACHE_DIR`, `cache_dir`, `XDG_CACHE_HOME` or `HOME`), `model_path` for the `candle` embedder, and `sync_roots`. `~` is not expanded.
 
-Failures are tool results with `isError: true` and `{"error": <envelope>}`; bad arguments are `INVALID_INPUT` on `arguments`. A failed playbook returns its full run result with `isError: true`, and the logs in a result are the last 200 lines, within 32 KiB. Every result's JSON text is at most 1 MiB: a run over it comes back with `execution.output` set to `null` and a note naming its size (a successful run's writes are committed), and a failed run still over it keeps the head of its failure message with a note; a playbook list keeps the leading playbooks that fit, with `has_more`, a `next_cursor` after the last one kept and a note (a first playbook too large alone has its description cut), and a playbook keeps the head of its body that fits, with `body_truncated` and a note (one still over the limit without its body is `INVALID_INPUT` on `concept_id`); a query answer over it is `INVALID_INPUT` on `tql`, and a recall over it `INVALID_INPUT` on `max_chunks`; a sync keeps the leading warnings that fit and says how many it left out; a retract, whose retraction has committed, is never an error: a `blast_radius` over the limit keeps the leading ids that fit, with `blast_radius_truncated`, `blast_radius_total` and a note, and one that could not be read is `null` with `blast_radius_error`; an error leaves out oversized `error.details` and the notes that do not fit, each with a note saying so. A result still over the cap is an `INTERNAL` error naming its size.
+Failures are tool results with `isError: true` and `{"error": <envelope>}`; bad arguments are `INVALID_INPUT` on `arguments`. A failed playbook returns its full run result with `isError: true`, and the logs in a result are the last 200 lines, within 32 KiB. Every result's JSON text is at most 1 MiB: a run over it comes back with `execution.output` set to `null` and a note naming its size (a successful run's writes are committed), and a failed run still over it keeps the head of its failure message with a note; a playbook list keeps the leading playbooks that fit, with `has_more`, a `next_cursor` after the last one kept and a note (a first playbook too large alone has its description cut), and a playbook keeps the head of its body that fits, with `body_truncated` and a note (one still over the limit without its body is `INVALID_INPUT` on `concept_id`); a query answer over it is `INVALID_INPUT` on `tql`, and a recall over it `INVALID_INPUT` on `max_chunks`; a sync keeps the leading warnings that fit and says how many it left out; a write that committed is never an error: what it undermined that could not be read is `null` with `undermined_error`, and an over-long list of near duplicates or of `rests_on` edges is cut with a note; an error leaves out oversized `error.details` and the notes that do not fit, each with a note saying so. A result still over the cap is an `INTERNAL` error naming its size.
 
-**Do not point `typedb-mcp` at a GECKO database.** Its writes bypass host-stamped identity, `belief-validity` and the supersede and retract rules, the belief-edge registry and the belief embeddings, and can leave rows the schema refuses at a later commit. Even its reads bypass `visible-to` and mint no `retrieval-event`.
+**Do not point `typedb-mcp` at a GECKO database.** Its writes bypass host-stamped identity, the ledger head and the rules for ending a belief, the belief-edge registry and the belief embeddings, and can leave rows the schema refuses at a later commit. Even its reads show every actor's beliefs and record no recall.
 
 ## HTTP server
 
-`gecko-server` serves the runtime's synchronous operations as a JSON API under `/api/v0`, bound to `127.0.0.1` only (port `7429` by default). Build it with `cargo build -p gecko-server`, then start it:
+`gecko-server` serves the runtime's synchronous operations as a JSON API under `/api/v1`, bound to `127.0.0.1` only (port `7429` by default). Build it with `cargo build -p gecko-server`, then start it:
 
 ```bash
 GECKO_SERVER_TOKEN=... gecko-server --config /abs/gecko.toml [--port 7429]
@@ -193,16 +224,16 @@ allowed_roots = []           # absolute directories sync routes may read; empty 
 max_concurrent_runs = 4      # playbook runs executing at once; the rest wait queued
 ```
 
-`--allow-root <dir>` (repeatable) adds to `allowed_roots`. With none configured every sync route is `403 FEATURE_DISABLED`; with some, a path outside them (or one that does not exist) is one uniform `400 INVALID_INPUT`. `GET /api/v0/health` lists the effective roots, canonicalized, as `allowed_roots`; an empty list means sync is disabled.
+`--allow-root <dir>` (repeatable) adds to `allowed_roots`. With none configured every sync route is `403 FEATURE_DISABLED`; with some, a path outside them (or one that does not exist) is one uniform `400 INVALID_INPUT`. `GET /api/v1/health` lists the effective roots, canonicalized, as `allowed_roots`; an empty list means sync is disabled.
 
 ### Jobs
 
-TypeDB up/down, model fetch, OKF/STIX/sensor syncs and playbook runs are jobs. The route answers `202` with a `JobRecord`; `GET /api/v0/jobs` lists job summaries (id, kind, database, status and timestamps, plus the `run_id` of a succeeded playbook run, without results or errors; filter by `database` and `status`) and `GET /api/v0/jobs/{id}` reads one job's full record. Jobs are kept in memory, at most 16 active at a time (`429 TOO_MANY_JOBS`). A finished job is kept for at least one hour; finished jobs are evicted when a new job is created, oldest first, once they are older than an hour, more than 128, or their results and errors exceed 256 MiB of JSON in all. Active jobs are never evicted. `POST /api/v0/jobs/{id}/cancel` ends a queued job as `cancelled` (`200`) and stops a running playbook run at its next sandbox checkpoint (`202`; it ends `cancelled` unless its work returned first, then it keeps `succeeded` or `failed`); any other running job answers `409 NOT_CANCELLABLE`, and a finished job's record is returned unchanged (`200`). See `docs/KNOWN-LIMITATIONS.md`.
+TypeDB up/down, model fetch, OKF/STIX/sensor syncs, playbook runs and checks are jobs. The route answers `202` with a `JobRecord`; `GET /api/v1/jobs` lists job summaries (id, kind, database, status and timestamps, plus the `run_id` of a succeeded playbook run, without results or errors; filter by `database` and `status`) and `GET /api/v1/jobs/{id}` reads one job's full record. Jobs are kept in memory, at most 16 active at a time (`429 TOO_MANY_JOBS`). A finished job is kept for at least one hour; finished jobs are evicted when a new job is created, oldest first, once they are older than an hour, more than 128, or their results and errors exceed 256 MiB of JSON in all. Active jobs are never evicted. `POST /api/v1/jobs/{id}/cancel` ends a queued job as `cancelled` (`200`) and stops a running playbook run at its next sandbox checkpoint, or a running check (`202`; it ends `cancelled` unless its work returned first, then it keeps `succeeded` or `failed`); any other running job answers `409 NOT_CANCELLABLE`, and a finished job's record is returned unchanged (`200`). See `docs/KNOWN-LIMITATIONS.md`.
 
-`GET /api/v0/jobs/{id}/events` streams the job as SSE: `progress`, `state`, then one terminal `result`, `error` or `cancelled` frame, after which the stream ends. Each frame carries an `id`; reconnect with `Last-Event-ID` to resume without gaps or repeats, with two exceptions: an id that is not a number, or is beyond the job's last frame, replays from the start, and model-file progress is coalesced to the latest frame, so ids increase but are not contiguous. Reconnecting to a finished job with its terminal frame's id answers `204` with no body; stop reconnecting once a `result`, `error` or `cancelled` frame arrives. A browser `EventSource` cannot send an `Authorization` header and the token is never accepted in a query string, so read the stream with `fetch()`:
+`GET /api/v1/jobs/{id}/events` streams the job as SSE: `progress`, `state`, then one terminal `result`, `error` or `cancelled` frame, after which the stream ends. Each frame carries an `id`; reconnect with `Last-Event-ID` to resume without gaps or repeats, with two exceptions: an id that is not a number, or is beyond the job's last frame, replays from the start, and model-file progress is coalesced to the latest frame, so ids increase but are not contiguous. Reconnecting to a finished job with its terminal frame's id answers `204` with no body; stop reconnecting once a `result`, `error` or `cancelled` frame arrives. A browser `EventSource` cannot send an `Authorization` header and the token is never accepted in a query string, so read the stream with `fetch()`:
 
 ```js
-const res = await fetch(`http://127.0.0.1:7429/api/v0/jobs/${id}/events`, {
+const res = await fetch(`http://127.0.0.1:7429/api/v1/jobs/${id}/events`, {
   headers: { Authorization: `Bearer ${token}`, "Last-Event-ID": lastId ?? "" },
 });
 if (res.status === 204) return; // finished, and every frame was already received
@@ -215,7 +246,9 @@ for (;;) {
 }
 ```
 
-Knowledge reads under `/api/v0/db/{db}/` are `GET /bundles`, `GET /concepts` (filtered, keyset paged), `GET /concept?id=` (one concept in full, with its linked beliefs) and `GET /schema` (the live schema text with its `@doc` notes). Run reads are `GET /runs` (the runs you can see, newest first, filtered by actor, kind or concept) and `GET /runs/{run_id}` (everything one run wrote to memory that you can see).
+Knowledge reads under `/api/v1/db/{db}/` are `GET /bundles`, `GET /concepts` (filtered, keyset paged), `GET /concept?id=` (one concept in full, with its linked beliefs) and `GET /schema` (the live schema text with its `@doc` notes). Run reads are `GET /runs` (the runs you can see, newest first, filtered by actor, kind or concept) and `GET /runs/{run_id}` (everything one run wrote to memory that you can see).
+
+Memory is under `/api/v1/db/{db}/memory/`. The server writes as the configured actor with a human's authority, so a write names its `method`: `POST episodes`, `beliefs`, `end?id=`, `withdraw?id=`, `anomalies`, `rests-on` and `recall`. A playbook run (`POST /playbooks/run`) writes as an agent unless its body sets `"as_human": true`. `POST /check` with `{"name": "<check>"}` runs a `[check.<name>]` command as a job; the job holds the receipt, and the end of the command's output is only in `GET /memory/observation?id=`, for the actor who asked. The reads are `beliefs`, `belief`, `provenance`, `blast-radius`, `timeline`, `diff`, `anomalies`, `observations` and `observation`.
 
 The contract is the committed [`gecko-server/openapi.json`](gecko-server/openapi.json) (OpenAPI 3.1); `just openapi` regenerates it.
 
@@ -224,17 +257,19 @@ The contract is the committed [`gecko-server/openapi.json`](gecko-server/openapi
 The `mem` substrate is always compiled and always active — no feature flag, no rebuild. Playbooks reach it through an ergonomic sandbox namespace, each call **capability-gated** (see Security Model):
 
 ```javascript
-// Surface prior memories, then derive a new belief FROM that evidence.
-// GECKO auto-links the belief to what it was built from (retrieval provenance).
+// Surface prior memories, then assert a new belief from that evidence.
+// GECKO links the belief to the recall it drew on (retrieval provenance).
 const chunks = mem.recall("lateral movement", { maxChunks: 5 });
-const belief = mem.derive(
+const belief = mem.assert(
   "the host was likely compromised via SMB lateral movement",
   chunks.map((c) => c.id),
 );
 ({ recalled: chunks.length, belief: belief.id });
 ```
 
-`mem.*` exposes `recall`, `remember`, `derive`, `supersede`, `contest`, `retract` and `restsOn`. `mem.derive` and `mem.supersede` take an optional `visibility` (`private`, `team` or `shared`) in their options: a derive without one is private, a supersede without one keeps the old belief's, and a supersede never gives a team or shared belief a private successor (retract it instead). No write policy restricts it: a playbook granted `mem:derive` may publish a team belief. `mem.supersede` refuses a belief carrying a domain edge, such as a cyber claim or verdict: revise it through the owning extension's operation, or retract it. `mem.retract(id, reason?)` withdraws a belief with no replacement and returns `{ id, blast_radius }`, the visible current beliefs that rested on it. `mem.restsOn(resting, assumptions)` declares that a belief rests on others, so a later retraction of an assumption lists it. `mem.supersede(old, text, reason?, { method })` gives the new belief that method's tier (`human-assertion` writes `user-stated`); without `method` it keeps the old belief's tier, except in a run an MCP server starts, where it is `llm` and a tier above `tool-derived` is refused. The **host** stamps run identity (`run_id`/`actor`/`source`) — sandbox code cannot forge or supply it. A worked example ships at [`sample-bundle/playbooks/mem_recall_demo.md`](sample-bundle/playbooks/mem_recall_demo.md).
+`mem.*` exposes `observe`, `assert`, `end`, `withdraw`, `contest`, `restsOn`, `recall` and `observations`. `mem.assert(text, evidence?, opts?)` takes `confidence`, `validFrom`, `validTo`, `visibility` (`private`, the default, or `team`), `proceed` and `replaces`. `mem.end(id, successor?, { reason, effectiveAt, sameClaim }?)` ends a belief and returns what it `undermined`; a successor is `{ text, ...options }` and keeps the old belief's visibility, and one that would narrow `team` to `private` is refused. `mem.end` with a successor refuses a belief carrying a domain edge, such as a cyber claim or verdict: revise it through the owning extension's operation. `mem.withdraw(id)` undoes an ending, a rests-on or a contradiction. `mem.restsOn(resting, assumptions)` declares that a belief rests on others.
+
+A playbook writes as an **agent** unless the person who starts it asks for their own authority (`gecko run --as-human`, or `as_human` over HTTP): an agent names no `method` (it is `external-tool` when the evidence cites a successful observation, `llm-synthesis` otherwise) and cannot end a belief above `tool-derived`; a human names one of `human-assertion`, `external-tool` and `llm-synthesis`. The **host** stamps the run's identity and authority; sandbox code cannot supply them. A worked example ships at [`sample-bundle/playbooks/mem_recall_demo.md`](sample-bundle/playbooks/mem_recall_demo.md).
 
 Semantic recall is an **explicit opt-in**. The default `gecko.toml` runs with a deterministic **stub** embedder (correctness/gating only). For real retrieval quality:
 
@@ -247,16 +282,15 @@ gecko model fetch      # stage bge-large-en-v1.5 (~1.3 GB, one time)
 [semantic_index]
 enabled  = true
 embedder = "candle"   # the bge-large-en-v1.5 model; requires a build with the `real-embedder` feature
-record_retrieval_provenance = true
 ```
 
-Each belief carries its embedding (`belief-embedding` and `embedding-model`) in the graph, written in the belief's own transaction, so a write is searchable in every process once it commits; present-state recall asks TypeDB's native vector search. The embedding is derived data: when `enabled = false` (or absent), nothing is embedded and recall falls back to a non-vector path with zero drag on writes. `recall_mode` (`"ladder"`, the default, or `"topk"`) and `recall_floor` (the lowest similarity returned; `0.55` for `candle`, `-1.0` for `stub`) tune the search. A belief written while the model is not staged, or under another embedder, has no usable embedding until `gecko index rebuild [--database <db>] [--force] [--dry-run]` restores it; `gecko doctor` warns when a database needs one. `dir`, `backend` and `path` are not accepted.
+Each belief carries its embedding (`belief-embedding` and `embedding-model`) in the graph, written in the belief's own transaction, so a write is searchable in every process once it commits. The embedding is derived data: when `enabled = false` (or absent), nothing is embedded and recall ranks by confidence and recency, with no drag on writes. `recall_floor` (the lowest similarity returned; `0.55` for `candle`, `-1.0` for `stub`) tunes the search. With `candle`, `assert` returns a belief that says nearly the same as `near-duplicate` instead of writing, unless `proceed` or `replaces` is given. A belief written while the model is not staged, or under another embedder, has no usable embedding until `gecko index rebuild [--database <db>] [--force] [--dry-run]` restores it; `gecko doctor` warns when a database needs one. `dir`, `backend`, `path`, `recall_mode` and `record_retrieval_provenance` are not accepted.
 
 ## Security Model
 
 Security and isolation are foundational to GECKO's execution model. Playbooks run in a bounded Wasmtime sandbox and reach host capabilities only through an explicit, default-deny gate.
 
-*   **Default-Deny Capability Scopes (S3)**: Every host call is gated on an `"ext:func"` scope the concept must grant in its frontmatter (`scopes: [mem:recall, mem:derive]`). Anything not granted is denied before the host callback ever runs.
+*   **Default-Deny Capability Scopes (S3)**: Every host call is gated on an `"ext:func"` scope the concept must grant in its frontmatter (`scopes: [mem:recall, mem:assert]`). Anything not granted is denied before the host callback ever runs.
 *   **Deterministic, Bounded Execution**: The sandbox enforces epoch timeouts and bounded memory to guarantee termination and prevent denial-of-service via infinite loops.
 *   **State Isolation**: Each playbook invocation gets an ephemeral, isolated execution context; there is no shared mutable state across parallel runs.
 *   **No Ambient Authority**: Playbooks cannot touch the host filesystem or network. Capabilities are supplied only through vetted extension host functions, across a single JSON-marshalled boundary.

@@ -5,7 +5,7 @@
 //! synchronous [`GeckoExtension::call_import`] seam cannot supply. They are
 //! dispatched instead through [`cyber_extension_callback`], a host bridge wired at
 //! run time (parallel to mem's `mem.*` bridge) that captures a read-only
-//! [`GraphSnapshots`], a [`BeliefEdgeWriter`] bound to cyber-gecko's declared belief
+//! [`GraphSnapshots`], a [`LedgerEdgeWriter`] bound to cyber-gecko's declared belief
 //! edges, and the host-minted [`RunContext`]. `coverage_gaps`, `blinded`,
 //! `recommend_sources` and `precision` each answer from one snapshot per call, so a
 //! sync landing mid-call is not half seen; `claim`, `promote_claim`, `disposition`
@@ -23,18 +23,21 @@
 //!   logic and technique. A claim on a retired technique is refused, naming the
 //!   live end of its `revoked-by` chain when it has one.
 //! - `promote_claim` revises a current claim the caller may see, at a new method,
-//!   confidence or visibility: one correction supersede re-asserts the claim's own
-//!   logic and technique, and keeps its visible assumptions and what depends on it. A
+//!   confidence or visibility: it ends the claim with a successor on the claim's own
+//!   logic and technique, over the same window, which keeps its visible assumptions and
+//!   what depends on it. A
 //!   claim whose technique is no longer live is refused, naming the technique's live
 //!   replacements; it is never moved onto another technique.
 //! - `disposition` records an analyst verdict as a belief with an
 //!   `alert-disposition` edge carrying the verdict, so `precision` can count it.
-//! - `revise_disposition` revises a current verdict the caller may see: one
-//!   correction supersede re-records a verdict on the verdict's own logic, at the
+//! - `revise_disposition` revises a current verdict the caller may see: it ends the
+//!   verdict with a successor on the verdict's own logic, over the same window, at the
 //!   request's verdict, method and visibility, resting on each assumption of the old
 //!   verdict that the caller may see.
+//! - A human's run names the method of what it writes. The host decides an agent's from
+//!   the evidence, so a method in an agent's run is refused.
 //! - The reads count only the claims and verdicts the reading actor may see: those
-//!   with `team` or `shared` visibility, and the actor's own. A claim or verdict is
+//!   with `team` visibility, and the actor's own. A claim or verdict is
 //!   written `private` unless its request names a visibility.
 //! - `coverage_gaps` lists the live techniques (not retired, revoked or deprecated)
 //!   with no visible claim holding now. Each listed technique carries its live
@@ -75,6 +78,7 @@ mod matrix;
 mod navigator;
 mod neighborhood;
 mod overlay;
+mod point;
 mod recommend;
 mod report;
 mod request;
@@ -108,11 +112,14 @@ use telemetry::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use gecko_extension_api::ledger::clauses::{holds, in_force};
+use gecko_extension_api::ledger::{
+    ActorClass, Audience, Draft, EdgedEnd, EndRequest, Ended, LedgerEdgeWriter, Method, Tier,
+};
 use gecko_extension_api::visibility::visible_to_actor;
 use gecko_extension_api::{
-    ActorId, BeliefDraft, BeliefEdge, BeliefEdgeWriter, Carry, DerivationMethod, Entrenchment,
-    ExtensionCallback, GraphReader, GraphSnapshots, GraphValue, MemId, RunContext, SupersedeMode,
-    Visibility,
+    ActorId, BeliefEdge, ExtensionCallback, GraphReader, GraphSnapshots, GraphValue, MemId,
+    RunContext,
 };
 use serde_json::Value;
 
@@ -141,7 +148,7 @@ pub const DETECT_FNS: [&str; 8] = [
 /// and sandbox already run on).
 pub fn cyber_extension_callback(
     graph: Arc<dyn GraphSnapshots>,
-    edges: Arc<dyn BeliefEdgeWriter>,
+    edges: Arc<dyn LedgerEdgeWriter>,
     ctx: RunContext,
     base: ExtensionCallback,
 ) -> ExtensionCallback {
@@ -264,7 +271,7 @@ pub fn decode_detect_args(func: &str, args: &Value) -> Result<(), String> {
 /// returns its report as JSON or its failure as the message a playbook sees.
 async fn dispatch(
     graph: &dyn GraphSnapshots,
-    edges: &dyn BeliefEdgeWriter,
+    edges: &dyn LedgerEdgeWriter,
     ctx: &RunContext,
     func: &str,
     args: Value,
@@ -315,21 +322,15 @@ fn to_json<T: serde::Serialize>(result: Result<T, DetectError>) -> Result<Value,
     serde_json::to_value(report).map_err(|e| format!("serializing a detect report: {e}"))
 }
 
-/// `claim`'s sandbox arguments; `method` is required.
+/// `claim`'s sandbox arguments.
 fn claim_request(args: &Value) -> Result<ClaimRequest, String> {
     let logic_id = req_id(args, "logic_id")?;
     let technique_id = req_id(args, "technique_id")?;
-    let method_str = req_str(args, "method")?;
-    let method = DerivationMethod::from_str(&method_str)
-        .ok_or_else(|| format!("unknown detection method {method_str:?}"))?;
+    let method = opt_method(args)?;
     let confidence = req_f64(args, "confidence")?;
     // The confidence is judged before the evidence is read, as the arguments are
     // documented; `ClaimRequest::new` applies the same rule again.
-    if let Some(refusal) =
-        gecko_extension_api::validation::confidence_refusal(Some(confidence), Some(method))
-    {
-        return Err(refusal);
-    }
+    request::checked_confidence(confidence, method).map_err(|e| e.to_string())?;
     ClaimRequest::new(
         logic_id,
         technique_id,
@@ -341,21 +342,15 @@ fn claim_request(args: &Value) -> Result<ClaimRequest, String> {
     .map_err(|e| e.to_string())
 }
 
-/// `promote_claim`'s sandbox arguments; `method` and `reason` are required, and an
-/// absent `visibility` keeps the replaced claim's.
+/// `promote_claim`'s sandbox arguments; `reason` is required, and an absent `visibility`
+/// keeps the replaced claim's.
 fn promote_claim_request(args: &Value) -> Result<PromoteClaimRequest, String> {
     let belief_id = req_id(args, "belief_id")?;
     let reason = req_str(args, "reason")?;
-    let method_str = req_str(args, "method")?;
-    let method = DerivationMethod::from_str(&method_str)
-        .ok_or_else(|| format!("unknown detection method {method_str:?}"))?;
+    let method = opt_method(args)?;
     let confidence = req_f64(args, "confidence")?;
     // The confidence is judged before the evidence is read, as in `claim_request`.
-    if let Some(refusal) =
-        gecko_extension_api::validation::confidence_refusal(Some(confidence), Some(method))
-    {
-        return Err(refusal);
-    }
+    request::checked_confidence(confidence, method).map_err(|e| e.to_string())?;
     PromoteClaimRequest::new(
         belief_id,
         method,
@@ -367,8 +362,7 @@ fn promote_claim_request(args: &Value) -> Result<PromoteClaimRequest, String> {
     .map_err(|e| e.to_string())
 }
 
-/// `disposition`'s sandbox arguments. Without a `method` the verdict is a human
-/// assertion: a playbook records the verdict of the operator who chose to run it.
+/// `disposition`'s sandbox arguments.
 fn disposition_request(args: &Value) -> Result<DispositionRequest, String> {
     let logic_id = req_id(args, "logic_id")?;
     let verdict = verdict_arg(args)?;
@@ -376,7 +370,7 @@ fn disposition_request(args: &Value) -> Result<DispositionRequest, String> {
     DispositionRequest::new(
         logic_id,
         verdict,
-        opt_method(args)?.unwrap_or(DerivationMethod::HumanAssertion),
+        opt_method(args)?,
         mem_ids(args, "evidence")?,
         opt_visibility(args)?,
     )
@@ -384,8 +378,7 @@ fn disposition_request(args: &Value) -> Result<DispositionRequest, String> {
 }
 
 /// `revise_disposition`'s sandbox arguments; `belief_id`, `reason` and `verdict` are
-/// required. Without a `method` the verdict is a human assertion, as for
-/// `disposition`, and an absent `visibility` keeps the replaced verdict's.
+/// required, and an absent `visibility` keeps the replaced verdict's.
 fn revise_disposition_request(args: &Value) -> Result<ReviseDispositionRequest, String> {
     let belief_id = req_id(args, "belief_id")?;
     let reason = req_str(args, "reason")?;
@@ -393,7 +386,7 @@ fn revise_disposition_request(args: &Value) -> Result<ReviseDispositionRequest, 
     ReviseDispositionRequest::new(
         belief_id,
         verdict,
-        opt_method(args)?.unwrap_or(DerivationMethod::HumanAssertion),
+        opt_method(args)?,
         mem_ids(args, "evidence")?,
         opt_visibility_inherit(args)?,
         reason,
@@ -412,16 +405,16 @@ fn verdict_arg(args: &Value) -> Result<DetectionVerdict, String> {
 
 /// The optional `method` argument: absent or `null` is `None`; anything but a known
 /// method's name is refused.
-fn opt_method(args: &Value) -> Result<Option<DerivationMethod>, String> {
+fn opt_method(args: &Value) -> Result<Option<Method>, String> {
     let Some(value) = args.get("method").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
     value
         .as_str()
-        .and_then(DerivationMethod::from_str)
+        .and_then(Method::from_str)
         .map(Some)
         .ok_or_else(|| {
-            let names: Vec<&str> = DerivationMethod::ALL.iter().map(|m| m.as_str()).collect();
+            let names: Vec<&str> = Method::ALL.iter().map(|m| m.as_str()).collect();
             format!(
                 "argument 'method' must be one of {names:?}, got {}",
                 gecko_extension_api::shown(value)
@@ -431,26 +424,23 @@ fn opt_method(args: &Value) -> Result<Option<DerivationMethod>, String> {
 
 /// The optional `visibility` argument: absent or `null` is private; anything but a
 /// visibility's name is refused.
-fn opt_visibility(args: &Value) -> Result<Visibility, String> {
+fn opt_visibility(args: &Value) -> Result<Audience, String> {
     let Some(value) = args.get("visibility").filter(|v| !v.is_null()) else {
-        return Ok(Visibility::Private);
+        return Ok(Audience::Private);
     };
-    value
-        .as_str()
-        .and_then(Visibility::from_str)
-        .ok_or_else(|| {
-            let names: Vec<&str> = Visibility::ALL.iter().map(|v| v.as_str()).collect();
-            format!(
-                "argument 'visibility' must be one of {names:?}, got {}",
-                gecko_extension_api::shown(value)
-            )
-        })
+    value.as_str().and_then(Audience::from_str).ok_or_else(|| {
+        let names: Vec<&str> = Audience::ALL.iter().map(|v| v.as_str()).collect();
+        format!(
+            "argument 'visibility' must be one of {names:?}, got {}",
+            gecko_extension_api::shown(value)
+        )
+    })
 }
 
 /// The optional `visibility` argument of a revision: absent or `null` is `None`,
 /// which keeps the replaced belief's visibility; anything but a visibility's name is
 /// refused.
-fn opt_visibility_inherit(args: &Value) -> Result<Option<Visibility>, String> {
+fn opt_visibility_inherit(args: &Value) -> Result<Option<Audience>, String> {
     match args.get("visibility").filter(|v| !v.is_null()) {
         None => Ok(None),
         Some(_) => opt_visibility(args).map(Some),
@@ -463,12 +453,106 @@ fn precision_request(args: &Value) -> Result<PrecisionRequest, String> {
     PrecisionRequest::new(logic_id, window_arg(args)?).map_err(|e| e.to_string())
 }
 
+/// The method a belief of `ctx`'s run is drafted with. A human names it, or takes
+/// `default`. The host decides an agent's from its evidence, so one it names is refused.
+fn drafted_method(
+    ctx: &RunContext,
+    named: Option<Method>,
+    default: Option<Method>,
+) -> Result<Option<Method>, DetectError> {
+    if ctx.class == ActorClass::Human {
+        return match named.or(default) {
+            None => Err(DetectError::invalid(
+                "method",
+                "method is required: say how the claim came about",
+            )),
+            method => Ok(method),
+        };
+    }
+    match named {
+        Some(_) => Err(DetectError::invalid(
+            "method",
+            "an agent's run names no method: its evidence decides how the belief came about",
+        )),
+        None => Ok(None),
+    }
+}
+
+/// The belief and `technique-detection` edge that claim that the detection `logic_id`
+/// detects `technique_id`. The belief plays detection-claim, and the logic and the
+/// technique are matched by key.
+fn claim_belief(
+    logic_id: &str,
+    technique_id: &str,
+    method: Option<Method>,
+    confidence: f64,
+    evidence: Vec<MemId>,
+    visibility: Option<Audience>,
+) -> (Draft, BeliefEdge) {
+    let belief = Draft {
+        text: format!(
+            "detection '{logic_id}' detects technique '{technique_id}' (confidence {confidence})"
+        ),
+        method,
+        confidence: Some(confidence),
+        evidence,
+        visibility,
+        ..Draft::default()
+    };
+    let edge = BeliefEdge {
+        relation: "technique-detection".into(),
+        players: vec![
+            ("detecting-logic".into(), GraphValue::from(logic_id)),
+            ("detected-technique".into(), GraphValue::from(technique_id)),
+        ],
+        attrs: vec![],
+    };
+    (belief, edge)
+}
+
+/// The request that ends `belief_id` with the successor `belief`, which carries `edge` and
+/// takes over the visible assumptions and the window. `same_claim` says that the successor
+/// restates the claim, so that what depended on the old belief depends on it.
+fn revision(
+    belief_id: &str,
+    belief: Draft,
+    edge: BeliefEdge,
+    same_claim: bool,
+    reason: String,
+) -> EdgedEnd {
+    EdgedEnd {
+        end: EndRequest {
+            id: MemId::new(belief_id),
+            successor: Some(belief),
+            effective_at: None,
+            same_claim,
+            reason: Some(reason),
+            max_tier: None,
+        },
+        written: vec![edge],
+        dropped: vec![],
+        keep_others: false,
+        keep_assumptions: true,
+    }
+}
+
+/// The successor that `ended` names; an ending that was asked for one always does.
+fn successor_of(ended: &Ended) -> Result<String, DetectError> {
+    ended
+        .successor
+        .as_ref()
+        .map(MemId::to_string)
+        .ok_or_else(|| {
+            DetectError::Internal(format!("the ending `{}` names no successor", ended.edge))
+        })
+}
+
 /// Asserts "logic detects technique" as a belief committed with its
 /// `technique-detection` edge. Refuses (never fabricates) when the logic or the
 /// technique is absent from the graph, or the technique is retired.
 pub async fn claim(
     graph: &dyn GraphReader,
-    edges: &dyn BeliefEdgeWriter,
+    edges: &dyn LedgerEdgeWriter,
     ctx: &RunContext,
     req: ClaimRequest,
 ) -> Result<ClaimReply, DetectError> {
@@ -480,36 +564,18 @@ pub async fn claim(
         evidence,
         visibility,
     } = req;
+    let method = drafted_method(ctx, method, None)?;
     ensure_logic_and_technique(graph, &logic_id, &technique_id).await?;
 
-    let belief = BeliefDraft {
-        text: format!(
-            "detection '{logic_id}' detects technique '{technique_id}' (confidence {confidence})"
-        ),
-        visibility: Some(visibility),
-        confidence: Some(confidence),
-        entrenchment: None,
-        valid_from: None,
-        valid_to: None,
-    };
-    // The belief plays detection-claim; logic and technique are matched by key.
-    let edge = BeliefEdge {
-        relation: "technique-detection".into(),
-        players: vec![
-            (
-                "detecting-logic".into(),
-                GraphValue::from(logic_id.as_str()),
-            ),
-            (
-                "detected-technique".into(),
-                GraphValue::from(technique_id.as_str()),
-            ),
-        ],
-        attrs: vec![],
-    };
-    let belief_id = edges
-        .assert_belief_with_edges(ctx, belief, &evidence, method, &[edge])
-        .await?;
+    let (belief, edge) = claim_belief(
+        &logic_id,
+        &technique_id,
+        method,
+        confidence,
+        evidence,
+        Some(visibility),
+    );
+    let belief_id = edges.assert_with_edges(ctx, belief, &[edge]).await?;
     Ok(ClaimReply {
         belief_id: belief_id.0,
         logic_id,
@@ -517,16 +583,15 @@ pub async fn claim(
     })
 }
 
-/// Revises the current detection claim `belief_id` that the caller may see: one
-/// correction supersede re-asserts the claim's own logic and technique at the
-/// request's method, confidence and visibility. The successor keeps the claim's
-/// visible assumptions, and the supersession is marked as the same claim, so retracting
-/// the successor reports what depends on the claim. Refuses when the belief is absent,
-/// hidden from the caller, or not a claim, and when its technique is no longer live;
-/// a retired technique is never swapped for another with its id.
+/// Revises the current detection claim `belief_id` that the caller may see: ends it with
+/// a successor on the claim's own logic and technique, at the request's method,
+/// confidence and visibility. The successor keeps the claim's visible assumptions and
+/// restates the same claim, so ending it reports what depends on the claim. Refuses when
+/// the belief is absent, hidden from the caller, or not a claim, and when its technique
+/// is no longer live; a retired technique is never swapped for another with its id.
 pub async fn promote_claim(
     graph: &dyn GraphReader,
-    edges: &dyn BeliefEdgeWriter,
+    edges: &dyn LedgerEdgeWriter,
     ctx: &RunContext,
     req: PromoteClaimRequest,
 ) -> Result<PromoteClaimReply, DetectError> {
@@ -538,6 +603,7 @@ pub async fn promote_claim(
         visibility,
         reason,
     } = req;
+    let method = drafted_method(ctx, method, None)?;
     let (key, facts) = claim_edge(graph, &ctx.actor, &belief_id).await?;
     let technique_id = match (facts.live, facts.technique) {
         (true, Some(attack_id)) => attack_id,
@@ -556,7 +622,7 @@ pub async fn promote_claim(
                 retired_technique_message(
                     &shown,
                     &replacements,
-                    "claim a live replacement and retract this claim instead",
+                    "claim a live replacement and end this claim instead",
                 )
             };
             return Err(DetectError::RetiredTechnique {
@@ -567,54 +633,23 @@ pub async fn promote_claim(
     };
     let logic_id = key.concept_id;
 
-    let belief = BeliefDraft {
-        text: format!(
-            "detection '{logic_id}' detects technique '{technique_id}' (confidence {confidence})"
-        ),
+    let (belief, edge) = claim_belief(
+        &logic_id,
+        &technique_id,
+        method,
+        confidence,
+        evidence,
         visibility,
-        confidence: Some(confidence),
-        entrenchment: None,
-        valid_from: None,
-        valid_to: None,
-    };
-    // The successor carries the claim's own edge; logic and technique are matched by key.
-    let edge = BeliefEdge {
-        relation: "technique-detection".into(),
-        players: vec![
-            (
-                "detecting-logic".into(),
-                GraphValue::from(logic_id.as_str()),
-            ),
-            (
-                "detected-technique".into(),
-                GraphValue::from(technique_id.as_str()),
-            ),
-        ],
-        attrs: vec![],
-    };
-    let superseded = edges
-        .supersede_belief_with_edges(
-            ctx,
-            MemId::new(belief_id.as_str()),
-            belief,
-            &reason,
-            SupersedeMode::Correction,
-            method,
-            &evidence,
-            &[edge],
-            &[],
-            Carry {
-                assumptions: true,
-                same_claim: true,
-            },
-        )
+    );
+    let ended = edges
+        .end_with_edges(ctx, revision(&belief_id, belief, edge, true, reason))
         .await?;
     Ok(PromoteClaimReply {
-        belief_id: superseded.id.0,
-        superseded: belief_id,
+        belief_id: successor_of(&ended)?,
+        replaced: belief_id,
+        edge_id: ended.edge.0,
         logic_id,
         technique_id,
-        mode: superseded.mode,
     })
 }
 
@@ -623,18 +658,19 @@ pub async fn promote_claim(
 fn disposition_belief(
     logic_id: &str,
     verdict: DetectionVerdict,
-    visibility: Option<Visibility>,
-) -> (BeliefDraft, BeliefEdge) {
-    let belief = BeliefDraft {
+    method: Option<Method>,
+    evidence: Vec<MemId>,
+    visibility: Option<Audience>,
+) -> (Draft, BeliefEdge) {
+    let belief = Draft {
         text: format!(
             "disposition of detection '{logic_id}': {}",
             verdict.as_str()
         ),
+        method,
+        evidence,
         visibility,
-        confidence: None,
-        entrenchment: None,
-        valid_from: None,
-        valid_to: None,
+        ..Draft::default()
     };
     let edge = BeliefEdge {
         relation: "alert-disposition".into(),
@@ -647,11 +683,14 @@ fn disposition_belief(
     (belief, edge)
 }
 
+/// How a verdict came about when a human's run does not say.
+const VERDICT_METHOD: Option<Method> = Some(Method::HumanAssertion);
+
 /// Records a verdict on a detection as a belief committed with its
 /// `alert-disposition` edge carrying the verdict. Refuses when the logic is absent.
 pub async fn disposition(
     graph: &dyn GraphReader,
-    edges: &dyn BeliefEdgeWriter,
+    edges: &dyn LedgerEdgeWriter,
     ctx: &RunContext,
     req: DispositionRequest,
 ) -> Result<DispositionReply, DetectError> {
@@ -662,11 +701,10 @@ pub async fn disposition(
         evidence,
         visibility,
     } = req;
+    let method = drafted_method(ctx, method, VERDICT_METHOD)?;
     ensure_concept(graph, &logic_id).await?;
-    let (belief, edge) = disposition_belief(&logic_id, verdict, Some(visibility));
-    let belief_id = edges
-        .assert_belief_with_edges(ctx, belief, &evidence, method, &[edge])
-        .await?;
+    let (belief, edge) = disposition_belief(&logic_id, verdict, method, evidence, Some(visibility));
+    let belief_id = edges.assert_with_edges(ctx, belief, &[edge]).await?;
     Ok(DispositionReply {
         belief_id: belief_id.0,
         logic_id,
@@ -674,14 +712,13 @@ pub async fn disposition(
     })
 }
 
-/// Revises the current verdict `belief_id` that the caller may see: one correction
-/// supersede re-records a verdict on the verdict's own logic. The successor also rests on
-/// each assumption of the old verdict that the caller may see. Refuses when the belief
-/// is absent, hidden from the caller, or not a verdict. A revision to the same
-/// verdict is allowed.
+/// Revises the current verdict `belief_id` that the caller may see: ends it with a
+/// successor on the verdict's own logic, which also rests on each assumption of the old
+/// verdict that the caller may see. Refuses when the belief is absent, hidden from the
+/// caller, or not a verdict. A revision to the same verdict is allowed.
 pub async fn revise_disposition(
     graph: &dyn GraphReader,
-    edges: &dyn BeliefEdgeWriter,
+    edges: &dyn LedgerEdgeWriter,
     ctx: &RunContext,
     req: ReviseDispositionRequest,
 ) -> Result<ReviseDispositionReply, DetectError> {
@@ -693,33 +730,20 @@ pub async fn revise_disposition(
         visibility,
         reason,
     } = req;
+    let method = drafted_method(ctx, method, VERDICT_METHOD)?;
     let logic_id = disposition_logic(graph, &ctx.actor, &belief_id).await?;
     ensure_concept(graph, &logic_id).await?;
 
-    let (belief, edge) = disposition_belief(&logic_id, verdict, visibility);
-    let superseded = edges
-        .supersede_belief_with_edges(
-            ctx,
-            MemId::new(belief_id.as_str()),
-            belief,
-            &reason,
-            SupersedeMode::Correction,
-            method,
-            &evidence,
-            &[edge],
-            &[],
-            Carry {
-                assumptions: true,
-                ..Carry::default()
-            },
-        )
+    let (belief, edge) = disposition_belief(&logic_id, verdict, method, evidence, visibility);
+    let ended = edges
+        .end_with_edges(ctx, revision(&belief_id, belief, edge, false, reason))
         .await?;
     Ok(ReviseDispositionReply {
-        belief_id: superseded.id.0,
-        superseded: belief_id,
+        belief_id: successor_of(&ended)?,
+        replaced: belief_id,
+        edge_id: ended.edge.0,
         logic_id,
         verdict,
-        mode: superseded.mode,
     })
 }
 
@@ -889,24 +913,16 @@ fn group_by_tactic(
     Ok((tactics, by_tactic))
 }
 
-/// Whether a claim of entrenchment `e` was verified by a human: `user-stated` or
-/// `axiom`.
-pub(crate) fn is_human_verified(e: Option<Entrenchment>) -> bool {
-    matches!(e, Some(Entrenchment::UserStated | Entrenchment::Axiom))
+/// Whether a belief of `tier` was verified by a human.
+pub(crate) fn is_human_verified(tier: Tier) -> bool {
+    tier == Tier::UserStated
 }
 
-/// The `entrenchment` of a fetched row: `None` when absent or null; a non-string value or
-/// an unknown tier is malformed.
-pub(crate) fn entrenchment(row: &Value) -> Result<Option<Entrenchment>, DetectError> {
-    match row.get("entrenchment") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(e)) => Entrenchment::from_str(e)
-            .map(Some)
-            .ok_or_else(|| DetectError::Malformed(format!("an unknown entrenchment `{e}`: {row}"))),
-        Some(other) => Err(DetectError::Malformed(format!(
-            "an entrenchment that is not a string `{other}`: {row}"
-        ))),
-    }
+/// The `method` of a fetched row; a missing or unknown method is malformed.
+pub(crate) fn method(row: &Value) -> Result<Method, DetectError> {
+    let m = field(row, "method")?;
+    Method::from_str(&m)
+        .ok_or_else(|| DetectError::Malformed(format!("an unknown method `{m}`: {row}")))
 }
 
 /// The `verdict` of a fetched row; a missing or unknown verdict is malformed.
@@ -1003,12 +1019,13 @@ async fn visible_claims(
                 "given $now: datetime, $actor: string; \
                  match technique-detection (detecting-logic: $d, detected-technique: $t, \
                                             detection-claim: $b); \
-                       true == holds-at($b, $now); \
+                       {} \
                        {} \
                  fetch {{ \"concept_id\": $d.concept-id, \"technique_concept_id\": $t.concept-id, \
                          \"technique\": $t.attack-id, \"retired\": $t.retired-attack-id, \
                          \"revoked\": $t.revoked, \"deprecated\": $t.deprecated, \
                          \"retired_at\": $t.retired-at }};",
+                holds("$b", "h", "now"),
                 visible_to_actor("$b", "c", "actor")
             ),
             &["now".into(), "actor".into()],
@@ -1041,8 +1058,8 @@ fn claim_facts(row: &Value) -> ClaimFacts {
     }
 }
 
-/// The `technique-detection` edge of the asserted claim `belief_id` that `actor`
-/// may see: its logic and technique, and the technique's facts. No edge is
+/// The `technique-detection` edge of the claim `belief_id` that no ending in force ends
+/// and `actor` may see: its logic and technique, and the technique's facts. No edge is
 /// `NotFound`; more than one is `Malformed`, since `claim` writes exactly one.
 async fn claim_edge(
     graph: &dyn GraphReader,
@@ -1053,8 +1070,8 @@ async fn claim_edge(
         .read(
             &format!(
                 "given $bid: string, $actor: string; \
-                 match $b isa belief, has concept-id $bc, has belief-state \"asserted\"; \
-                       $bc == $bid; \
+                 match $b isa belief, has concept-id $bc; $bc == $bid; \
+                       not {{ $be isa ending, links (ended: $b); {} }}; \
                        technique-detection (detecting-logic: $d, detected-technique: $t, \
                                             detection-claim: $b); \
                        {} \
@@ -1062,6 +1079,7 @@ async fn claim_edge(
                          \"technique\": $t.attack-id, \"retired\": $t.retired-attack-id, \
                          \"revoked\": $t.revoked, \"deprecated\": $t.deprecated, \
                          \"retired_at\": $t.retired-at }};",
+                in_force("$be"),
                 visible_to_actor("$b", "c", "actor")
             ),
             &["bid".into(), "actor".into()],
@@ -1110,8 +1128,8 @@ fn one_edge_row<'a>(
     }
 }
 
-/// The detecting logic of the asserted verdict `belief_id` that `actor` may see,
-/// from its `alert-disposition` edge. The edge's verdict must be a known one.
+/// The detecting logic of the verdict `belief_id` that no ending in force ends and
+/// `actor` may see, from its `alert-disposition` edge. The edge's verdict must be a known one.
 async fn disposition_logic(
     graph: &dyn GraphReader,
     actor: &ActorId,
@@ -1121,13 +1139,14 @@ async fn disposition_logic(
         .read(
             &format!(
                 "given $bid: string, $actor: string; \
-                 match $b isa belief, has concept-id $bc, has belief-state \"asserted\"; \
-                       $bc == $bid; \
+                 match $b isa belief, has concept-id $bc; $bc == $bid; \
+                       not {{ $be isa ending, links (ended: $b); {} }}; \
                        $d isa alert-disposition, \
                          links (dispositioned-logic: $l, disposition-belief: $b), \
                          has detection-verdict $v; \
                        {} \
                  fetch {{ \"concept_id\": $l.concept-id, \"verdict\": $v }};",
+                in_force("$be"),
                 visible_to_actor("$b", "c", "actor")
             ),
             &["bid".into(), "actor".into()],
@@ -1591,8 +1610,7 @@ fn window_cutoff(
 
 /// True-positive precision of a detection over a trailing time window, computed
 /// host-side from the dispositions recorded against it that `actor` may see, that
-/// hold at the run's `occurred_at` and whose holding interval started inside the
-/// window.
+/// hold at the run's `occurred_at` and whose window started inside the trailing one.
 pub async fn precision(
     graph: &dyn GraphReader,
     actor: &ActorId,
@@ -1611,10 +1629,10 @@ pub async fn precision(
                        $d isa alert-disposition, \
                          links (dispositioned-logic: $lc, disposition-belief: $bel), \
                          has detection-verdict $v; \
-                       true == holds-at($bel, $now); \
-                       let $t in held-since($bel, $now); $t >= $cut; \
-                       {} \
-                 fetch {{ \"verdict\": $v, \"entrenchment\": $bel.entrenchment }};",
+                       $bel has valid-from $since; $since >= $cut; \
+                       {} {} \
+                 fetch {{ \"verdict\": $v, \"method\": $bel.method }};",
+                holds("$bel", "h", "now"),
                 visible_to_actor("$bel", "v", "actor")
             ),
             &["l".into(), "cut".into(), "now".into(), "actor".into()],
@@ -1629,7 +1647,7 @@ pub async fn precision(
 
     let verdicts = rows
         .iter()
-        .map(|row| Ok((parse_verdict(row)?, entrenchment(row)?)))
+        .map(|row| Ok((parse_verdict(row)?, method(row)?.tier())))
         .collect::<Result<Vec<_>, DetectError>>()?;
 
     Ok(Precision {
@@ -1639,23 +1657,20 @@ pub async fn precision(
     })
 }
 
-/// The counts of `verdicts`, each paired with its belief's entrenchment: the totals,
-/// the human-verified and other subtotals, and one row per tier present, strongest
-/// first, untiered last.
+/// The counts of `verdicts`, each paired with its belief's tier: the totals, the
+/// human-verified and other subtotals, and one row per tier present, strongest first.
 pub(crate) fn rule_precision(
-    verdicts: impl IntoIterator<Item = (DetectionVerdict, Option<Entrenchment>)>,
+    verdicts: impl IntoIterator<Item = (DetectionVerdict, Tier)>,
 ) -> RulePrecision {
-    // Indexed by strength (`llm` = 0 … `axiom` = 4); slot 5 holds untiered verdicts.
-    let mut tiers = [VerdictCounts::default(); 6];
+    let mut tiers: BTreeMap<Tier, VerdictCounts> = BTreeMap::new();
     let mut p = RulePrecision::default();
     for (verdict, tier) in verdicts {
-        let slot = tier.map_or(5, |e| usize::from(e.strength()));
         let subtotal = if is_human_verified(tier) {
             &mut p.human_verified
         } else {
             &mut p.not_human_verified
         };
-        for c in [&mut p.totals, subtotal, &mut tiers[slot]] {
+        for c in [&mut p.totals, subtotal, tiers.entry(tier).or_default()] {
             match verdict {
                 DetectionVerdict::TruePositive => c.true_positives += 1,
                 DetectionVerdict::FalsePositive => c.false_positives += 1,
@@ -1670,25 +1685,15 @@ pub(crate) fn rule_precision(
     ] {
         c.precision = precision_ratio(c);
     }
-    let order = [
-        Some(Entrenchment::Axiom),
-        Some(Entrenchment::UserStated),
-        Some(Entrenchment::ToolDerived),
-        Some(Entrenchment::Inferred),
-        Some(Entrenchment::Llm),
-        None,
-    ];
-    p.by_entrenchment = order
+    p.by_entrenchment = tiers
         .into_iter()
-        .filter_map(|entrenchment| {
-            let mut counts = tiers[entrenchment.map_or(5, |e| usize::from(e.strength()))];
-            (counts.true_positives + counts.false_positives + counts.benign_true > 0).then(|| {
-                counts.precision = precision_ratio(&counts);
-                TierCounts {
-                    entrenchment,
-                    counts,
-                }
-            })
+        .rev()
+        .map(|(entrenchment, mut counts)| {
+            counts.precision = precision_ratio(&counts);
+            TierCounts {
+                entrenchment,
+                counts,
+            }
         })
         .collect();
     p
@@ -1945,7 +1950,6 @@ mod tests {
 
     use super::testing::{RecordingEdges, ScriptedReader};
     use super::*;
-    use gecko_extension_api::SupersedeMode;
 
     fn row(id: &str) -> Value {
         json!({ "id": id })
@@ -1987,26 +1991,26 @@ mod tests {
 
     #[test]
     fn visibility_arg_defaults_to_private() {
-        assert_eq!(opt_visibility(&json!({})), Ok(Visibility::Private));
+        assert_eq!(opt_visibility(&json!({})), Ok(Audience::Private));
         assert_eq!(
             opt_visibility(&json!({ "visibility": null })),
-            Ok(Visibility::Private)
+            Ok(Audience::Private)
         );
         assert_eq!(
             opt_visibility(&json!({ "visibility": "team" })),
-            Ok(Visibility::Team)
+            Ok(Audience::Team)
         );
         let req = claim_request(&json!({
             "logic_id": "d", "technique_id": "T1", "method": "external-tool",
-            "confidence": 0.5, "visibility": "shared",
+            "confidence": 0.5, "visibility": "team",
         }))
         .expect("a claim");
-        assert_eq!(req.visibility, Visibility::Shared);
+        assert_eq!(req.visibility, Audience::Team);
         let req = disposition_request(&json!({
             "logic_id": "d", "verdict": "true-positive", "visibility": "team",
         }))
         .expect("a verdict");
-        assert_eq!(req.visibility, Visibility::Team);
+        assert_eq!(req.visibility, Audience::Team);
     }
 
     fn claim_args() -> Value {
@@ -2029,7 +2033,7 @@ mod tests {
         for (func, args, key) in [
             (
                 "claim",
-                with(claim_args(), "visiblity", json!("shared")),
+                with(claim_args(), "visiblity", json!("team")),
                 "visiblity",
             ),
             (
@@ -2083,7 +2087,7 @@ mod tests {
         for func in READERS {
             assert_eq!(decode_detect_args(func, &json!({})), Ok(()), "{func}");
         }
-        let claim = with(claim_args(), "visibility", json!("shared"));
+        let claim = with(claim_args(), "visibility", json!("team"));
         let claim = with(claim, "evidence", json!(["mem/ep/1"]));
         assert_eq!(decode_detect_args("claim", &claim), Ok(()));
         let disposition = json!({
@@ -2125,8 +2129,8 @@ mod tests {
         let err = claim_request(&json!({ "logic_id": "d" })).expect_err("no technique");
         assert!(err.contains("'technique_id'"), "{err}");
         let err = claim_request(&json!({ "logic_id": "d", "technique_id": "T1" }))
-            .expect_err("no method");
-        assert!(err.contains("'method'"), "{err}");
+            .expect_err("no confidence");
+        assert!(err.contains("'confidence'"), "{err}");
         // A blank logic_id is named before any later argument.
         let err = claim_request(&json!({ "logic_id": "   " })).expect_err("blank");
         assert!(err.contains("logic_id"), "{err}");
@@ -2143,23 +2147,12 @@ mod tests {
     }
 
     #[test]
-    fn disposition_defaults_to_human_assertion() {
-        for args in [
-            json!({ "logic_id": "d", "verdict": "true-positive" }),
-            json!({ "logic_id": "d", "verdict": "true-positive", "method": null }),
-        ] {
-            let req = disposition_request(&args).expect("valid");
-            assert_eq!(req.method, DerivationMethod::HumanAssertion);
-        }
-    }
-
-    #[test]
     fn disposition_takes_an_explicit_method() {
         let req = disposition_request(
             &json!({ "logic_id": "d", "verdict": "true-positive", "method": "llm-synthesis" }),
         )
         .expect("valid");
-        assert_eq!(req.method, DerivationMethod::LlmSynthesis);
+        assert_eq!(req.method, Some(Method::LlmSynthesis));
     }
 
     #[test]
@@ -2646,7 +2639,7 @@ mod tests {
     mod rule_precision_tests {
         use super::*;
         use DetectionVerdict::{BenignTrue as B, FalsePositive as F, TruePositive as T};
-        use Entrenchment::{Axiom, Llm, ToolDerived, UserStated};
+        use Tier::{Llm, ToolDerived, UserStated};
         use proptest::prelude::*;
 
         fn counts(tp: u64, fp: u64, bt: u64, p: Option<f64>) -> VerdictCounts {
@@ -2660,52 +2653,39 @@ mod tests {
 
         #[test]
         fn rule_precision_scores_positives() {
-            assert_eq!(
-                rule_precision([(T, None), (T, None), (T, None), (F, None)])
+            let score = |verdicts: &[DetectionVerdict]| {
+                rule_precision(verdicts.iter().map(|v| (*v, Llm)))
                     .totals
-                    .precision,
-                Some(0.75)
-            );
-            assert_eq!(rule_precision([]).totals.precision, None);
-            assert_eq!(
-                rule_precision([(T, None), (T, None)]).totals.precision,
-                Some(1.0)
-            );
-            assert_eq!(rule_precision([(F, None)]).totals.precision, Some(0.0));
+                    .precision
+            };
+            assert_eq!(score(&[T, T, T, F]), Some(0.75));
+            assert_eq!(score(&[]), None);
+            assert_eq!(score(&[T, T]), Some(1.0));
+            assert_eq!(score(&[F]), Some(0.0));
         }
 
         #[test]
         fn rule_precision_splits_human_from_other_tiers() {
             let p = rule_precision([
-                (T, Some(UserStated)),
-                (T, Some(Axiom)),
-                (F, Some(Llm)),
-                (B, Some(Llm)),
-                (T, Some(ToolDerived)),
-                (F, None),
+                (T, UserStated),
+                (T, UserStated),
+                (F, Llm),
+                (B, Llm),
+                (T, ToolDerived),
+                (F, Llm),
             ]);
             assert_eq!(p.totals, counts(3, 2, 1, Some(0.6)));
             assert_eq!(p.human_verified, counts(2, 0, 0, Some(1.0)));
             assert_eq!(p.not_human_verified, counts(1, 2, 1, Some(1.0 / 3.0)));
             let tiers: Vec<_> = p.by_entrenchment.iter().map(|t| t.entrenchment).collect();
-            assert_eq!(
-                tiers,
-                [
-                    Some(Axiom),
-                    Some(UserStated),
-                    Some(ToolDerived),
-                    Some(Llm),
-                    None
-                ]
-            );
-            assert_eq!(p.by_entrenchment[3].counts, counts(0, 1, 1, Some(0.0)));
-            assert_eq!(p.by_entrenchment[4].counts, counts(0, 1, 0, Some(0.0)));
+            assert_eq!(tiers, [UserStated, ToolDerived, Llm]);
+            assert_eq!(p.by_entrenchment[2].counts, counts(0, 2, 1, Some(0.0)));
         }
 
         #[test]
         fn a_tier_with_only_benign_verdicts_has_a_null_precision_row() {
-            let p = rule_precision([(B, Some(Llm)), (T, Some(UserStated))]);
-            assert_eq!(p.by_entrenchment[1].entrenchment, Some(Llm));
+            let p = rule_precision([(B, Llm), (T, UserStated)]);
+            assert_eq!(p.by_entrenchment[1].entrenchment, Llm);
             assert_eq!(p.by_entrenchment[1].counts, counts(0, 0, 1, None));
         }
 
@@ -2727,70 +2707,50 @@ mod tests {
         #[tokio::test]
         async fn precision_splits_verdicts_by_tier() {
             let (out, _) = read_precision(vec![
-                json!({ "verdict": "true-positive", "entrenchment": "user-stated" }),
-                json!({ "verdict": "false-positive", "entrenchment": "llm" }),
-                json!({ "verdict": "benign-true", "entrenchment": "llm" }),
-                json!({ "verdict": "true-positive", "entrenchment": null }),
+                json!({ "verdict": "true-positive", "method": "human-assertion" }),
+                json!({ "verdict": "false-positive", "method": "llm-synthesis" }),
+                json!({ "verdict": "benign-true", "method": "llm-synthesis" }),
+                json!({ "verdict": "true-positive", "method": "external-tool" }),
             ])
             .await;
             let p = out.expect("precision").counts;
             assert_eq!(p.totals, counts(2, 1, 1, Some(2.0 / 3.0)));
             assert_eq!(p.human_verified, counts(1, 0, 0, Some(1.0)));
             let tiers: Vec<_> = p.by_entrenchment.iter().map(|t| t.entrenchment).collect();
-            assert_eq!(tiers, [Some(UserStated), Some(Llm), None]);
+            assert_eq!(tiers, [UserStated, ToolDerived, Llm]);
         }
 
         #[tokio::test]
         async fn precision_refuses_an_unknown_verdict() {
-            let (out, _) =
-                read_precision(vec![json!({ "verdict": "maybe", "entrenchment": "llm" })]).await;
-            assert!(matches!(out, Err(DetectError::Malformed(_))), "{out:?}");
-        }
-
-        #[tokio::test]
-        async fn precision_refuses_an_unknown_tier() {
             let (out, _) = read_precision(vec![
-                json!({ "verdict": "true-positive", "entrenchment": "guru" }),
+                json!({ "verdict": "maybe", "method": "llm-synthesis" }),
             ])
             .await;
             assert!(matches!(out, Err(DetectError::Malformed(_))), "{out:?}");
         }
 
         #[tokio::test]
-        async fn precision_refuses_a_tier_that_is_not_a_string() {
-            for tier in [json!(["user-stated"]), json!(3), json!({ "t": "llm" })] {
+        async fn precision_refuses_a_method_it_cannot_read() {
+            for method in [
+                json!("guru"),
+                json!(["human-assertion"]),
+                json!(3),
+                json!(null),
+            ] {
                 let (out, _) = read_precision(vec![
-                    json!({ "verdict": "true-positive", "entrenchment": tier }),
+                    json!({ "verdict": "true-positive", "method": method }),
                 ])
                 .await;
                 assert!(
                     matches!(out, Err(DetectError::Malformed(_))),
-                    "{tier}: {out:?}"
+                    "{method}: {out:?}"
                 );
             }
         }
 
-        #[tokio::test]
-        async fn precision_fetches_the_verdict_belief_tier() {
-            let (_, query) = read_precision(vec![]).await;
-            assert!(
-                query.contains("\"entrenchment\": $bel.entrenchment"),
-                "{query}"
-            );
-        }
-
-        const TIERS: [Option<Entrenchment>; 6] = [
-            Some(Axiom),
-            Some(UserStated),
-            Some(ToolDerived),
-            Some(Entrenchment::Inferred),
-            Some(Llm),
-            None,
-        ];
-
-        fn pairs() -> impl Strategy<Value = Vec<(DetectionVerdict, Option<Entrenchment>)>> {
+        fn pairs() -> impl Strategy<Value = Vec<(DetectionVerdict, Tier)>> {
             proptest::collection::vec(
-                (0..3usize, 0..6usize).prop_map(|(v, t)| (DetectionVerdict::ALL[v], TIERS[t])),
+                (0..3usize, 0..3usize).prop_map(|(v, t)| (DetectionVerdict::ALL[v], Tier::ALL[t])),
                 0..40,
             )
         }
@@ -2831,9 +2791,8 @@ mod tests {
                     prop_assert_ne!(triple(&row.counts), (0, 0, 0));
                     prop_assert_eq!(row.counts.precision, ratio(&row.counts));
                 }
-                let rank = |e: Option<Entrenchment>| e.map_or(-1, |e| i16::from(e.strength()));
                 for w in p.by_entrenchment.windows(2) {
-                    prop_assert!(rank(w[0].entrenchment) > rank(w[1].entrenchment));
+                    prop_assert!(w[0].entrenchment > w[1].entrenchment);
                 }
                 for c in [&p.totals, &p.human_verified, &p.not_human_verified] {
                     prop_assert_eq!(c.precision, ratio(c));
@@ -2931,46 +2890,32 @@ mod tests {
         }
     }
 
-    /// A belief-edge writer no call in these tests may reach.
+    /// An edge writer no call in these tests may reach.
     struct NoEdges;
 
     #[async_trait::async_trait]
-    impl BeliefEdgeWriter for NoEdges {
-        async fn assert_belief_with_edges(
+    impl LedgerEdgeWriter for NoEdges {
+        async fn assert_with_edges(
             &self,
             _ctx: &RunContext,
-            _draft: BeliefDraft,
-            _evidence: &[MemId],
-            _method: DerivationMethod,
+            _draft: Draft,
             _edges: &[BeliefEdge],
         ) -> Result<MemId, gecko_extension_api::EpistemicError> {
             panic!("no write expected")
         }
 
-        async fn supersede_belief_with_edges(
+        async fn end_with_edges(
             &self,
             _ctx: &RunContext,
-            _old: MemId,
-            _draft: BeliefDraft,
-            _reason: &str,
-            _mode: gecko_extension_api::SupersedeMode,
-            _method: DerivationMethod,
-            _evidence: &[MemId],
-            _edges: &[BeliefEdge],
-            _dropped: &[&str],
-            _carry: Carry,
-        ) -> Result<gecko_extension_api::Superseded, gecko_extension_api::EpistemicError> {
+            _req: EdgedEnd,
+        ) -> Result<Ended, gecko_extension_api::EpistemicError> {
             panic!("no write expected")
         }
     }
 
     #[tokio::test]
     async fn each_detect_read_opens_one_snapshot_and_writes_open_none() {
-        let ctx = RunContext::new(
-            ActorId::new("a"),
-            gecko_extension_api::ProvenanceSource::Manual,
-            chrono::Utc::now(),
-        );
+        let ctx = ctx();
         for (func, args) in [
             ("coverage_gaps", json!({})),
             ("blinded", json!({})),
@@ -3028,12 +2973,13 @@ mod tests {
             gecko_extension_api::ProvenanceSource::Manual,
             chrono::Utc::now(),
         )
+        .with_class(ActorClass::Human)
     }
 
-    fn promote_request(visibility: Option<Visibility>) -> PromoteClaimRequest {
+    fn promote_request(visibility: Option<Audience>) -> PromoteClaimRequest {
         PromoteClaimRequest::new(
             "mem/belief/old".into(),
-            DerivationMethod::HumanAssertion,
+            Some(Method::HumanAssertion),
             0.9,
             vec![MemId::new("mem/ep/1")],
             visibility,
@@ -3055,7 +3001,7 @@ mod tests {
         let new = |belief_id: &str, reason: &str| {
             PromoteClaimRequest::new(
                 belief_id.into(),
-                DerivationMethod::HumanAssertion,
+                Some(Method::HumanAssertion),
                 0.9,
                 vec![],
                 None,
@@ -3070,7 +3016,7 @@ mod tests {
         }
         match PromoteClaimRequest::new(
             "mem/b".into(),
-            DerivationMethod::HumanAssertion,
+            Some(Method::HumanAssertion),
             1.5,
             vec![],
             None,
@@ -3084,7 +3030,7 @@ mod tests {
         let dup = vec![MemId::new("mem/ep/1"), MemId::new("mem/ep/1")];
         match PromoteClaimRequest::new(
             "mem/b".into(),
-            DerivationMethod::HumanAssertion,
+            Some(Method::HumanAssertion),
             0.9,
             dup,
             None,
@@ -3098,14 +3044,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn promote_claim_resupplies_the_edge_in_correction_mode() {
+    async fn promote_claim_writes_the_edge_again_over_the_same_window() {
         let graph = ScriptedReader::new(vec![vec![live_claim_row()]]);
         let edges = RecordingEdges::default();
         let reply = promote_claim(
             &graph,
             &edges,
             &ctx(),
-            promote_request(Some(Visibility::Team)),
+            promote_request(Some(Audience::Team)),
         )
         .await
         .expect("promoted");
@@ -3113,32 +3059,35 @@ mod tests {
             reply,
             PromoteClaimReply {
                 belief_id: RecordingEdges::SUCCESSOR.into(),
-                superseded: "mem/belief/old".into(),
+                replaced: "mem/belief/old".into(),
+                edge_id: RecordingEdges::EDGE.into(),
                 logic_id: "detections/d".into(),
                 technique_id: "T1059".into(),
-                mode: SupersedeMode::Correction,
             }
         );
         let (query, bound) = &graph.calls()[0];
-        assert!(query.contains("has belief-state \"asserted\""), "{query}");
-        assert!(!query.contains("holds-at"), "{query}");
         assert!(query.contains("== $actor"), "{query}");
         assert_eq!(
             bound,
             &vec![GraphValue::from("mem/belief/old"), GraphValue::from("a"),]
         );
 
-        let calls = edges.supersedes();
+        let calls = edges.ended();
         assert_eq!(calls.len(), 1);
         let call = &calls[0];
-        assert_eq!(call.old, MemId::new("mem/belief/old"));
-        assert_eq!(call.mode, SupersedeMode::Correction);
-        assert_eq!(call.method, DerivationMethod::HumanAssertion);
-        assert_eq!(call.reason, "analyst reviewed the rule");
-        assert_eq!(call.evidence, vec![MemId::new("mem/ep/1")]);
+        assert_eq!(call.end.id, MemId::new("mem/belief/old"));
+        assert_eq!(call.end.effective_at, None);
+        let draft = call.end.successor.as_ref().expect("a successor");
+        assert_eq!((draft.valid_from, draft.valid_to), (None, None));
+        assert_eq!(draft.method, Some(Method::HumanAssertion));
+        assert_eq!(
+            call.end.reason.as_deref(),
+            Some("analyst reviewed the rule")
+        );
+        assert_eq!(draft.evidence, vec![MemId::new("mem/ep/1")]);
         assert!(call.dropped.is_empty(), "{:?}", call.dropped);
         assert_eq!(
-            call.edges,
+            call.written,
             vec![BeliefEdge {
                 relation: "technique-detection".into(),
                 players: vec![
@@ -3149,12 +3098,11 @@ mod tests {
             }]
         );
         assert_eq!(
-            call.draft.text,
+            draft.text,
             "detection 'detections/d' detects technique 'T1059' (confidence 0.9)"
         );
-        assert_eq!(call.draft.confidence, Some(0.9));
-        assert_eq!(call.draft.visibility, Some(Visibility::Team));
-        assert_eq!(call.draft.entrenchment, None);
+        assert_eq!(draft.confidence, Some(0.9));
+        assert_eq!(draft.visibility, Some(Audience::Team));
     }
 
     #[tokio::test]
@@ -3164,7 +3112,15 @@ mod tests {
         promote_claim(&graph, &edges, &ctx(), promote_request(None))
             .await
             .expect("promoted");
-        assert_eq!(edges.supersedes()[0].draft.visibility, None);
+        assert_eq!(
+            edges.ended()[0]
+                .end
+                .successor
+                .as_ref()
+                .expect("a successor")
+                .visibility,
+            None
+        );
     }
 
     #[tokio::test]
@@ -3181,7 +3137,7 @@ mod tests {
             not_found(err),
             ("claim".to_string(), "mem/belief/old".to_string())
         );
-        assert!(edges.supersedes().is_empty());
+        assert!(edges.ended().is_empty());
     }
 
     #[tokio::test]
@@ -3203,7 +3159,7 @@ mod tests {
             }
             other => panic!("expected Malformed, got {other:?}"),
         }
-        assert!(edges.supersedes().is_empty());
+        assert!(edges.ended().is_empty());
     }
 
     #[tokio::test]
@@ -3231,7 +3187,7 @@ mod tests {
                 assert!(message.contains("'T9999'"), "{message}");
                 assert!(message.contains("'T1001'"), "{message}");
                 assert!(
-                    message.contains("claim a live replacement and retract this claim"),
+                    message.contains("claim a live replacement and end this claim"),
                     "{message}"
                 );
                 assert!(
@@ -3241,7 +3197,7 @@ mod tests {
             }
             other => panic!("expected RetiredTechnique, got {other:?}"),
         }
-        assert!(edges.supersedes().is_empty());
+        assert!(edges.ended().is_empty());
         let calls = graph.calls();
         assert_eq!(
             calls[2].1,
@@ -3274,7 +3230,54 @@ mod tests {
             }
             other => panic!("expected RetiredTechnique, got {other:?}"),
         }
-        assert!(edges.supersedes().is_empty());
+        assert!(edges.ended().is_empty());
+    }
+
+    /// catches: an agent's method taken or dropped in silence, a claim of a human that says
+    /// nothing of its method, and a check that reads the graph first.
+    #[test]
+    fn a_method_is_a_humans_to_name() {
+        let agent = ctx().with_class(ActorClass::Agent);
+        let field = |out: Result<Option<Method>, DetectError>| match out {
+            Err(DetectError::InvalidInput { field, .. }) => field,
+            other => panic!("expected InvalidInput, got {other:?}"),
+        };
+        for named in Method::ALL {
+            assert_eq!(
+                drafted_method(&ctx(), Some(named), VERDICT_METHOD).expect("a human's"),
+                Some(named)
+            );
+            assert_eq!(field(drafted_method(&agent, Some(named), None)), "method");
+        }
+        assert_eq!(field(drafted_method(&ctx(), None, None)), "method");
+        let default = drafted_method(&ctx(), None, VERDICT_METHOD).expect("the default");
+        assert_eq!(default, Some(Method::HumanAssertion));
+        let agents = drafted_method(&agent, None, VERDICT_METHOD).expect("an agent's");
+        assert_eq!(agents, None);
+    }
+
+    #[tokio::test]
+    async fn an_agents_method_is_refused_by_every_write_before_any_read() {
+        let agent = ctx().with_class(ActorClass::Agent);
+        for (func, args) in [
+            ("claim", claim_args()),
+            ("promote_claim", promote_args()),
+            (
+                "disposition",
+                json!({ "logic_id": "d", "verdict": "true-positive", "method": "external-tool" }),
+            ),
+            (
+                "revise_disposition",
+                with(revise_args(), "method", json!("external-tool")),
+            ),
+        ] {
+            let store = CountingStore::default();
+            let err = dispatch(&store, &NoEdges, &agent, func, args)
+                .await
+                .expect_err("refused");
+            assert!(err.contains("names no method"), "{func}: {err}");
+            assert_eq!(store.counts(), (0, 0), "{func}");
+        }
     }
 
     fn promote_args() -> Value {
@@ -3297,10 +3300,10 @@ mod tests {
         decode_detect_args("promote_claim", &promote_args()).expect("accepted");
         let err = decode_detect_args(
             "promote_claim",
-            &json!({ "belief_id": "b", "confidence": 0.9, "reason": "r" }),
+            &json!({ "belief_id": "b", "method": "human-assertion", "reason": "r" }),
         )
-        .expect_err("method is required");
-        assert!(err.contains("'method'"), "{err}");
+        .expect_err("confidence is required");
+        assert!(err.contains("'confidence'"), "{err}");
         let err = decode_detect_args("promote_claim", &with(promote_args(), "reason", json!(" ")))
             .expect_err("blank reason");
         assert!(err.contains("reason"), "{err}");
@@ -3314,8 +3317,8 @@ mod tests {
             Ok(None)
         );
         assert_eq!(
-            opt_visibility_inherit(&json!({ "visibility": "shared" })),
-            Ok(Some(Visibility::Shared))
+            opt_visibility_inherit(&json!({ "visibility": "team" })),
+            Ok(Some(Audience::Team))
         );
         assert!(opt_visibility_inherit(&json!({ "visibility": "public" })).is_err());
         let DetectCall::PromoteClaim(req) =
@@ -3340,12 +3343,12 @@ mod tests {
 
     fn revise_request(
         verdict: DetectionVerdict,
-        visibility: Option<Visibility>,
+        visibility: Option<Audience>,
     ) -> ReviseDispositionRequest {
         ReviseDispositionRequest::new(
             "mem/belief/verdict".into(),
             verdict,
-            DerivationMethod::HumanAssertion,
+            Some(Method::HumanAssertion),
             vec![MemId::new("mem/ep/1")],
             visibility,
             "analyst triaged the alert".into(),
@@ -3372,7 +3375,7 @@ mod tests {
             ReviseDispositionRequest::new(
                 belief_id.into(),
                 DetectionVerdict::TruePositive,
-                DerivationMethod::HumanAssertion,
+                Some(Method::HumanAssertion),
                 evidence,
                 None,
                 reason.into(),
@@ -3403,15 +3406,16 @@ mod tests {
         .await
         .expect("revised");
 
-        let carried: Vec<Carry> = edges.supersedes().iter().map(|c| c.carry).collect();
-        let want = Carry {
-            assumptions: true,
-            same_claim: false,
-        };
-        assert_eq!(carried, [want]);
+        let kept: Vec<(bool, bool, bool)> = edges
+            .ended()
+            .iter()
+            .map(|c| (c.keep_assumptions, c.keep_others, c.end.same_claim))
+            .collect();
+        assert_eq!(kept, [(true, false, false)]);
     }
 
-    /// catches: a promotion that keeps only one of its two kinds of link.
+    /// catches: a promotion that loses the assumptions or the mark, or that silently keeps an
+    /// edge of the claim it does not write.
     #[tokio::test]
     async fn a_promotion_carries_assumptions_and_the_mark() {
         let edges = RecordingEdges::default();
@@ -3424,12 +3428,12 @@ mod tests {
         .await
         .expect("promoted");
 
-        let carried: Vec<Carry> = edges.supersedes().iter().map(|c| c.carry).collect();
-        let want = Carry {
-            assumptions: true,
-            same_claim: true,
-        };
-        assert_eq!(carried, [want]);
+        let kept: Vec<(bool, bool, bool)> = edges
+            .ended()
+            .iter()
+            .map(|c| (c.keep_assumptions, c.keep_others, c.end.same_claim))
+            .collect();
+        assert_eq!(kept, [(true, false, true)]);
     }
 
     #[tokio::test]
@@ -3440,7 +3444,7 @@ mod tests {
             &graph,
             &edges,
             &ctx(),
-            revise_request(DetectionVerdict::FalsePositive, Some(Visibility::Team)),
+            revise_request(DetectionVerdict::FalsePositive, Some(Audience::Team)),
         )
         .await
         .expect("revised");
@@ -3448,15 +3452,13 @@ mod tests {
             reply,
             ReviseDispositionReply {
                 belief_id: RecordingEdges::SUCCESSOR.into(),
-                superseded: "mem/belief/verdict".into(),
+                replaced: "mem/belief/verdict".into(),
+                edge_id: RecordingEdges::EDGE.into(),
                 logic_id: "detections/d".into(),
                 verdict: DetectionVerdict::FalsePositive,
-                mode: SupersedeMode::Correction,
             }
         );
         let (query, bound) = &graph.calls()[0];
-        assert!(query.contains("has belief-state \"asserted\""), "{query}");
-        assert!(!query.contains("holds-at"), "{query}");
         assert!(query.contains("== $actor"), "{query}");
         assert_eq!(
             bound,
@@ -3471,17 +3473,22 @@ mod tests {
             "the logic's existence is checked by its own id"
         );
 
-        let calls = edges.supersedes();
+        let calls = edges.ended();
         assert_eq!(calls.len(), 1);
         let call = &calls[0];
-        assert_eq!(call.old, MemId::new("mem/belief/verdict"));
-        assert_eq!(call.mode, SupersedeMode::Correction);
-        assert_eq!(call.method, DerivationMethod::HumanAssertion);
-        assert_eq!(call.reason, "analyst triaged the alert");
-        assert_eq!(call.evidence, vec![MemId::new("mem/ep/1")]);
+        assert_eq!(call.end.id, MemId::new("mem/belief/verdict"));
+        assert_eq!(call.end.effective_at, None);
+        let draft = call.end.successor.as_ref().expect("a successor");
+        assert_eq!((draft.valid_from, draft.valid_to), (None, None));
+        assert_eq!(draft.method, Some(Method::HumanAssertion));
+        assert_eq!(
+            call.end.reason.as_deref(),
+            Some("analyst triaged the alert")
+        );
+        assert_eq!(draft.evidence, vec![MemId::new("mem/ep/1")]);
         assert!(call.dropped.is_empty(), "{:?}", call.dropped);
         assert_eq!(
-            call.edges,
+            call.written,
             vec![BeliefEdge {
                 relation: "alert-disposition".into(),
                 players: vec![(
@@ -3495,11 +3502,11 @@ mod tests {
             }]
         );
         assert_eq!(
-            call.draft.text,
+            draft.text,
             "disposition of detection 'detections/d': false-positive"
         );
-        assert_eq!(call.draft.visibility, Some(Visibility::Team));
-        assert_eq!(call.draft.confidence, None);
+        assert_eq!(draft.visibility, Some(Audience::Team));
+        assert_eq!(draft.confidence, None);
     }
 
     #[tokio::test]
@@ -3514,7 +3521,15 @@ mod tests {
         )
         .await
         .expect("revised");
-        assert_eq!(edges.supersedes()[0].draft.visibility, None);
+        assert_eq!(
+            edges.ended()[0]
+                .end
+                .successor
+                .as_ref()
+                .expect("a successor")
+                .visibility,
+            None
+        );
     }
 
     #[tokio::test]
@@ -3531,7 +3546,7 @@ mod tests {
         .expect("revised");
         assert_eq!(reply.verdict, DetectionVerdict::TruePositive);
         assert_eq!(
-            edges.supersedes()[0].edges[0].attrs,
+            edges.ended()[0].written[0].attrs,
             vec![(
                 "detection-verdict".into(),
                 GraphValue::from("true-positive")
@@ -3558,7 +3573,7 @@ mod tests {
             not_found(err),
             ("disposition".to_string(), "mem/belief/verdict".to_string())
         );
-        assert!(edges.supersedes().is_empty());
+        assert!(edges.ended().is_empty());
     }
 
     #[tokio::test]
@@ -3586,7 +3601,7 @@ mod tests {
             }
             other => panic!("expected Malformed, got {other:?}"),
         }
-        assert!(edges.supersedes().is_empty());
+        assert!(edges.ended().is_empty());
     }
 
     #[tokio::test]
@@ -3605,7 +3620,7 @@ mod tests {
             not_found(err),
             ("concept".to_string(), "detections/d".to_string())
         );
-        assert!(edges.supersedes().is_empty());
+        assert!(edges.ended().is_empty());
     }
 
     fn revise_args() -> Value {
@@ -3647,13 +3662,13 @@ mod tests {
     }
 
     #[test]
-    fn revise_disposition_bridge_defaults_method_and_inherits_visibility() {
+    fn revise_disposition_bridge_names_no_method_and_inherits_visibility() {
         let DetectCall::ReviseDisposition(req) =
             decode_detect_call("revise_disposition", &revise_args()).expect("decoded")
         else {
             panic!("a revise_disposition call");
         };
-        assert_eq!(req.method, DerivationMethod::HumanAssertion);
+        assert_eq!(req.method, None);
         assert_eq!(req.visibility, None);
         assert_eq!(req.verdict, DetectionVerdict::FalsePositive);
         let DetectCall::ReviseDisposition(req) = decode_detect_call(
@@ -3661,14 +3676,14 @@ mod tests {
             &with(
                 with(revise_args(), "method", json!("external-tool")),
                 "visibility",
-                json!("shared"),
+                json!("team"),
             ),
         )
         .expect("decoded") else {
             panic!("a revise_disposition call");
         };
-        assert_eq!(req.method, DerivationMethod::ExternalTool);
-        assert_eq!(req.visibility, Some(Visibility::Shared));
+        assert_eq!(req.method, Some(Method::ExternalTool));
+        assert_eq!(req.visibility, Some(Audience::Team));
     }
 
     #[test]

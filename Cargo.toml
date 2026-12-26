@@ -2,7 +2,7 @@
 resolver = "2"
 members = [
     "core/gecko-engine", "core/gecko-extension-api", "core/js-sandbox",
-    "core/mem-gecko", "core/gecko-ledger", "core/gecko-semantic-index",
+    "core/mem-gecko", "core/gecko-ledger", "core/gecko-ledger-import", "core/gecko-semantic-index",
     "extensions/cyber-gecko",
     "gecko-runtime",
     "gecko-mcp",

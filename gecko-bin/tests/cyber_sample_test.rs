@@ -27,7 +27,21 @@ const BUNDLE: &str = "extensions/cyber-gecko/sample-bundle";
 /// One `gecko run` line from the README.
 struct RunCommand {
     concept_id: String,
+    as_human: bool,
     args: Option<String>,
+}
+
+impl RunCommand {
+    /// The command with the id its reader puts in the place of `placeholder`.
+    fn naming(&self, placeholder: &str, id: &str) -> Self {
+        let args = self.args.as_deref().expect("the command takes args");
+        assert!(args.contains(placeholder), "{args}");
+        Self {
+            concept_id: self.concept_id.clone(),
+            as_human: self.as_human,
+            args: Some(args.replace(placeholder, id)),
+        }
+    }
 }
 
 /// The `## Worked example` section of the cyber README.
@@ -43,7 +57,7 @@ fn walkthrough_section() -> String {
     rest[..end].to_string()
 }
 
-/// Every `gecko run <concept-id> --database attack [--args '<json>']` line, in order.
+/// Every `gecko run <concept-id> --database attack [--as-human] [--args '<json>']` line, in order.
 /// A line with any other shape (an extra flag, another database, a split line) fails.
 fn run_commands(section: &str) -> Vec<RunCommand> {
     section
@@ -53,23 +67,27 @@ fn run_commands(section: &str) -> Vec<RunCommand> {
             let (concept_id, tail) = rest
                 .split_once(' ')
                 .unwrap_or_else(|| panic!("a walkthrough command names no database: {rest}"));
-            let args = match tail.strip_prefix("--database attack") {
-                Some("") => None,
-                Some(more) => Some(
-                    more.strip_prefix(" --args '")
-                        .and_then(|a| a.strip_suffix('\''))
-                        .unwrap_or_else(|| {
-                            panic!(
-                                "expected `--database attack` then an optional \
-                                 single-quoted --args: {rest}"
-                            )
-                        })
-                        .to_string(),
-                ),
-                None => panic!("a walkthrough command must be `--database attack`: {rest}"),
+            let tail = tail.strip_prefix("--database attack").unwrap_or_else(|| {
+                panic!("a walkthrough command must be `--database attack`: {rest}")
+            });
+            let (as_human, tail) = match tail.strip_prefix(" --as-human") {
+                Some(tail) => (true, tail),
+                None => (false, tail),
             };
+            let args = (!tail.is_empty()).then(|| {
+                tail.strip_prefix(" --args '")
+                    .and_then(|a| a.strip_suffix('\''))
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "expected `--database attack`, an optional `--as-human`, then an \
+                             optional single-quoted --args: {rest}"
+                        )
+                    })
+                    .to_string()
+            });
             RunCommand {
                 concept_id: concept_id.to_string(),
+                as_human,
                 args,
             }
         })
@@ -147,26 +165,40 @@ impl Cli {
     }
 
     async fn run(&self, concept_id: &str, run_args: Option<&str>) -> Value {
-        let mut args = vec!["run", concept_id];
-        if let Some(run_args) = run_args {
+        let command = RunCommand {
+            concept_id: concept_id.to_string(),
+            as_human: false,
+            args: run_args.map(str::to_string),
+        };
+        self.start(&command).await
+    }
+
+    /// Runs `command` as the README writes it.
+    async fn start(&self, command: &RunCommand) -> Value {
+        let mut args = vec!["run", &command.concept_id];
+        if command.as_human {
+            args.push("--as-human");
+        }
+        if let Some(run_args) = &command.args {
             args.extend(["--args", run_args]);
         }
         run_output(&self.gecko(&args).await)
     }
 }
 
-/// The belief-state of the belief `id`, read straight from the graph.
-async fn belief_state(db: &TestDb, id: &str) -> Vec<Value> {
+/// The reasons of the endings of belief `id`, read straight from the graph.
+async fn endings(db: &TestDb, id: &str) -> Vec<Value> {
     RouterGraphStore::new(Arc::new(Mutex::new(db.router())))
         .read(
             "given $id: string; \
-             match $b isa belief, has concept-id $cid, has belief-state $s; $cid == $id; \
-             fetch { \"s\": $s };",
+             match $b isa belief, has concept-id $cid; $cid == $id; \
+                   $e isa ending, links (ended: $b); \
+             fetch { \"reason\": $e.reason };",
             &["id".to_string()],
             &[GraphValue::from(id)],
         )
         .await
-        .expect("read the belief state")
+        .expect("read the endings")
 }
 
 /// The sorted key names of the reply `value`.
@@ -246,20 +278,14 @@ async fn the_readme_walkthrough_runs() {
         "the baseline"
     );
 
-    let powershell = cli
-        .run(&commands[0].concept_id, commands[0].args.as_deref())
-        .await;
+    let powershell = cli.start(&commands[0]).await;
     assert!(powershell["belief_id"].is_string(), "{powershell}");
     assert_eq!(keys(&powershell), ["belief_id", "logic_id", "technique_id"]);
     let powershell_belief = powershell["belief_id"].as_str().unwrap().to_string();
-    let task = cli
-        .run(&commands[1].concept_id, commands[1].args.as_deref())
-        .await;
+    let task = cli.start(&commands[1]).await;
     let task_belief = task["belief_id"].as_str().expect("a belief id").to_string();
 
-    let report = cli
-        .run(&commands[2].concept_id, commands[2].args.as_deref())
-        .await;
+    let report = cli.start(&commands[2]).await;
     assert_eq!(ids(&report, "undetected"), ["T1053", "T1059"], "{report}");
     assert_eq!(tactic(&report, "TA0002")["live"], 4);
     assert_eq!(tactic(&report, "TA0002")["undetected"], 2);
@@ -275,12 +301,9 @@ async fn the_readme_walkthrough_runs() {
         ["blind", "by_tactic", "recommended", "undetected"]
     );
 
-    let verdict_args = commands[3]
-        .args
-        .as_deref()
-        .expect("record_verdict takes args")
-        .replace("<powershell_belief_id>", &powershell_belief);
-    let verdict = cli.run(&commands[3].concept_id, Some(&verdict_args)).await;
+    let verdict = cli
+        .start(&commands[3].naming("<powershell_belief_id>", &powershell_belief))
+        .await;
     assert_eq!(verdict["logic_id"], "detections/encoded_powershell");
     assert_eq!(verdict["verdict"], "true-positive");
     assert_eq!(verdict["assumes"], json!([powershell_belief]));
@@ -290,9 +313,7 @@ async fn the_readme_walkthrough_runs() {
         ["assumes", "belief_id", "logic_id", "verdict"]
     );
 
-    let precision = cli
-        .run(&commands[4].concept_id, commands[4].args.as_deref())
-        .await;
+    let precision = cli.start(&commands[4]).await;
     assert_eq!(precision["precision"].as_f64(), Some(1.0), "{precision}");
     assert_eq!(precision["true_positives"], 1);
     assert_eq!(precision["false_positives"], 0);
@@ -316,14 +337,22 @@ async fn the_readme_walkthrough_runs() {
         ]
     );
 
-    let withdraw_args = commands[5]
-        .args
-        .as_deref()
-        .expect("withdraw_claim takes args")
-        .replace("<scheduled_task_belief_id>", &task_belief);
-    let withdrawn = cli.run(&commands[5].concept_id, Some(&withdraw_args)).await;
+    let withdrawn = cli
+        .start(&commands[5].naming("<scheduled_task_belief_id>", &task_belief))
+        .await;
     assert_eq!(withdrawn["id"], json!(task_belief));
-    assert_eq!(keys(&withdrawn), ["blast_radius", "id"]);
+    assert_eq!(
+        keys(&withdrawn),
+        [
+            "edge_id",
+            "effective_at",
+            "id",
+            "successor",
+            "undermined",
+            "undermined_more"
+        ]
+    );
+    assert_eq!(withdrawn["undermined"], json!([]));
 
     let report = cli.run("playbooks/coverage_report", None).await;
     assert_eq!(
@@ -333,19 +362,19 @@ async fn the_readme_walkthrough_runs() {
     );
     assert!(ids(&report, "blind").is_empty(), "{report}");
     assert_eq!(
-        belief_state(&db, &task_belief).await,
-        [json!({ "s": "retracted" })]
+        endings(&db, &task_belief).await,
+        [json!({ "reason": "replaced by a vendor rule" })]
     );
 
     // Withdrawing the PowerShell claim reports the verdict that rested on it.
-    let withdraw_args = commands[6]
-        .args
-        .as_deref()
-        .expect("withdraw_claim takes args")
-        .replace("<powershell_belief_id>", &powershell_belief);
-    let withdrawn = cli.run(&commands[6].concept_id, Some(&withdraw_args)).await;
+    let withdrawn = cli
+        .start(&commands[6].naming("<powershell_belief_id>", &powershell_belief))
+        .await;
     assert_eq!(withdrawn["id"], json!(powershell_belief));
-    assert_eq!(withdrawn["blast_radius"], json!([verdict["belief_id"]]));
+    assert_eq!(
+        withdrawn["undermined"],
+        json!([{ "id": verdict["belief_id"], "undermined": "refuted" }])
+    );
     let report = cli.run("playbooks/coverage_report", None).await;
     assert_eq!(
         ids(&report, "undetected"),
@@ -365,7 +394,7 @@ async fn claimed(db: &TestDb, tmp: &Path) -> Cli {
     cli.run(
         "playbooks/claim_detection",
         Some(
-            r#"{"logic_id":"detections/encoded_powershell","technique_id":"T1059.001","method":"human-assertion","confidence":0.8}"#,
+            r#"{"logic_id":"detections/encoded_powershell","technique_id":"T1059.001","confidence":0.8}"#,
         ),
     )
     .await;
@@ -428,8 +457,8 @@ async fn record_verdict_with_a_missing_assumption_keeps_the_verdict() {
         .filter(|id| id.starts_with("mem/bel/"))
         .unwrap_or_else(|| panic!("the error names no recorded verdict\n{}", text(&out)));
     assert_eq!(
-        belief_state(&db, recorded).await,
-        [json!({ "s": "asserted" })],
+        endings(&db, recorded).await,
+        Vec::<Value>::new(),
         "the named id is the verdict that stands"
     );
     assert_eq!(

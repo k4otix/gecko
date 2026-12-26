@@ -55,7 +55,7 @@ pub use provenance::{
     RetrievalView, provenance,
 };
 pub use recalls::SurfacedView;
-pub use rows::{BeliefListRow, BeliefRow};
+pub use rows::{BeliefListRow, BeliefRow, belief_rows};
 pub use runs::{
     ConceptStatus, DEFAULT_RUN_PAGE, RUN_SECTION_CAP, RunBelief, RunConcept, RunContradiction,
     RunCounts, RunEnding, RunEpisode, RunFacts, RunPage, RunQuery, RunRestsOn, RunRetrieval,
@@ -116,6 +116,10 @@ impl LedgerReader for Ledger {
 
     async fn recall(&self, ctx: &RunContext, req: RecallRequest) -> Result<Vec<Chunk>> {
         Ledger::recall(self, ctx, req).await
+    }
+
+    async fn recall_unrecorded(&self, ctx: &RunContext, req: RecallRequest) -> Result<Vec<Chunk>> {
+        Ledger::recall_unrecorded(self, ctx, req).await
     }
 }
 

@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use gecko_extension_api::ledger::{
     AssertRequest, Asserted, Audience, Draft, EndRequest, NearDuplicates,
 };
+use gecko_extension_api::validation::proceed_refusal;
 use gecko_extension_api::{GraphReader, MemId, PendingObservation, RunContext};
 
 use crate::draft::{self, Checked, NewBelief, Support, Window, invalid};
@@ -24,8 +25,8 @@ impl Ledger {
     /// returns. The request can have it written all the same, or in place of another belief.
     pub async fn assert_request(&self, ctx: &RunContext, req: AssertRequest) -> Result<Asserted> {
         draft::require_writer(ctx)?;
-        if req.proceed && req.replaces.is_some() {
-            return invalid("a belief that replaces another is written without `proceed`");
+        if let Some(refusal) = proceed_refusal(req.proceed, req.replaces.as_ref()) {
+            return invalid(refusal);
         }
         if let Some(id) = req.replaces {
             let replacement = EndRequest {

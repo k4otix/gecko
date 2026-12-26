@@ -1,3 +1,3 @@
-f32060c906e5d416cad99988ddcd9635dc5729389d8dc4039a34bbfc0c5ac509  core/gecko-engine/src/sandbox/quickjs.wasm
+04adc51ee2bab5a1b6af4d74fc803ccb8192501182c7c56b152e9030ed3eaa0f  core/gecko-engine/src/sandbox/quickjs.wasm
 f304a9029adb49f6e94b9ad538954cf7282edec15af5a5d05e890f57caf3f342  core/js-sandbox/Cargo.toml
-ca3b6495ac2275186ae7a8ec1a3b86ac11a33c499cdd978d56d478db79981565  core/js-sandbox/src/main.rs
+8647377cbf7759856d44c35715b74a35a5c79596c362fbc0d5e1364b8fec0433  core/js-sandbox/src/main.rs

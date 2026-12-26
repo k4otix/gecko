@@ -12,6 +12,17 @@ pub const SCHEMA: &str = concat!(
     include_str!("../schema/ledger_functions.tql")
 );
 
+/// The entity types that, with their subtypes, hold the ledger's data. No other writer may
+/// add, change or remove an instance of one, nor of a relation only they play in. A bundle
+/// sync guards them.
+pub const TIER_ROOTS: &[&str] = &[
+    "memory-item",
+    "agent",
+    "doc-run",
+    "ledger-head",
+    "edge-scope",
+];
+
 /// A role the ledger's reads match by name alone, with no relation type beside it.
 #[derive(Clone, Copy)]
 pub(crate) struct ReservedRole {

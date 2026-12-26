@@ -6,14 +6,12 @@ use std::time::Instant;
 
 use gecko_runtime::policy::{AllowedRoots, CheckedDir};
 use gecko_runtime::{
-    ActorName, BeliefListOpts, BeliefState, MAX_BELIEF_PAGE, MAX_PLAYBOOK_PAGE,
-    MAX_PROVENANCE_DEPTH, MAX_PROVENANCE_NODES, PlaybookListOpts, ProvenanceOpts, Visibility,
-};
-use gecko_runtime::{
-    ContestOpts, DEFAULT_QUERY_LIMIT, Database, DerivationMethod, DeriveOpts, Entrenchment,
-    MAX_RECALL_CHUNKS, MemSession, ProvenanceSource, QueryOpts, RecallOpts, RememberOpts,
-    RestsOnOpts, RetractOpts, RuntimeError, StatusOutcome, SupersedeMode, SupersedeOpts,
-    SyncOkfOutcome, WritePolicy,
+    ActorName, AssertOpts, Audience, BeliefDraft, BeliefListOpts, BeliefState, CheckExit,
+    CheckReport, ContestOpts, DEFAULT_QUERY_LIMIT, Database, EndOpts, MAX_BELIEF_PAGE,
+    MAX_PLAYBOOK_PAGE, MAX_PROVENANCE_DEPTH, MAX_PROVENANCE_NODES, MAX_RECALL_CHUNKS, MemSession,
+    ObserveOpts, ObservedCall, PlaybookListOpts, ProvenanceOpts, ProvenanceSource, QueryOpts,
+    RecallOpts, RestsOnOpts, RunOpts, RuntimeError, StatusOutcome, Surface, SyncOkfOutcome, Tier,
+    WithdrawOpts,
 };
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -39,28 +37,28 @@ use crate::config::ToolPolicy;
 use crate::result::{
     CollectingObserver, NoteKind, belief_result, beliefs_result, blast_radius_result, err_result,
     ok_result, playbook_result, playbooks_result, provenance_result, query_result, recall_result,
-    retract_result, run_result, sync_result,
+    run_result, sync_result, written_result,
 };
 
 /// The read tools every policy offers beside `status`, `run` and `recall`: the
-/// playbook and belief reads.
-pub const READ_TOOLS: [&str; 6] = [
+/// playbook and belief reads, and the session's observations.
+pub const READ_TOOLS: [&str; 7] = [
     "playbooks",
     "playbook",
     "beliefs",
     "belief",
     "provenance",
     "blast_radius",
+    "observations",
 ];
+
+/// The tool that runs a configured check, offered when `[mcp] allow_writes` is set and
+/// the config has one.
+pub const CHECK_TOOL: &str = "check";
 
 /// The memory write tools `[mcp] allow_writes` offers.
 pub const WRITE_TOOLS: [&str; 6] = [
-    "remember",
-    "derive",
-    "supersede",
-    "contest",
-    "retract",
-    "rests_on",
+    "observe", "assert", "end", "withdraw", "contest", "rests_on",
 ];
 
 /// The cyber detection reads offered when the config enables cyber.
@@ -93,6 +91,9 @@ pub fn offered_tools(policy: &ToolPolicy, cyber: bool) -> Vec<&'static str> {
     }
     if policy.allow_writes() {
         names.extend(WRITE_TOOLS);
+        if !policy.checks().is_empty() {
+            names.push(CHECK_TOOL);
+        }
     }
     if cyber {
         names.extend(CYBER_READ_TOOLS);
@@ -109,6 +110,49 @@ pub(crate) const MAX_MCP_QUERY_LIMIT: NonZeroUsize =
 
 const BUNDLE_PATH_REFUSED: &str = "bundle_path must be an absolute path to an existing bundle \
      directory inside one of the configured sync roots";
+
+/// The arguments of `observations`: none.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ObservationsInput {}
+
+/// What `observations` returns.
+#[derive(Serialize)]
+struct ObservationsReply {
+    observations: Vec<ObservedCall>,
+}
+
+/// The arguments of `check`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CheckInput {
+    /// The configured check to run.
+    name: String,
+}
+
+/// What `check` returns once its command has ended.
+#[derive(Serialize)]
+struct CheckReply {
+    /// The receipt to cite as evidence.
+    observation: String,
+    outcome: &'static str,
+    exit_code: Option<i32>,
+    timed_out: bool,
+    /// The last of what the command printed.
+    output_tail: String,
+}
+
+impl From<CheckReport> for CheckReply {
+    fn from(report: CheckReport) -> Self {
+        CheckReply {
+            observation: report.outcome.observation,
+            outcome: report.outcome.outcome.as_str(),
+            exit_code: report.outcome.exit_code,
+            timed_out: report.outcome.timed_out,
+            output_tail: report.output_tail,
+        }
+    }
+}
 
 /// The arguments of `status`: none.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -205,12 +249,22 @@ pub(crate) struct RecallInput {
     #[serde(default)]
     #[schemars(range(min = 1, max = MAX_RECALL_CHUNKS))]
     pub(crate) max_chunks: Option<NonZeroUsize>,
+    /// Only beliefs of this tier or a higher one.
+    #[serde(default)]
+    #[schemars(extend("enum" = ["user-stated", "tool-derived", "llm", null]))]
+    pub(crate) min_tier: Option<String>,
+    /// Only beliefs with an edge of this relation, which an extension defines.
+    #[serde(default)]
+    pub(crate) edge_kind: Option<String>,
+    /// Leave out the beliefs that are contested.
+    #[serde(default)]
+    pub(crate) exclude_contested: bool,
 }
 
-/// The arguments of `remember`.
+/// The arguments of `observe`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct RememberInput {
+pub(crate) struct ObserveInput {
     /// What happened.
     pub(crate) text: String,
     /// RFC 3339 time it happened; now when absent.
@@ -218,21 +272,18 @@ pub(crate) struct RememberInput {
     pub(crate) event_time: Option<String>,
 }
 
-/// The arguments of `derive`.
+/// The arguments of `assert`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct DeriveInput {
+pub(crate) struct AssertInput {
     /// The belief.
     pub(crate) text: String,
-    /// Memory ids it is derived from, each named once. Ids recalled earlier in this
-    /// session link the belief to that recall.
+    /// Memory ids it is derived from, each named once. Citing an observation of a call that
+    /// succeeded makes it `tool-derived`; ids recalled in this session link it to that
+    /// recall.
     #[serde(default)]
     pub(crate) evidence: Option<Vec<String>>,
-    /// How it was derived: `llm-synthesis` (the default) or `external-tool`.
-    #[serde(default)]
-    #[schemars(extend("enum" = ["llm-synthesis", "external-tool", null]))]
-    pub(crate) method: Option<String>,
-    /// How sure, in [0, 1]; an `llm-synthesis` belief stays below 1.
+    /// How sure, in [0, 1]; below 1 unless the evidence cites a successful call.
     #[serde(default)]
     pub(crate) confidence: Option<f64>,
     /// RFC 3339 time it starts to hold; now when absent.
@@ -241,48 +292,75 @@ pub(crate) struct DeriveInput {
     /// RFC 3339 time it stops holding.
     #[serde(default)]
     pub(crate) valid_to: Option<String>,
-    /// Who may see it: `private`, `team` or `shared`. Private when absent.
+    /// Who may see it: `private` (the default) or `team`.
     #[serde(default)]
-    #[schemars(extend("enum" = ["private", "team", "shared", null]))]
+    #[schemars(extend("enum" = ["private", "team", null]))]
     pub(crate) visibility: Option<String>,
+    /// Write it even though a belief that holds says nearly the same.
+    #[serde(default)]
+    pub(crate) proceed: bool,
+    /// A belief this one corrects: it is ended as never having held, with this one as its
+    /// successor. Not together with `proceed`.
+    #[serde(default)]
+    pub(crate) replaces: Option<String>,
 }
 
-/// The arguments of `supersede`.
+/// The arguments of `end`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct SupersedeInput {
-    /// The belief replaced.
-    pub(crate) old: String,
-    /// The new belief.
-    pub(crate) text: String,
-    /// Why it is replaced.
+pub(crate) struct EndInput {
+    /// The belief to end.
+    pub(crate) id: String,
+    /// Why.
     #[serde(default)]
     pub(crate) reason: Option<String>,
-    /// How the new belief was derived: `llm-synthesis` (the default) or
-    /// `external-tool`. It sets the new belief's tier, which may not be below the
-    /// old one's.
+    /// RFC 3339 time the world changed: the belief held until then. Absent, it is ended as
+    /// never having held (a correction or a retraction).
     #[serde(default)]
-    #[schemars(extend("enum" = ["llm-synthesis", "external-tool", null]))]
-    pub(crate) method: Option<String>,
-    /// How sure, in [0, 1]; an `llm-synthesis` belief stays below 1.
+    pub(crate) effective_at: Option<String>,
+    /// The successor states the same claim in other words, and takes over its assumptions.
+    /// Needs `successor` and no `effective_at`.
+    #[serde(default)]
+    pub(crate) same_claim: bool,
+    /// The new belief that replaces it; absent, nothing does.
+    #[serde(default)]
+    pub(crate) successor: Option<SuccessorInput>,
+}
+
+/// The new belief `end` writes in place of the one it ends.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SuccessorInput {
+    /// The belief.
+    pub(crate) text: String,
+    /// How sure, in [0, 1]; below 1 unless the evidence cites a successful call.
     #[serde(default)]
     pub(crate) confidence: Option<f64>,
-    /// RFC 3339 time the new belief starts to hold.
+    /// Memory ids it is derived from, each named once. Its tier may not be below the old
+    /// belief's, so replacing a `tool-derived` one needs a successful call cited here.
+    #[serde(default)]
+    pub(crate) evidence: Option<Vec<String>>,
+    /// RFC 3339 time it starts to hold; with `effective_at`, that time.
     #[serde(default)]
     pub(crate) valid_from: Option<String>,
     /// RFC 3339 time it stops holding.
     #[serde(default)]
     pub(crate) valid_to: Option<String>,
-    /// `world-change` (the default: the old belief held until now) or `correction`
-    /// (the old belief never held).
+    /// Who may see it: `private` or `team`; the old belief's when absent, never narrower.
     #[serde(default)]
-    #[schemars(extend("enum" = ["world-change", "correction", null]))]
-    pub(crate) mode: Option<String>,
-    /// Who may see it: `private`, `team` or `shared`. The old belief's when
-    /// absent; a team or shared belief cannot be replaced by a private one.
-    #[serde(default)]
-    #[schemars(extend("enum" = ["private", "team", "shared", null]))]
+    #[schemars(extend("enum" = ["private", "team", null]))]
     pub(crate) visibility: Option<String>,
+}
+
+/// The arguments of `withdraw`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WithdrawInput {
+    /// The `edge_id` of an ending, a rests-on or a contradiction, or an anomaly id.
+    pub(crate) id: String,
+    /// Why.
+    #[serde(default)]
+    pub(crate) reason: Option<String>,
 }
 
 /// The arguments of `contest`.
@@ -291,17 +369,6 @@ pub(crate) struct SupersedeInput {
 pub(crate) struct ContestInput {
     /// At least two distinct belief ids that cannot all hold.
     pub(crate) claims: Vec<String>,
-}
-
-/// The arguments of `retract`.
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RetractInput {
-    /// The belief withdrawn.
-    pub(crate) id: String,
-    /// Why.
-    #[serde(default)]
-    pub(crate) reason: Option<String>,
 }
 
 /// The arguments of `rests_on`.
@@ -328,14 +395,14 @@ pub(crate) struct BeliefsInput {
     pub(crate) contested: Option<bool>,
     /// How firmly the belief is held.
     #[serde(default)]
-    #[schemars(extend("enum" = ["axiom", "user-stated", "tool-derived", "inferred", "llm", null]))]
+    #[schemars(extend("enum" = ["user-stated", "tool-derived", "llm", null]))]
     pub(crate) entrenchment: Option<String>,
     /// Beliefs this actor owns; you still see only beliefs visible to you.
     #[serde(default)]
     pub(crate) owner: Option<String>,
-    /// Who may see the belief; `private` also matches one with none recorded.
+    /// Who may see the belief.
     #[serde(default)]
-    #[schemars(extend("enum" = ["private", "team", "shared", null]))]
+    #[schemars(extend("enum" = ["private", "team", null]))]
     pub(crate) visibility: Option<String>,
     /// RFC 3339 world time: beliefs that held then.
     #[serde(default)]
@@ -396,13 +463,13 @@ fn kebab_value<T>(
 }
 
 /// A `visibility` argument.
-fn mcp_visibility(raw: Option<String>) -> Result<Option<Visibility>, RuntimeError> {
-    kebab_value(
-        "visibility",
-        raw,
-        Visibility::from_str,
-        "private, team, shared",
-    )
+fn mcp_visibility(raw: Option<String>) -> Result<Option<Audience>, RuntimeError> {
+    kebab_value("visibility", raw, Audience::from_str, "private, team")
+}
+
+/// A tier argument of a read, named `field`.
+fn mcp_tier(field: &str, raw: Option<String>) -> Result<Option<Tier>, RuntimeError> {
+    kebab_value(field, raw, Tier::from_str, "user-stated, tool-derived, llm")
 }
 
 /// The list options `input` asks for.
@@ -424,12 +491,9 @@ fn beliefs_opts(input: BeliefsInput) -> Result<BeliefListOpts, RuntimeError> {
             "asserted, superseded, retracted",
         )?,
         contested: input.contested,
-        entrenchment: kebab_value(
-            "entrenchment",
-            input.entrenchment,
-            Entrenchment::from_str,
-            "axiom, user-stated, tool-derived, inferred, llm",
-        )?,
+        entrenchment: mcp_tier("entrenchment", input.entrenchment)?,
+        min_tier: None,
+        edge_kind: None,
         owner,
         visibility: mcp_visibility(input.visibility)?,
         as_of: rfc3339("as_of", input.as_of)?,
@@ -439,47 +503,83 @@ fn beliefs_opts(input: BeliefsInput) -> Result<BeliefListOpts, RuntimeError> {
     })
 }
 
-/// The derivation method an agent names, `llm-synthesis` when it names none. A
-/// name that is no method is refused here; a method the agent write policy does not
-/// allow is refused by the write itself, as on every other write path.
-fn mcp_method(raw: Option<String>) -> Result<DerivationMethod, RuntimeError> {
-    match raw {
-        None => Ok(DerivationMethod::LlmSynthesis),
-        Some(raw) => DerivationMethod::from_str(&raw).ok_or_else(|| {
-            let accepted = WritePolicy::AGENT_METHODS
-                .iter()
-                .map(DerivationMethod::as_str)
-                .collect::<Vec<_>>()
-                .join(", ");
-            RuntimeError::InvalidInput {
-                field: "method".to_string(),
-                message: format!(
-                    "method must be one of {accepted}, got {}",
-                    gecko_runtime::shown(&Value::String(raw))
-                ),
-            }
-        }),
-    }
-}
-
-/// The supersede mode an agent names, `world-change` when it names none.
-fn mcp_mode(raw: Option<String>) -> Result<SupersedeMode, RuntimeError> {
-    match raw {
-        None => Ok(SupersedeMode::WorldChange),
-        Some(raw) => SupersedeMode::from_str(&raw).ok_or_else(|| RuntimeError::InvalidInput {
-            field: "mode".to_string(),
-            message: format!(
-                "mode must be one of world-change, correction, got {}",
-                gecko_runtime::shown(&Value::String(raw))
-            ),
-        }),
-    }
-}
-
 fn tool(name: &str) -> ProvenanceSource {
     ProvenanceSource::Tool {
         name: name.to_string(),
     }
+}
+
+/// The draft of an agent's belief. It names no method: the ledger decides it by the
+/// evidence. `field` prefixes the name of an argument refused.
+fn draft(
+    field: &str,
+    text: String,
+    evidence: Option<Vec<String>>,
+    confidence: Option<f64>,
+    (valid_from, valid_to): (Option<String>, Option<String>),
+    visibility: Option<String>,
+) -> Result<BeliefDraft, RuntimeError> {
+    let audience = kebab_value(
+        &format!("{field}visibility"),
+        visibility,
+        Audience::from_str,
+        "private, team",
+    )?;
+    Ok(BeliefDraft {
+        text,
+        method: None,
+        evidence: evidence.unwrap_or_default(),
+        confidence,
+        valid_from: rfc3339(&format!("{field}valid_from"), valid_from)?,
+        valid_to: rfc3339(&format!("{field}valid_to"), valid_to)?,
+        visibility: audience,
+    })
+}
+
+/// The options of the `assert` `input` asks for.
+fn assert_opts(input: AssertInput) -> Result<AssertOpts, RuntimeError> {
+    let window = (input.valid_from, input.valid_to);
+    Ok(AssertOpts {
+        draft: draft(
+            "",
+            input.text,
+            input.evidence,
+            input.confidence,
+            window,
+            input.visibility,
+        )?,
+        proceed: input.proceed,
+        replaces: input.replaces,
+        source: tool("assert"),
+    })
+}
+
+/// The options of the `end` `input` asks for.
+fn end_opts(input: EndInput) -> Result<EndOpts, RuntimeError> {
+    let successor = input
+        .successor
+        .map(|new| {
+            let window = (new.valid_from, new.valid_to);
+            draft(
+                "successor.",
+                new.text,
+                new.evidence,
+                new.confidence,
+                window,
+                new.visibility,
+            )
+        })
+        .transpose()?;
+    Ok(EndOpts {
+        id: input.id,
+        reason: input.reason,
+        effective_at: rfc3339("effective_at", input.effective_at)?,
+        successor,
+        same_claim: input.same_claim,
+        // An agent's session is held to its own cap.
+        max_entrenchment: None,
+        source: tool("end"),
+    })
 }
 
 /// Parses the RFC 3339 time `field`, refusing a malformed one by name without
@@ -574,8 +674,8 @@ pub(crate) async fn sync_checked_bundle(
 /// An MCP server over one GECKO database. Each `sync` reports to its own observer,
 /// and `run` calls share a pool of `max_concurrent_runs` permits.
 ///
-/// One `GeckoMcp` is one MCP session: `recall` and the memory writes share one
-/// [`MemSession`] run, so a derive citing a recalled belief links to that recall.
+/// One `GeckoMcp` is one MCP session: `recall`, the memory writes and the checks share one
+/// [`MemSession`], so an assert citing a recalled belief links to that recall.
 /// Clones share the session, so a host serving several clients (as an HTTP server
 /// would) builds one `GeckoMcp` per client session, never one shared across clients.
 ///
@@ -596,14 +696,17 @@ impl GeckoMcp {
     /// and the config's cyber selection, which it reads without assembling any
     /// extension or connecting. It starts the session's run.
     pub fn new(db: Database, policy: ToolPolicy) -> GeckoMcp {
-        // Every belief this server causes is an agent's: its own write tools and every
-        // run it starts are held to the agent write policy.
-        let db = db.with_write_policy(WritePolicy::Agent);
         let offered: Arc<[&'static str]> = offered_tools(&policy, db.cyber_enabled()).into();
         let mut tool_router = Self::tool_router();
         #[cfg(feature = "cyber")]
         if db.cyber_enabled() {
             tool_router.merge(Self::cyber_tool_router());
+        }
+        if let Some(route) = tool_router.map.get_mut(CHECK_TOOL) {
+            let names: Vec<String> = policy.checks().iter().map(|c| format!("`{c}`")).collect();
+            let described = route.attr.description.take().unwrap_or_default();
+            route.attr.description =
+                Some(format!("{described}\nThe configured checks: {}.", names.join(", ")).into());
         }
         for tool in tool_router.list_all() {
             if !offered.contains(&tool.name.as_ref()) {
@@ -611,7 +714,9 @@ impl GeckoMcp {
             }
         }
         GeckoMcp {
-            session: db.mem_session(),
+            // Every belief this server causes is an agent's: its own write tools here, and
+            // every run it starts by [`RunOpts::mcp`].
+            session: db.mem_session(Surface::Mcp),
             db,
             runs: Arc::new(Semaphore::new(policy.max_concurrent_runs().get())),
             policy: Arc::new(policy),
@@ -636,15 +741,15 @@ impl GeckoMcp {
             "GECKO knowledge graph on the TypeDB database `{}`. `status` lists its synced \
              bundles; `playbooks` lists the playbooks `run` accepts and `playbook` shows one, \
              with the arguments it reads from `gecko.args`; `run` executes a playbook by \
-             its id (e.g. `playbooks/hello_js`) in the WebAssembly sandbox; `recall` retrieves beliefs, by similarity to its \
-             text only when the semantic index is enabled (its `ranking` says how), or as of \
-             a past time. `beliefs` lists the beliefs you can see, `belief` opens one, \
-             `provenance` shows why it is believed, and `blast_radius` previews what \
-             retracting it would undermine. Every belief written here, by a tool or by a \
-             playbook `run` starts, is an agent's: it may claim only `llm-synthesis` or \
-             `external-tool`, and may not write, replace or retract a belief above the \
-             `tool-derived` tier; a refused write inside a run fails that call in the \
-             playbook.",
+             its id (e.g. `playbooks/hello_js`) in the WebAssembly sandbox; `recall` retrieves \
+             beliefs, by similarity to its text only when the semantic index is enabled (its \
+             `ranking` says how), or as of a past time. `beliefs` lists the beliefs you can \
+             see, `belief` opens one, `provenance` shows why it is believed, and \
+             `blast_radius` previews what rests on it. Every belief written here, by a tool \
+             or by a playbook `run` starts, is an agent's, and no call names its method: it \
+             is `external-tool` (tier `tool-derived`) when its evidence cites an observation \
+             of a call that succeeded, and `llm-synthesis` otherwise. You cannot end a \
+             belief above `tool-derived`. `observations` lists the receipts of this session.",
             self.db.name()
         );
         if self.policy.allow_query() {
@@ -652,12 +757,21 @@ impl GeckoMcp {
         }
         if self.policy.allow_writes() {
             text.push_str(
-                " `remember` records an episode; `derive` writes a belief from evidence; \
-                 `supersede` replaces a belief; `contest` opens an anomaly over beliefs that \
-                 cannot all hold; `retract` withdraws a belief; `rests_on` records what a \
-                 belief assumes. They write as one run for this session, and a belief derived \
-                 from evidence this session recalled is linked to that recall. To dispute a \
-                 human-stated belief, `contest` it.",
+                " `observe` records an episode. `assert` writes a belief; a reply of \
+                 `near-duplicate` wrote nothing, so cite or correct what it lists, or send \
+                 `proceed`. `end` is how a belief is retracted or superseded: with a \
+                 `successor` it is replaced, with `effective_at` it held until then, without \
+                 it never held, and `same_claim` says the successor only rewords it. \
+                 `withdraw` undoes an ending, a rests-on or a contradiction; `contest` opens \
+                 an anomaly over beliefs that cannot all hold; `rests_on` records what a \
+                 belief assumes. A human's belief can be contested but not ended. A belief \
+                 citing one this session recalled is linked to that recall.",
+            );
+        }
+        if self.offered.contains(&CHECK_TOOL) {
+            text.push_str(
+                " `check` runs a configured command and returns its receipt as \
+                 `observation`.",
             );
         }
         if self.offered.contains(&CYBER_READ_TOOLS[0]) {
@@ -676,7 +790,7 @@ impl GeckoMcp {
                  session's run, and a claim or verdict citing evidence this session recalled \
                  is linked to that recall. `cyber_promote_claim` and \
                  `cyber_revise_disposition` replace a claim or verdict in one write, keeping \
-                 its lineage, and plain `supersede` refuses them.",
+                 its lineage, and `end` with a `successor` refuses them.",
             );
         }
         if !self.policy.sync_roots().is_empty() {
@@ -693,7 +807,8 @@ impl GeckoMcp {
             ));
         }
         text.push_str(
-            " A failed call returns isError with a JSON body whose `error` has a stable `code`.",
+            " A failed call returns isError with a JSON body whose `error` has a stable `code`; \
+             `LEDGER_CONTENDED` wrote nothing, so send the same call again.",
         );
         text
     }
@@ -775,9 +890,9 @@ impl GeckoMcp {
 
     /// Runs a playbook concept in the sandbox and returns its run id, output and
     /// logs, and a `lifecycle` block when the playbook is not stable, is replaced
-    /// or is stale. A run may write beliefs to the graph, held to the agent
-    /// entrenchment policy: a write claiming `human-assertion`, or above the
-    /// `tool-derived` tier, fails that call in the playbook.
+    /// or is stale. A run's beliefs are an agent's: a write that names a method, or
+    /// ends a belief whose entrenchment is above `tool-derived`, fails that call in
+    /// the playbook.
     #[tool(
         input_schema = schema_for_type::<RunInput>(),
         annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = true)
@@ -800,7 +915,7 @@ impl GeckoMcp {
         Ok(
             match self
                 .db
-                .run_playbook(&input.concept_id, input.args.as_ref())
+                .run_playbook(&input.concept_id, RunOpts::mcp().with_args(input.args))
                 .await
             {
                 Ok(outcome) => run_result(outcome),
@@ -816,8 +931,7 @@ impl GeckoMcp {
     /// `text` says.
     /// With `as_of`/`known_at`, the beliefs held at that time, which `text` does not
     /// rank. The result's `ranking` (`similarity`, `salience` or `time`) says which.
-    /// A similarity recall with at least one result is recorded in the graph when
-    /// retrieval recording is on.
+    /// A recall with at least one result is recorded in the graph.
     #[tool(
         input_schema = schema_for_type::<RecallInput>(),
         annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = false)
@@ -830,10 +944,12 @@ impl GeckoMcp {
             Ok(input) => input,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
-        let times = rfc3339("as_of", input.as_of)
-            .and_then(|as_of| Ok((as_of, rfc3339("known_at", input.known_at)?)));
-        let (as_of, known_at) = match times {
-            Ok(times) => times,
+        let parsed = rfc3339("as_of", input.as_of).and_then(|as_of| {
+            let known_at = rfc3339("known_at", input.known_at)?;
+            Ok((as_of, known_at, mcp_tier("min_tier", input.min_tier)?))
+        });
+        let (as_of, known_at, min_tier) = match parsed {
+            Ok(parsed) => parsed,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
         let opts = RecallOpts {
@@ -841,6 +957,9 @@ impl GeckoMcp {
             as_of,
             known_at,
             max_chunks: input.max_chunks,
+            min_tier,
+            edge_kind: input.edge_kind,
+            exclude_contested: input.exclude_contested,
             source: tool("recall"),
         };
         Ok(match self.session.recall(opts).await {
@@ -870,9 +989,10 @@ impl GeckoMcp {
         })
     }
 
-    /// Opens one belief: its intervals, what it replaced and what replaced it, what
-    /// it rests on, the contradictions over it, its retraction, and the domain
-    /// records it is linked to. Linked beliefs you cannot see are left out.
+    /// Opens one belief: its intervals, its ending and what it replaced, what it
+    /// rests on, the contradictions over it, and the domain records it is linked to.
+    /// Edge ids here are what `withdraw` takes. Linked beliefs you cannot see are
+    /// left out.
     #[tool(
         input_schema = schema_for_type::<BeliefIdInput>(),
         annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
@@ -918,10 +1038,9 @@ impl GeckoMcp {
         })
     }
 
-    /// Previews retracting a belief: the beliefs you can see that rest on it or
-    /// were derived from it and still hold, exactly what `retract` would report,
-    /// counting those that rest on a claim this one was promoted from. It writes
-    /// nothing.
+    /// The beliefs you can see that rest on a belief or were derived from it, at any
+    /// distance, and still hold. `end` reports only the direct ones it undermined.
+    /// It writes nothing.
     #[tool(
         input_schema = schema_for_type::<BeliefIdInput>(),
         annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
@@ -940,8 +1059,64 @@ impl GeckoMcp {
         })
     }
 
-    /// Runs a TypeQL read query. It reads every actor's beliefs, bypassing
-    /// `visible-to`.
+    /// Lists the calls observed in this session: the receipts of the checks it ran,
+    /// each with its id, what was called and how it ended. Cite an id as evidence.
+    #[tool(
+        input_schema = schema_for_type::<ObservationsInput>(),
+        annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
+    )]
+    async fn observations(
+        &self,
+        Parameters(args): Parameters<JsonObject>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(match parse_input::<ObservationsInput>(args) {
+            Ok(ObservationsInput {}) => ok_result(&ObservationsReply {
+                observations: self.session.observations(),
+            }),
+            Err(e) => err_result(&e, vec![]),
+        })
+    }
+
+    /// Runs a configured check's command, waits for it to end and returns the receipt:
+    /// `observation`, `outcome`, `exit_code`, `timed_out` and the tail of its output.
+    /// A belief whose evidence cites an `observation` of outcome `ok` is `tool-derived`.
+    /// Cancelling the call stops the command and records nothing.
+    #[tool(
+        input_schema = schema_for_type::<CheckInput>(),
+        annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = true)
+    )]
+    async fn check(
+        &self,
+        Parameters(args): Parameters<JsonObject>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let input = match parse_input::<CheckInput>(args) {
+            Ok(input) => input,
+            Err(e) => return Ok(err_result(&e, vec![])),
+        };
+        let cancelled = context.ct.cancelled_owned();
+        Ok(
+            match self
+                .session
+                .check(&input.name, tool("check"), cancelled)
+                .await
+            {
+                Ok(CheckExit::Completed(report)) => ok_result(&CheckReply::from(*report)),
+                // The client gave the call up, so this reaches no one.
+                Ok(CheckExit::Cancelled) => err_result(
+                    &RuntimeError::InvalidInput {
+                        field: "name".to_string(),
+                        message: "cancelled; nothing was recorded".to_string(),
+                    },
+                    vec![],
+                ),
+                Err(e) => err_result(&e, vec![]),
+            },
+        )
+    }
+
+    /// Runs a TypeQL read query. It reads every actor's beliefs, whatever their
+    /// visibility.
     #[tool(
         input_schema = schema_for_type::<QueryInput>(),
         annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
@@ -1000,131 +1175,101 @@ impl GeckoMcp {
 
     /// Records an episode: something that happened.
     #[tool(
-        input_schema = schema_for_type::<RememberInput>(),
+        input_schema = schema_for_type::<ObserveInput>(),
         annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = false)
     )]
-    async fn remember(
+    async fn observe(
         &self,
         Parameters(args): Parameters<JsonObject>,
     ) -> Result<CallToolResult, ErrorData> {
-        let input = match parse_input::<RememberInput>(args) {
-            Ok(input) => input,
-            Err(e) => return Ok(err_result(&e, vec![])),
-        };
-        let event_time = match rfc3339("event_time", input.event_time) {
-            Ok(t) => t,
-            Err(e) => return Ok(err_result(&e, vec![])),
-        };
-        let opts = RememberOpts {
-            text: input.text,
-            event_time,
-            source: tool("remember"),
-        };
-        Ok(match self.session.remember(opts).await {
-            Ok(outcome) => ok_result(&outcome),
-            Err(e) => err_result(&e, vec![]),
-        })
-    }
-
-    /// Writes a belief derived from evidence. With the semantic index enabled,
-    /// evidence recalled earlier in this session links the belief to that recall.
-    /// `method` is `llm-synthesis` (the default) or `external-tool`.
-    #[tool(
-        input_schema = schema_for_type::<DeriveInput>(),
-        annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = false)
-    )]
-    async fn derive(
-        &self,
-        Parameters(args): Parameters<JsonObject>,
-    ) -> Result<CallToolResult, ErrorData> {
-        let input = match parse_input::<DeriveInput>(args) {
-            Ok(input) => input,
-            Err(e) => return Ok(err_result(&e, vec![])),
-        };
-        let parsed = mcp_method(input.method).and_then(|method| {
-            Ok((
-                method,
-                rfc3339("valid_from", input.valid_from)?,
-                rfc3339("valid_to", input.valid_to)?,
-                mcp_visibility(input.visibility)?,
-            ))
+        let parsed = parse_input::<ObserveInput>(args).and_then(|input| {
+            Ok(ObserveOpts {
+                event_time: rfc3339("event_time", input.event_time)?,
+                text: input.text,
+                source: tool("observe"),
+            })
         });
-        let (method, valid_from, valid_to, visibility) = match parsed {
-            Ok(parsed) => parsed,
+        let opts = match parsed {
+            Ok(opts) => opts,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
-        let opts = DeriveOpts {
-            text: input.text,
-            evidence: input.evidence.unwrap_or_default(),
-            method,
-            confidence: input.confidence,
-            valid_from,
-            valid_to,
-            visibility,
-            source: tool("derive"),
-        };
-        Ok(match self.session.derive(opts).await {
+        Ok(match self.session.observe(opts).await {
             Ok(outcome) => ok_result(&outcome),
             Err(e) => err_result(&e, vec![]),
         })
     }
 
-    /// Replaces a belief with a new one at the tier of `method`
-    /// (`llm-synthesis`, the default, or `external-tool`); a belief of a higher
-    /// tier, such as one a human stated, is refused, and so is replacing a
-    /// `tool-derived` belief with the default method. Pass `external-tool` only when
-    /// the new belief is a tool's direct output; to dispute a belief of a higher tier
-    /// with your own conclusion, `contest` it. With the default `world-change` mode
-    /// the old belief stays valid up to this call, so a supersede soon after a derive
-    /// is a world change, not a correction: pass `mode: "correction"` to replace the
-    /// belief from its start. The new belief keeps none of the old one's links: declare
-    /// what it assumes with `rests_on`.
+    /// Writes a belief. Citing an observation of a call that succeeded makes it
+    /// `tool-derived`. A reply of `near-duplicate` wrote nothing. `replaces`
+    /// corrects a belief with the new one.
     #[tool(
-        input_schema = schema_for_type::<SupersedeInput>(),
+        input_schema = schema_for_type::<AssertInput>(),
         annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = true)
     )]
-    async fn supersede(
+    async fn assert(
         &self,
         Parameters(args): Parameters<JsonObject>,
     ) -> Result<CallToolResult, ErrorData> {
-        let input = match parse_input::<SupersedeInput>(args) {
+        let opts = match parse_input::<AssertInput>(args).and_then(assert_opts) {
+            Ok(opts) => opts,
+            Err(e) => return Ok(err_result(&e, vec![])),
+        };
+        Ok(match self.session.assert(opts).await {
+            Ok(outcome) => written_result(&outcome),
+            Err(e) => err_result(&e, vec![]),
+        })
+    }
+
+    /// Ends a belief: how one is retracted or superseded. With `successor` a new
+    /// belief replaces it. With `effective_at` it held until then; without, it
+    /// never held. `same_claim` says the successor only rewords it, so it keeps the
+    /// assumptions. The reply's `undermined` lists the beliefs that directly rested
+    /// on it. A human's belief cannot be ended: `contest` it.
+    #[tool(
+        input_schema = schema_for_type::<EndInput>(),
+        annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = true)
+    )]
+    async fn end(
+        &self,
+        Parameters(args): Parameters<JsonObject>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let opts = match parse_input::<EndInput>(args).and_then(end_opts) {
+            Ok(opts) => opts,
+            Err(e) => return Ok(err_result(&e, vec![])),
+        };
+        Ok(match self.session.end(opts).await {
+            Ok(outcome) => written_result(&outcome),
+            Err(e) => err_result(&e, vec![]),
+        })
+    }
+
+    /// Undoes an ending, a rests-on or a contradiction. Undoing an ending restores
+    /// the belief and ends the successor it had. A withdrawal cannot be undone.
+    #[tool(
+        input_schema = schema_for_type::<WithdrawInput>(),
+        annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = true)
+    )]
+    async fn withdraw(
+        &self,
+        Parameters(args): Parameters<JsonObject>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let input = match parse_input::<WithdrawInput>(args) {
             Ok(input) => input,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
-        let parsed = mcp_method(input.method).and_then(|method| {
-            Ok((
-                method,
-                mcp_mode(input.mode)?,
-                rfc3339("valid_from", input.valid_from)?,
-                rfc3339("valid_to", input.valid_to)?,
-                mcp_visibility(input.visibility)?,
-            ))
-        });
-        let (method, mode, valid_from, valid_to, visibility) = match parsed {
-            Ok(parsed) => parsed,
-            Err(e) => return Ok(err_result(&e, vec![])),
-        };
-        let opts = SupersedeOpts {
-            old: input.old,
-            text: input.text,
+        let opts = WithdrawOpts {
+            id: input.id,
             reason: input.reason,
-            confidence: input.confidence,
-            valid_from,
-            valid_to,
-            mode,
-            tier: gecko_runtime::SupersedeTier::Method(method),
-            visibility,
-            same_claim: false,
-            source: tool("supersede"),
+            source: tool("withdraw"),
         };
-        Ok(match self.session.supersede(opts).await {
-            Ok(outcome) => ok_result(&outcome),
+        Ok(match self.session.withdraw(opts).await {
+            Ok(outcome) => written_result(&outcome),
             Err(e) => err_result(&e, vec![]),
         })
     }
 
     /// Opens an anomaly over at least two beliefs that cannot all hold, without
-    /// changing them: the way to dispute a belief an agent may not replace.
+    /// changing them: the way to dispute a belief you may not end.
     #[tool(
         input_schema = schema_for_type::<ContestInput>(),
         annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = false)
@@ -1147,34 +1292,8 @@ impl GeckoMcp {
         })
     }
 
-    /// Withdraws a belief and returns the visible current beliefs resting on it. A
-    /// belief above `tool-derived`, such as one a human stated, is refused.
-    #[tool(
-        input_schema = schema_for_type::<RetractInput>(),
-        annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = true)
-    )]
-    async fn retract(
-        &self,
-        Parameters(args): Parameters<JsonObject>,
-    ) -> Result<CallToolResult, ErrorData> {
-        let input = match parse_input::<RetractInput>(args) {
-            Ok(input) => input,
-            Err(e) => return Ok(err_result(&e, vec![])),
-        };
-        let opts = RetractOpts {
-            id: input.id,
-            reason: input.reason,
-            max_entrenchment: WritePolicy::Agent.tier_cap(),
-            source: tool("retract"),
-        };
-        Ok(match self.session.retract(opts).await {
-            Ok(outcome) => retract_result(outcome),
-            Err(e) => err_result(&e, vec![]),
-        })
-    }
-
-    /// Records that a belief rests on assumptions, so retracting one of them
-    /// reports the belief in its blast radius.
+    /// Records that a belief rests on assumptions, so ending one of them reports the
+    /// belief as undermined.
     #[tool(
         input_schema = schema_for_type::<RestsOnInput>(),
         annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = false)
@@ -1193,7 +1312,7 @@ impl GeckoMcp {
             source: tool("rests_on"),
         };
         Ok(match self.session.rests_on(opts).await {
-            Ok(outcome) => ok_result(&outcome),
+            Ok(outcome) => written_result(&outcome),
             Err(e) => err_result(&e, vec![]),
         })
     }
@@ -1350,7 +1469,7 @@ mod tests {
         .unwrap()
     }
 
-    const BASE: [&str; 9] = [
+    const BASE: [&str; 10] = [
         "status",
         "run",
         "recall",
@@ -1360,6 +1479,7 @@ mod tests {
         "belief",
         "provenance",
         "blast_radius",
+        "observations",
     ];
 
     #[test]
@@ -1405,32 +1525,6 @@ mod tests {
         assert!(matches!(err, RuntimeError::InvalidInput { .. }), "{err:?}");
     }
 
-    /// The `method` values a tool input's schema lists, without `null`.
-    pub(super) fn listed_methods<T: JsonSchema + 'static>() -> Vec<String> {
-        let schema = schema_for_type::<T>();
-        schema["properties"]["method"]["enum"]
-            .as_array()
-            .expect("a method enum")
-            .iter()
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .collect()
-    }
-
-    /// The agent policy's methods, as the schemas spell them.
-    pub(super) fn agent_methods() -> Vec<String> {
-        WritePolicy::AGENT_METHODS
-            .iter()
-            .map(|m| m.as_str().to_string())
-            .collect()
-    }
-
-    // A regression guard: the schemas' enums are literals that cannot read the policy.
-    #[test]
-    fn method_enums_match_agent_methods() {
-        assert_eq!(listed_methods::<DeriveInput>(), agent_methods());
-        assert_eq!(listed_methods::<SupersedeInput>(), agent_methods());
-    }
-
     #[test]
     fn the_beliefs_schema_describes_its_own_arguments() {
         let schema = schema_for_type::<BeliefsInput>();
@@ -1451,12 +1545,12 @@ mod tests {
         );
         assert_eq!(
             values("visibility"),
-            serde_json::json!(["private", "team", "shared", null])
+            serde_json::json!(["private", "team", null])
         );
         assert!(
             values("entrenchment")
                 .as_array()
-                .is_some_and(|v| v.len() == 6)
+                .is_some_and(|v| v.len() == 4)
         );
     }
 
@@ -1493,7 +1587,7 @@ mod tests {
         };
         let opts = beliefs_opts(known).unwrap();
         assert_eq!(opts.state, Some(BeliefState::Superseded));
-        assert_eq!(opts.visibility, Some(Visibility::Team));
+        assert_eq!(opts.visibility, Some(Audience::Team));
     }
 
     #[test]

@@ -224,16 +224,16 @@ fn serves_with_an_ephemeral_port_and_checks_host() {
     let server = Server::start(&setup);
     assert_ne!(server.port, 0);
 
-    let (status, body) = get(&server, "/api/v0/health");
+    let (status, body) = get(&server, "/api/v1/health");
     assert_eq!(status, 200, "{body}");
     assert_eq!(
-        get_with_host(server.port, "/api/v0/health", "evil.example"),
+        get_with_host(server.port, "/api/v1/health", "evil.example"),
         403
     );
     assert_eq!(
         get_with_host(
             server.port,
-            "/api/v0/health",
+            "/api/v1/health",
             &format!("localhost:{}", server.port)
         ),
         200
@@ -251,7 +251,7 @@ fn a_recall_on_an_unknown_database_is_not_found() {
     for db in ["no%20such%20db", "a%252Fb"] {
         let (status, body) = post(
             &server,
-            &format!("/api/v0/db/{db}/memory/recall"),
+            &format!("/api/v1/db/{db}/memory/recall"),
             &json!({"text": "anything"}),
         );
         assert_eq!(status, 404, "{db}: {body}");
@@ -260,7 +260,7 @@ fn a_recall_on_an_unknown_database_is_not_found() {
     }
     let (status, body) = post(
         &server,
-        "/api/v0/db/a%2Fb/memory/recall",
+        "/api/v1/db/a%2Fb/memory/recall",
         &json!({"text": "anything"}),
     );
     assert!(matches!(status, 400 | 404), "a%2Fb: {status} {body}");
@@ -275,7 +275,7 @@ async fn sigterm_after_a_write_exits_cleanly() {
 
     let (status, body) = post(
         &server,
-        &format!("/api/v0/db/{name}/memory/beliefs"),
+        &format!("/api/v1/db/{name}/memory/beliefs"),
         &json!({"text": "the sky is blue", "evidence": [], "method": "human-assertion"}),
     );
     assert_eq!(status, 200, "{body}");
@@ -471,7 +471,7 @@ async fn synced_spin(timeout_ms: u64) -> common::Throwaway {
 fn start_spin(server: &Server, db: &str) -> String {
     let (status, body) = post(
         server,
-        &format!("/api/v0/db/{db}/playbooks/run?id=playbooks/spin"),
+        &format!("/api/v1/db/{db}/playbooks/run?id=playbooks/spin"),
         &json!({}),
     );
     assert_eq!(status, 202, "{body}");
@@ -485,7 +485,7 @@ fn wait_running(server: &Server, id: &str) {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         let mut res = agent()
-            .get(server.url(&format!("/api/v0/jobs/{id}")))
+            .get(server.url(&format!("/api/v1/jobs/{id}")))
             .header("Authorization", format!("Bearer {TOKEN}"))
             .call()
             .expect("GET job");
@@ -505,7 +505,7 @@ fn wait_running(server: &Server, id: &str) {
 /// the handle yields the whole body when the server ends it.
 fn open_events(server: &Server, id: &str) -> std::thread::JoinHandle<String> {
     let res = agent()
-        .get(server.url(&format!("/api/v0/jobs/{id}/events")))
+        .get(server.url(&format!("/api/v1/jobs/{id}/events")))
         .header("Authorization", format!("Bearer {TOKEN}"))
         .call()
         .expect("GET events");

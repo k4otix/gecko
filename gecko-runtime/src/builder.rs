@@ -3,9 +3,8 @@
 
 use std::sync::Arc;
 
-use gecko_extension_api::{
-    BeliefEdgeWriter, ExtensionCallback, GeckoExtension, GraphReader, RunContext,
-};
+use gecko_extension_api::ledger::LedgerEdgeWriter;
+use gecko_extension_api::{ExtensionCallback, GeckoExtension, GraphReader, RunContext};
 
 use crate::config::GeckoConfig;
 use crate::error::RuntimeError;
@@ -27,7 +26,7 @@ pub(crate) type BridgeLayer = Arc<
 
 /// Resolves the belief-edge writer bound to one extension's declared edges.
 pub type EdgeWriterLookup<'a> =
-    dyn Fn(&str) -> Result<Arc<dyn BeliefEdgeWriter>, RuntimeError> + 'a;
+    dyn Fn(&str) -> Result<Arc<dyn LedgerEdgeWriter>, RuntimeError> + 'a;
 
 /// What a bridge layer sees of the run it wraps.
 ///
@@ -53,7 +52,7 @@ pub struct BridgeContext<'a> {
     /// looked up by [`GeckoExtension::name`], not the `enabled` key. It serves any
     /// extension, cyber's included: a layer is trusted host code compiled into the
     /// binary. It fails, as a config error naming the extension, for one that
-    /// declares no edges. The `MemWriter` itself is never handed out.
+    /// declares no edges. The ledger itself is never handed out.
     pub edge_writer_for: &'a EdgeWriterLookup<'a>,
 }
 
@@ -160,7 +159,7 @@ mod tests {
 
     use gecko_extension_api::ExtensionCallback;
 
-    use crate::config::GeckoConfig;
+    use crate::config::{GeckoConfig, substrate};
     use crate::tests::conn_at;
     use crate::{BridgeContext, GeckoRuntime, GeckoRuntimeBuilder, NoopObserver, RuntimeError};
 
@@ -183,7 +182,7 @@ mod tests {
     fn registering_a_reserved_name_panics() {
         for name in ["mem", "cyber"] {
             assert!(
-                panics(|| builder().with_extension(name, mem_gecko::extension)),
+                panics(|| builder().with_extension(name, substrate)),
                 "{name} is reserved"
             );
         }
@@ -193,7 +192,7 @@ mod tests {
     fn registering_a_blank_or_padded_name_panics() {
         for name in ["", " x", "x "] {
             assert!(
-                panics(|| builder().with_extension(name, mem_gecko::extension)),
+                panics(|| builder().with_extension(name, substrate)),
                 "{name:?} is refused"
             );
         }
@@ -202,14 +201,14 @@ mod tests {
     #[test]
     fn registering_a_name_twice_panics() {
         assert!(panics(|| builder()
-            .with_extension("x", mem_gecko::extension)
-            .with_extension("x", mem_gecko::extension)));
+            .with_extension("x", substrate)
+            .with_extension("x", substrate)));
     }
 
     #[test]
     fn with_observer_keeps_the_registrations() {
         let rt = builder()
-            .with_extension("x", mem_gecko::extension)
+            .with_extension("x", substrate)
             .with_bridge_layer(pass_through)
             .build()
             .with_observer(Arc::new(NoopObserver));
@@ -219,7 +218,7 @@ mod tests {
 
     #[test]
     fn the_builder_assembles_nothing_at_build() {
-        let rt = builder().with_extension("x", mem_gecko::extension).build();
+        let rt = builder().with_extension("x", substrate).build();
         assert!(rt.inner.extensions.get().is_none());
     }
 }

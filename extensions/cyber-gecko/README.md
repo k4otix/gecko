@@ -11,8 +11,7 @@ the `cyber` feature and is activated with `"cyber"` in `gecko.toml`'s `[extensio
 An agent on `gecko-mcp` reaches the same operations as the tools `cyber_claim`,
 `cyber_promote_claim`, `cyber_disposition`, `cyber_revise_disposition`,
 `cyber_coverage_gaps`, `cyber_blinded`, `cyber_recommend_sources` and `cyber_precision`
-(the writes only with `[mcp] allow_writes`, and only with the methods `llm-synthesis` and
-`external-tool`). The [worked example](#worked-example) walks through all of them but the
+(the writes only with `[mcp] allow_writes`; an agent names no `method`). The [worked example](#worked-example) walks through all of them but the
 two revisions. The
 extension contract it follows is [`extensions/README.md`](../README.md); its caveats
 are in [`docs/KNOWN-LIMITATIONS.md`](../../docs/KNOWN-LIMITATIONS.md).
@@ -125,16 +124,17 @@ gecko sync extensions/cyber-gecko/sample-bundle --database attack
 ```
 
 **4. Claim both detections.** Each claim is a belief; keep both `belief_id`s. Steps 6 and 9 use
-the PowerShell one, and step 8 the scheduled-task one.
+the PowerShell one, and step 8 the scheduled-task one. A playbook run writes as an agent, so
+these claims cite no tool result and are recorded as `llm-synthesis`.
 
 ```bash
-gecko run playbooks/claim_detection --database attack --args '{"logic_id":"detections/encoded_powershell","technique_id":"T1059.001","method":"human-assertion","confidence":0.8}'
-gecko run playbooks/claim_detection --database attack --args '{"logic_id":"detections/scheduled_task_persistence","technique_id":"T1053.005","method":"human-assertion","confidence":0.8}'
+gecko run playbooks/claim_detection --database attack --args '{"logic_id":"detections/encoded_powershell","technique_id":"T1059.001","confidence":0.8}'
+gecko run playbooks/claim_detection --database attack --args '{"logic_id":"detections/scheduled_task_persistence","technique_id":"T1053.005","confidence":0.8}'
 ```
 
 ```json
-{"belief_id":"mem/bel/01M8AZG4N109YGHA1M9GBQB8GZ","logic_id":"detections/encoded_powershell","technique_id":"T1059.001"}
-{"belief_id":"mem/bel/01M8AZG5ERZ2PBWGRPSZ8YM5G0","logic_id":"detections/scheduled_task_persistence","technique_id":"T1053.005"}
+{"belief_id":"mem/bel/01MASAYCF94NRRT2PTGB769K77","logic_id":"detections/encoded_powershell","technique_id":"T1059.001"}
+{"belief_id":"mem/bel/01MASAYCKWWNTS39C3CWFVSM1E","logic_id":"detections/scheduled_task_persistence","technique_id":"T1053.005"}
 ```
 
 **5. Read the coverage.** Both techniques leave `undetected` (706 before the claims, 704
@@ -161,18 +161,19 @@ gecko run playbooks/coverage_report --database attack
 
 **6. Record a verdict** on an alert from the PowerShell detection, without editing a playbook.
 `assumes` names the PowerShell claim from step 4: the verdict takes for granted that the
-detection works.
+detection works. `--as-human` makes it the analyst's own verdict, recorded as
+`human-assertion`.
 
 ```bash
-gecko run playbooks/record_verdict --database attack --args '{"logic_id":"detections/encoded_powershell","verdict":"true-positive","assumes":["<powershell_belief_id>"]}'
+gecko run playbooks/record_verdict --database attack --as-human --args '{"logic_id":"detections/encoded_powershell","verdict":"true-positive","assumes":["<powershell_belief_id>"]}'
 ```
 
 ```json
-{"assumes":["mem/bel/01M8AZG4N109YGHA1M9GBQB8GZ"],"belief_id":"mem/bel/01M8AZG74BF7V660F8XDJ39Q5Z","logic_id":"detections/encoded_powershell","verdict":"true-positive"}
+{"assumes":["mem/bel/01MASAYCF94NRRT2PTGB769K77"],"belief_id":"mem/bel/01MASAYH5NYTHBP9NEP5EAR4QJ","logic_id":"detections/encoded_powershell","verdict":"true-positive"}
 ```
 
 `assumes` records a `rests-on` edge from the verdict to the claim. `evidence` (a derivation)
-also places a verdict in a claim's blast radius, but `assumes` differs in two ways: it
+also makes a verdict depend on a claim, but `assumes` differs in two ways: it
 links two beliefs that both already exist, and it means "assumes", not "was derived from".
 
 **7. Measure its precision** over the last day:
@@ -189,23 +190,23 @@ gecko run playbooks/detection_precision --database attack --args '{"logic_id":"d
 second one). `T1053.005` is undetected again (705), and nothing is blind:
 
 ```bash
-gecko run playbooks/withdraw_claim --database attack --args '{"belief_id":"<scheduled_task_belief_id>","reason":"superseded by vendor rule"}'
+gecko run playbooks/withdraw_claim --database attack --args '{"belief_id":"<scheduled_task_belief_id>","reason":"replaced by a vendor rule"}'
 ```
 
 ```json
-{"blast_radius":[],"id":"mem/bel/01M8AZG5ERZ2PBWGRPSZ8YM5G0"}
+{"edge_id":"mem/edge/01MASAYHD0A66Y45FKKCRB3N9J","effective_at":null,"id":"mem/bel/01MASAYCKWWNTS39C3CWFVSM1E","successor":null,"undermined":[],"undermined_more":false}
 ```
 
-**9. Withdraw the PowerShell claim.** The verdict from step 6 rested on it, so the blast radius
-names the verdict. Withdrawing reports what it undermines; it never retracts it. `T1059.001`
-is undetected again (706):
+**9. Withdraw the PowerShell claim.** The verdict from step 6 rested on it, so the reply
+names the verdict as undermined. Ending a claim reports what it undermines; it never ends it.
+`T1059.001` is undetected again (706):
 
 ```bash
 gecko run playbooks/withdraw_claim --database attack --args '{"belief_id":"<powershell_belief_id>","reason":"the encoding rule misfires"}'
 ```
 
 ```json
-{"blast_radius":["mem/bel/01M8AZG74BF7V660F8XDJ39Q5Z"],"id":"mem/bel/01M8AZG4N109YGHA1M9GBQB8GZ"}
+{"edge_id":"mem/edge/01MASAYHR1SBZZWWASVZEXH8WS","effective_at":null,"id":"mem/bel/01MASAYCF94NRRT2PTGB769K77","successor":null,"undermined":[{"id":"mem/bel/01MASAYH5NYTHBP9NEP5EAR4QJ","undermined":"refuted"}],"undermined_more":false}
 ```
 
 ## `claim`
@@ -213,17 +214,17 @@ gecko run playbooks/withdraw_claim --database attack --args '{"belief_id":"<powe
 A playbook granted the `cyber-gecko:claim` scope calls
 `gecko.callExtension("cyber-gecko", "claim", args)`. It asserts that a detection detects a
 technique, as a belief with a `technique-detection` edge. `coverage_gaps`, `blinded`
-and `recommend_sources` read the current claims the reading actor may see: those with
-`team` or `shared` visibility, and the actor's own.
+and `recommend_sources` read the claims that hold now and the reading actor may see: those
+with `team` visibility, and the actor's own.
 
 | Argument | Type | |
 | --- | --- | --- |
 | `logic_id` | string | The detection's concept id, such as `detections/encoded_powershell`. |
 | `technique_id` | string | An ATT&CK id such as `T1059.001`, not a concept id. |
-| `method` | string | How it is known, in kebab case: `type-join`, `cardinality`, `functional-dependency`, `type-db-function`, `external-tool`, `human-assertion` or `llm-synthesis`. |
+| `method` | string | How it is known: `human-assertion`, `external-tool` or `llm-synthesis`. A human's run must name it and an agent's must not: [who names the method](#who-names-the-method). |
 | `confidence` | number | In `[0.0, 1.0]`, and below `1.0` for `llm-synthesis`. |
 | `evidence` | string array | Optional memory ids that back the claim. |
-| `visibility` | string | Optional: `private` (the default), `team` or `shared`. Anything else is refused. |
+| `visibility` | string | Optional: `private` (the default) or `team`. Anything else is refused. |
 
 Any other argument is refused, naming it.
 
@@ -231,44 +232,59 @@ Both `logic_id` and `technique_id` must already exist in the graph. A retired te
 refused, naming its live replacement if it has one. The reply is
 `{ "belief_id", "logic_id", "technique_id" }`.
 
-To withdraw a claim, retract its belief from a playbook granted `mem:retract`:
-`mem.retract(belief_id, reason)`. The belief stays in the graph as `retracted`, and the claim
-stops counting.
+To withdraw a claim, end its belief from a playbook granted `mem:end`:
+`mem.end(belief_id, null, { reason })`. The belief stays in the graph as `retracted`, and the
+claim stops counting. The reply's `edge_id` names the ending: `mem.withdraw(edge_id)`, granted
+`mem:withdraw`, brings the claim back to every read.
 
-Plain `mem.supersede` refuses a claim, since it would drop the claim's edge: revise it with
-[`promote_claim`](#promote_claim), or retract it.
+`mem.end` with a successor refuses a claim, since the successor would lack the claim's edge:
+revise it with [`promote_claim`](#promote_claim), or end it without one.
+
+### Who names the method
+
+A belief's method gives its entrenchment tier: `human-assertion` is `user-stated`,
+`external-tool` is `tool-derived` and `llm-synthesis` is `llm`.
+
+- **An agent's run names none.** The ledger decides: `external-tool` when the evidence cites a
+  successful observation of a tool call, `llm-synthesis` otherwise. A `method` argument is
+  refused, never ignored.
+- **A human's run names it.** `claim` and `promote_claim` require it; `disposition` and
+  `revise_disposition` take `human-assertion` when it is absent.
+
+A playbook run is an agent's unless it was started with `--as-human`.
 
 ## `promote_claim`
 
 A playbook granted the `cyber-gecko:promote_claim` scope calls
 `gecko.callExtension("cyber-gecko", "promote_claim", args)`. It revises a current detection
-claim the caller may see at a new method, confidence or visibility. One correction supersede
-re-asserts the claim's own logic and technique, so the successor keeps the claim's validity
-and its technique is never swapped for another. The successor rests on each assumption of the
-claim that the caller may see, and retracting it reports the verdicts that rested on the claim
-it replaced.
+claim the caller may see at a new method, confidence or visibility. One correction ends the
+claim with a successor on its own logic and technique, so the successor keeps the claim's
+window and its technique is never swapped for another. The successor rests on each assumption
+of the claim that the caller may see, and ending it reports the verdicts that rested on the
+claim it replaced.
 
 | Argument | Type | |
 | --- | --- | --- |
 | `belief_id` | string | The current claim's memory id. |
-| `method` | string | Required: the derivation method, as for `claim`. |
+| `method` | string | As for `claim`. |
 | `confidence` | number | In `[0.0, 1.0]`, and below `1.0` for `llm-synthesis`. |
 | `evidence` | string array | Optional memory ids that back the revision. |
-| `visibility` | string | Optional: `private`, `team` or `shared`. When absent, the revision keeps the claim's visibility. |
-| `reason` | string | Required and non-blank: why the claim is revised, recorded on the supersession. |
+| `visibility` | string | Optional: `private` or `team`. When absent, the revision keeps the claim's visibility. A `team` claim cannot become `private`. |
+| `reason` | string | Required and non-blank: why the claim is revised, recorded on the ending. |
 
 Any other argument is refused, naming it.
 
-The reply is `{ "belief_id", "superseded", "logic_id", "technique_id", "mode" }`: the
-successor, the replaced claim, the claim's logic and live ATT&CK id, and the mode
-(`correction`).
+The reply is `{ "belief_id", "logic_id", "technique_id", "replaced", "edge_id" }`: the
+successor, the claim's logic and live ATT&CK id, the claim it replaced, and the ending. A
+revision cannot be withdrawn, since its successor carries the claim's edge: revise the
+successor instead.
 
-- A belief that is absent, not visible to the caller, not asserted, or not a detection claim
+- A belief that is absent, not visible to the caller, already ended, or not a detection claim
   is refused as not found.
 - A claim whose technique is no longer live is refused, naming its live replacements when it
-  has any; claim a replacement and retract this claim instead.
-- A method whose tier is below the claim's is refused as an entrenchment violation. An MCP
-  agent may use only `llm-synthesis` and `external-tool`.
+  has any; claim a replacement and end this claim instead.
+- A successor whose tier would be below the claim's is refused as an entrenchment violation,
+  and so is an agent's revision of a `user-stated` claim.
 
 ## `disposition`
 
@@ -282,22 +298,22 @@ counts for every actor who may see it.
 | `logic_id` | string | The detection's concept id; it must exist in the graph. |
 | `verdict` | string | `true-positive`, `false-positive` or `benign-true`. |
 | `evidence` | string array | Optional memory ids, such as alert references, that back the verdict. |
-| `method` | string | Optional derivation method; `human-assertion` when absent. A run an MCP agent starts may record only `llm-synthesis` or `external-tool`. |
-| `visibility` | string | Optional: `private` (the default), `team` or `shared`. Anything else is refused. |
+| `method` | string | Optional in a human's run, where it is `human-assertion` when absent; refused in an agent's: [who names the method](#who-names-the-method). |
+| `visibility` | string | Optional: `private` (the default) or `team`. Anything else is refused. |
 
 Any other argument is refused, naming it.
 
 The reply is `{ "belief_id", "logic_id", "verdict" }`.
 
-Plain `mem.supersede` refuses a verdict, since it would drop the verdict's edge: revise it
-with [`revise_disposition`](#revise_disposition), or retract it.
+`mem.end` with a successor refuses a verdict, since the successor would lack the verdict's
+edge: revise it with [`revise_disposition`](#revise_disposition), or end it without one.
 
 ## `revise_disposition`
 
 A playbook granted the `cyber-gecko:revise_disposition` scope calls
 `gecko.callExtension("cyber-gecko", "revise_disposition", args)`. It revises a current verdict
-the caller may see. One correction supersede re-records a verdict on the verdict's own logic,
-so the successor keeps the verdict's validity and stays in its `precision` window. A revision
+the caller may see. One correction ends it with a successor on the verdict's own logic, so the
+successor keeps the verdict's window and stays in its `precision` window. A revision
 to the same verdict is allowed: it re-records it at a different tier or visibility. The
 successor also rests on each `rests-on` assumption of the old verdict that the caller may see;
 one the caller may not see is left out without a notice.
@@ -306,25 +322,26 @@ one the caller may not see is left out without a notice.
 | --- | --- | --- |
 | `belief_id` | string | The current verdict's memory id. |
 | `verdict` | string | `true-positive`, `false-positive` or `benign-true`. |
-| `method` | string | Optional derivation method; `human-assertion` when absent. A run an MCP agent starts may record only `llm-synthesis` or `external-tool`. |
+| `method` | string | Optional in a human's run, where it is `human-assertion` when absent; refused in an agent's: [who names the method](#who-names-the-method). |
 | `evidence` | string array | Optional memory ids that back the revision. |
-| `visibility` | string | Optional: `private`, `team` or `shared`. When absent, the revision keeps the verdict's visibility. |
-| `reason` | string | Required and non-blank: why the verdict is revised, recorded on the supersession. |
+| `visibility` | string | Optional: `private` or `team`. When absent, the revision keeps the verdict's visibility. A `team` verdict cannot become `private`. |
+| `reason` | string | Required and non-blank: why the verdict is revised, recorded on the ending. |
 
 Any other argument is refused, naming it.
 
-The reply is `{ "belief_id", "superseded", "logic_id", "verdict", "mode" }`: the successor,
-the replaced verdict, its logic, the new verdict, and the mode (`correction`).
+The reply is `{ "belief_id", "logic_id", "verdict", "replaced", "edge_id" }`: the successor,
+its logic, the new verdict, the verdict it replaced, and the ending.
 
-- A belief that is absent, not visible to the caller, not asserted, or not a verdict is
+- A belief that is absent, not visible to the caller, already ended, or not a verdict is
   refused as not found.
-- A method whose tier is below the verdict's is refused as an entrenchment violation.
+- A successor whose tier would be below the verdict's is refused as an entrenchment
+  violation, and so is an agent's revision of a `user-stated` verdict.
 
 ## `coverage_gaps`
 
 A playbook granted the `cyber-gecko:coverage_gaps` scope calls
 `gecko.callExtension("cyber-gecko", "coverage_gaps", {})`. It takes no arguments; any
-argument is refused. It lists the live techniques that have no asserted detection claim, and
+argument is refused. It lists the live techniques that no visible claim holding now covers, and
 groups them by live tactic:
 
 ```json
@@ -356,7 +373,7 @@ groups them by live tactic:
 
 A playbook granted the `cyber-gecko:blinded` scope calls
 `gecko.callExtension("cyber-gecko", "blinded", {})`. It takes no arguments; any argument is
-refused. For every asserted detection claim and every platform a sensor file declares, it
+refused. For every visible claim holding now and every platform a sensor file declares, it
 looks at the claimed technique's live analytics on that platform:
 
 - **covered**: at least one analytic can run, because it has requirements and a live
@@ -479,11 +496,10 @@ are 0. `benign-true` verdicts are counted in `benign_true` but kept out of the d
 
 The counts are split twice, and each split sums to the totals:
 
-- `human_verified` counts the verdicts whose belief is `user-stated` or `axiom`, an
-  analyst's own; `not_human_verified` counts every other verdict, including one with no
-  entrenchment.
-- `by_entrenchment` has one row per tier holding a verdict, strongest first, with untiered
-  verdicts (`"entrenchment": null`) last. Each row has the same four counts.
+- `human_verified` counts the verdicts whose belief is `user-stated`, an analyst's own;
+  `not_human_verified` counts every other verdict.
+- `by_entrenchment` has one row per tier holding a verdict, strongest first. Each row has the
+  same four counts.
 
 It errors when `logic_id` is missing or not a string, and when `window` is missing or not a
 whole number from 1 to 3155760000. It does not check that `logic_id` names a detection in the

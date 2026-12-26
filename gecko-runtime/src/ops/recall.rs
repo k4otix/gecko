@@ -5,23 +5,21 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use gecko_engine::db::RouterGraphStore;
-use gecko_engine::sandbox::mem_host::DEFAULT_RECALL_MAX_CHUNKS;
-use gecko_extension_api::{
-    ContextBudget, EpistemicReader, GraphStore, ProvenanceSource, RecallQuery,
-};
+use gecko_engine::sandbox::mem_host::request::{DEFAULT_RECALL_MAX_CHUNKS, Recall};
+use gecko_extension_api::ProvenanceSource;
+use gecko_extension_api::ledger::{RecallRequest, Tier};
+use gecko_ledger::{BeliefEdgeRegistry, Ledger};
 use serde::{Deserialize, Serialize};
 
 use crate::Database;
 use crate::error::RuntimeError;
-use crate::ops::build_epistemic_writer;
-use crate::ops::session::MemSession;
+use crate::ops::session::{MemSession, Surface};
+use crate::ops::{at_most, build_ledger};
 
-/// The most chunks one recall may ask for. Each rung of a ladder recall reads up to
-/// this many gated beliefs, so the bound caps that work.
-pub const MAX_RECALL_CHUNKS: usize = 100;
+/// The most chunks one recall may ask for.
+pub const MAX_RECALL_CHUNKS: usize = gecko_ledger::MAX_CHUNKS;
 
-/// What to recall, and who is asking.
+/// What to recall, and who is asking. The filters combine with AND.
 #[derive(Debug, Clone)]
 pub struct RecallOpts {
     /// What to recall. Required for a present-state recall; a temporal recall
@@ -33,8 +31,22 @@ pub struct RecallOpts {
     pub known_at: Option<DateTime<Utc>>,
     /// The most chunks to return; 8 when absent, at most [`MAX_RECALL_CHUNKS`].
     pub max_chunks: Option<NonZeroUsize>,
+    /// Beliefs of this tier or a higher one.
+    pub min_tier: Option<Tier>,
+    /// Beliefs with an edge of this relation, which an extension defines.
+    pub edge_kind: Option<String>,
+    /// Leaves out a belief that is contested as the actor sees it.
+    pub exclude_contested: bool,
     /// Where the recall comes from, stamped on its run.
     pub source: ProvenanceSource,
+}
+
+impl RecallOpts {
+    /// Whether this asks for a past time. Such a recall ranks by time and reads no text,
+    /// and [`Database::recall`] answers it without writing.
+    pub fn is_temporal(&self) -> bool {
+        self.as_of.is_some() || self.known_at.is_some()
+    }
 }
 
 /// One recalled memory.
@@ -54,13 +66,13 @@ pub struct RecallChunk {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RecallRanking {
-    /// By similarity to the recall's text, through TypeDB's vector search; salience
+    /// By similarity to the recall's text, through TypeDB's vector search; confidence
     /// and recency decide only between close matches.
     Similarity,
-    /// By recency and salience, without reading the text: semantic recall is
+    /// By confidence and recency, without reading the text: semantic recall is
     /// disabled.
     Salience,
-    /// The beliefs held at the recall's time, newest interval first; the text is
+    /// The beliefs held at the recall's time, the latest start first; the text is
     /// not read.
     Time,
 }
@@ -73,9 +85,8 @@ pub struct RecallOutcome {
     pub database: String,
     /// The actor the recall ran as.
     pub actor: String,
-    /// The run id the recall was stamped with. A `doc-run` with this id exists only
-    /// when the recall recorded its retrieval: a similarity recall with recording
-    /// on and at least one hit.
+    /// The recall's run id. A run with this id exists only when something was recorded
+    /// in it: a temporal recall over HTTP, and one that returns nothing, record nothing.
     pub run_id: String,
     /// How the chunks were chosen: [`RecallRanking::Time`] for a temporal recall,
     /// and only [`RecallRanking::Similarity`] reads the text.
@@ -85,93 +96,91 @@ pub struct RecallOutcome {
 }
 
 impl Database {
-    /// Recalls memories visible to this handle's actor. A present-state recall
-    /// asks TypeDB's vector search for the beliefs most similar to `text` when
-    /// semantic recall is enabled, or returns recent, salient beliefs whatever the
-    /// text when it is not. A temporal recall reads the believed set at
+    /// Recalls beliefs visible to this handle's actor, for `surface`. A
+    /// present-state recall asks TypeDB's vector search for the beliefs most similar to
+    /// `text` when semantic recall is enabled, or returns recent, confident beliefs whatever
+    /// the text when it is not. A temporal recall reads the believed set at
     /// `as_of`/`known_at` from the graph and runs no vector search. The outcome's
     /// `ranking` says which.
-    pub async fn recall(&self, opts: RecallOpts) -> Result<RecallOutcome, RuntimeError> {
-        self.mem_session().recall(opts).await
+    ///
+    /// A present-state recall is recorded in a run of its own. A temporal recall is a read:
+    /// it writes nothing, so it needs no hold on the database and may act as any actor.
+    pub async fn recall(
+        &self,
+        surface: Surface,
+        opts: RecallOpts,
+    ) -> Result<RecallOutcome, RuntimeError> {
+        let record = !opts.is_temporal();
+        self.mem_session(surface).logged_recall(opts, record).await
     }
 }
 
 impl MemSession {
-    /// Recalls as [`Database::recall`] does, in this session's run: a similarity
-    /// recall records its retrieval in the session's scratch, so a later derive in
-    /// the session citing a recalled belief links to it.
+    /// Recalls as [`Database::recall`] does, in this session's run. The recall, a temporal
+    /// one too, is recorded in the graph and in the session's scratch, so a later belief of
+    /// the session that cites a recalled one links to it.
     pub async fn recall(&self, opts: RecallOpts) -> Result<RecallOutcome, RuntimeError> {
-        let db = self.database();
+        self.logged_recall(opts, true).await
+    }
+
+    async fn logged_recall(
+        &self,
+        opts: RecallOpts,
+        record: bool,
+    ) -> Result<RecallOutcome, RuntimeError> {
+        self.logged("recall", self.run_id(), self.recalled(opts, record))
+            .await
+    }
+
+    async fn recalled(
+        &self,
+        opts: RecallOpts,
+        record: bool,
+    ) -> Result<RecallOutcome, RuntimeError> {
+        let doing = "recalling";
         let max_chunks = opts
             .max_chunks
             .map_or(DEFAULT_RECALL_MAX_CHUNKS, NonZeroUsize::get);
-        if max_chunks > MAX_RECALL_CHUNKS {
-            return Err(RuntimeError::InvalidInput {
-                field: "max_chunks".to_string(),
-                message: format!(
-                    "max_chunks must be at most {MAX_RECALL_CHUNKS}, got {max_chunks}"
-                ),
-            });
-        }
-        let temporal = opts.as_of.is_some() || opts.known_at.is_some();
-        let text = match opts.text {
-            // A temporal recall reads the believed set at a time; text ranks nothing.
-            text if temporal => text.unwrap_or_default(),
-            Some(text) if !text.trim().is_empty() => text,
-            _ => {
-                return Err(RuntimeError::InvalidInput {
-                    field: "text".to_string(),
-                    message: "text is required for a present-state recall and must not be blank"
-                        .to_string(),
-                });
-            }
-        };
+        at_most("max_chunks", max_chunks, MAX_RECALL_CHUNKS)?;
+        let temporal = opts.is_temporal();
+        let req = Recall::new(RecallRequest {
+            text: opts.text.unwrap_or_default(),
+            as_of: opts.as_of,
+            known_at: opts.known_at,
+            max_chunks,
+            min_tier: opts.min_tier,
+            edge_kind: opts.edge_kind,
+            exclude_contested: opts.exclude_contested,
+        })?;
 
-        let mut router = db.inner.router(&db.name);
-        let handle = router
-            .graph_handle()
-            .await
-            .map_err(|e| db.inner.db_error(e, Some("recalling")))?;
-        let store: Arc<dyn GraphStore> = Arc::new(RouterGraphStore::from_handle(handle));
+        let db = self.database();
+        let store = self.store(doing).await?;
         // A temporal recall never runs a vector search (invariant 8), so it never
         // builds the embedder.
-        let (reader, ranking) = if temporal {
-            let reader: Arc<dyn EpistemicReader> =
-                Arc::new(mem_gecko::MemWriter::without_embedder(store));
-            (reader, RecallRanking::Time)
+        let (ledger, ranking) = if temporal {
+            (Arc::new(Ledger::new(store, None)), RecallRanking::Time)
         } else {
-            let writer = build_epistemic_writer(
-                store,
-                &db.inner,
-                mem_gecko::BeliefEdgeRegistry::default(),
-                db.write_policy,
-            )
-            .await?;
-            // With semantic recall enabled the writer ranks by similarity; without
-            // it, recall falls back to salience.
+            let ledger = build_ledger(store, &db.inner, BeliefEdgeRegistry::default()).await?;
             let ranking = if db.inner.cfg.semantic_index.enabled {
                 RecallRanking::Similarity
             } else {
                 RecallRanking::Salience
             };
-            let reader: Arc<dyn EpistemicReader> = writer;
-            (reader, ranking)
+            (ledger, ranking)
         };
 
         let ctx = self.context(opts.source);
-        let query = RecallQuery {
-            text,
-            as_of: opts.as_of,
-            known_at: opts.known_at,
-        };
-        let chunks = reader
-            .recall(&ctx, query, ContextBudget { max_chunks })
-            .await
-            .map_err(|e| db.inner.epistemic_error(e, &db.name, Some("recalling")))?;
+        let chunks = if record {
+            req.run(&*ledger, &ctx).await
+        } else {
+            req.run_unrecorded(&*ledger, &ctx).await
+        }
+        .map_err(|e| self.epistemic(e, doing))?;
+        let (database, actor, run_id) = self.stamp();
         Ok(RecallOutcome {
-            database: db.name.clone(),
-            actor: db.actor.as_str().to_string(),
-            run_id: ctx.run_id.to_string(),
+            database,
+            actor,
+            run_id,
             ranking,
             chunks: chunks
                 .into_iter()
@@ -197,6 +206,9 @@ mod tests {
             as_of: None,
             known_at: None,
             max_chunks: None,
+            min_tier: None,
+            edge_kind: None,
+            exclude_contested: false,
             source: ProvenanceSource::Manual,
         }
     }
@@ -247,7 +259,7 @@ mod tests {
     async fn blank_text_is_refused_by_name() {
         let db = runtime_at("127.0.0.1:1", GeckoConfig::default()).database("d");
         for text in [None, Some(""), Some("  \t")] {
-            let err = db.recall(present(text)).await.unwrap_err();
+            let err = db.recall(Surface::Http, present(text)).await.unwrap_err();
             assert_eq!(refused_field(err), "text", "{text:?}");
         }
     }
@@ -260,7 +272,7 @@ mod tests {
             ..present(Some("x"))
         };
         assert_eq!(
-            refused_field(db.recall(opts).await.unwrap_err()),
+            refused_field(db.recall(Surface::Http, opts).await.unwrap_err()),
             "max_chunks"
         );
         let at_ceiling = RecallOpts {
@@ -269,7 +281,7 @@ mod tests {
         };
         assert!(
             matches!(
-                db.recall(at_ceiling).await.unwrap_err(),
+                db.recall(Surface::Http, at_ceiling).await.unwrap_err(),
                 RuntimeError::TypeDbUnreachable { .. }
             ),
             "the ceiling itself is accepted and reaches the server"

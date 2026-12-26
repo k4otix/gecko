@@ -2,8 +2,8 @@
 //! detect operations, listed when the config enables cyber.
 
 use gecko_runtime::{
-    ClaimOpts, DetectionVerdict, DispositionOpts, MAX_WINDOW_SECONDS, PrecisionOpts,
-    PrecisionWindow, PromoteClaimOpts, ReviseDispositionOpts, RuntimeError, Visibility,
+    Audience, ClaimOpts, DetectionVerdict, DispositionOpts, MAX_WINDOW_SECONDS, PrecisionOpts,
+    PrecisionWindow, PromoteClaimOpts, ReviseDispositionOpts, RuntimeError,
 };
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::handler::server::wrapper::Parameters;
@@ -12,7 +12,7 @@ use rmcp::{ErrorData, tool, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{GeckoMcp, kebab_value, mcp_method, mcp_visibility, parse_input};
+use super::{GeckoMcp, mcp_visibility, parse_input};
 use crate::result::{err_result, listed_result, ok_result};
 
 /// The lists `cyber_coverage_gaps` cuts to the result limit, main list first.
@@ -35,19 +35,15 @@ pub(crate) struct CyberClaimInput {
     pub(crate) logic_id: String,
     /// The ATT&CK id of the technique it detects (e.g. `T1059.001`).
     pub(crate) technique_id: String,
-    /// How sure, in [0, 1]; an `llm-synthesis` claim stays below 1.
+    /// How sure, in [0, 1]; below 1 unless the evidence cites a successful call.
     pub(crate) confidence: f64,
     /// Memory ids the claim is derived from, each named once. Ids recalled earlier in this
     /// session link the claim to that recall.
     #[serde(default)]
     pub(crate) evidence: Option<Vec<String>>,
-    /// How it was established: `llm-synthesis` (the default) or `external-tool`.
+    /// Who may see it: `private` (the default) or `team`.
     #[serde(default)]
-    #[schemars(extend("enum" = ["llm-synthesis", "external-tool", null]))]
-    pub(crate) method: Option<String>,
-    /// Who may see it: `private` (the default), `team` or `shared`.
-    #[serde(default)]
-    #[schemars(extend("enum" = ["private", "team", "shared", null]))]
+    #[schemars(extend("enum" = ["private", "team", null]))]
     pub(crate) visibility: Option<String>,
 }
 
@@ -64,25 +60,15 @@ pub(crate) struct CyberDispositionInput {
     /// in this session link the verdict to that recall.
     #[serde(default)]
     pub(crate) evidence: Option<Vec<String>>,
-    /// How it was reached: `llm-synthesis` (the default) or `external-tool`.
+    /// Who may see it: `private` (the default) or `team`.
     #[serde(default)]
-    #[schemars(extend("enum" = ["llm-synthesis", "external-tool", null]))]
-    pub(crate) method: Option<String>,
-    /// Who may see it: `private` (the default), `team` or `shared`.
-    #[serde(default)]
-    #[schemars(extend("enum" = ["private", "team", "shared", null]))]
+    #[schemars(extend("enum" = ["private", "team", null]))]
     pub(crate) visibility: Option<String>,
 }
 
 /// The `visibility` argument: absent is private.
-fn visibility(raw: Option<String>) -> Result<Visibility, RuntimeError> {
-    Ok(kebab_value(
-        "visibility",
-        raw,
-        Visibility::from_str,
-        "private, team, shared",
-    )?
-    .unwrap_or(Visibility::Private))
+fn visibility(raw: Option<String>) -> Result<Audience, RuntimeError> {
+    Ok(mcp_visibility(raw)?.unwrap_or(Audience::Private))
 }
 
 /// The arguments of `cyber_promote_claim`.
@@ -91,18 +77,15 @@ fn visibility(raw: Option<String>) -> Result<Visibility, RuntimeError> {
 pub(crate) struct CyberPromoteClaimInput {
     /// The current detection claim to replace.
     pub(crate) belief_id: String,
-    /// How the revised claim was established: `llm-synthesis` or `external-tool`.
-    #[schemars(extend("enum" = ["llm-synthesis", "external-tool"]))]
-    pub(crate) method: String,
-    /// How sure, in [0, 1]; an `llm-synthesis` claim stays below 1.
+    /// How sure, in [0, 1]; below 1 unless the evidence cites a successful call.
     pub(crate) confidence: f64,
     /// Memory ids the revised claim is derived from, each named once.
     #[serde(default)]
     pub(crate) evidence: Option<Vec<String>>,
-    /// Who may see it: `private`, `team` or `shared`; the replaced claim's visibility
-    /// when absent.
+    /// Who may see it: `private` or `team`; the replaced claim's visibility when
+    /// absent.
     #[serde(default)]
-    #[schemars(extend("enum" = ["private", "team", "shared", null]))]
+    #[schemars(extend("enum" = ["private", "team", null]))]
     pub(crate) visibility: Option<String>,
     /// Why the claim is replaced; required and not blank.
     pub(crate) reason: String,
@@ -117,16 +100,13 @@ pub(crate) struct CyberReviseDispositionInput {
     /// The revised verdict.
     #[schemars(extend("enum" = ["true-positive", "false-positive", "benign-true"]))]
     pub(crate) verdict: String,
-    /// How the revised verdict was reached: `llm-synthesis` or `external-tool`.
-    #[schemars(extend("enum" = ["llm-synthesis", "external-tool"]))]
-    pub(crate) method: String,
     /// Memory ids the revised verdict is derived from, each named once.
     #[serde(default)]
     pub(crate) evidence: Option<Vec<String>>,
-    /// Who may see it: `private`, `team` or `shared`; the replaced verdict's
-    /// visibility when absent.
+    /// Who may see it: `private` or `team`; the replaced verdict's visibility when
+    /// absent.
     #[serde(default)]
-    #[schemars(extend("enum" = ["private", "team", "shared", null]))]
+    #[schemars(extend("enum" = ["private", "team", null]))]
     pub(crate) visibility: Option<String>,
     /// Why the verdict is replaced; required and not blank.
     pub(crate) reason: String,
@@ -166,7 +146,7 @@ fn report<T: Serialize>(value: &T, lists: &[&str]) -> CallToolResult {
 impl GeckoMcp {
     /// Lists the live ATT&CK techniques no detection claim holding now covers, each
     /// with its tactics, and coverage by tactic. Counts only the claims the configured
-    /// actor may see: `team` or `shared`, or its own.
+    /// actor may see: `team`, or its own.
     #[tool(
         input_schema = schema_for_type::<CyberReportInput>(),
         annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
@@ -186,8 +166,8 @@ impl GeckoMcp {
 
     /// Lists the detection claims holding now that the synced sensors leave blind,
     /// or that ATT&CK cannot assess, on a declared platform, with what each blind
-    /// analytic lacks. Counts only the claims the configured actor may see: `team` or
-    /// `shared`, or its own.
+    /// analytic lacks. Counts only the claims the configured actor may see: `team`, or
+    /// its own.
     #[tool(
         input_schema = schema_for_type::<CyberReportInput>(),
         annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
@@ -207,7 +187,7 @@ impl GeckoMcp {
 
     /// Orders the ATT&CK log sources to collect so the most blind claims can run,
     /// and lists the claims no log source can fix. Counts only the claims the
-    /// configured actor may see: `team` or `shared`, or its own.
+    /// configured actor may see: `team`, or its own.
     #[tool(
         input_schema = schema_for_type::<CyberReportInput>(),
         annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
@@ -227,8 +207,8 @@ impl GeckoMcp {
 
     /// A detection's true-positive precision from the verdicts holding now that
     /// were recorded within the trailing window; null when there are none. Counts only
-    /// the verdicts the configured actor may see: `team` or `shared`, or its own. Splits
-    /// the counts into `human_verified` (user-stated or axiom), `not_human_verified` and
+    /// the verdicts the configured actor may see: `team`, or its own. Splits
+    /// the counts into `human_verified` (user-stated), `not_human_verified` and
     /// per-tier `by_entrenchment`.
     #[tool(
         input_schema = schema_for_type::<CyberPrecisionInput>(),
@@ -277,15 +257,14 @@ impl GeckoMcp {
             Ok(input) => input,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
-        let parsed = mcp_method(input.method).and_then(|m| Ok((m, visibility(input.visibility)?)));
-        let (method, visibility) = match parsed {
-            Ok(parsed) => parsed,
+        let visibility = match visibility(input.visibility) {
+            Ok(visibility) => visibility,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
         let opts = ClaimOpts {
             logic_id: input.logic_id,
             technique_id: input.technique_id,
-            method,
+            method: None,
             confidence: input.confidence,
             evidence: input.evidence.unwrap_or_default(),
             visibility,
@@ -312,16 +291,15 @@ impl GeckoMcp {
             Ok(input) => input,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
-        let parsed = mcp_method(input.method)
-            .and_then(|m| Ok((m, verdict(input.verdict)?, visibility(input.visibility)?)));
-        let (method, verdict, visibility) = match parsed {
+        let parsed = verdict(input.verdict).and_then(|v| Ok((v, visibility(input.visibility)?)));
+        let (verdict, visibility) = match parsed {
             Ok(parsed) => parsed,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
         let opts = DispositionOpts {
             logic_id: input.logic_id,
             verdict,
-            method,
+            method: None,
             evidence: input.evidence.unwrap_or_default(),
             visibility,
             source: super::tool("cyber_disposition"),
@@ -333,8 +311,8 @@ impl GeckoMcp {
     }
 
     /// Replaces a detection claim by a revised one in one write, keeping its
-    /// lineage, the assumptions you can see and what depends on it; plain `supersede`
-    /// refuses a claim.
+    /// lineage, the assumptions you can see and what depends on it; `end` with a
+    /// successor refuses a claim. The replacement cannot be withdrawn.
     #[tool(
         input_schema = schema_for_type::<CyberPromoteClaimInput>(),
         annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = false)
@@ -347,15 +325,13 @@ impl GeckoMcp {
             Ok(input) => input,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
-        let parsed =
-            mcp_method(Some(input.method)).and_then(|m| Ok((m, mcp_visibility(input.visibility)?)));
-        let (method, visibility) = match parsed {
-            Ok(parsed) => parsed,
+        let visibility = match mcp_visibility(input.visibility) {
+            Ok(visibility) => visibility,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
         let opts = PromoteClaimOpts {
             belief_id: input.belief_id,
-            method,
+            method: None,
             confidence: input.confidence,
             evidence: input.evidence.unwrap_or_default(),
             visibility,
@@ -369,8 +345,8 @@ impl GeckoMcp {
     }
 
     /// Replaces a verdict by a revised one in one write, keeping its lineage,
-    /// precision window and the assumptions you can see that it rests on; plain
-    /// `supersede` refuses a verdict.
+    /// precision window and the assumptions you can see that it rests on; `end`
+    /// with a successor refuses a verdict. The replacement cannot be withdrawn.
     #[tool(
         input_schema = schema_for_type::<CyberReviseDispositionInput>(),
         annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = false)
@@ -383,21 +359,16 @@ impl GeckoMcp {
             Ok(input) => input,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
-        let parsed = mcp_method(Some(input.method)).and_then(|m| {
-            Ok((
-                m,
-                verdict(input.verdict)?,
-                mcp_visibility(input.visibility)?,
-            ))
-        });
-        let (method, verdict, visibility) = match parsed {
+        let parsed =
+            verdict(input.verdict).and_then(|v| Ok((v, mcp_visibility(input.visibility)?)));
+        let (verdict, visibility) = match parsed {
             Ok(parsed) => parsed,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
         let opts = ReviseDispositionOpts {
             belief_id: input.belief_id,
             verdict,
-            method,
+            method: None,
             evidence: input.evidence.unwrap_or_default(),
             visibility,
             reason: input.reason,
@@ -420,18 +391,6 @@ mod tests {
 
     use super::*;
 
-    // A regression guard: the schemas' enums are literals that cannot read the policy.
-    #[test]
-    fn cyber_method_enums_match_agent_methods() {
-        use crate::server::tests::{agent_methods, listed_methods};
-        assert_eq!(listed_methods::<CyberClaimInput>(), agent_methods());
-        assert_eq!(listed_methods::<CyberDispositionInput>(), agent_methods());
-        assert_eq!(listed_methods::<CyberPromoteClaimInput>(), agent_methods());
-        assert_eq!(
-            listed_methods::<CyberReviseDispositionInput>(),
-            agent_methods()
-        );
-    }
     use crate::result::MAX_RESULT_BYTES;
 
     /// A concept id of about 1 KiB, distinct per `n`.

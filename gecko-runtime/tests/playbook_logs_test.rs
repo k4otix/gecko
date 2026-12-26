@@ -110,7 +110,10 @@ async fn a_run_returns_and_announces_its_logs() {
     let db = runtime().database(&name).with_observer(recorder.clone());
 
     db.sync_okf(&bundle(tmp.path())).await.expect("sync");
-    let run = db.run_playbook("playbooks/say", None).await.expect("run");
+    let run = db
+        .run_playbook("playbooks/say", gecko_runtime::RunOpts::cli(false))
+        .await
+        .expect("run");
     assert!(run.execution.success(), "{run:?}");
     assert_eq!(run.execution.output, json!({"ok": true}));
     assert_eq!(run.execution.logs, vec!["hello".to_string()]);
@@ -130,7 +133,10 @@ async fn a_failed_run_returns_and_announces_its_logs() {
     let db = runtime().database(&name).with_observer(recorder.clone());
 
     db.sync_okf(&bundle(tmp.path())).await.expect("sync");
-    let run = db.run_playbook("playbooks/fail", None).await.expect("run");
+    let run = db
+        .run_playbook("playbooks/fail", gecko_runtime::RunOpts::cli(false))
+        .await
+        .expect("run");
     assert!(!run.execution.success(), "{run:?}");
     assert_eq!(run.execution.logs, vec!["before".to_string()]);
     assert!(
@@ -160,7 +166,10 @@ async fn a_failed_runs_streamed_lines_equal_its_logs_once() {
     let db = runtime().database(&name).with_observer(recorder.clone());
 
     db.sync_okf(&bundle(tmp.path())).await.expect("sync");
-    let run = db.run_playbook("playbooks/fail", None).await.expect("run");
+    let run = db
+        .run_playbook("playbooks/fail", gecko_runtime::RunOpts::cli(false))
+        .await
+        .expect("run");
     assert_eq!(run.execution.logs, vec!["before".to_string()]);
     assert_eq!(logged(&recorder.events()), run.execution.logs);
 }
@@ -180,8 +189,8 @@ async fn concurrent_runs_stream_only_their_own_lines() {
     let db2 = rt.database(&name).with_observer(r2.clone());
 
     let (a, b) = tokio::join!(
-        db1.run_playbook("playbooks/say", None),
-        db2.run_playbook("playbooks/fail", None)
+        db1.run_playbook("playbooks/say", gecko_runtime::RunOpts::cli(false)),
+        db2.run_playbook("playbooks/fail", gecko_runtime::RunOpts::cli(false))
     );
     a.expect("say");
     b.expect("fail");
@@ -212,7 +221,10 @@ async fn an_observer_that_wants_no_events_gets_no_logs() {
     let db = runtime().database(&name).with_observer(quiet.clone());
 
     db.sync_okf(&bundle(tmp.path())).await.expect("sync");
-    let run = db.run_playbook("playbooks/say", None).await.expect("run");
+    let run = db
+        .run_playbook("playbooks/say", gecko_runtime::RunOpts::cli(false))
+        .await
+        .expect("run");
     assert_eq!(run.execution.logs, vec!["hello".to_string()]);
     assert!(
         logged(&quiet.0.events()).is_empty(),

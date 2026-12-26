@@ -1,22 +1,22 @@
 //! `Database::rebuild_embeddings`: the needs-rebuild count of a database's belief
-//! embeddings and the rebuild that settles it, both delegated to mem's writer
-//! (invariant 2: only the writer writes the belief tier).
+//! embeddings and the rebuild that settles it, both delegated to the ledger
+//! (invariant 2: only the ledger writes the belief tier).
 
 use std::sync::Arc;
 
+use chrono::Utc;
 use gecko_engine::db::RouterGraphStore;
-use gecko_extension_api::GraphStore;
-use mem_gecko::{EmbeddingRebuild, EmbeddingStatus};
+use gecko_ledger::{BeliefEdgeRegistry, EmbeddingRebuild, EmbeddingStatus};
 use serde::{Deserialize, Serialize};
 
 use crate::Database;
 use crate::error::RuntimeError;
-use crate::ops::build_epistemic_writer;
+use crate::ops::build_ledger;
 
 /// How to rebuild.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RebuildOpts {
-    /// Re-embed every live belief, not only those missing an embedding or holding
+    /// Re-embed every belief that holds or may hold later, not only those missing an embedding or holding
     /// another model's.
     pub force: bool,
     /// Count what a rebuild would change and write nothing.
@@ -57,25 +57,23 @@ impl Database {
             .graph_handle()
             .await
             .map_err(|e| self.inner.db_error(e, Some(doing)))?;
-        let store: Arc<dyn GraphStore> = Arc::new(RouterGraphStore::from_handle(handle));
-        let writer = build_epistemic_writer(
-            store,
-            &self.inner,
-            mem_gecko::BeliefEdgeRegistry::default(),
-            self.write_policy,
-        )
-        .await?;
+        let store = Arc::new(RouterGraphStore::from_handle(handle));
+        gecko_ledger::require_head(&*store)
+            .await
+            .map_err(|e| self.read_error(e, doing))?;
+        let ledger = build_ledger(store, &self.inner, BeliefEdgeRegistry::default()).await?;
         let (embedder, _) = self.inner.resources.embedder(&self.inner.cfg).await?;
-        let status = writer
-            .embedding_status(embedder.model_id())
+        let now = Utc::now();
+        let status = ledger
+            .embedding_status(embedder.model_id(), now)
             .await
             .map_err(|e| self.read_error(e, doing))?;
         let rebuilt = if opts.dry_run {
             None
         } else {
             Some(
-                writer
-                    .rebuild_embeddings(opts.force)
+                ledger
+                    .rebuild_embeddings(opts.force, now)
                     .await
                     .map_err(|e| self.inner.epistemic_error(e, &self.name, Some(doing)))?,
             )

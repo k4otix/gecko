@@ -807,9 +807,9 @@ pub(crate) mod tests {
         assert_shape(
             &SchemaInitOutcome {
                 database: "d".into(),
-                extensions: vec!["mem-gecko".into(), "cyber-gecko".into()],
+                extensions: vec!["mem".into(), "cyber-gecko".into()],
             },
-            json!({ "database": "d", "extensions": ["mem-gecko", "cyber-gecko"] }),
+            json!({ "database": "d", "extensions": ["mem", "cyber-gecko"] }),
         );
     }
 }

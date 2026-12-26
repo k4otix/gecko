@@ -696,9 +696,10 @@ impl Model {
         } else {
             Method::LlmSynthesis
         });
-        valid(
+        allowed(
             method != Method::LlmSynthesis || draft.confidence.is_none_or(|c| c < 1.0),
             Rule::LlmConfidenceBelowOne,
+            "confidence",
         )?;
         Ok(method)
     }

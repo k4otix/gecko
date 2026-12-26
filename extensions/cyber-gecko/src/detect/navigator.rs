@@ -180,9 +180,7 @@ fn used(cell: &MatrixCell) -> bool {
 fn comment(cell: &MatrixCell) -> String {
     let mut parts = vec![status_label(cell.status).to_string()];
     if let Some(strongest) = &cell.strongest {
-        let tier = strongest
-            .entrenchment
-            .map_or("no entrenchment", |e| e.as_str());
+        let tier = strongest.entrenchment.as_str();
         parts.push(match strongest.confidence {
             Some(c) => format!("{tier} {c:.2}"),
             None => tier.to_string(),
@@ -360,7 +358,8 @@ pub fn layer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gecko_extension_api::{ClaimsBasis, Entrenchment};
+    use gecko_extension_api::ClaimsBasis;
+    use gecko_extension_api::ledger::Tier;
     use serde_json::{Value, json};
 
     fn cell(id: &str, attack_id: Option<&str>, status: CellStatus) -> MatrixCell {
@@ -385,7 +384,7 @@ mod tests {
         let strongest = ClaimCell {
             belief_id: "b".into(),
             logic_id: "l".into(),
-            entrenchment: Some(Entrenchment::UserStated),
+            entrenchment: Tier::UserStated,
             confidence: Some(0.9),
         };
         MatrixCell {

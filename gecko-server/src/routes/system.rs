@@ -42,8 +42,13 @@ const fn with_typedb_errors<const N: usize, const M: usize>(
     out
 }
 
-const SCHEMA_INIT_ERRORS: [&str; 7] =
-    with_typedb_errors(["INVALID_INPUT", "CONFLICT", "CONFIG_ERROR", "SCHEMA_ERROR"]);
+const SCHEMA_INIT_ERRORS: [&str; 8] = with_typedb_errors([
+    "INVALID_INPUT",
+    "CONFLICT",
+    "CONFIG_ERROR",
+    "SCHEMA_ERROR",
+    "SCHEMA_MISSING",
+]);
 
 const DROP_ERRORS: [&str; 6] =
     with_typedb_errors(["INVALID_INPUT", "CONFLICT", "RESERVED_DATABASE"]);
@@ -80,7 +85,7 @@ pub struct Health {
 /// Adds the system and database routes to `r`.
 pub fn routes(r: ApiRouter) -> ApiRouter {
     r.get(
-        "/api/v0/health",
+        "/api/v1/health",
         Op {
             id: "health",
             summary: "The server's version and configuration; needs no TypeDB",
@@ -90,7 +95,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         health,
     )
     .get(
-        "/api/v0/doctor",
+        "/api/v1/doctor",
         Op {
             id: "doctor",
             summary: "Run the environment checks",
@@ -100,7 +105,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         doctor,
     )
     .get(
-        "/api/v0/databases",
+        "/api/v1/databases",
         Op {
             id: "listDatabases",
             summary: "List the databases on the TypeDB server",
@@ -110,7 +115,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         databases,
     )
     .post(
-        "/api/v0/databases/{db}/schema-init",
+        "/api/v1/databases/{db}/schema-init",
         Op {
             id: "schemaInit",
             summary: "Create the database if absent and apply the core and extension schemas",
@@ -120,7 +125,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         schema_init,
     )
     .delete(
-        "/api/v0/databases/{db}",
+        "/api/v1/databases/{db}",
         Op {
             id: "dropDatabase",
             summary: "Delete the database; deleting an absent one is a no-op",
@@ -130,7 +135,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         drop_database,
     )
     .get(
-        "/api/v0/db/{db}/status",
+        "/api/v1/db/{db}/status",
         Op {
             id: "status",
             summary: "The bundles synced into the database",
@@ -140,7 +145,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         status,
     )
     .get(
-        "/api/v0/db/{db}/watermark",
+        "/api/v1/db/{db}/watermark",
         Op {
             id: "watermark",
             summary: "An opaque token that changes exactly when the database's knowledge changes",
@@ -298,7 +303,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_answers_without_typedb() {
-        let a = send(state(), authed(Method::GET, "/api/v0/health")).await;
+        let a = send(state(), authed(Method::GET, "/api/v1/health")).await;
         assert_eq!(a.status, 200, "{}", a.body);
         assert_eq!(a.body["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(a.body["extensions"], serde_json::json!([]));
@@ -325,7 +330,7 @@ mod tests {
             );
         let a = send(
             state().with_roots(roots),
-            authed(Method::GET, "/api/v0/health"),
+            authed(Method::GET, "/api/v1/health"),
         )
         .await;
         assert_eq!(a.status, 200, "{}", a.body);
@@ -349,7 +354,7 @@ mod tests {
             },
             ..GeckoConfig::default()
         };
-        let a = send(state_over(gecko_cfg), authed(Method::GET, "/api/v0/health")).await;
+        let a = send(state_over(gecko_cfg), authed(Method::GET, "/api/v1/health")).await;
         assert_eq!(a.status, 200, "{}", a.body);
         assert_eq!(
             a.body["extensions"],
@@ -359,7 +364,7 @@ mod tests {
 
     #[tokio::test]
     async fn databases_without_typedb_is_503() {
-        let a = send(state(), authed(Method::GET, "/api/v0/databases")).await;
+        let a = send(state(), authed(Method::GET, "/api/v1/databases")).await;
         assert_eq!(
             (a.status, code(&a)),
             (503, "TYPEDB_UNREACHABLE"),
@@ -370,7 +375,7 @@ mod tests {
 
     #[tokio::test]
     async fn doctor_answers_a_report() {
-        let a = send(state(), authed(Method::GET, "/api/v0/doctor")).await;
+        let a = send(state(), authed(Method::GET, "/api/v1/doctor")).await;
         assert_eq!(a.status, 200, "{}", a.body);
         assert_eq!(a.body["checks"][0]["name"], "config");
         assert!(a.body["ok"].is_boolean());
@@ -385,7 +390,7 @@ mod tests {
             .unwrap();
         let a = send(
             state.clone(),
-            authed(Method::POST, "/api/v0/databases/held_db/schema-init"),
+            authed(Method::POST, "/api/v1/databases/held_db/schema-init"),
         )
         .await;
         assert_eq!((a.status, code(&a)), (409, "CONFLICT"), "{}", a.body);
@@ -404,7 +409,7 @@ mod tests {
             .unwrap();
         let a = send(
             state.clone(),
-            authed(Method::DELETE, "/api/v0/databases/held_db"),
+            authed(Method::DELETE, "/api/v1/databases/held_db"),
         )
         .await;
         assert_eq!((a.status, code(&a)), (409, "CONFLICT"), "{}", a.body);
@@ -415,7 +420,7 @@ mod tests {
         let state = state();
         let a = send(
             state.clone(),
-            authed(Method::POST, "/api/v0/databases/free_db/schema-init"),
+            authed(Method::POST, "/api/v1/databases/free_db/schema-init"),
         )
         .await;
         assert_eq!(
@@ -429,7 +434,7 @@ mod tests {
 
     #[tokio::test]
     async fn deleting_gecko_is_reserved_before_any_connection() {
-        let a = send(state(), authed(Method::DELETE, "/api/v0/databases/gecko")).await;
+        let a = send(state(), authed(Method::DELETE, "/api/v1/databases/gecko")).await;
         assert_eq!(
             (a.status, code(&a)),
             (403, "RESERVED_DATABASE"),
@@ -441,10 +446,10 @@ mod tests {
     #[tokio::test]
     async fn database_routes_refuse_view_as() {
         for (method, path) in [
-            (Method::POST, "/api/v0/databases/d/schema-init?view_as=x"),
-            (Method::DELETE, "/api/v0/databases/d?view_as=x"),
-            (Method::GET, "/api/v0/db/d/status?view_as=x"),
-            (Method::GET, "/api/v0/db/d/watermark?view_as=x"),
+            (Method::POST, "/api/v1/databases/d/schema-init?view_as=x"),
+            (Method::DELETE, "/api/v1/databases/d?view_as=x"),
+            (Method::GET, "/api/v1/db/d/status?view_as=x"),
+            (Method::GET, "/api/v1/db/d/watermark?view_as=x"),
         ] {
             let a = send(state(), authed(method.clone(), path)).await;
             assert_eq!(
@@ -461,7 +466,7 @@ mod tests {
         for method in [Method::GET, Method::POST, Method::DELETE] {
             let a = send(
                 state(),
-                req(method.clone(), "/api/v0/nowhere")
+                req(method.clone(), "/api/v1/nowhere")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -472,7 +477,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_app_answers_a_preflight_to_an_unknown_path_with_200() {
-        let request = req(Method::OPTIONS, "/api/v0/nowhere")
+        let request = req(Method::OPTIONS, "/api/v1/nowhere")
             .header(header::ORIGIN, STUDIO)
             .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
             .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization")
@@ -488,9 +493,9 @@ mod tests {
 
     #[tokio::test]
     async fn the_app_answers_unknown_routes_and_methods_with_envelopes() {
-        let a = send(state(), authed(Method::GET, "/api/v0/nowhere")).await;
+        let a = send(state(), authed(Method::GET, "/api/v1/nowhere")).await;
         assert_eq!((a.status, code(&a)), (404, "ROUTE_NOT_FOUND"));
-        let a = send(state(), authed(Method::DELETE, "/api/v0/health")).await;
+        let a = send(state(), authed(Method::DELETE, "/api/v1/health")).await;
         assert_eq!((a.status, code(&a)), (405, "METHOD_NOT_ALLOWED"));
     }
 
@@ -499,13 +504,13 @@ mod tests {
         let routes = crate::registered_routes();
         let doc = crate::openapi();
         for (method, path) in [
-            (Method::GET, "/api/v0/health"),
-            (Method::GET, "/api/v0/doctor"),
-            (Method::GET, "/api/v0/databases"),
-            (Method::POST, "/api/v0/databases/{db}/schema-init"),
-            (Method::DELETE, "/api/v0/databases/{db}"),
-            (Method::GET, "/api/v0/db/{db}/status"),
-            (Method::GET, "/api/v0/db/{db}/watermark"),
+            (Method::GET, "/api/v1/health"),
+            (Method::GET, "/api/v1/doctor"),
+            (Method::GET, "/api/v1/databases"),
+            (Method::POST, "/api/v1/databases/{db}/schema-init"),
+            (Method::DELETE, "/api/v1/databases/{db}"),
+            (Method::GET, "/api/v1/db/{db}/status"),
+            (Method::GET, "/api/v1/db/{db}/watermark"),
         ] {
             assert!(
                 routes.iter().any(|(m, p)| *m == method && *p == path),

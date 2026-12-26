@@ -27,7 +27,7 @@ async fn get(name: &str, tail: &str) -> (u16, Value) {
     send(
         state(ServerConfig::default()),
         Method::GET,
-        &format!("/api/v0/db/{name}/{tail}"),
+        &format!("/api/v1/db/{name}/{tail}"),
         None,
     )
     .await
@@ -230,7 +230,7 @@ async fn a_stix_object_reports_its_entity_type() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cyber_claim_is_a_linked_belief_by_visibility() {
     use common::{BUNDLE, cyber_runtime, file};
-    use gecko_runtime::{ClaimOpts, DerivationMethod, ProvenanceSource};
+    use gecko_runtime::{Audience, ClaimOpts, Method as BeliefMethod, ProvenanceSource, Surface};
 
     let logic = "detections/encoded_powershell";
     let root = tempfile::tempdir().unwrap();
@@ -245,14 +245,14 @@ async fn a_cyber_claim_is_a_linked_belief_by_visibility() {
         .await
         .expect("sync the sample detections");
     let claim = db
-        .mem_session()
+        .mem_session(Surface::Http)
         .claim(ClaimOpts {
             logic_id: logic.into(),
             technique_id: "T1059".into(),
-            method: DerivationMethod::ExternalTool,
+            method: Some(BeliefMethod::ExternalTool),
             confidence: 0.8,
             evidence: vec![],
-            visibility: gecko_runtime::Visibility::Private,
+            visibility: Audience::Private,
             source: ProvenanceSource::Tool {
                 name: "cyber_claim".into(),
             },

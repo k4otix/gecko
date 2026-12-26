@@ -49,7 +49,7 @@ fn query_view_as(query: Option<&str>) -> Option<String> {
 /// High-frequency Studio poll routes whose successful responses log at `debug`
 /// rather than `info`.
 fn is_poll_request(method: &str, path: &str) -> bool {
-    method == "GET" && (path == "/api/v0/jobs" || path.ends_with("/watermark"))
+    method == "GET" && (path == "/api/v1/jobs" || path.ends_with("/watermark"))
 }
 
 /// Logs every HTTP request as a structured `http.request` event inside an `http`
@@ -185,21 +185,21 @@ mod logging_tests {
 
         let ok_req = Request::builder()
             .method(Method::GET)
-            .uri("/api/v0/health")
+            .uri("/api/v1/health")
             .header(header::HOST, "127.0.0.1:7429")
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .body(Body::empty())
             .unwrap();
         let bad_query_req = Request::builder()
             .method(Method::GET)
-            .uri("/api/v0/health?view_as=agent%3Aclaude")
+            .uri("/api/v1/health?view_as=agent%3Aclaude")
             .header(header::HOST, "127.0.0.1:7429")
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .body(Body::empty())
             .unwrap();
         let unauth_req = Request::builder()
             .method(Method::GET)
-            .uri("/api/v0/health")
+            .uri("/api/v1/health")
             .header(header::HOST, "127.0.0.1:7429")
             .body(Body::empty())
             .unwrap();
@@ -229,7 +229,7 @@ mod logging_tests {
             .find(|r| r["message"] == "http.request" && r["fields"]["status"] == 200)
             .expect("200 http.request log");
         assert_eq!(ok_log["fields"]["method"], "GET");
-        assert_eq!(ok_log["fields"]["path"], "/api/v0/health");
+        assert_eq!(ok_log["fields"]["path"], "/api/v1/health");
         assert!(ok_log["fields"].get("error_code").is_none());
 
         let bad_log = records
@@ -257,14 +257,14 @@ mod logging_tests {
 
         let ok_jobs = Request::builder()
             .method(Method::GET)
-            .uri("/api/v0/jobs")
+            .uri("/api/v1/jobs")
             .header(header::HOST, "127.0.0.1:7429")
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .body(Body::empty())
             .unwrap();
         let unauth_jobs = Request::builder()
             .method(Method::GET)
-            .uri("/api/v0/jobs")
+            .uri("/api/v1/jobs")
             .header(header::HOST, "127.0.0.1:7429")
             .body(Body::empty())
             .unwrap();
@@ -311,10 +311,10 @@ mod logging_tests {
             let span = info_span!(
                 "http",
                 method = "POST",
-                path = "/api/v0/db/db/memory/beliefs"
+                path = "/api/v1/db/db/memory/beliefs"
             );
             let res = crate::routes::run_held(guard, async {
-                info!(op = "derive", "mem.write");
+                info!(op = "assert", "mem.write");
                 Ok::<_, gecko_runtime::RuntimeError>(serde_json::json!({"ok": true}))
             })
             .instrument(span)
@@ -328,6 +328,6 @@ mod logging_tests {
         let record: Value = serde_json::from_str(raw.lines().next().expect("event")).unwrap();
         assert_eq!(record["message"], "mem.write");
         assert_eq!(record["span"]["method"], "POST");
-        assert_eq!(record["span"]["path"], "/api/v0/db/db/memory/beliefs");
+        assert_eq!(record["span"]["path"], "/api/v1/db/db/memory/beliefs");
     }
 }

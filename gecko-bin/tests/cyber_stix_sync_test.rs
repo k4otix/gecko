@@ -20,7 +20,7 @@ use gecko_engine::db::graph_store::RouterGraphStore;
 use gecko_engine::db::router::TypeDbRouter;
 use gecko_engine::extension::GeckoExtension;
 use gecko_engine::syncer::bundle::{SyncResult, sync_bundle, sync_bundle_with};
-use mem_gecko::MemGecko;
+use gecko_ledger::{BeliefEdgeRegistry, ExtensionFragment, Ledger};
 use typedb_driver::Transaction;
 use typedb_driver::answer::ConceptRow;
 use typedb_driver::concept::Value;
@@ -169,24 +169,19 @@ async fn stix_sync_persists_typed_attributes_and_backbone() {
     let test_db = TestDb::new("gecko_test_stix");
     let mut db = test_db.router();
 
-    // Apply core + mem + cyber schema.
+    // Apply the core, ledger and cyber schemas.
     let core_schema = include_str!("../../core/gecko-engine/schema/core_schema.tql");
     db.apply_schema(core_schema)
         .await
         .expect("apply core schema");
-    for ext in [
-        Box::new(MemGecko::new()) as Box<dyn GeckoExtension>,
-        Box::new(CyberGecko::new()),
-    ] {
-        db.apply_schema(ext.schema())
-            .await
-            .unwrap_or_else(|e| panic!("apply {} schema: {e}", ext.name()));
+    for schema in [gecko_ledger::SCHEMA, CyberGecko::new().schema()] {
+        db.apply_schema(schema).await.expect("a schema applies");
     }
 
     // Map the STIX bundle and sync it through the record path.
     let (manifest, rels) = to_okf(BUNDLE).expect("to_okf");
     let writes = cyber_post_sync(&rels);
-    sync_bundle(&mut db, &manifest, &writes, mem_gecko::BELIEF_TIER_ROOTS)
+    sync_bundle(&mut db, &manifest, &writes, gecko_ledger::TIER_ROOTS)
         .await
         .expect("sync_bundle");
 
@@ -282,7 +277,7 @@ async fn stix_sync_persists_typed_attributes_and_backbone() {
     );
 
     // Re-syncing the same bundle is idempotent: relation counts do not change.
-    sync_bundle(&mut db, &manifest, &writes, mem_gecko::BELIEF_TIER_ROOTS)
+    sync_bundle(&mut db, &manifest, &writes, gecko_ledger::TIER_ROOTS)
         .await
         .expect("second sync_bundle");
     let tx = db.begin_read().await.expect("begin read after resync");
@@ -341,13 +336,8 @@ async fn apply_cyber_schema(db: &mut gecko_engine::db::router::TypeDbRouter) {
     ))
     .await
     .expect("apply core schema");
-    for ext in [
-        Box::new(MemGecko::new()) as Box<dyn GeckoExtension>,
-        Box::new(CyberGecko::new()),
-    ] {
-        db.apply_schema(ext.schema())
-            .await
-            .unwrap_or_else(|e| panic!("apply {} schema: {e}", ext.name()));
+    for schema in [gecko_ledger::SCHEMA, CyberGecko::new().schema()] {
+        db.apply_schema(schema).await.expect("a schema applies");
     }
 }
 
@@ -367,7 +357,7 @@ async fn stix_sync_links_tool_uses_and_records_unmodeled_shapes_as_links() {
         &mut db,
         &manifest,
         &cyber_post_sync(&rels),
-        mem_gecko::BELIEF_TIER_ROOTS,
+        gecko_ledger::TIER_ROOTS,
     )
     .await
     .expect("sync_bundle");
@@ -456,7 +446,7 @@ async fn sync_stix(db: &mut TypeDbRouter, stix: &str) -> SyncResult {
         &manifest,
         &cyber_post_sync(&rels),
         Some(&StixLinkResync(&rels)),
-        mem_gecko::BELIEF_TIER_ROOTS,
+        gecko_ledger::TIER_ROOTS,
     )
     .await
     .expect("sync_bundle")
@@ -1020,7 +1010,7 @@ async fn a_database_synced_by_the_previous_adapter_is_retyped() {
         target_id: concept_id(attack::TECHNIQUE_STIX_ID),
         link_text: "detects".to_string(),
     });
-    sync_bundle(&mut db, &previous, &[], mem_gecko::BELIEF_TIER_ROOTS)
+    sync_bundle(&mut db, &previous, &[], gecko_ledger::TIER_ROOTS)
         .await
         .expect("seed with the previous adapter's shape");
     {
@@ -1285,7 +1275,7 @@ async fn upgrading_from_mapping_2_leaves_no_untyped_subtechnique_or_revocation_l
             link_text: r.rel_type.clone(),
         });
     }
-    sync_bundle(&mut db, &previous, &[], mem_gecko::BELIEF_TIER_ROOTS)
+    sync_bundle(&mut db, &previous, &[], gecko_ledger::TIER_ROOTS)
         .await
         .expect("seed with mapping 2's shape");
     let untyped = r#"match $l isa concept-link, has link-text $t;
@@ -1422,7 +1412,7 @@ async fn stix_full_bundle_resync_is_stable() {
         &mut db,
         &cyber_gecko::sensors::to_okf(&sensor_file, cyber_gecko::sensors::DEFAULT_BUNDLE_NAME),
         &[],
-        mem_gecko::BELIEF_TIER_ROOTS,
+        gecko_ledger::TIER_ROOTS,
     )
     .await
     .expect("sync the sensor file");
@@ -1441,21 +1431,19 @@ async fn stix_full_bundle_resync_is_stable() {
     )
     .expect("write playbook");
     let playbooks = gecko_engine::okf::parser::parse_bundle(dir.path()).expect("parse playbooks");
-    sync_bundle(&mut db, &playbooks, &[], mem_gecko::BELIEF_TIER_ROOTS)
+    sync_bundle(&mut db, &playbooks, &[], gecko_ledger::TIER_ROOTS)
         .await
         .expect("sync playbooks");
 
     let store = Arc::new(RouterGraphStore::new(Arc::new(tokio::sync::Mutex::new(
         test_db.router(),
     ))));
-    let registry = mem_gecko::BeliefEdgeRegistry::from_extensions(
-        CORE_SCHEMA,
-        &[mem_gecko::extension(), cyber_gecko::extension()],
-    )
-    .expect("belief-edge registry");
-    let mem =
-        Arc::new(mem_gecko::MemWriter::without_embedder(store.clone()).with_belief_edges(registry));
-    let edges = mem
+    let registry =
+        BeliefEdgeRegistry::build(CORE_SCHEMA, &[ExtensionFragment::of(&CyberGecko::new())])
+            .expect("belief-edge registry");
+    let ledger = Arc::new(Ledger::new(store.clone(), None).with_belief_edges(registry));
+    ledger.init().await.expect("the ledger's head");
+    let edges = ledger
         .edge_writer_for("cyber-gecko")
         .expect("cyber-gecko declares belief edges");
     let ctx = gecko_extension_api::RunContext::new(
@@ -1482,7 +1470,7 @@ async fn stix_full_bundle_resync_is_stable() {
         let claim = call(
             "claim",
             serde_json::json!({ "logic_id": logic_id, "technique_id": technique,
-                                "method": "external-tool", "confidence": 0.9 }),
+                                "confidence": 0.9 }),
         );
         tokio::task::spawn_blocking(claim)
             .await
@@ -1669,13 +1657,8 @@ async fn repeated_sros_become_one_typed_relation() {
     let test_db = TestDb::new("gecko_test_stix_dup_sro");
     let mut db = test_db.router();
     db.apply_schema(CORE_SCHEMA).await.expect("core schema");
-    for ext in [
-        Box::new(MemGecko::new()) as Box<dyn GeckoExtension>,
-        Box::new(CyberGecko::new()),
-    ] {
-        db.apply_schema(ext.schema())
-            .await
-            .unwrap_or_else(|e| panic!("apply {} schema: {e}", ext.name()));
+    for schema in [gecko_ledger::SCHEMA, CyberGecko::new().schema()] {
+        db.apply_schema(schema).await.expect("a schema applies");
     }
 
     // The same `uses` SRO appears twice under different relationship ids.
@@ -1692,7 +1675,7 @@ async fn repeated_sros_become_one_typed_relation() {
 
     let (manifest, rels) = to_okf(&bundle.to_string()).expect("to_okf");
     let writes = cyber_post_sync(&rels);
-    sync_bundle(&mut db, &manifest, &writes, mem_gecko::BELIEF_TIER_ROOTS)
+    sync_bundle(&mut db, &manifest, &writes, gecko_ledger::TIER_ROOTS)
         .await
         .expect("sync_bundle");
     let tx = db.begin_read().await.expect("begin read");
@@ -1942,7 +1925,7 @@ async fn a_resync_keeps_uses_of_sources_outside_the_bundle() {
         &other,
         &cyber_post_sync(&other_rels),
         Some(&StixLinkResync(&other_rels)),
-        mem_gecko::BELIEF_TIER_ROOTS,
+        gecko_ledger::TIER_ROOTS,
     )
     .await
     .expect("sync the other bundle");

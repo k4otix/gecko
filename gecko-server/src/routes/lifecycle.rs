@@ -20,7 +20,7 @@ const JOB_ERRORS: [&str; 3] = ["CONFLICT", "TOO_MANY_JOBS", "SHUTTING_DOWN"];
 /// Adds the lifecycle routes to `r`.
 pub fn routes(r: ApiRouter) -> ApiRouter {
     r.post(
-        "/api/v0/typedb/up",
+        "/api/v1/typedb/up",
         Op {
             id: "typedbUp",
             summary: "Bring TypeDB up for the configured run mode, as a job",
@@ -30,7 +30,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         up,
     )
     .post(
-        "/api/v0/typedb/down",
+        "/api/v1/typedb/down",
         Op {
             id: "typedbDown",
             summary: "Tear TypeDB down for the configured run mode, as a job; refused while \
@@ -41,7 +41,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         down,
     )
     .post(
-        "/api/v0/model/fetch",
+        "/api/v1/model/fetch",
         Op {
             id: "modelFetch",
             summary: "Stage the configured embedding model at the configured path, as a job; \

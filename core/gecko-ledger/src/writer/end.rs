@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use gecko_extension_api::ledger::{Audience, Draft, EndRequest, Ended, Tier, UnderminedBeliefs};
+use gecko_extension_api::validation::{restatement_refusal, successor_start_refusal};
 use gecko_extension_api::{
     DateTime, EdgeId, EndedBelief, EndedState, EpistemicError, GraphReader, GraphWrite, MemId,
     MissingIds, PendingObservation, RunContext,
@@ -32,8 +33,10 @@ impl Ledger {
         req: EndRequest,
         handover: Option<Handover<'_>>,
     ) -> Result<Ended> {
-        if req.same_claim && (req.successor.is_none() || req.effective_at.is_some()) {
-            return invalid("same_claim needs a successor and no effective_at");
+        if let Some(refusal) =
+            restatement_refusal(req.same_claim, req.successor.is_some(), req.effective_at)
+        {
+            return invalid(refusal);
         }
         let successor = req
             .successor
@@ -79,14 +82,8 @@ struct Successor {
 impl Successor {
     /// Checks 3 and 4, which read nothing.
     fn check(ctx: &RunContext, draft: Draft, effective_at: Option<DateTime>) -> Result<Self> {
-        if let (Some(from), Some(at)) = (draft.valid_from, effective_at)
-            && from != at
-        {
-            return invalid(format!(
-                "the successor starts at the effective time {}, not at valid_from {}",
-                at.to_rfc3339(),
-                from.to_rfc3339()
-            ));
+        if let Some(refusal) = successor_start_refusal(draft.valid_from, effective_at) {
+            return invalid(refusal);
         }
         Ok(Self {
             id: mint("mem/bel"),

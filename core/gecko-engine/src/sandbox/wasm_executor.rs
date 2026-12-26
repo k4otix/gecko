@@ -216,7 +216,8 @@ fn read_guest_str(mem: &[u8], ptr: u32, len: u32, max: usize) -> Result<&str, Re
 }
 
 /// Decodes a host call's args as the guest wrote them: at most [`MAX_ARGS_JSON_LEN`]
-/// bytes of UTF-8 JSON.
+/// bytes of UTF-8 JSON. The guest writes compact JSON with sorted keys, so the value serializes
+/// to the very text it sent, which is what an observation's digest is taken of.
 #[doc(hidden)]
 pub fn decode_guest_args(bytes: &[u8]) -> Result<serde_json::Value, String> {
     const WHAT: &str = "the args JSON";
@@ -1757,6 +1758,17 @@ gecko.callExtension("t", "f", {});
             decode_guest_args(br#"{"a":1}"#),
             Ok(serde_json::json!({ "a": 1 }))
         );
+    }
+
+    proptest::proptest! {
+        /// catches: a number the parse rounds, so that an extension is called with other
+        /// arguments than the guest sent and their digest is of another text.
+        #[test]
+        fn decoded_args_have_the_text_the_guest_sent(bits in proptest::num::u64::ANY) {
+            let sent = serde_json::json!({ "x": f64::from_bits(bits) }).to_string();
+            let read = decode_guest_args(sent.as_bytes()).expect("valid args");
+            proptest::prop_assert_eq!(read.to_string(), sent);
+        }
     }
 
     /// The quote inside an `InvalidOutput` refusal that starts with `NOT_JSON_PREFIX`.

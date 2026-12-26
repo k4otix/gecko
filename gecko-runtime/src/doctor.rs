@@ -183,7 +183,7 @@ fn load_config_lenient(path: &Path) -> LoadedConfig {
                 let recall = cfg
                     .semantic_index
                     .enabled
-                    .then(|| cfg.semantic_index.vector_recall().err())
+                    .then(|| cfg.semantic_index.thresholds().err())
                     .flatten();
                 match (refused, recall) {
                     (Some(e), _) => loaded(cfg, ConfigState::Refused(e.to_string())),
@@ -528,21 +528,18 @@ fn configured_model_id(cfg: &GeckoConfig) -> Option<String> {
     }
 }
 
-/// The `schema` attribute labels whose absence from a database marks a schema that
-/// predates native recall.
-const NATIVE_RECALL_LABELS: [&str; 2] = ["belief-embedding", "embedding-model"];
-
 /// What one database's embeddings need.
 enum IndexNeed {
     /// Nothing, or the database carries no belief schema.
     Nothing,
     /// A rebuild of the counted beliefs.
-    Rebuild(mem_gecko::EmbeddingStatus),
+    Rebuild(gecko_ledger::EmbeddingStatus),
     /// Only embeddings of beliefs no longer live: ordinary use leaves them, and a
     /// rebuild prunes them.
     Prunable(u64),
-    /// The mem schema applied before native recall: re-apply it first.
-    SchemaReapply,
+    /// The database holds the memory of an earlier version, which must be imported into
+    /// a new one.
+    Import,
 }
 
 /// What `database` needs, read-only. `Err` is a read that failed for another reason.
@@ -558,21 +555,28 @@ async fn index_need(
         .await
         .map_err(|e| e.to_string())?;
     let store = gecko_engine::db::RouterGraphStore::from_handle(handle);
-    let writer = mem_gecko::MemWriter::without_embedder(Arc::new(store));
-    match writer.embedding_status(model).await {
+    let ledger = gecko_ledger::Ledger::new(Arc::new(store), None);
+    match ledger.embedding_status(model, chrono::Utc::now()).await {
         Ok(status) if status.missing + status.mismatched > 0 => Ok(IndexNeed::Rebuild(status)),
         Ok(status) if status.stale > 0 => Ok(IndexNeed::Prunable(status.stale)),
         Ok(_) => Ok(IndexNeed::Nothing),
-        Err(EpistemicError::SchemaMismatch {
-            label: Some(label), ..
-        }) if NATIVE_RECALL_LABELS.contains(&label.as_str()) => Ok(IndexNeed::SchemaReapply),
-        Err(EpistemicError::SchemaMismatch { .. }) => Ok(IndexNeed::Nothing),
-        Err(e) => Err(e.to_string()),
+        // The earlier memory shares some type names with the ledger, so what the server says
+        // of the query on it is not always that a type is missing.
+        Err(e) => {
+            let schema = conn.router(database).database_schema().await;
+            if crate::ops::holds_earlier_memory(&schema.map_err(|e| e.to_string())?) {
+                return Ok(IndexNeed::Import);
+            }
+            match e {
+                EpistemicError::SchemaMismatch { .. } => Ok(IndexNeed::Nothing),
+                e => Err(e.to_string()),
+            }
+        }
     }
 }
 
 /// `index`: whether semantic recall is enabled, and which databases hold beliefs
-/// that need `gecko index rebuild` (or a schema re-apply first). Reads every
+/// that need `gecko index rebuild`, or to be imported first. Reads every
 /// database, `gecko` included, and writes nothing. Never FAILs: an unreachable
 /// server is skipped, since the `typedb` check already reports it.
 async fn check_index(cfg: &GeckoConfig, conn: &ConnectionOpts) -> CheckResult {
@@ -620,7 +624,7 @@ async fn check_index(cfg: &GeckoConfig, conn: &ConnectionOpts) -> CheckResult {
 }
 
 /// The `index` result for each database's outcome: Warn when any needs a rebuild or
-/// a schema re-apply, or could not be read; Ok otherwise, noting any embeddings a
+/// an import, or could not be read; Ok otherwise, noting any embeddings a
 /// rebuild would prune.
 fn index_result(enabled: &str, outcomes: Vec<(String, Result<IndexNeed, String>)>) -> CheckResult {
     let mut lines = Vec::new();
@@ -636,8 +640,8 @@ fn index_result(enabled: &str, outcomes: Vec<(String, Result<IndexNeed, String>)
                 "{database}: missing {}, other model {}, stale {} — run gecko index rebuild --database {database}",
                 s.missing, s.mismatched, s.stale
             )),
-            Ok(IndexNeed::SchemaReapply) => lines.push(format!(
-                "{database}: schema predates native recall — run gecko schema-init, then gecko index rebuild --database {database}"
+            Ok(IndexNeed::Import) => lines.push(format!(
+                "{database}: holds the memory of an earlier version — move it into a new database with gecko-ledger-import"
             )),
             Err(e) => unread.push(format!("{database} ({e})")),
         }
@@ -981,7 +985,7 @@ mod tests {
 
     #[test]
     fn index_result_names_both_a_rebuild_and_an_unreadable_database() {
-        let status = mem_gecko::EmbeddingStatus {
+        let status = gecko_ledger::EmbeddingStatus {
             missing: 2,
             mismatched: 0,
             stale: 0,
@@ -1012,15 +1016,15 @@ mod tests {
         let path = dir.path().join("gecko.toml");
         std::fs::write(
             &path,
-            "[semantic_index]\nenabled = true\nrecall_mode = \"nearest\"\n",
+            "[semantic_index]\nenabled = true\nrecall_floor = 2.0\n",
         )
         .unwrap();
         let r = check_config(&load_config_lenient(&path));
         assert_eq!(r.status, Status::Fail, "{}", r.detail);
-        assert!(r.detail.contains("recall_mode"), "{}", r.detail);
+        assert!(r.detail.contains("recall_floor"), "{}", r.detail);
         std::fs::write(
             &path,
-            "[semantic_index]\nenabled = false\nrecall_mode = \"nearest\"\n",
+            "[semantic_index]\nenabled = false\nrecall_floor = 2.0\n",
         )
         .unwrap();
         let r = check_config(&load_config_lenient(&path));

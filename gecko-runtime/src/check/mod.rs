@@ -54,6 +54,14 @@ pub struct CheckRun {
     /// [`MAX_SUMMARY_TAIL`] bytes or fewer of `output` as text. The tail is whatever the
     /// command printed, secrets included: show it to the owner of the observation only.
     pub observation: ObservationDraft,
+    /// As in the summary.
+    pub exit_code: Option<i32>,
+    /// As in the summary.
+    pub timed_out: bool,
+    /// As in the summary.
+    pub cancelled: bool,
+    /// As in the summary, and for the owner only.
+    pub output_tail: String,
     /// The last `max_output_bytes` of the output, in the order of `result_digest`. For the
     /// owner only, like the tail in the summary.
     pub output: Vec<u8>,

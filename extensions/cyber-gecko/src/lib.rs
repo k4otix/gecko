@@ -10,6 +10,7 @@ pub(crate) mod prop;
 pub mod sensors;
 pub mod stix;
 
+use gecko_extension_api::ledger::clauses;
 use gecko_extension_api::{
     AttrDecl, AttrValueType, BeliefEdgeDecl, EdgeScope, GeckoExtension, HostImportDef, RoleDecl,
 };
@@ -18,6 +19,9 @@ use gecko_extension_api::{
 /// core `concept`, plus the TypeDB functions that back the detect host imports.
 const CYBER_SCHEMA: &str = include_str!("../schema/cyber_schema.tql");
 const CYBER_FUNCTIONS: &str = include_str!("../schema/cyber_functions.tql");
+/// What `cyber_functions.tql` writes where a function needs claim `$b` to hold at `$now`:
+/// the ledger's own clause takes its place, so the rule is written once.
+const CLAIM_HOLDS: &str = "<holds: $b at $now>";
 
 /// The relations cyber-gecko writes alongside a belief: a detection claim linking
 /// detecting logic to an ATT&CK technique, and an analyst verdict on detecting logic.
@@ -65,7 +69,10 @@ pub struct CyberGecko {
 impl CyberGecko {
     pub fn new() -> Self {
         Self {
-            schema_string: format!("{}\n{}", CYBER_SCHEMA, CYBER_FUNCTIONS),
+            schema_string: format!(
+                "{CYBER_SCHEMA}\n{}",
+                CYBER_FUNCTIONS.replace(CLAIM_HOLDS, &clauses::holds("$b", "b", "now"))
+            ),
         }
     }
 }
@@ -108,7 +115,7 @@ impl GeckoExtension for CyberGecko {
             },
             HostImportDef {
                 name: "disposition".to_string(),
-                description: "Observe an alert disposition".to_string(),
+                description: "Record an alert disposition".to_string(),
             },
             HostImportDef {
                 name: "revise_disposition".to_string(),

@@ -1,13 +1,12 @@
 //! `RouterGraphStore`: the engine-side implementation of the neutral
 //! [`GraphStore`] seam over [`TypeDbRouter`].
 //!
-//! This is the *other half* of mem-gecko's read/write firewall. mem builds
+//! This is the engine's half of the memory store's firewall. The store builds
 //! injection-safe query text + typed [`GraphValue`] params and never sees a driver
 //! type; this adapter maps those onto the concrete `typedb-driver` `Value`/`given`
 //! machinery, runs a whole write batch in one transaction (atomic), and streams
-//! read documents back as JSON. `gecko-bin` constructs one of these and injects it
-//! into `MemWriter`, so mem keeps its only non-dev dependency as
-//! `gecko-extension-api`.
+//! read documents back as JSON. The runtime constructs one of these and injects it
+//! into the ledger, so the ledger's production dependencies exclude the engine.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};

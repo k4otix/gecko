@@ -6,7 +6,8 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gecko_mcp::{GeckoMcp, ToolPolicy};
+use gecko_mcp::{GeckoMcp, McpConfig, ToolPolicy, validate_startup};
+use gecko_runtime::config::PathEnv;
 use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime, TlsMode};
 use rmcp::model::{CallToolRequestParams, CallToolResult, JsonObject, Tool};
 use rmcp::service::RunningService;
@@ -38,16 +39,18 @@ fn query_policy() -> ToolPolicy {
 }
 
 fn server(policy: ToolPolicy) -> GeckoMcp {
-    let rt = GeckoRuntime::new(
-        GeckoConfig::default(),
-        ConnectionOpts {
-            address: Some("127.0.0.1:1".into()),
-            username: "admin".into(),
-            password: "password".into(),
-            tls: TlsMode::Disabled,
-        },
-    );
+    let rt = GeckoRuntime::new(GeckoConfig::default(), unreachable_conn());
     GeckoMcp::new(rt.database("mcp_unit"), policy)
+}
+
+/// Connection settings onto an address nothing answers.
+fn unreachable_conn() -> ConnectionOpts {
+    ConnectionOpts {
+        address: Some("127.0.0.1:1".into()),
+        username: "admin".into(),
+        password: "password".into(),
+        tls: TlsMode::Disabled,
+    }
 }
 
 async fn connect(server: GeckoMcp) -> RunningService<RoleClient, ()> {
@@ -110,13 +113,14 @@ fn always(extra: &[&str]) -> BTreeSet<String> {
     names
 }
 
-const READS: [&str; 6] = [
+const READS: [&str; 7] = [
     "playbooks",
     "playbook",
     "beliefs",
     "belief",
     "provenance",
     "blast_radius",
+    "observations",
 ];
 
 fn assert_invalid_arguments(result: &CallToolResult) -> String {
@@ -540,7 +544,7 @@ async fn the_tools_carry_their_hints() {
             .find(|t| t.name == tool)
             .and_then(|t| t.annotations.clone())
             .unwrap_or_else(|| panic!("{tool} carries annotations"));
-        let destructive = matches!(tool, "supersede" | "retract");
+        let destructive = matches!(tool, "assert" | "end" | "withdraw");
         assert_eq!(hints.destructive_hint, Some(destructive), "{tool}");
         assert_eq!(hints.read_only_hint, Some(false), "{tool}");
         assert_eq!(hints.idempotent_hint, Some(false), "{tool}");
@@ -572,46 +576,187 @@ async fn allow_writes_lists_the_six() {
     }
 }
 
+/// A config with one check, `unit`, and one more, `lint`.
+fn checked_config() -> GeckoConfig {
+    let text = "[check.unit]\ncommand = [\"true\"]\ncwd = \"/\"\n\
+                [check.lint]\ncommand = [\"true\"]\ncwd = \"/\"\n";
+    GeckoConfig::parse(text, Path::new("/gecko.toml")).expect("a config")
+}
+
+/// The policy `validate_startup` gives `cfg`.
+fn configured_policy(cfg: &GeckoConfig, allow_writes: bool) -> ToolPolicy {
+    let mcp = McpConfig {
+        allow_writes,
+        ..McpConfig::default()
+    };
+    validate_startup(cfg, &mcp, &PathEnv::default()).expect("a policy")
+}
+
+/// A server on an unreachable address over `cfg`.
+fn configured_server(cfg: GeckoConfig, allow_writes: bool) -> GeckoMcp {
+    let policy = configured_policy(&cfg, allow_writes);
+    let rt = GeckoRuntime::new(
+        cfg,
+        ConnectionOpts {
+            address: Some("127.0.0.1:1".into()),
+            username: "admin".into(),
+            password: "password".into(),
+            tls: TlsMode::Disabled,
+        },
+    );
+    GeckoMcp::new(rt.database("mcp_unit"), policy)
+}
+
+/// catches: a command offered to a model that may not write, or a `check` with nothing
+/// to run.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_write_schemas_list_only_accepted_values() {
+async fn check_is_offered_only_with_writes_and_a_configured_check() {
+    let cases = [
+        (checked_config(), true, true),
+        (checked_config(), false, false),
+        (GeckoConfig::default(), true, false),
+    ];
+    for (cfg, allow_writes, offered) in cases {
+        let client = connect(configured_server(cfg.clone(), allow_writes)).await;
+        assert_eq!(
+            names(&client).await.contains("check"),
+            offered,
+            "writes {allow_writes}, checks {}",
+            cfg.checks.len()
+        );
+    }
+}
+
+/// catches: a model left to guess which names `check` takes.
+#[tokio::test(flavor = "multi_thread")]
+async fn check_names_the_configured_checks() {
+    let client = connect(configured_server(checked_config(), true)).await;
+    let listed = tools(&client).await;
+    let check = listed.iter().find(|t| t.name == "check");
+    let described = check
+        .and_then(|t| t.description.as_deref())
+        .unwrap_or_default();
+    for name in ["`unit`", "`lint`"] {
+        assert!(described.contains(name), "{described}");
+    }
+    let info = client.peer_info().expect("the server introduced itself");
+    let instructions = info.instructions.as_deref().expect("instructions");
+    assert!(instructions.contains("`check`"), "{instructions}");
+}
+
+/// Every key of every `properties` object in `schema`, at any depth.
+fn property_names(schema: &Value, names: &mut Vec<String>) {
+    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+        names.extend(properties.keys().cloned());
+    }
+    match schema {
+        Value::Object(map) => map.values().for_each(|v| property_names(v, names)),
+        Value::Array(items) => items.iter().for_each(|v| property_names(v, names)),
+        _ => {}
+    }
+}
+
+/// catches: an argument that lets a model say how a belief came about, or whose run it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_tool_takes_a_method_a_tier_to_write_or_an_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = GeckoConfig {
+        extensions: gecko_runtime::config::ExtSel {
+            enabled: vec!["cyber".to_string()],
+        },
+        ..checked_config()
+    };
+    let mcp = McpConfig {
+        allow_query: true,
+        allow_writes: true,
+        sync_roots: vec![dir.path().canonicalize().unwrap()],
+        ..McpConfig::default()
+    };
+    let policy = validate_startup(&cfg, &mcp, &PathEnv::default()).expect("a policy");
+    let rt = GeckoRuntime::new(cfg, unreachable_conn());
+    let client = connect(GeckoMcp::new(rt.database("mcp_unit"), policy)).await;
+    for tool in tools(&client).await {
+        let mut found = Vec::new();
+        property_names(&Value::Object((*tool.input_schema).clone()), &mut found);
+        for forbidden in [
+            "method",
+            "entrenchment_cap",
+            "max_entrenchment",
+            "actor",
+            "class",
+            "as_human",
+            "run_id",
+            "source",
+        ] {
+            assert!(
+                !found.iter().any(|name| name == forbidden),
+                "{}: {found:?}",
+                tool.name
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_visibility_schemas_list_only_accepted_values() {
     let client = serve(writes_policy()).await;
     let all = tools(&client).await;
     let schema = |name: &str| {
         let tool = all.iter().find(|t| t.name == name).expect("listed");
         Value::Object((*tool.input_schema).clone())
     };
-    let methods = json!(["llm-synthesis", "external-tool", null]);
+    let accepted = json!(["private", "team", null]);
     assert_eq!(
-        schema("derive")["properties"]["method"]["enum"],
-        methods,
-        "{}",
-        schema("derive")
+        schema("assert")["properties"]["visibility"]["enum"],
+        accepted
     );
-    assert_eq!(schema("supersede")["properties"]["method"]["enum"], methods);
+    let end = schema("end");
     assert_eq!(
-        schema("supersede")["properties"]["mode"]["enum"],
-        json!(["world-change", "correction", null])
+        end["$defs"]["SuccessorInput"]["properties"]["visibility"]["enum"], accepted,
+        "{end}"
     );
 }
 
 /// The arguments each write tool accepts, minimally.
 fn minimal(tool: &str) -> Value {
     match tool {
-        "remember" => json!({"text": "t"}),
-        "derive" => json!({"text": "t"}),
-        "supersede" => json!({"old": "o", "text": "t"}),
+        "observe" => json!({"text": "t"}),
+        "assert" => json!({"text": "t"}),
+        "end" => json!({"id": "a"}),
+        "withdraw" => json!({"id": "a"}),
         "contest" => json!({"claims": ["a", "b"]}),
-        "retract" => json!({"id": "a"}),
         "rests_on" => json!({"resting": "a", "assumptions": ["b"]}),
+        "check" => json!({"name": "unit"}),
         other => panic!("{other}"),
     }
 }
 
+/// The names no write tool takes, identity and authority among them, and those the
+/// earlier tools took.
+const FORGED: [&str; 14] = [
+    "run_id",
+    "actor",
+    "source",
+    "occurred_at",
+    "recorded_from",
+    "method",
+    "class",
+    "surface",
+    "as_human",
+    "max_entrenchment",
+    "mode",
+    "old",
+    "entrenchment",
+    "tier",
+];
+
 #[tokio::test(flavor = "multi_thread")]
 async fn writes_refuse_forged_provenance() {
-    let client = serve(writes_policy()).await;
-    for tool in WRITES {
-        for forged in ["run_id", "actor", "source", "occurred_at", "recorded_from"] {
+    let client = connect(configured_server(checked_config(), true)).await;
+    let mut tools = WRITES.to_vec();
+    tools.push("check");
+    for tool in tools {
+        for forged in FORGED {
             let mut arguments = minimal(tool);
             arguments[forged] = json!("forged");
             let result = call(&client, tool, arguments).await;
@@ -619,85 +764,53 @@ async fn writes_refuse_forged_provenance() {
             assert!(message.contains(forged), "{tool}/{forged}: {message}");
         }
     }
+    let nested = json!({"id": "a", "successor": {"text": "t", "method": "human-assertion"}});
+    let message = assert_invalid_arguments(&call(&client, "end", nested).await);
+    assert!(message.contains("method"), "{message}");
+    let run = json!({"concept_id": "p", "as_human": true});
+    let message = assert_invalid_arguments(&call(&client, "run", run).await);
+    assert!(message.contains("as_human"), "{message}");
 }
 
-/// The agent write policy's refusal of `method`, as its error displays.
-fn policy_refusal(method: &str) -> String {
-    let method = gecko_runtime::DerivationMethod::from_str(method).expect("a method");
-    match gecko_runtime::WritePolicy::Agent.check_method(method) {
-        Err(e) => e.to_string(),
-        Ok(()) => panic!("{method:?} is allowed"),
-    }
-}
-
+/// catches: a session with a person's authority, which is refused here for naming no
+/// method, before anything connects.
 #[tokio::test(flavor = "multi_thread")]
-async fn derive_and_supersede_refuse_non_agent_methods_by_policy() {
+async fn the_writes_need_no_method_and_reach_the_server() {
     let client = serve(writes_policy()).await;
-    for method in [
-        "human-assertion",
-        "type-join",
-        "cardinality",
-        "functional-dependency",
-        "type-db-function",
+    for (tool, arguments) in [
+        ("assert", minimal("assert")),
+        ("end", json!({"id": "a", "successor": {"text": "t"}})),
     ] {
-        for tool in ["derive", "supersede"] {
-            let mut arguments = minimal(tool);
-            arguments["method"] = json!(method);
-            let error = envelope(&call(&client, tool, arguments).await);
-            assert_eq!(
-                error["code"], "ENTRENCHMENT_VIOLATION",
-                "{tool}/{method}: {error}"
-            );
-            assert!(error.get("field").is_none(), "{tool}/{method}: {error}");
-            let message = error["message"].as_str().unwrap();
-            assert_eq!(
-                format!("entrenchment violation: {message}"),
-                policy_refusal(method),
-                "{tool}/{method}"
-            );
-        }
+        let error = envelope(&call(&client, tool, arguments).await);
+        assert_eq!(error["code"], "TYPEDB_UNREACHABLE", "{tool}: {error}");
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn unknown_method_name_is_invalid_input() {
+async fn a_malformed_time_is_refused_by_the_tools_own_name() {
     let client = serve(writes_policy()).await;
-    for tool in ["derive", "supersede"] {
-        let mut arguments = minimal(tool);
-        arguments["method"] = json!("nonsense");
+    for (tool, arguments, field) in [
+        (
+            "observe",
+            json!({"text": "t", "event_time": "x"}),
+            "event_time",
+        ),
+        ("assert", json!({"text": "t", "valid_to": "x"}), "valid_to"),
+        (
+            "end",
+            json!({"id": "a", "effective_at": "x"}),
+            "effective_at",
+        ),
+        (
+            "end",
+            json!({"id": "a", "successor": {"text": "t", "valid_from": "x"}}),
+            "successor.valid_from",
+        ),
+    ] {
         let error = envelope(&call(&client, tool, arguments).await);
         assert_eq!(error["code"], "INVALID_INPUT", "{tool}: {error}");
-        assert_eq!(error["field"], "method", "{tool}: {error}");
+        assert_eq!(error["field"], field, "{tool}: {error}");
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn supersede_llm_confidence_one_is_refused() {
-    let client = serve(writes_policy()).await;
-    let error = envelope(
-        &call(
-            &client,
-            "supersede",
-            json!({"old": "o", "text": "t", "confidence": 1.0}),
-        )
-        .await,
-    );
-    assert_eq!(error["code"], "INVALID_INPUT", "{error}");
-    assert_eq!(error["field"], "confidence", "{error}");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_bad_mode_is_refused_on_mode() {
-    let client = serve(writes_policy()).await;
-    let error = envelope(
-        &call(
-            &client,
-            "supersede",
-            json!({"old": "o", "text": "t", "mode": "sideways"}),
-        )
-        .await,
-    );
-    assert_eq!(error["field"], "mode", "{error}");
 }
 
 /// A server on an unreachable address whose config enables `enabled`.
@@ -779,7 +892,7 @@ mod cyber {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_cyber_writes_refuse_human_assertion() {
+    async fn the_cyber_writes_refuse_a_method() {
         let client = connect(cyber_writes()).await;
         for (tool, mut arguments) in [
             ("cyber_claim", claim_args()),
@@ -797,9 +910,8 @@ mod cyber {
             ),
         ] {
             arguments["method"] = json!("human-assertion");
-            let error = envelope(&call(&client, tool, arguments).await);
-            assert_eq!(error["code"], "ENTRENCHMENT_VIOLATION", "{tool}: {error}");
-            assert!(error.get("field").is_none(), "{tool}: {error}");
+            let message = assert_invalid_arguments(&call(&client, tool, arguments).await);
+            assert!(message.contains("method"), "{tool}: {message}");
         }
     }
 
@@ -819,10 +931,10 @@ mod cyber {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_overconfident_llm_claim_is_refused_before_connecting() {
+    async fn a_claim_confidence_out_of_range_is_refused_before_connecting() {
         let client = connect(cyber_writes()).await;
         let mut arguments = claim_args();
-        arguments["confidence"] = json!(1.0);
+        arguments["confidence"] = json!(1.5);
         let error = envelope(&call(&client, "cyber_claim", arguments).await);
         assert_eq!(error["code"], "INVALID_INPUT", "{error}");
         assert_eq!(error["field"], "confidence", "{error}");

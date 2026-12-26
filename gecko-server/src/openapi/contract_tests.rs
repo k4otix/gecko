@@ -14,32 +14,35 @@ use gecko_runtime::{
     VerdictCounts,
 };
 use gecko_runtime::{
-    AddedBelief, AddedCause, AnomalyListOutcome, AnomalyPage, AnomalyRow, AnomalyStatus,
-    BeliefDiff, DiffOutcome, RemovedBelief, RemovedCause, SupersedeEffect, TimelineEvent,
-    TimelineOutcome, TimelinePage,
+    ActorClass, AssertOutcome, AssumptionView, Audience, BeliefCard, BeliefCardView,
+    BeliefListOutcome, BeliefListRow, BeliefPage, BeliefRow, BeliefState, BlastDependent,
+    BlastPreviewView, BlastRadiusPreview, BlastTarget, BlindAnalytic, Blinded, BlindedDetection,
+    BlindedOutcome, BundleInfo, BundleKind, BundleListOutcome, BundleStatus, CallOutcome,
+    CheckOutcome, Citation, CitationTarget, ClaimOutcome, ClaimRef, ClaimReply, ConceptDetail,
+    ConceptLink, ConceptListOutcome, ConceptRow, ConceptValue, ContestOutcome, ContradictionView,
+    CoverageGaps, CoverageGapsOutcome, DatabasesOutcome, DerivationEdge, DetectionVerdict,
+    DispositionOutcome, DispositionReply, DomainEdge, DomainEdgePlayer, DownReport, DownStatus,
+    DropOutcome, EndOutcome, EndedSuccessor, EndingView, ErrorCode, ErrorEnvelope,
+    ExecutionFailure, ExecutionOutcome, FailureKind, IntervalView, LinkedBelief, LogSourceToAdd,
+    Method, MissingLogSource, ModelFetchOutcome, ModelFetchStatus, NearDuplicateRow, NodeKind,
+    ObservationDetail, ObservationListOutcome, ObservationPage, ObservationSummary,
+    ObservationView, ObserveOutcome, Origin, OriginLink, PlaybookDetail, PlaybookLifecycle,
+    PlaybookListOutcome, PlaybookSummary, PlaybookTimeout, Precision, PrecisionOutcome,
+    PromoteClaimOutcome, PromoteClaimReply, ProvNode, ProvenanceOutcome, ProvenanceView,
+    QueryOutcome, QueryPayload, RecallChunk, RecallOutcome, RecallRanking, Replaced, ReplacedView,
+    RestsOnEdge, RestsOnOutcome, RetiredTechnique, RetrievalView, ReviseDispositionOutcome,
+    ReviseDispositionReply, RunOutcome, RuntimeError, RuntimeEventView, SchemaInitOutcome,
+    SchemaOutcome, SensorRow, Sensors, SensorsOutcome, SourceRecommendation,
+    SourceRecommendationOutcome, SourceStep, StaleComponent, StatusOutcome, SubTechniqueCount,
+    SurfacedView, SyncOkfOutcome, SyncResult, SyncSensorsOutcome, SyncStixOutcome, TacticCoverage,
+    Tier, TypeCategory, UndermineRef, Undermined, UnderminedList, UndetectedTechnique,
+    UnfixableClaim, UnfixableReason, UpReport, UpStatus, Verification, Watermark, WithdrawOutcome,
+    WithdrawnKind,
 };
 use gecko_runtime::{
-    BeliefCard, BeliefCardView, BeliefListOutcome, BeliefPage, BeliefRow, BeliefState,
-    BlastDependent, BlastPreviewView, BlastRadiusPreview, BlastTarget, BlindAnalytic, Blinded,
-    BlindedDetection, BlindedOutcome, BundleInfo, BundleKind, BundleListOutcome, BundleStatus,
-    Citation, CitationTarget, ClaimOutcome, ClaimRef, ClaimReply, ConceptDetail, ConceptLink,
-    ConceptListOutcome, ConceptRow, ConceptValue, ContestOutcome, ContradictionView, CoverageGaps,
-    CoverageGapsOutcome, DatabasesOutcome, DerivationEdge, DerivationMethod, DeriveOutcome,
-    DetectionVerdict, DispositionOutcome, DispositionReply, DomainEdge, DomainEdgePlayer,
-    DownReport, DownStatus, DropOutcome, Entrenchment, ErrorCode, ErrorEnvelope, ExecutionFailure,
-    ExecutionOutcome, FailureKind, IntervalView, LinkedBelief, LogSourceToAdd, MissingLogSource,
-    ModelFetchOutcome, ModelFetchStatus, NodeKind, Origin, OriginLink, PlaybookDetail,
-    PlaybookLifecycle, PlaybookListOutcome, PlaybookSummary, PlaybookTimeout, Precision,
-    PrecisionOutcome, PromoteClaimOutcome, PromoteClaimReply, ProvNode, ProvenanceOutcome,
-    ProvenanceView, QueryOutcome, QueryPayload, RecallChunk, RecallOutcome, RecallRanking,
-    RememberOutcome, RestsOnOutcome, RetiredTechnique, RetractOutcome, RetractionView,
-    RetrievalView, ReviseDispositionOutcome, ReviseDispositionReply, RunOutcome, RuntimeError,
-    RuntimeEventView, SchemaInitOutcome, SchemaOutcome, SensorRow, Sensors, SensorsOutcome,
-    SourceRecommendation, SourceRecommendationOutcome, SourceStep, StaleComponent, StatusOutcome,
-    SubTechniqueCount, SupersedeMode, SupersedeOutcome, SupersessionLink, SurfacedView,
-    SyncOkfOutcome, SyncResult, SyncSensorsOutcome, SyncStixOutcome, TacticCoverage, TypeCategory,
-    UndetectedTechnique, UnfixableClaim, UnfixableReason, UpReport, UpStatus, Verification,
-    Visibility, Watermark,
+    AddedBelief, AddedCause, AnomalyListOutcome, AnomalyPage, AnomalyRow, AnomalyStatus,
+    BeliefDiff, DiffOutcome, RemovedBelief, RemovedCause, TimelineEvent, TimelineOutcome,
+    TimelinePage,
 };
 use gecko_runtime::{
     CellStatus, ClaimCell, ClaimsBasis, Matrix, MatrixBasis, MatrixCell, MatrixOutcome, MatrixRow,
@@ -48,9 +51,9 @@ use gecko_runtime::{
     OverlaySummary, PlatformCell, ReferenceBasis, RetiredClaim, StatusCounts,
 };
 use gecko_runtime::{
-    ConceptStatus, RunBelief, RunConcept, RunContradiction, RunCounts, RunDetail, RunEpisode,
-    RunFacts, RunListOutcome, RunPage, RunRestsOn, RunRetraction, RunRetrieval, RunRow,
-    RunSupersession, RunView, Section,
+    ConceptStatus, RunBelief, RunConcept, RunContradiction, RunCounts, RunDetail, RunEnding,
+    RunEpisode, RunFacts, RunListOutcome, RunPage, RunRestsOn, RunRetrieval, RunRow, RunView,
+    RunWithdrawal, Section,
 };
 use gecko_runtime::{
     EdgeClaim, GraphEdge, GraphNode, NeighborhoodBasis, NeighborhoodOutcome, StixCatalogOutcome,
@@ -63,11 +66,12 @@ use serde_json::{Value, json};
 use crate::error::{ApiError, ApiErrorBody, ApiErrorDetail, ServerErrorCode};
 use crate::jobs::{JobEvent, JobFrame, JobId, JobKind, JobRecord, JobResult, JobState, JobStatus};
 use crate::locks::{Conflict, HoldKind, Holder};
+use crate::routes::check::CheckBody;
 use crate::routes::cyber::{ClaimBody, DispositionBody, PromoteClaimBody, ReviseDispositionBody};
 use crate::routes::jobs::JobList;
 use crate::routes::memory_read::RecallBody;
 use crate::routes::memory_write::{
-    AnomalyBody, BeliefBody, EpisodeBody, RestsOnBody, RetractBody, SupersedeBody,
+    AnomalyBody, BeliefBody, EndBody, EpisodeBody, RestsOnBody, WithdrawBody,
 };
 use crate::routes::query::QueryBody;
 use crate::routes::run::RunBody;
@@ -426,97 +430,94 @@ fn concept_details() -> Vec<ConceptDetail> {
 }
 
 fn belief_rows() -> Vec<BeliefRow> {
-    let row = |id: &str, state, entrenchment, visibility| BeliefRow {
+    let row = |id: &str, state, method: Method, visibility| BeliefRow {
         id: id.to_string(),
         text: Some("The sky is blue".into()),
-        state,
-        holds_now: true,
+        method,
+        entrenchment: method.tier(),
         confidence: Some(0.75),
-        entrenchment,
         visibility,
         owners: strings(&["alice"]),
-        contested: false,
         recorded_from: Some(at("2026-12-01T10:00:00Z")),
+        state,
+        holds_now: true,
+        contested: false,
     };
+    let (human, tool, llm) = (
+        Method::HumanAssertion,
+        Method::ExternalTool,
+        Method::LlmSynthesis,
+    );
     vec![
-        row(
-            "b-1",
-            BeliefState::Asserted,
-            Some(Entrenchment::Axiom),
-            Visibility::Private,
-        ),
-        row(
-            "b-2",
-            BeliefState::Retracted,
-            Some(Entrenchment::UserStated),
-            Visibility::Team,
-        ),
-        row(
-            "b-3",
-            BeliefState::Superseded,
-            Some(Entrenchment::ToolDerived),
-            Visibility::Shared,
-        ),
-        row(
-            "b-4",
-            BeliefState::Asserted,
-            Some(Entrenchment::Inferred),
-            Visibility::Shared,
-        ),
-        row(
-            "b-5",
-            BeliefState::Asserted,
-            Some(Entrenchment::Llm),
-            Visibility::Shared,
-        ),
+        row("b-1", BeliefState::Asserted, human, Audience::Private),
+        row("b-2", BeliefState::Retracted, tool, Audience::Team),
+        row("b-3", BeliefState::Superseded, llm, Audience::Team),
         BeliefRow {
             text: None,
             confidence: None,
-            entrenchment: None,
             recorded_from: None,
             contested: true,
             holds_now: false,
-            ..row("b-6", BeliefState::Asserted, None, Visibility::Private)
+            ..row("b-4", BeliefState::Asserted, llm, Audience::Private)
         },
     ]
 }
 
+/// A list row with each reading of its support.
+fn belief_list_rows() -> Vec<BeliefListRow> {
+    let supports = [
+        (Some(true), None),
+        (Some(false), Some(Undermined::Refuted)),
+        (Some(false), Some(Undermined::Expired)),
+        (None, None),
+    ];
+    belief_rows()
+        .into_iter()
+        .zip(supports)
+        .map(|(row, (supported, undermined))| BeliefListRow {
+            row,
+            supported,
+            undermined,
+        })
+        .collect()
+}
+
 fn timeline_events() -> Vec<TimelineEvent> {
-    let supersede = |superseded: &str, effect, reason: Option<&str>, run_id: Option<&str>| {
-        TimelineEvent::Supersede {
-            created_at: at("2026-12-02T10:00:00Z"),
-            superseded: superseded.into(),
-            superseding: format!("{superseded}-next"),
-            effect,
-            reason: reason.map(str::to_string),
-            run_id: run_id.map(str::to_string),
-        }
+    let withdrawal = |edge_kind| TimelineEvent::Withdrawal {
+        edge_id: "mem/edge/2".into(),
+        edge_kind,
+        beliefs: strings(&["b-3"]),
+        reason: None,
+        actor: "alice".into(),
+        run_id: None,
+        created_at: at("2026-12-02T10:00:00Z"),
     };
-    vec![
-        supersede(
-            "b-3",
-            SupersedeEffect::WorldChange {
-                effective_at: at("2026-12-02T09:00:00Z"),
-            },
-            Some("moved"),
-            Some("run-1"),
-        ),
-        supersede("b-1", SupersedeEffect::Correction, None, None),
-        TimelineEvent::Retract {
-            created_at: at("2026-12-01T10:00:00Z"),
-            belief: "b-4".into(),
-            retractor: "alice".into(),
-            reason: Some("wrong".into()),
-            run_id: "run-1".into(),
+    let mut events = vec![
+        TimelineEvent::End {
+            edge_id: "mem/edge/1".into(),
+            belief: "b-3".into(),
+            successor: Some("b-4".into()),
+            effective_at: Some(at("2026-12-02T09:00:00Z")),
+            same_claim: false,
+            reason: Some("moved".into()),
+            actor: "alice".into(),
+            run_id: Some("run-1".into()),
+            created_at: at("2026-12-02T10:00:00Z"),
         },
-        TimelineEvent::Retract {
-            created_at: at("2026-12-01T09:00:00Z"),
-            belief: "b-5".into(),
-            retractor: "alice".into(),
+        TimelineEvent::End {
+            edge_id: "mem/edge/3".into(),
+            belief: "b-2".into(),
+            successor: None,
+            effective_at: None,
+            same_claim: false,
             reason: None,
-            run_id: "run-2".into(),
+            actor: "alice".into(),
+            run_id: None,
+            created_at: at("2026-12-01T10:00:00Z"),
         },
-    ]
+    ];
+    events.extend(WithdrawnKind::ALL.map(withdrawal));
+    events
 }
 
 fn added_beliefs() -> Vec<AddedBelief> {
@@ -527,7 +528,11 @@ fn added_beliefs() -> Vec<AddedBelief> {
             cause: AddedCause::Learned,
         },
         AddedBelief {
-            row: rows[5].clone(),
+            row: rows[2].clone(),
+            cause: AddedCause::Restored,
+        },
+        AddedBelief {
+            row: rows[3].clone(),
             cause: AddedCause::BecameEffective,
         },
     ]
@@ -548,23 +553,29 @@ fn removed_beliefs() -> Vec<RemovedBelief> {
 
 fn anomaly_rows() -> Vec<AnomalyRow> {
     let rows = belief_rows();
+    let active = AnomalyRow {
+        id: "a-3".into(),
+        edge_id: "mem/edge/3".into(),
+        status: AnomalyStatus::Active,
+        condition: Some("the cache is warm and cold".into()),
+        created_at: at("2026-12-02T10:00:00Z"),
+        run_id: Some("run-1".into()),
+        blast_radius_size: Some(4),
+        claims: rows[..2].to_vec(),
+    };
+    let closed = |id: &str, status| AnomalyRow {
+        id: id.into(),
+        status,
+        condition: None,
+        run_id: None,
+        blast_radius_size: None,
+        claims: rows[2..].to_vec(),
+        ..active.clone()
+    };
     vec![
-        AnomalyRow {
-            id: "a-2".into(),
-            condition: Some("the cache is warm and cold".into()),
-            created_at: at("2026-12-02T10:00:00Z"),
-            status: AnomalyStatus::Active,
-            claims: rows[..2].to_vec(),
-            run_id: Some("run-1".into()),
-        },
-        AnomalyRow {
-            id: "a-1".into(),
-            condition: None,
-            created_at: at("2026-12-02T09:00:00Z"),
-            status: AnomalyStatus::Resolved,
-            claims: rows[2..4].to_vec(),
-            run_id: None,
-        },
+        active.clone(),
+        closed("a-2", AnomalyStatus::Resolved),
+        closed("a-1", AnomalyStatus::Dismissed),
     ]
 }
 
@@ -577,27 +588,63 @@ fn interval() -> IntervalView {
     }
 }
 
-fn supersession() -> SupersessionLink {
-    SupersessionLink {
+fn endings() -> Vec<EndingView> {
+    let full = EndingView {
+        edge_id: "mem/edge/1".into(),
+        ender: "alice".into(),
+        at: at("2026-12-02T10:00:00Z"),
+        run_id: "run-1".into(),
+        reason: Some("wrong".into()),
+        effective_at: Some(at("2026-12-02T09:00:00Z")),
+        successor: Some("b-2".into()),
+        same_claim: false,
+    };
+    let bare = EndingView {
+        reason: None,
+        effective_at: None,
+        successor: None,
+        ..full.clone()
+    };
+    vec![full, bare]
+}
+
+fn replaced_views() -> Vec<ReplacedView> {
+    let full = ReplacedView {
+        edge_id: "mem/edge/0".into(),
         id: "b-0".into(),
+        at: at("2026-12-01T09:00:00Z"),
         reason: Some("corrected".into()),
+        effective_at: Some(at("2026-12-01T08:00:00Z")),
+        same_claim: true,
+    };
+    let bare = ReplacedView {
+        reason: None,
+        effective_at: None,
+        ..full.clone()
+    };
+    vec![full, bare]
+}
+
+fn assumptions() -> Vec<AssumptionView> {
+    let full = AssumptionView {
+        edge_id: "mem/edge/7".into(),
+        id: "b-7".into(),
+        declarer: Some("alice".into()),
         created_at: at("2026-12-01T09:00:00Z"),
-    }
+    };
+    let bare = AssumptionView {
+        declarer: None,
+        ..full.clone()
+    };
+    vec![full, bare]
 }
 
 fn contradiction() -> ContradictionView {
     ContradictionView {
-        peers: strings(&["b-9"]),
+        anomaly: "a-1".into(),
+        edge_id: "mem/edge/4".into(),
         created_at: at("2026-12-01T11:00:00Z"),
-    }
-}
-
-fn retraction() -> RetractionView {
-    RetractionView {
-        at: at("2026-12-02T10:00:00Z"),
-        reason: Some("wrong".into()),
-        retractor: "alice".into(),
-        run_id: "run-1".into(),
+        peers: strings(&["b-9"]),
     }
 }
 
@@ -617,26 +664,81 @@ fn domain_edge() -> DomainEdge {
     }
 }
 
-fn card() -> BeliefCardView {
-    BeliefCardView {
-        row: belief_rows().remove(0),
-        retrieval_provenance: Some("recalled 3, used 1".into()),
+fn cards() -> Vec<BeliefCardView> {
+    let mut rows = belief_list_rows();
+    let bare = BeliefCardView {
+        row: rows.remove(3),
+        intervals: Vec::new(),
+        ending: None,
+        replaces: Vec::new(),
+        rests_on: Vec::new(),
+        contradictions: Vec::new(),
+        retrieval_provenance: None,
+        domain_edges: Vec::new(),
+    };
+    let full = BeliefCardView {
+        row: rows.remove(1),
         intervals: vec![interval()],
-        supersedes: vec![supersession()],
-        superseded_by: Some(supersession()),
-        rests_on: strings(&["b-7"]),
+        ending: endings().into_iter().next(),
+        replaces: replaced_views(),
+        rests_on: assumptions(),
         contradictions: vec![contradiction()],
-        retraction: Some(retraction()),
+        retrieval_provenance: Some("recalled 3, used 1".into()),
         domain_edges: vec![domain_edge()],
-    }
+    };
+    vec![full, bare]
+}
+
+/// A receipt of each outcome, a check's and a call's.
+fn observations() -> Vec<ObservationSummary> {
+    CallOutcome::ALL
+        .into_iter()
+        .map(|outcome| ObservationSummary {
+            id: "mem/obs/1".into(),
+            extension: "gecko".into(),
+            function: "check".into(),
+            outcome,
+            args_digest: "ab".repeat(32),
+            result_digest: "cd".repeat(32),
+            result_size: 12,
+            summary: json!({"name": "unit", "exit_code": 0, "timed_out": false}),
+            owner: "alice".into(),
+            run_id: "run-1".into(),
+            created_at: at("2026-12-01T10:00:00Z"),
+        })
+        .collect()
+}
+
+/// What an ending undermined: listed, more than listed, and unread.
+fn undermined_lists() -> Vec<UnderminedList> {
+    vec![
+        UnderminedList {
+            undermined: Some(
+                Undermined::ALL
+                    .map(|undermined| UndermineRef {
+                        id: "b-2".into(),
+                        undermined,
+                    })
+                    .to_vec(),
+            ),
+            undermined_more: true,
+            undermined_error: None,
+        },
+        UnderminedList {
+            undermined: None,
+            undermined_more: false,
+            undermined_error: Some("the read failed".into()),
+        },
+    ]
 }
 
 fn blast_target() -> BlastTarget {
     BlastTarget {
         id: "b-1".into(),
-        state: BeliefState::Asserted,
+        method: Method::ExternalTool,
+        entrenchment: Tier::ToolDerived,
         holds_now: true,
-        entrenchment: Some(Entrenchment::Inferred),
+        state: BeliefState::Asserted,
     }
 }
 
@@ -644,9 +746,10 @@ fn blast_dependent() -> BlastDependent {
     BlastDependent {
         id: "b-2".into(),
         text: Some("Rests on b-1".into()),
-        entrenchment: Some(Entrenchment::Llm),
-        visibility: Visibility::Team,
+        method: Method::LlmSynthesis,
+        entrenchment: Tier::Llm,
         owners: strings(&["alice"]),
+        visibility: Audience::Team,
     }
 }
 
@@ -658,6 +761,7 @@ fn prov_nodes() -> Vec<ProvNode> {
             text: Some("A belief".into()),
             state: Some(BeliefState::Superseded),
             holds_now: Some(false),
+            observation: None,
         },
         ProvNode {
             id: "e-1".into(),
@@ -665,13 +769,15 @@ fn prov_nodes() -> Vec<ProvNode> {
             text: Some("An episode".into()),
             state: None,
             holds_now: None,
+            observation: None,
         },
         ProvNode {
-            id: "a-1".into(),
-            kind: NodeKind::Anomaly,
+            id: "mem/obs/1".into(),
+            kind: NodeKind::Observation,
             text: None,
             state: None,
             holds_now: None,
+            observation: observations().pop(),
         },
     ]
 }
@@ -680,7 +786,7 @@ fn derivation() -> DerivationEdge {
     DerivationEdge {
         derived: "b-1".into(),
         sources: strings(&["e-1"]),
-        method: DerivationMethod::LlmSynthesis,
+        method: Method::LlmSynthesis,
         confidence: Some(0.5),
     }
 }
@@ -708,35 +814,38 @@ fn origin_link() -> OriginLink {
 }
 
 fn run_facts() -> Vec<RunFacts> {
-    vec![
-        RunFacts {
-            run_id: "01J00000000000000000000000".into(),
-            started_at: Some(at("2026-12-01T10:00:00Z")),
-            actor: Some("alice".into()),
-            kind: Some("executable-doc".into()),
-            concept_id: Some("playbooks/hello".into()),
-            tools: strings(&["derive", "recall"]),
-        },
-        RunFacts {
-            run_id: "legacy-run".into(),
-            started_at: None,
-            actor: None,
-            kind: None,
-            concept_id: None,
-            tools: Vec::new(),
-        },
-    ]
+    let full = |class| RunFacts {
+        run_id: "01J00000000000000000000000".into(),
+        started_at: Some(at("2026-12-01T10:00:00Z")),
+        actor: Some("alice".into()),
+        actor_class: Some(class),
+        kind: Some("executable-doc".into()),
+        concept_id: Some("playbooks/hello".into()),
+        tools: strings(&["assert", "recall"]),
+    };
+    let mut facts: Vec<RunFacts> = ActorClass::ALL.into_iter().map(full).collect();
+    facts.push(RunFacts {
+        run_id: "bare-run".into(),
+        started_at: None,
+        actor: None,
+        actor_class: None,
+        kind: None,
+        concept_id: None,
+        tools: Vec::new(),
+    });
+    facts
 }
 
 fn run_counts() -> RunCounts {
     RunCounts {
         beliefs: 3,
         episodes: 1,
-        retrievals: 2,
-        superseded: 1,
-        retracted: 1,
-        rests_on: 1,
+        observations: 1,
         contradictions: 1,
+        rests_on: 1,
+        ended: 2,
+        withdrawals: 1,
+        retrievals: 2,
     }
 }
 
@@ -783,51 +892,78 @@ fn run_retrieval() -> RunRetrieval {
     }
 }
 
-fn run_supersession() -> RunSupersession {
-    RunSupersession {
-        superseded: belief_rows().remove(0),
-        superseded_by: "b-2".into(),
-        reason: Some("revised".into()),
-        created_at: at("2026-12-01T11:00:00Z"),
-    }
-}
-
-fn run_retraction() -> RunRetraction {
-    RunRetraction {
+fn run_endings() -> Vec<RunEnding> {
+    let full = RunEnding {
+        edge_id: "mem/edge/1".into(),
         belief: belief_rows().remove(0),
+        successor: Some("b-2".into()),
+        effective_at: Some(at("2026-12-01T10:30:00Z")),
+        reason: Some("revised".into()),
+        ender: "alice".into(),
+        created_at: at("2026-12-01T11:00:00Z"),
+        withdrawn: false,
+    };
+    let bare = RunEnding {
+        successor: None,
+        effective_at: None,
         reason: None,
-        retractor: Some("alice".into()),
-        created_at: at("2026-12-01T12:00:00Z"),
-    }
+        withdrawn: true,
+        ..full.clone()
+    };
+    vec![full, bare]
 }
 
-fn run_rests_on() -> RunRestsOn {
-    RunRestsOn {
+fn run_rests_on() -> Vec<RunRestsOn> {
+    let full = RunRestsOn {
+        edge_id: "mem/edge/7".into(),
         resting: "b-1".into(),
-        assumptions: strings(&["b-2", "mem/ep/1"]),
+        assumption: "b-2".into(),
         declarer: Some("alice".into()),
         created_at: at("2026-12-01T12:00:00Z"),
-    }
+    };
+    let bare = RunRestsOn {
+        declarer: None,
+        ..full.clone()
+    };
+    vec![full, bare]
 }
 
 fn run_contradictions() -> Vec<RunContradiction> {
-    vec![
-        RunContradiction {
-            anomaly: "mem/anom/1".into(),
-            condition: Some("same host".into()),
-            claims: strings(&["b-1", "b-2"]),
-            created_at: at("2026-12-01T12:00:00Z"),
-        },
-        RunContradiction {
-            anomaly: "mem/anom/2".into(),
-            condition: None,
-            claims: strings(&["b-1", "b-3"]),
-            created_at: at("2026-12-01T13:00:00Z"),
-        },
-    ]
+    let full = RunContradiction {
+        anomaly: "mem/anom/1".into(),
+        edge_id: "mem/edge/4".into(),
+        claims: strings(&["b-1", "b-2"]),
+        condition: Some("same host".into()),
+        created_at: at("2026-12-01T12:00:00Z"),
+    };
+    let bare = RunContradiction {
+        condition: None,
+        ..full.clone()
+    };
+    vec![full, bare]
+}
+
+fn run_withdrawals() -> Vec<RunWithdrawal> {
+    let of = |edge_kind, reason: Option<&str>| RunWithdrawal {
+        edge_id: "mem/edge/2".into(),
+        edge_kind,
+        beliefs: strings(&["b-1"]),
+        reason: reason.map(str::to_string),
+        actor: "alice".into(),
+        created_at: at("2026-12-01T12:00:00Z"),
+    };
+    let mut all = WithdrawnKind::ALL.map(|kind| of(kind, None)).to_vec();
+    all[0].reason = Some("a mistake".into());
+    all
 }
 
 fn run_view() -> RunView {
+    fn section<T>(items: Vec<T>) -> Section<T> {
+        Section {
+            items,
+            has_more: false,
+        }
+    }
     RunView {
         facts: run_facts().remove(0),
         concept: run_concepts().pop(),
@@ -835,30 +971,13 @@ fn run_view() -> RunView {
             items: vec![run_belief()],
             has_more: true,
         },
-        episodes: Section {
-            items: vec![run_episode()],
-            has_more: false,
-        },
-        retrievals: Section {
-            items: vec![run_retrieval()],
-            has_more: false,
-        },
-        superseded: Section {
-            items: vec![run_supersession()],
-            has_more: false,
-        },
-        retracted: Section {
-            items: vec![run_retraction()],
-            has_more: false,
-        },
-        rests_on: Section {
-            items: vec![run_rests_on()],
-            has_more: false,
-        },
-        contradictions: Section {
-            items: run_contradictions(),
-            has_more: false,
-        },
+        episodes: section(vec![run_episode()]),
+        observations: section(observations()),
+        contradictions: section(run_contradictions()),
+        rests_on: section(run_rests_on()),
+        ended: section(run_endings()),
+        withdrawals: section(run_withdrawals()),
+        retrievals: section(vec![run_retrieval()]),
     }
 }
 
@@ -866,7 +985,7 @@ fn surfaced() -> SurfacedView {
     SurfacedView {
         id: "e-1".into(),
         similarity: Some(0.82),
-        was_used: Some(true),
+        was_used: true,
     }
 }
 
@@ -1024,20 +1143,20 @@ fn detections_fixtures(add: &mut impl FnMut(&'static str, Value)) {
     add("VerdictCounts", v(counts(3, 1, 1, Some(0.75))));
     add("VerdictCounts", v(counts(0, 0, 2, None)));
     let human = TierCounts {
-        entrenchment: Some(Entrenchment::UserStated),
+        entrenchment: Tier::UserStated,
         counts: counts(2, 0, 0, Some(1.0)),
     };
-    let untiered = TierCounts {
-        entrenchment: None,
+    let agents = TierCounts {
+        entrenchment: Tier::Llm,
         counts: counts(1, 1, 1, Some(0.5)),
     };
     add("TierCounts", v(human.clone()));
-    add("TierCounts", v(untiered.clone()));
+    add("TierCounts", v(agents.clone()));
     let precision = RulePrecision {
         totals: counts(3, 1, 1, Some(0.75)),
         human_verified: counts(2, 0, 0, Some(1.0)),
         not_human_verified: counts(1, 1, 1, Some(0.5)),
-        by_entrenchment: vec![human, untiered],
+        by_entrenchment: vec![human, agents],
     };
     add("RulePrecision", v(precision.clone()));
     let no_precision = RulePrecision {
@@ -1045,7 +1164,7 @@ fn detections_fixtures(add: &mut impl FnMut(&'static str, Value)) {
         human_verified: VerdictCounts::default(),
         not_human_verified: counts(0, 0, 2, None),
         by_entrenchment: vec![TierCounts {
-            entrenchment: Some(Entrenchment::Llm),
+            entrenchment: Tier::Llm,
             counts: counts(0, 0, 2, None),
         }],
     };
@@ -1053,14 +1172,13 @@ fn detections_fixtures(add: &mut impl FnMut(&'static str, Value)) {
     let cell = RuleClaimCell {
         belief_id: "mem/bel/1".into(),
         technique: "stix/attack-pattern/t1059-001".into(),
-        entrenchment: Some(Entrenchment::UserStated),
+        entrenchment: Tier::UserStated,
         confidence: Some(0.9),
     };
     add("RuleClaimCell", v(cell.clone()));
     add(
         "RuleClaimCell",
         v(RuleClaimCell {
-            entrenchment: None,
             confidence: None,
             ..cell.clone()
         }),
@@ -1148,20 +1266,18 @@ fn detections_fixtures(add: &mut impl FnMut(&'static str, Value)) {
     let active = ActiveClaim {
         belief_id: "mem/bel/1".into(),
         technique: technique.clone(),
-        entrenchment: Some(Entrenchment::UserStated),
+        entrenchment: Tier::UserStated,
         confidence: Some(0.9),
-        visibility: Visibility::Team,
+        visibility: Audience::Team,
         owners: strings(&["alice"]),
-        method: Some(DerivationMethod::HumanAssertion),
+        method: Method::HumanAssertion,
         run_id: Some("run-1".into()),
         valid_from: at("2026-12-01T00:00:00Z"),
     };
     add("ActiveClaim", v(active.clone()));
     let bare_active = ActiveClaim {
-        entrenchment: None,
         confidence: None,
-        visibility: Visibility::Private,
-        method: None,
+        visibility: Audience::Private,
         run_id: None,
         technique: dead.clone(),
         ..active.clone()
@@ -1170,23 +1286,24 @@ fn detections_fixtures(add: &mut impl FnMut(&'static str, Value)) {
     let ended = EndedClaim {
         belief_id: "mem/bel/2".into(),
         technique: technique.clone(),
-        entrenchment: Some(Entrenchment::Llm),
+        entrenchment: Tier::Llm,
         confidence: Some(0.5),
-        visibility: Visibility::Shared,
+        visibility: Audience::Team,
         owners: strings(&["agent"]),
         run_id: Some("run-2".into()),
         valid_from: at("2026-11-01T00:00:00Z"),
         valid_to: Some(at("2026-11-15T00:00:00Z")),
         reason: EndReason::Superseded,
+        edge_id: Some("mem/edge/1".into()),
         ended_recorded_at: Some(at("2026-11-10T00:00:00Z")),
     };
     add("EndedClaim", v(ended.clone()));
     let expired = EndedClaim {
-        entrenchment: None,
         confidence: None,
         run_id: None,
         valid_to: None,
         reason: EndReason::Expired,
+        edge_id: None,
         ended_recorded_at: None,
         ..ended.clone()
     };
@@ -1264,8 +1381,8 @@ fn detections_fixtures(add: &mut impl FnMut(&'static str, Value)) {
         belief_id: "mem/bel/3".into(),
         verdict: DetectionVerdict::TruePositive,
         at: at("2026-12-01T14:21:00Z"),
-        entrenchment: Some(Entrenchment::UserStated),
-        visibility: Visibility::Team,
+        entrenchment: Tier::UserStated,
+        visibility: Audience::Team,
         owners: strings(&["alice"]),
         run_id: Some("run-3".into()),
         rests_on: strings(&["mem/bel/1"]),
@@ -1274,7 +1391,6 @@ fn detections_fixtures(add: &mut impl FnMut(&'static str, Value)) {
     add(
         "Disposition",
         v(Disposition {
-            entrenchment: None,
             run_id: None,
             rests_on: vec![],
             ..disposition.clone()
@@ -1423,13 +1539,13 @@ fn stix_fixtures(add: &mut impl FnMut(&'static str, Value)) {
     add("GraphNode", v(plain.clone()));
     let claim = EdgeClaim {
         belief_id: "mem/bel/1".into(),
-        entrenchment: Some(Entrenchment::UserStated),
+        entrenchment: Tier::UserStated,
         confidence: Some(0.9),
     };
     add("EdgeClaim", v(claim.clone()));
     let unrated = EdgeClaim {
         belief_id: "mem/bel/2".into(),
-        entrenchment: None,
+        entrenchment: Tier::Llm,
         confidence: None,
     };
     add("EdgeClaim", v(unrated.clone()));
@@ -1541,14 +1657,13 @@ fn matrix_fixtures(add: &mut impl FnMut(&'static str, Value)) {
     let claim = ClaimCell {
         belief_id: "mem/bel/1".into(),
         logic_id: "detections/encoded_powershell".into(),
-        entrenchment: Some(Entrenchment::UserStated),
+        entrenchment: Tier::UserStated,
         confidence: Some(0.9),
     };
     add("ClaimCell", v(claim.clone()));
     add(
         "ClaimCell",
         v(ClaimCell {
-            entrenchment: None,
             confidence: None,
             ..claim.clone()
         }),
@@ -2094,32 +2209,44 @@ fn fixtures() -> Vec<(&'static str, Value)> {
     for r in belief_rows() {
         add("BeliefRow", v(r));
     }
+    for r in belief_list_rows() {
+        add("BeliefListRow", v(r));
+    }
     add(
         "BeliefListOutcome",
         v(BeliefListOutcome {
             database: db(),
             actor: actor(),
             page: BeliefPage {
-                beliefs: belief_rows(),
+                beliefs: belief_list_rows(),
                 has_more: true,
                 next_cursor: Some("cursor".into()),
             },
         }),
     );
     add("IntervalView", v(interval()));
-    add("SupersessionLink", v(supersession()));
+    for e in endings() {
+        add("EndingView", v(e));
+    }
+    for r in replaced_views() {
+        add("ReplacedView", v(r));
+    }
+    for a in assumptions() {
+        add("AssumptionView", v(a));
+    }
     add("ContradictionView", v(contradiction()));
-    add("RetractionView", v(retraction()));
     add("DomainEdgePlayer", v(player()));
     add("DomainEdge", v(domain_edge()));
-    add(
-        "BeliefCard",
-        v(BeliefCard {
-            database: db(),
-            actor: actor(),
-            card: card(),
-        }),
-    );
+    for card in cards() {
+        add(
+            "BeliefCard",
+            v(BeliefCard {
+                database: db(),
+                actor: actor(),
+                card,
+            }),
+        );
+    }
     add("BlastTarget", v(blast_target()));
     add("BlastDependent", v(blast_dependent()));
     add(
@@ -2130,10 +2257,12 @@ fn fixtures() -> Vec<(&'static str, Value)> {
             preview: BlastPreviewView {
                 target: blast_target(),
                 dependents: vec![blast_dependent()],
+                dependents_total: 120,
+                truncated: true,
             },
         }),
     );
-    for kind in [NodeKind::Belief, NodeKind::Episode, NodeKind::Anomaly] {
+    for kind in [NodeKind::Belief, NodeKind::Episode, NodeKind::Observation] {
         add("NodeKind", v(kind));
     }
     for n in prov_nodes() {
@@ -2161,6 +2290,37 @@ fn fixtures() -> Vec<(&'static str, Value)> {
             },
         }),
     );
+    for o in observations() {
+        add("ObservationSummary", v(&o));
+        for output_tail in [Some("ok\n".to_string()), None] {
+            add(
+                "ObservationDetail",
+                v(ObservationDetail {
+                    database: db(),
+                    actor: actor(),
+                    view: ObservationView {
+                        observation: o.clone(),
+                        cited_by: strings(&["b-1"]),
+                        output_tail,
+                    },
+                }),
+            );
+        }
+    }
+    for next_cursor in [Some("cursor".to_string()), None] {
+        add(
+            "ObservationListOutcome",
+            v(ObservationListOutcome {
+                database: db(),
+                actor: actor(),
+                page: ObservationPage {
+                    observations: observations(),
+                    has_more: next_cursor.is_some(),
+                    next_cursor,
+                },
+            }),
+        );
+    }
     // Run reads.
     for f in run_facts() {
         let row = RunRow {
@@ -2183,9 +2343,15 @@ fn fixtures() -> Vec<(&'static str, Value)> {
     add("RunBelief", v(run_belief()));
     add("RunEpisode", v(run_episode()));
     add("RunRetrieval", v(run_retrieval()));
-    add("RunSupersession", v(run_supersession()));
-    add("RunRetraction", v(run_retraction()));
-    add("RunRestsOn", v(run_rests_on()));
+    for e in run_endings() {
+        add("RunEnding", v(e));
+    }
+    for r in run_rests_on() {
+        add("RunRestsOn", v(r));
+    }
+    for w in run_withdrawals() {
+        add("RunWithdrawal", v(w));
+    }
     for c in run_contradictions() {
         add("RunContradiction", v(c));
     }
@@ -2193,8 +2359,9 @@ fn fixtures() -> Vec<(&'static str, Value)> {
     add("RunBeliefSection", v(&view.beliefs));
     add("RunEpisodeSection", v(&view.episodes));
     add("RunRetrievalSection", v(&view.retrievals));
-    add("RunSupersessionSection", v(&view.superseded));
-    add("RunRetractionSection", v(&view.retracted));
+    add("ObservationSummarySection", v(&view.observations));
+    add("RunEndingSection", v(&view.ended));
+    add("RunWithdrawalSection", v(&view.withdrawals));
     add("RunRestsOnSection", v(&view.rests_on));
     add("RunContradictionSection", v(&view.contradictions));
     add("RunView", v(&view));
@@ -2228,10 +2395,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
     }
     // Audit reads.
     for e in timeline_events() {
-        add("TimelineEvent", v(&e));
-        if let TimelineEvent::Supersede { effect, .. } = e {
-            add("SupersedeEffect", v(effect));
-        }
+        add("TimelineEvent", v(e));
     }
     for a in added_beliefs() {
         add("AddedCause", v(a.cause));
@@ -2266,7 +2430,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
                 diff: BeliefDiff {
                     added: if more { added_beliefs() } else { Vec::new() },
                     removed: if more { removed_beliefs() } else { Vec::new() },
-                    added_total: if more { 2 } else { 0 },
+                    added_total: if more { 3 } else { 0 },
                     removed_total: if more { 150 } else { 0 },
                     truncated: more,
                 },
@@ -2306,56 +2470,99 @@ fn fixtures() -> Vec<(&'static str, Value)> {
 
     // Memory writes.
     add(
-        "RememberOutcome",
-        v(RememberOutcome {
+        "ObserveOutcome",
+        v(ObserveOutcome {
             database: db(),
             actor: actor(),
             run_id: run(),
             id: "e-1".into(),
         }),
     );
-    add(
-        "DeriveOutcome",
-        v(DeriveOutcome {
-            database: db(),
-            actor: actor(),
-            run_id: run(),
-            id: "b-1".into(),
-        }),
-    );
-    for mode in [SupersedeMode::WorldChange, SupersedeMode::Correction] {
-        add("SupersedeMode", v(mode));
+    let mut replaced = vec![None];
+    for undermined in undermined_lists() {
+        let old = Replaced {
+            id: "b-0".into(),
+            edge_id: "mem/edge/1".into(),
+            undermined: undermined.clone(),
+        };
+        add("Replaced", v(&old));
+        replaced.push(Some(old));
+        for effective_at in [Some(at("2026-12-01T10:00:00Z")), None] {
+            add(
+                "EndOutcome",
+                v(EndOutcome {
+                    database: db(),
+                    actor: actor(),
+                    run_id: run(),
+                    id: "b-1".into(),
+                    edge_id: "mem/edge/1".into(),
+                    successor: effective_at.map(|_| "b-2".into()),
+                    effective_at,
+                    undermined: undermined.clone(),
+                }),
+            );
+        }
+        for kind in WithdrawnKind::ALL {
+            let ending = kind == WithdrawnKind::Ending;
+            add(
+                "WithdrawOutcome",
+                v(WithdrawOutcome {
+                    database: db(),
+                    actor: actor(),
+                    run_id: run(),
+                    edge_id: "mem/edge/1".into(),
+                    kind,
+                    restored: ending.then(|| "b-1".into()),
+                    ended_successor: ending.then(|| EndedSuccessor {
+                        id: "b-2".into(),
+                        edge_id: "mem/edge/2".into(),
+                    }),
+                    undermined: undermined.clone(),
+                }),
+            );
+        }
+    }
+    for replaced in replaced {
         add(
-            "SupersedeOutcome",
-            v(SupersedeOutcome {
+            "AssertOutcome",
+            v(AssertOutcome::Written {
                 database: db(),
                 actor: actor(),
                 run_id: run(),
+                id: "b-1".into(),
+                replaced,
+            }),
+        );
+    }
+    for undermined in Undermined::ALL {
+        add(
+            "UndermineRef",
+            v(UndermineRef {
                 id: "b-2".into(),
-                mode,
+                undermined,
             }),
         );
     }
     add(
-        "RetractOutcome",
-        v(RetractOutcome {
-            database: db(),
-            actor: actor(),
-            run_id: run(),
-            id: "b-1".into(),
-            blast_radius: Some(strings(&["b-2"])),
-            blast_radius_error: None,
+        "EndedSuccessor",
+        v(EndedSuccessor {
+            id: "b-2".into(),
+            edge_id: "mem/edge/2".into(),
         }),
     );
+    let near = NearDuplicateRow {
+        belief: belief_rows().remove(0),
+        similarity: 0.97,
+    };
+    add("NearDuplicateRow", v(&near));
     add(
-        "RetractOutcome",
-        v(RetractOutcome {
+        "AssertOutcome",
+        v(AssertOutcome::NearDuplicate {
             database: db(),
             actor: actor(),
             run_id: run(),
-            id: "b-1".into(),
-            blast_radius: None,
-            blast_radius_error: Some("the read failed".into()),
+            near_duplicates: vec![near],
+            near_duplicates_more: true,
         }),
     );
     add(
@@ -2365,8 +2572,14 @@ fn fixtures() -> Vec<(&'static str, Value)> {
             actor: actor(),
             run_id: run(),
             anomaly: "a-1".into(),
+            edge_id: "mem/edge/4".into(),
         }),
     );
+    let edge = RestsOnEdge {
+        edge_id: "mem/edge/7".into(),
+        assumption: "b-1".into(),
+    };
+    add("RestsOnEdge", v(&edge));
     add(
         "RestsOnOutcome",
         v(RestsOnOutcome {
@@ -2374,7 +2587,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
             actor: actor(),
             run_id: run(),
             resting: "b-2".into(),
-            assumptions: strings(&["b-1"]),
+            edges: vec![edge],
         }),
     );
 
@@ -2495,7 +2708,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
                     },
                     not_human_verified: VerdictCounts::default(),
                     by_entrenchment: vec![TierCounts {
-                        entrenchment: Some(Entrenchment::Axiom),
+                        entrenchment: Tier::UserStated,
                         counts: VerdictCounts {
                             true_positives: 3,
                             false_positives: 1,
@@ -2528,10 +2741,10 @@ fn fixtures() -> Vec<(&'static str, Value)> {
             run_id: run(),
             reply: PromoteClaimReply {
                 belief_id: "b-2".into(),
-                superseded: "b-1".into(),
+                replaced: "b-1".into(),
+                edge_id: "mem/edge/1".into(),
                 logic_id: "detections/x".into(),
                 technique_id: "T1059".into(),
-                mode: SupersedeMode::Correction,
             },
         }),
     );
@@ -2543,10 +2756,10 @@ fn fixtures() -> Vec<(&'static str, Value)> {
             run_id: run(),
             reply: ReviseDispositionReply {
                 belief_id: "b-2".into(),
-                superseded: "b-1".into(),
+                replaced: "b-1".into(),
+                edge_id: "mem/edge/1".into(),
                 logic_id: "detections/x".into(),
                 verdict: DetectionVerdict::TruePositive,
-                mode: SupersedeMode::Correction,
             },
         }),
     );
@@ -2749,6 +2962,23 @@ fn job_fixtures() -> Vec<(&'static str, Value)> {
         execution: executions().remove(0),
         lifecycle: None,
     };
+    let check = |outcome, exit_code, timed_out| CheckOutcome {
+        database: db(),
+        actor: "alice".into(),
+        run_id: "run-2".into(),
+        observation: "mem/obs/1".into(),
+        name: "unit".into(),
+        outcome,
+        exit_code,
+        timed_out,
+    };
+    let checks = [
+        check(CallOutcome::Ok, Some(0), false),
+        check(CallOutcome::Error, None, true),
+    ];
+    for outcome in &checks {
+        add("CheckOutcome", v(outcome));
+    }
     let results = [
         JobResult::TypedbUp(ups[0].clone()),
         JobResult::TypedbDown(downs[0].clone()),
@@ -2757,6 +2987,7 @@ fn job_fixtures() -> Vec<(&'static str, Value)> {
         JobResult::SyncStix(stix),
         JobResult::SyncSensors(sensors),
         JobResult::PlaybookRun(run),
+        JobResult::Check(checks[0].clone()),
     ];
     for result in &results {
         add("JobResult", v(result));
@@ -2790,6 +3021,7 @@ fn job_fixtures() -> Vec<(&'static str, Value)> {
         JobKind::SyncStix,
         JobKind::SyncSensors,
         JobKind::PlaybookRun,
+        JobKind::Check,
     ] {
         add("JobKind", v(kind));
     }
@@ -3145,6 +3377,9 @@ fn request_examples() -> Vec<(&'static str, Value, Deserializes)> {
                 "as_of": "2026-12-01T10:00:00Z",
                 "known_at": "2026-12-02T10:00:00Z",
                 "max_chunks": 5,
+                "min_tier": "tool-derived",
+                "edge_kind": "technique-detection",
+                "exclude_contested": true,
             }),
             deserializes::<RecallBody>,
         ),
@@ -3162,27 +3397,40 @@ fn request_examples() -> Vec<(&'static str, Value, Deserializes)> {
                 "confidence": 0.9,
                 "valid_from": "2026-12-01T10:00:00Z",
                 "valid_to": "2026-12-02T10:00:00Z",
+                "visibility": "team",
+                "proceed": false,
+                "replaces": "b-0",
             }),
             deserializes::<BeliefBody>,
         ),
         (
-            "SupersedeBody",
+            "EndBody",
             json!({
-                "text": "a better belief",
                 "reason": "corrected",
-                "confidence": 0.8,
-                "valid_from": "2026-12-01T10:00:00Z",
-                "valid_to": "2026-12-02T10:00:00Z",
-                "mode": "correction",
-                "entrenchment": "user-stated",
-                "same_claim": true,
+                "effective_at": "2026-12-01T10:00:00Z",
+                "successor": {
+                    "text": "a better belief",
+                    "method": "human-assertion",
+                    "confidence": 0.8,
+                    "evidence": ["e-1"],
+                    "valid_from": "2026-12-01T10:00:00Z",
+                    "valid_to": "2026-12-02T10:00:00Z",
+                    "visibility": "team",
+                },
+                "same_claim": false,
+                "max_entrenchment": "tool-derived",
             }),
-            deserializes::<SupersedeBody>,
+            deserializes::<EndBody>,
         ),
         (
-            "RetractBody",
-            json!({"reason": "wrong", "max_entrenchment": "tool-derived"}),
-            deserializes::<RetractBody>,
+            "WithdrawBody",
+            json!({"reason": "ended by mistake"}),
+            deserializes::<WithdrawBody>,
+        ),
+        (
+            "CheckBody",
+            json!({"name": "unit"}),
+            deserializes::<CheckBody>,
         ),
         (
             "AnomalyBody",
@@ -3254,7 +3502,7 @@ fn request_examples() -> Vec<(&'static str, Value, Deserializes)> {
         ),
         (
             "RunBody",
-            json!({"args": {"logic_id": "detections/x", "limit": 3}}),
+            json!({"args": {"logic_id": "detections/x", "limit": 3}, "as_human": true}),
             deserializes::<RunBody>,
         ),
     ]
@@ -3311,7 +3559,7 @@ fn required_names(schema: &Value) -> BTreeSet<&str> {
 fn no_optional_request_property_carries_a_default() {
     let doc = openapi().as_json().clone();
     let bodies = request_body_schemas(&doc);
-    assert_eq!(bodies.len(), 16, "request bodies: {bodies:?}");
+    assert_eq!(bodies.len(), 17, "request bodies: {bodies:?}");
     let mut offenders = Vec::new();
     for name in &bodies {
         let schema = &doc["components"]["schemas"][name];
@@ -3335,8 +3583,10 @@ fn every_write_body_accepts_its_required_fields_alone() {
     for (name, example, deserialize) in request_examples() {
         if ![
             "BeliefBody",
-            "SupersedeBody",
-            "RetractBody",
+            "EndBody",
+            "WithdrawBody",
+            "RecallBody",
+            "RunBody",
             "ClaimBody",
             "DispositionBody",
             "PromoteClaimBody",
@@ -3414,6 +3664,12 @@ fn every_route_the_app_serves_is_documented() {
         .map(|(m, p)| (m.as_str().to_ascii_lowercase(), p.to_string()))
         .collect();
     assert_eq!(served.len(), registered_routes().len(), "a route repeats");
+    for (_, path) in &served {
+        assert!(
+            path.starts_with("/api/v1/"),
+            "{path} is outside the version"
+        );
+    }
 
     let doc = openapi();
     let mut documented = BTreeSet::new();
@@ -3478,38 +3734,39 @@ fn the_validator_refuses_what_the_wire_never_sends() {
 }
 
 #[test]
-fn optional_kebab_enums_keep_their_wire_shape() {
+fn optional_and_required_kebab_enums_keep_their_wire_shape() {
     let doc = openapi();
     let schemas = &doc.as_json()["components"]["schemas"];
-    let kebab = json!(["axiom", "user-stated", "tool-derived", "inferred", "llm"]);
-    let mut nullable = kebab.as_array().unwrap().clone();
-    nullable.push(Value::Null);
+    let requires = |schema: &Value, key: &str| {
+        let required = schema["required"].as_array().expect("a required list");
+        required.contains(&json!(key))
+    };
 
-    let row = &schemas["BeliefRow"];
-    assert!(
-        row["required"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("entrenchment")),
-        "{row}"
-    );
-    let entrenchment = &row["properties"]["entrenchment"];
+    for name in ["BeliefRow", "TierCounts"] {
+        let row = &schemas[name];
+        assert!(requires(row, "entrenchment"), "{row}");
+        let tier = &row["properties"]["entrenchment"];
+        assert_eq!(tier["type"], "string", "{name}: {tier}");
+        assert_eq!(
+            tier["enum"],
+            json!(["llm", "tool-derived", "user-stated"]),
+            "{name}: {tier}"
+        );
+    }
+
+    let row = &schemas["BeliefListRow"];
+    assert!(requires(row, "undermined"), "{row}");
+    let undermined = &row["properties"]["undermined"];
     assert_eq!(
-        entrenchment["type"],
+        undermined["type"],
         json!(["string", "null"]),
-        "{entrenchment}"
+        "{undermined}"
     );
     assert_eq!(
-        entrenchment["enum"],
-        Value::Array(nullable),
-        "{entrenchment}"
+        undermined["enum"],
+        json!(["refuted", "expired", null]),
+        "{undermined}"
     );
-
-    let tier = &schemas["TierCounts"]["properties"]["entrenchment"];
-    assert_eq!(tier["type"], json!(["string", "null"]), "{tier}");
-    let mut tiers = kebab.as_array().unwrap().clone();
-    tiers.push(Value::Null);
-    assert_eq!(tier["enum"], Value::Array(tiers), "{tier}");
 
     let check = &schemas["CheckResult"];
     assert!(

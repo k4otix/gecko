@@ -3,97 +3,38 @@
 //! recall gives. Each test uses a throwaway database; the real `gecko` database is
 //! never reached.
 
+mod common;
+
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use gecko_engine::db::router::{DbConfig, SharedConnection, TlsMode};
-use gecko_runtime::config::SemanticIndexConfig;
-use gecko_runtime::{
-    ConnectionOpts, Database, ErrorCode, GeckoConfig, GeckoRuntime, ProvenanceSource, RecallOpts,
-    RecallRanking,
-};
+use common::*;
+use gecko_runtime::{Database, ErrorCode, RecallOpts, RecallRanking, RunOpts, Surface, Tier};
 use serde_json::{Map, json};
 
-const LIVE: &str = "127.0.0.1:1729";
-
-/// A database name no other test run uses.
-fn unique(prefix: &str) -> String {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("{prefix}_{ts}_{}", std::process::id())
-}
-
-/// Deletes the database `0` when dropped, so a failing test leaves none behind.
-struct Cleanup(String);
-
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        let name = self.0.clone();
-        let _ = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Runtime::new().expect("runtime");
-            runtime.block_on(async {
-                let conn = Arc::new(SharedConnection::new(DbConfig {
-                    address: LIVE.to_string(),
-                    database: String::new(),
-                    username: "admin".to_string(),
-                    password: "password".to_string(),
-                    tls: TlsMode::Disabled,
-                }));
-                let _ = conn.router(&name).delete_database(&name).await;
-            });
-        })
-        .join();
-    }
-}
-
-/// A runtime whose semantic recall, when `embedder` is given, is enabled with it.
-fn runtime(embedder: Option<&str>) -> GeckoRuntime {
-    let semantic_index = match embedder {
-        Some(embedder) => SemanticIndexConfig {
-            enabled: true,
-            embedder: embedder.to_string(),
-            ..SemanticIndexConfig::default()
-        },
-        None => SemanticIndexConfig::default(),
-    };
-    GeckoRuntime::new(
-        GeckoConfig {
-            semantic_index,
-            ..GeckoConfig::default()
-        },
-        ConnectionOpts {
-            address: Some(LIVE.to_string()),
-            username: "admin".into(),
-            password: "password".into(),
-            tls: TlsMode::Disabled,
-        },
-    )
-}
-
-/// An OKF bundle under `dir` with one playbook deriving a belief from `gecko.args.text`.
+/// An OKF bundle under `dir` with one playbook asserting a belief from `gecko.args.text`.
 fn bundle(dir: &Path) -> PathBuf {
     let okf = dir.join("okf");
     std::fs::create_dir_all(okf.join("playbooks")).unwrap();
     std::fs::write(okf.join("bundle.json"), r#"{"name":"recall-rig"}"#).unwrap();
     std::fs::write(
-        okf.join("playbooks/derive.md"),
-        "---\ntype: playbook\ntitle: derive\nengine: quickjs\nscopes: [mem:derive]\n---\n\n\
-         # derive\n\n```javascript\nconst b = mem.derive(gecko.args.text, []); ({ id: b.id })\n```\n",
+        okf.join("playbooks/assert.md"),
+        "---\ntype: playbook\ntitle: assert\nengine: quickjs\nscopes: [mem:assert]\n---\n\n\
+         # assert\n\n```javascript\nconst b = mem.assert(gecko.args.text, []); ({ id: b.id })\n```\n",
     )
     .unwrap();
     okf
 }
 
-/// Derives a belief with `text` through the playbook.
-async fn derive(db: &Database, text: &str) {
+/// Asserts a belief with `text` through the playbook.
+async fn believe(db: &Database, text: &str) {
     let mut args = Map::new();
     args.insert("text".into(), json!(text));
     let run = db
-        .run_playbook("playbooks/derive", Some(&args))
+        .run_playbook(
+            "playbooks/assert",
+            RunOpts::cli(false).with_args(Some(args)),
+        )
         .await
         .expect("run");
     assert!(run.execution.success(), "{run:?}");
@@ -105,9 +46,10 @@ fn present(text: &str) -> RecallOpts {
         as_of: None,
         known_at: None,
         max_chunks: NonZeroUsize::new(10),
-        source: ProvenanceSource::Tool {
-            name: "recall".into(),
-        },
+        min_tier: None,
+        edge_kind: None,
+        exclude_contested: false,
+        source: tool("recall"),
     }
 }
 
@@ -122,9 +64,12 @@ async fn a_present_recall_finds_a_belief() {
     let _cleanup = Cleanup(name.clone());
     let db = runtime(Some("stub")).database(&name);
     db.sync_okf(&bundle(tmp.path())).await.expect("sync");
-    derive(&db, "the sky is blue").await;
+    believe(&db, "the sky is blue").await;
 
-    let outcome = db.recall(present("sky")).await.expect("recall");
+    let outcome = db
+        .recall(Surface::Http, present("sky"))
+        .await
+        .expect("recall");
     assert_eq!(texts(&outcome), vec!["the sky is blue".to_string()]);
     assert_eq!(outcome.ranking, RecallRanking::Similarity);
     assert_eq!(outcome.database, name);
@@ -139,28 +84,15 @@ async fn a_present_recall_ignores_a_bad_extension_selection() {
     let _cleanup = Cleanup(name.clone());
     let db = runtime(Some("stub")).database(&name);
     db.sync_okf(&bundle(tmp.path())).await.expect("sync");
-    derive(&db, "the sky is blue").await;
+    believe(&db, "the sky is blue").await;
 
-    let mut cfg = GeckoConfig {
-        semantic_index: SemanticIndexConfig {
-            enabled: true,
-            embedder: "stub".to_string(),
-            ..SemanticIndexConfig::default()
-        },
-        ..GeckoConfig::default()
-    };
+    let mut cfg = config(Some("stub"));
     cfg.extensions.enabled = vec!["no-such".into()];
-    let bad = GeckoRuntime::new(
-        cfg,
-        ConnectionOpts {
-            address: Some(LIVE.to_string()),
-            username: "admin".into(),
-            password: "password".into(),
-            tls: TlsMode::Disabled,
-        },
-    )
-    .database(&name);
-    let outcome = bad.recall(present("sky")).await.expect("recall");
+    let bad = runtime_of(cfg).database(&name);
+    let outcome = bad
+        .recall(Surface::Http, present("sky"))
+        .await
+        .expect("recall");
     assert_eq!(texts(&outcome), vec!["the sky is blue".to_string()]);
 }
 
@@ -173,9 +105,12 @@ async fn a_recall_without_semantic_recall_says_it_ranked_by_salience() {
     let _cleanup = Cleanup(name.clone());
     let db = runtime(None).database(&name);
     db.sync_okf(&bundle(tmp.path())).await.expect("sync");
-    derive(&db, "the sky is blue").await;
+    believe(&db, "the sky is blue").await;
 
-    let outcome = db.recall(present("unrelated words")).await.expect("recall");
+    let outcome = db
+        .recall(Surface::Http, present("unrelated words"))
+        .await
+        .expect("recall");
     assert_eq!(outcome.ranking, RecallRanking::Salience);
     assert_eq!(texts(&outcome), vec!["the sky is blue".to_string()]);
 }
@@ -189,18 +124,58 @@ async fn a_known_at_recall_is_temporal() {
     let db = runtime(None).database(&name);
     db.sync_okf(&bundle(tmp.path())).await.expect("sync");
     let before = chrono::Utc::now();
-    derive(&db, "the sky is blue").await;
+    believe(&db, "the sky is blue").await;
 
     let opts = |at| RecallOpts {
         text: None,
         known_at: Some(at),
         ..present("")
     };
-    let then = db.recall(opts(before)).await.expect("recall");
+    let then = db
+        .recall(Surface::Http, opts(before))
+        .await
+        .expect("recall");
     assert_eq!(then.ranking, RecallRanking::Time);
     assert!(then.chunks.is_empty(), "{:?}", texts(&then));
-    let now = db.recall(opts(chrono::Utc::now())).await.expect("recall");
+    let now = db
+        .recall(Surface::Http, opts(chrono::Utc::now()))
+        .await
+        .expect("recall");
     assert_eq!(texts(&now), vec!["the sky is blue".to_string()]);
+}
+
+/// catches: a look at the past that writes when no session asked for it, or one that a
+/// session's later beliefs cannot be linked to.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_temporal_recall_is_recorded_only_in_a_session() {
+    let (db, _cleanup) = fresh(&runtime(None), "gecko_recall_trace").await;
+    let s = db.mem_session(Surface::Http);
+    let said = assert(&s, "the sky is blue", &[]).await;
+    let past = || RecallOpts {
+        text: None,
+        as_of: Some(chrono::Utc::now()),
+        ..present("")
+    };
+    let trace = async || {
+        let mut trace = Vec::new();
+        for label in ["agent", "doc-run", "retrieval-event", "surfaced"] {
+            trace.push(rows(&db, &format!("match $x isa {label};")).await);
+        }
+        trace
+    };
+    let before = trace().await;
+    for surface in [Surface::Cli, Surface::Http] {
+        let outcome = db.recall(surface, past()).await.expect("recall");
+        assert_eq!(outcome.chunks[0].id, said, "{surface:?}");
+    }
+    assert_eq!(trace().await, before);
+
+    s.recall(past()).await.expect("recall");
+    let [agents, runs, retrievals, surfaced] = before[..] else {
+        panic!("{before:?}");
+    };
+    let recorded = vec![agents, runs, retrievals + 1, surfaced + 1];
+    assert_eq!(trace().await, recorded);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -213,15 +188,18 @@ async fn a_temporal_recall_builds_no_embedder() {
         .sync_okf(&bundle(tmp.path()))
         .await
         .expect("sync");
-    derive(&runtime(None).database(&name), "the sea is wide").await;
+    believe(&runtime(None).database(&name), "the sea is wide").await;
 
     let db = runtime(Some("no-such")).database(&name);
     let outcome = db
-        .recall(RecallOpts {
-            text: Some(String::new()),
-            as_of: Some(chrono::Utc::now()),
-            ..present("")
-        })
+        .recall(
+            Surface::Http,
+            RecallOpts {
+                text: Some(String::new()),
+                as_of: Some(chrono::Utc::now()),
+                ..present("")
+            },
+        )
         .await
         .expect("a temporal recall never builds the embedder");
     assert_eq!(outcome.ranking, RecallRanking::Time);
@@ -239,7 +217,7 @@ async fn an_unusable_embedder_fails_a_present_recall() {
         .await
         .expect("sync");
     let db = runtime(Some("no-such")).database(&name);
-    let err = db.recall(present("sky")).await.unwrap_err();
+    let err = db.recall(Surface::Http, present("sky")).await.unwrap_err();
     assert_eq!(err.to_envelope().code, ErrorCode::ConfigError, "{err:?}");
 }
 
@@ -248,7 +226,7 @@ async fn a_missing_database_fails_as_query_does() {
     let name = unique("gecko_recall_missing");
     let _cleanup = Cleanup(name.clone());
     let db = runtime(None).database(&name);
-    let recalled = db.recall(present("sky")).await.unwrap_err();
+    let recalled = db.recall(Surface::Http, present("sky")).await.unwrap_err();
     let queried = db
         .query("match $x isa entity;", gecko_runtime::QueryOpts::default())
         .await
@@ -268,14 +246,20 @@ async fn a_recall_sees_a_write_from_another_runtime() {
     let _cleanup = Cleanup(name.clone());
     let holder = runtime(Some("stub")).database(&name);
     holder.sync_okf(&bundle(tmp.path())).await.expect("sync");
-    derive(&holder, "the sky is blue").await;
-    let first = holder.recall(present("grass")).await.expect("recall");
+    believe(&holder, "the sky is blue").await;
+    let first = holder
+        .recall(Surface::Http, present("grass"))
+        .await
+        .expect("recall");
     assert_eq!(texts(&first), vec!["the sky is blue".to_string()]);
 
     let other = runtime(Some("stub")).database(&name);
-    derive(&other, "the grass is green").await;
+    believe(&other, "the grass is green").await;
 
-    let again = holder.recall(present("grass")).await.expect("recall");
+    let again = holder
+        .recall(Surface::Http, present("grass"))
+        .await
+        .expect("recall");
     assert!(
         texts(&again).contains(&"the grass is green".to_string()),
         "{:?}",
@@ -295,29 +279,12 @@ async fn an_unfetched_model_fails_a_present_recall() {
     let _cleanup = Cleanup(name.clone());
     let setup = runtime(None).database(&name);
     setup.sync_okf(&bundle(tmp.path())).await.expect("sync");
-    derive(&setup, "the sky is blue").await;
+    believe(&setup, "the sky is blue").await;
 
-    let cfg = GeckoConfig {
-        semantic_index: SemanticIndexConfig {
-            enabled: true,
-            embedder: "candle".to_string(),
-            auto_fetch: false,
-            model_path: Some(empty_models.path().display().to_string()),
-            ..SemanticIndexConfig::default()
-        },
-        ..GeckoConfig::default()
-    };
-    let db = GeckoRuntime::new(
-        cfg,
-        ConnectionOpts {
-            address: Some(LIVE.to_string()),
-            username: "admin".into(),
-            password: "password".into(),
-            tls: TlsMode::Disabled,
-        },
-    )
-    .database(&name);
-    let err = db.recall(present("sky")).await.unwrap_err();
+    let mut cfg = config(Some("candle"));
+    cfg.semantic_index.model_path = Some(empty_models.path().display().to_string());
+    let db = runtime_of(cfg).database(&name);
+    let err = db.recall(Surface::Http, present("sky")).await.unwrap_err();
     let env = err.to_envelope();
     assert_eq!(env.code, ErrorCode::StorageError, "{}", env.message);
     assert!(
@@ -326,4 +293,49 @@ async fn an_unfetched_model_fails_a_present_recall() {
         env.code,
         env.message
     );
+}
+
+/// catches: a filter dropped on its way to the ledger, or a ceiling that is not held.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recall_filters_and_holds_its_ceiling() {
+    let (db, _cleanup) = fresh(&runtime(None), "gecko_recall_filters").await;
+    let s = db.mem_session(Surface::Http);
+    let said = assert(&s, "a person said so", &[]).await;
+    let guess = Some(gecko_runtime::Method::LlmSynthesis);
+    let guessed = assert_by(&s, "a model thinks so", &[], guess).await;
+    let ids = async |opts: RecallOpts| {
+        let outcome = s.recall(opts).await.expect("recall");
+        let mut ids: Vec<_> = outcome.chunks.into_iter().map(|c| c.id).collect();
+        ids.sort();
+        ids
+    };
+    let mut both = vec![said.clone(), guessed.clone()];
+    both.sort();
+    assert_eq!(ids(present("so")).await, both);
+    let stated = RecallOpts {
+        min_tier: Some(Tier::ToolDerived),
+        ..present("so")
+    };
+    assert_eq!(ids(stated).await, vec![said.clone()]);
+    let other = assert(&s, "nobody said so", &[]).await;
+    contest(&s, &said, &other).await;
+    let uncontested = RecallOpts {
+        exclude_contested: true,
+        ..present("so")
+    };
+    assert_eq!(ids(uncontested).await, vec![guessed]);
+
+    let many = RecallOpts {
+        max_chunks: NonZeroUsize::new(gecko_runtime::MAX_RECALL_CHUNKS + 1),
+        ..present("so")
+    };
+    assert_eq!(
+        refused_field(s.recall(many).await.unwrap_err()),
+        "max_chunks"
+    );
+    let own = RecallOpts {
+        edge_kind: Some("rests-on".into()),
+        ..present("so")
+    };
+    assert_eq!(refused_field(s.recall(own).await.unwrap_err()), "edge_kind");
 }

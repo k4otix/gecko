@@ -687,7 +687,6 @@ fn malformed_requests_are_refused() {
         (H, confident(-0.01, stated()), ConfidenceInRange),
         (H, confident(1.01, stated()), ConfidenceInRange),
         (H, confident(f64::NAN, stated()), ConfidenceInRange),
-        (A, confident(1.0, concluded()), LlmConfidenceBelowOne),
         (H, Op::Assert(citing(&[&b, &b], stated())), DistinctEvidence),
         (H, contest(&[&b]), TwoDistinctClaims),
         (H, contest(&[&b, &b]), TwoDistinctClaims),
@@ -699,6 +698,12 @@ fn malformed_requests_are_refused() {
     ] {
         w.refuse(run, op, rule, INVALID);
     }
+    w.refuse(
+        A,
+        confident(1.0, concluded()),
+        LlmConfidenceBelowOne,
+        refused("confidence"),
+    );
     w.accept(H, confident(1.0, stated()));
 }
 

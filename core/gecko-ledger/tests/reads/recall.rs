@@ -199,7 +199,8 @@ async fn the_lowest_threshold_admits_an_opposite_vector() {
         let ledger = Ledger::new(db.store.clone(), Some(Arc::new(Constant(query))));
         let chunks = recall(&ledger, request(1)).await;
         assert_eq!(ids(&chunks), ["opposite"]);
-        assert_eq!(chunks[0].score, -1.0);
+        let score = chunks[0].score;
+        assert!((-1.0..-1.0 + 1e-5).contains(&score), "{score}");
     })
     .await;
 }
@@ -559,7 +560,7 @@ async fn a_past_recall_orders_what_held_then_by_its_start() {
 }
 
 /// The retrieval events of `actor`: method, candidates, visibility, and each surfaced belief
-/// with its score.
+/// with its score, to the five decimals that every processor's cosine agrees on.
 async fn retrievals(
     db: &Db,
     actor: &str,
@@ -579,7 +580,10 @@ async fn retrievals(
             let text = |key: &str| doc[key].as_str().unwrap().to_string();
             let items = doc["items"].as_array().unwrap().iter();
             let items = items
-                .map(|i| (i["id"].as_str().unwrap().into(), i["score"].as_f64()))
+                .map(|i| {
+                    let score = i["score"].as_f64().map(|s| (s * 1e5).round() / 1e5);
+                    (i["id"].as_str().unwrap().into(), score)
+                })
                 .collect();
             (text("m"), doc["n"].as_u64().unwrap(), text("v"), items)
         })
@@ -703,6 +707,47 @@ async fn a_recall_without_an_answer_writes_nothing() {
             );
         }
         assert_eq!(db.counts().await, before);
+    })
+    .await;
+}
+
+/// catches: a look at the past that leaves a trace, or answers otherwise than a recorded one;
+/// and a recall of the present that goes unrecorded.
+#[tokio::test]
+async fn an_unrecorded_recall_reads_the_past_and_writes_nothing() {
+    with_ledger(async |db| {
+        seed_among_others(db, &[written("one", LONG_AGO, None)]).await;
+        let ledger = db.ledger_with(&[]);
+        let before = db.counts().await;
+        let times = [
+            (Some(at(RUN_TIME)), None),
+            (None, Some(at(RUN_TIME))),
+            (Some(at(RUN_TIME)), Some(at(RUN_TIME))),
+        ];
+        let past = |(as_of, known_at)| RecallRequest {
+            as_of,
+            known_at,
+            ..request(9)
+        };
+        let ctx = agent("reader");
+        let mut read = Vec::new();
+        for time in times {
+            let chunks = ledger.recall_unrecorded(&ctx, past(time)).await.unwrap();
+            assert!(ids(&chunks).contains(&"one"), "{time:?}: {chunks:?}");
+            read.push(chunks);
+        }
+        assert_eq!(ctx.matched_retrievals(&[mem("one")]), []);
+
+        let present = ledger.recall_unrecorded(&ctx, request(9)).await;
+        assert!(
+            matches!(&present, Err(EpistemicError::InvalidInput(m)) if m.starts_with("as_of: ")),
+            "{present:?}"
+        );
+        assert_eq!(db.counts().await, before);
+
+        for (time, unrecorded) in times.into_iter().zip(read) {
+            assert_eq!(recall(&ledger, past(time)).await, unrecorded, "{time:?}");
+        }
     })
     .await;
 }

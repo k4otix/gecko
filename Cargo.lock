@@ -1810,11 +1810,11 @@ dependencies = [
  "futures-util",
  "gecko-engine",
  "gecko-extension-api",
+ "gecko-ledger",
  "gecko-mcp",
  "gecko-runtime",
  "gecko-semantic-index",
  "indicatif",
- "mem-gecko",
  "proptest",
  "rmcp",
  "serde",
@@ -1889,9 +1889,32 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "ulid",
+ "uuid",
+]
+
+[[package]]
+name = "gecko-ledger-import"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "cyber-gecko",
+ "futures-util",
+ "gecko-engine",
+ "gecko-extension-api",
+ "gecko-ledger",
+ "gecko-semantic-index",
+ "mem-gecko",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
  "ulid",
 ]
 

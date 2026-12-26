@@ -4,10 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
-use crate::graph::*;
-use crate::model::{Eval, Met};
+use gecko_extension_api::ledger::Audience;
 
-/// One trigger class of the design's "Coverage counters".
+use crate::graph::*;
+use crate::model::{BeliefModel, Eval, Met, present};
+
+/// One trigger class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Trigger {
     StatusCovered,
@@ -60,10 +62,21 @@ pub enum Trigger {
     ClockRecommend,
     MissingKeyTwoSpellings,
     ReplacementMalware,
+    ClaimRetractionWithdrawn,
+    ClaimCorrectionWithdrawn,
+    ClaimWorldChangeWithdrawn,
+    RestoredClaimCovers,
+    VerdictOld,
+    VerdictFuture,
+    VerdictRetracted,
+    VerdictRetractionWithdrawn,
+    RestsOnInForce,
+    RestsOnWithdrawn,
+    RestsOnHidden,
 }
 
 impl Trigger {
-    pub const ALL: [Trigger; 50] = [
+    pub const ALL: [Trigger; 61] = [
         Trigger::StatusCovered,
         Trigger::StatusBlind,
         Trigger::StatusUnassessed,
@@ -114,6 +127,17 @@ impl Trigger {
         Trigger::ClockRecommend,
         Trigger::MissingKeyTwoSpellings,
         Trigger::ReplacementMalware,
+        Trigger::ClaimRetractionWithdrawn,
+        Trigger::ClaimCorrectionWithdrawn,
+        Trigger::ClaimWorldChangeWithdrawn,
+        Trigger::RestoredClaimCovers,
+        Trigger::VerdictOld,
+        Trigger::VerdictFuture,
+        Trigger::VerdictRetracted,
+        Trigger::VerdictRetractionWithdrawn,
+        Trigger::RestsOnInForce,
+        Trigger::RestsOnWithdrawn,
+        Trigger::RestsOnHidden,
     ];
 }
 
@@ -339,17 +363,30 @@ pub fn count(g: &GenGraph, cov: &Coverage) {
             ClaimState::Corrected => Trigger::ClaimCorrected,
             ClaimState::WorldChangePast => Trigger::ClaimWorldChangePast,
             ClaimState::WorldChangeFuture => Trigger::ClaimWorldChangeFuture,
+            ClaimState::RetractionWithdrawn => Trigger::ClaimRetractionWithdrawn,
+            ClaimState::CorrectionWithdrawn => Trigger::ClaimCorrectionWithdrawn,
+            ClaimState::WorldChangeWithdrawn => Trigger::ClaimWorldChangeWithdrawn,
         });
-        let holds = crate::model::ClaimModel::new(i, c.state).holds_at_now();
+        let restored = matches!(
+            c.state,
+            ClaimState::RetractionWithdrawn
+                | ClaimState::CorrectionWithdrawn
+                | ClaimState::WorldChangeWithdrawn
+        );
+        if restored && g.techniques[c.technique].lifecycle.is_live() {
+            let mut ended = g.clone();
+            ended.claims[i].state = ClaimState::Retracted;
+            if Eval::new(&ended).undetected() != e.undetected() {
+                hit.insert(Trigger::RestoredClaimCovers);
+            }
+        }
+        let holds = BeliefModel::claim(i, c.state).holds_at(present(crate::now()));
         let key = (
             concept_id("logic", c.logic),
             technique_concept_id(g, c.technique),
         );
         let other = WRITERS[1 - c.writer];
-        if holds
-            && c.visibility == gecko_extension_api::Visibility::Private
-            && !e.claims(Some(other)).contains_key(&key)
-        {
+        if holds && c.visibility == Audience::Private && !e.claims(Some(other)).contains_key(&key) {
             hit.insert(Trigger::PrivateHidden);
         }
         if holds {
@@ -373,11 +410,48 @@ pub fn count(g: &GenGraph, cov: &Coverage) {
         }
     }
     if !e.claims(Some(FRESH)).is_empty()
-        && g.claims
-            .iter()
-            .any(|c| c.visibility != gecko_extension_api::Visibility::Private)
+        && g.claims.iter().any(|c| c.visibility != Audience::Private)
     {
         hit.insert(Trigger::FreshSawTeamOrShared);
+    }
+
+    // Verdicts, and what they rest on.
+    for v in &g.verdicts {
+        match v.state {
+            VerdictState::Holding => {}
+            VerdictState::Old => {
+                hit.insert(Trigger::VerdictOld);
+            }
+            VerdictState::Future => {
+                hit.insert(Trigger::VerdictFuture);
+            }
+            VerdictState::Retracted => {
+                hit.insert(Trigger::VerdictRetracted);
+            }
+            VerdictState::RetractionWithdrawn => {
+                hit.insert(Trigger::VerdictRetractionWithdrawn);
+            }
+        }
+        // Only these are listed with what they rest on.
+        if !matches!(
+            v.state,
+            VerdictState::Holding | VerdictState::RetractionWithdrawn
+        ) {
+            continue;
+        }
+        for a in &v.assumptions {
+            hit.insert(if a.withdrawn {
+                Trigger::RestsOnWithdrawn
+            } else {
+                Trigger::RestsOnInForce
+            });
+            if v.visibility == Audience::Team
+                && !a.withdrawn
+                && g.claims[a.claim].visibility == Audience::Private
+            {
+                hit.insert(Trigger::RestsOnHidden);
+            }
+        }
     }
 
     // Judgeability, blinded and recommend, as w0 sees them.

@@ -5,7 +5,7 @@ use std::num::NonZeroUsize;
 
 use chrono::Utc;
 use gecko_extension_api::ActorId;
-use mem_gecko::reads::{self, ReadScope, RunPage, RunQuery, RunView};
+use gecko_ledger::reads::{self, ReadScope, RunPage, RunQuery, RunView};
 use serde::{Deserialize, Serialize};
 
 use crate::Database;
@@ -56,15 +56,6 @@ pub struct RunDetail {
     /// The actor the page is read as; the run's own actor is `run.actor`.
     pub actor: String,
     pub run: RunView,
-}
-
-/// The one answer for a run the actor cannot open, whatever the reason.
-fn not_found(id: &str) -> RuntimeError {
-    RuntimeError::NotFound {
-        resource: "run".to_string(),
-        id: id.to_string(),
-        message: format!("run `{id}` not found"),
-    }
 }
 
 /// Refuses a run id that is blank, holds `/`, or is longer than [`MAX_RUN_ID_LEN`].
@@ -160,8 +151,7 @@ impl Database {
             ReadScope::new(&reader, &actor, Utc::now()).with_key_hints(self.inner.key_hints());
         let run = reads::run_page(&scope, run_id)
             .await
-            .map_err(|e| self.read_error(e, doing))?
-            .ok_or_else(|| not_found(run_id))?;
+            .map_err(|e| self.view_error(e, doing))?;
         Ok(RunDetail {
             database: self.name.clone(),
             actor: self.actor.as_str().to_string(),

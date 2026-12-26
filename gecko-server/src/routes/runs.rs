@@ -74,7 +74,7 @@ impl DescribeInput for RunIdPath {
 /// Adds the run read routes to `r`.
 pub fn routes(r: ApiRouter) -> ApiRouter {
     r.get(
-        "/api/v0/db/{db}/runs",
+        "/api/v1/db/{db}/runs",
         Op {
             id: "listRuns",
             summary: "One page of the runs the actor can see, newest first, with what \
@@ -85,7 +85,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         run_list,
     )
     .get(
-        "/api/v0/db/{db}/runs/{run_id}",
+        "/api/v1/db/{db}/runs/{run_id}",
         Op {
             id: "getRun",
             summary: "One run and everything it wrote to memory that the actor can see",

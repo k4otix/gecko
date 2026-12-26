@@ -29,9 +29,10 @@ mod tql;
 mod writer;
 
 pub use edges::{BeliefEdgeRegistry, ExtensionFragment, RegistryError};
+pub use head::require_head;
 pub use index::{EmbeddingRebuild, EmbeddingStatus};
 pub use recall::{MAX_CHUNKS, Thresholds};
-pub use schema::{SCHEMA, reserved_role};
+pub use schema::{SCHEMA, TIER_ROOTS, reserved_role};
 
 type Result<T> = std::result::Result<T, EpistemicError>;
 

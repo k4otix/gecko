@@ -268,7 +268,7 @@ async fn an_end_is_refused_by_the_first_check_it_fails() {
                         ..llm()
                     },
                 ),
-                Invalid("confidence"),
+                Refused("confidence", "confidence"),
             ),
             (
                 "11 a human's",

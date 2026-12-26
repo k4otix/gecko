@@ -180,7 +180,14 @@ async fn an_agents_method_follows_direct_ok_observations() {
         };
         let err = ledger.assert(&ctx, certain(&[&failed])).await.unwrap_err();
         assert!(
-            matches!(&err, EpistemicError::InvalidInput(m) if m.contains("confidence")),
+            matches!(
+                &err,
+                EpistemicError::Refused {
+                    field: "confidence",
+                    ended: None,
+                    ..
+                }
+            ),
             "{err:?}"
         );
         ledger.assert(&ctx, certain(&[&stored_ok])).await.unwrap();
@@ -345,15 +352,21 @@ async fn a_refused_assert_writes_nothing() {
             ..draft(&ctx, "too sure", &[&failed])
         };
         let unfounded = draft(&ctx, "cites nothing", &[&ok, &mem("missing")]);
-        for (draft, not_found) in [(named, false), (certain, false), (unfounded, true)] {
-            let err = ledger.assert(&ctx, draft).await.unwrap_err();
-            let expected = if not_found {
-                matches!(err, EpistemicError::NotFound { .. })
-            } else {
-                matches!(err, EpistemicError::InvalidInput(_))
-            };
-            assert!(expected, "{err:?}");
-        }
+        let err = ledger.assert(&ctx, named).await.unwrap_err();
+        assert!(matches!(err, EpistemicError::InvalidInput(_)), "{err:?}");
+        let err = ledger.assert(&ctx, certain).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EpistemicError::Refused {
+                    field: "confidence",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        let err = ledger.assert(&ctx, unfounded).await.unwrap_err();
+        assert!(matches!(err, EpistemicError::NotFound { .. }), "{err:?}");
         assert_eq!(db.counts().await, before);
         assert_eq!(embedder.embedded(), 0);
         assert_eq!(ctx.observations().len(), 2, "both can still be cited");

@@ -30,7 +30,10 @@ row from passing only because the walks never get near the behaviour it is about
 
 ## `stamps.qnt`
 
-Recorded-time stamps across processes and restarts. Two processes, two beliefs, clocks
+Recorded-time stamps across processes and restarts, as `core/mem-gecko` writes them. That
+store is only the reference the run ledger is tested against; the ledger stamps every write
+above its stored head, so these shapes cannot occur there
+([`../ledger/SPEC.md`](../ledger/SPEC.md), section 4.1). Two processes, two beliefs, clocks
 up to 8 ticks, steps back of 1–3; `max_steps` 20.
 
 | Action | Rust |
@@ -62,8 +65,7 @@ each:
 
 A `supersede` or `retract` whose stamp precedes an open row of its own belief is
 refused (`stepBackAcrossRestartRefusedBySkewGuardTest`), which is why S1 holds;
-removing the guard makes S1 fail. Per the N39 ruling R2 this is documented, not fixed
-(ledger row N42).
+removing the guard makes S1 fail.
 
 ## `sync_vs_beliefs.qnt`
 

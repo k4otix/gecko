@@ -19,8 +19,8 @@ use tracing_subscriber::EnvFilter;
 use gecko_runtime::config::GeckoConfig;
 use gecko_runtime::doctor::{self, DoctorCheck, DoctorOpts, DoctorReport, Status};
 use gecko_runtime::{
-    ConnectionOpts, GeckoRuntime, NoopObserver, Observer, QueryOpts, RebuildOpts, RuntimeError,
-    TlsMode,
+    ConnectionOpts, GeckoRuntime, NoopObserver, Observer, QueryOpts, RebuildOpts, RunOpts,
+    RuntimeError, TlsMode,
 };
 
 use render::CliObserver;
@@ -164,6 +164,10 @@ enum Commands {
         /// A JSON object the playbook reads as the frozen `gecko.args`
         #[arg(long)]
         args: Option<String>,
+        /// Run it with your own authority: what it asserts is yours, and it may end what a
+        /// person stated. Without this a playbook runs as an agent, whoever starts it.
+        #[arg(long)]
+        as_human: bool,
     },
 
     /// Delete a TypeDB database by name
@@ -521,14 +525,18 @@ async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<ExitCode, Runtim
                 render::status(&outcome);
             }
         }
-        Commands::Run { concept_id, args } => {
+        Commands::Run {
+            concept_id,
+            args,
+            as_human,
+        } => {
             let args = args
                 .as_deref()
                 .map(gecko_runtime::parse_run_args)
                 .transpose()?;
             let outcome = rt
                 .database(resolve_db(&cli.database, None))
-                .run_playbook(concept_id, args.as_ref())
+                .run_playbook(concept_id, RunOpts::cli(*as_human).with_args(args))
                 .await?;
             if json {
                 render::json(&outcome)?;

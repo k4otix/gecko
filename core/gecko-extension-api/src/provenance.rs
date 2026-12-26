@@ -7,12 +7,12 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{ActorId, ConceptId, DateTime, MemId, RunId};
-use crate::ledger::{ActorClass, ObservationDraft};
+use crate::ledger::{ActorClass, CallOutcome, ObservationDraft};
 
-/// The most observations a run holds while no belief has cited them. A playbook decides
-/// how many calls it makes, so this bounds the memory it can pin; it is far more than
-/// one derivation cites.
-pub const MAX_PENDING_OBSERVATIONS: usize = 1024;
+/// The most of its latest calls a run remembers, stored or not. A playbook decides how
+/// many calls it makes, so this bounds the memory it can pin; it is far more than one
+/// derivation cites.
+pub const MAX_RUN_OBSERVATIONS: usize = 1024;
 
 /// An observation a run holds and has not written: the writer stores it in the batch of
 /// the first belief that cites it.
@@ -27,8 +27,31 @@ pub struct PendingObservation {
     pub event_time: DateTime,
 }
 
+/// One of a run's calls as its own playbook may see it: what to cite, and nothing of the
+/// arguments or the result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ObservedCall {
+    /// The id of its observation.
+    pub id: MemId,
+    /// The extension called.
+    pub extension: String,
+    /// The function called.
+    pub function: String,
+    /// Whether the call succeeded.
+    #[serde(with = "crate::kebab")]
+    pub outcome: CallOutcome,
+}
+
+/// An observation in a run's scratch.
+#[derive(Debug)]
+struct Observed {
+    observation: PendingObservation,
+    /// A committed batch wrote it, so it is no longer pending.
+    stored: bool,
+}
+
 /// What a run remembers between its calls: the retrievals its beliefs are linked back
-/// to, and the observations no belief has cited yet.
+/// to, and the calls it made.
 ///
 /// `recall` pushes each retrieval-event id together with the set of **gated
 /// candidate** concept-ids it surfaced; a later `assert_belief` in the *same run*
@@ -42,8 +65,8 @@ pub struct RunScratch {
     retrievals: VecDeque<(MemId, HashSet<ConceptId>)>,
     /// The most retrievals kept; the oldest is dropped past it. `None` is unbounded.
     cap: Option<NonZeroUsize>,
-    /// Oldest first, at most [`MAX_PENDING_OBSERVATIONS`].
-    observations: VecDeque<PendingObservation>,
+    /// Oldest first, at most [`MAX_RUN_OBSERVATIONS`].
+    observations: VecDeque<Observed>,
 }
 
 impl RunScratch {
@@ -92,7 +115,7 @@ pub enum ProvenanceSource {
 /// binding [`run_id`](RunContext::run_id) to the exec-doc concept + run — and
 /// injects it into host-function calls. Sandbox code supplies only the payload
 /// args; it cannot forge or omit the `run_id`, `actor`, or `source`. This is what
-/// makes [`EpistemicWriter`](crate::EpistemicWriter) the *exclusive*,
+/// makes [`LedgerWriter`](crate::ledger::LedgerWriter) the *exclusive*,
 /// attributable belief-write path.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunContext {
@@ -156,18 +179,22 @@ impl RunContext {
 
     /// Holds an observation of a call this run made, and returns the id minted for it.
     ///
-    /// At [`MAX_PENDING_OBSERVATIONS`] the oldest pending one is dropped. It was never
-    /// written, so a belief that cites it later is refused as citing nothing.
+    /// At [`MAX_RUN_OBSERVATIONS`] the run forgets its oldest call. If that one was still
+    /// pending it was never written, so a belief that cites it later is refused as citing
+    /// nothing; if it was stored it can still be cited.
     pub fn push_observation(&self, draft: ObservationDraft) -> MemId {
         let id = MemId::new(format!("mem/obs/{}", ulid::Ulid::generate()));
         let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        while scratch.observations.len() >= MAX_PENDING_OBSERVATIONS {
+        while scratch.observations.len() >= MAX_RUN_OBSERVATIONS {
             scratch.observations.pop_front();
         }
-        scratch.observations.push_back(PendingObservation {
-            id: id.clone(),
-            draft,
-            event_time: self.occurred_at,
+        scratch.observations.push_back(Observed {
+            observation: PendingObservation {
+                id: id.clone(),
+                draft,
+                event_time: self.occurred_at,
+            },
+            stored: false,
         });
         id
     }
@@ -180,14 +207,37 @@ impl RunContext {
     /// is stored already.
     pub fn observations(&self) -> Vec<PendingObservation> {
         let scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        scratch.observations.iter().cloned().collect()
+        scratch
+            .observations
+            .iter()
+            .filter(|o| !o.stored)
+            .map(|o| o.observation.clone())
+            .collect()
     }
 
-    /// Stops holding the observations `ids`, which a committed batch wrote. Call it only
+    /// The latest calls this run made, oldest first, whether a batch of the run has written
+    /// their observations or not. The scratch is the run's alone, so none is another run's.
+    pub fn observed_calls(&self) -> Vec<ObservedCall> {
+        let scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        scratch
+            .observations
+            .iter()
+            .map(|Observed { observation, .. }| ObservedCall {
+                id: observation.id.clone(),
+                extension: observation.draft.extension.clone(),
+                function: observation.draft.function.clone(),
+                outcome: observation.draft.outcome,
+            })
+            .collect()
+    }
+
+    /// Takes the observations `ids` as stored, which a committed batch wrote. Call it only
     /// after the commit.
     pub fn mark_persisted(&self, ids: &[MemId]) {
         let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        scratch.observations.retain(|o| !ids.contains(&o.id));
+        for observed in &mut scratch.observations {
+            observed.stored |= ids.contains(&observed.observation.id);
+        }
     }
 
     /// Records that retrieval-event `ev` surfaced the given gated `candidates`,
@@ -363,12 +413,32 @@ mod tests {
         assert_eq!(pending(&ctx), [b]);
     }
 
+    /// catches: a stored call missing from the list or moved in it, or a list that says more
+    /// about a call than its name and outcome.
+    #[test]
+    fn a_run_lists_its_pending_and_stored_calls_in_order() {
+        let ctx = ctx(RunScratch::default());
+        let a = ctx.push_observation(call(0));
+        let b = ctx.push_observation(ObservationDraft {
+            outcome: CallOutcome::Error,
+            ..call(1)
+        });
+        ctx.mark_persisted(std::slice::from_ref(&a));
+        assert_eq!(
+            serde_json::to_value(ctx.observed_calls()).unwrap(),
+            serde_json::json!([
+                { "id": a.0, "extension": "x", "function": "f0", "outcome": "ok" },
+                { "id": b.0, "extension": "x", "function": "f1", "outcome": "error" },
+            ])
+        );
+    }
+
     /// catches: a playbook that calls the host in a loop growing the scratch without
     /// bound, or the newest observation being the one lost.
     #[test]
     fn pending_observations_are_capped_and_drop_the_oldest() {
         let ctx = ctx(RunScratch::default());
-        let ids: Vec<MemId> = (0..=MAX_PENDING_OBSERVATIONS)
+        let ids: Vec<MemId> = (0..=MAX_RUN_OBSERVATIONS)
             .map(|n| ctx.push_observation(call(n)))
             .collect();
         assert_eq!(pending(&ctx), ids[1..]);

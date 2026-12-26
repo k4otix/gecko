@@ -1,0 +1,29 @@
+[package]
+name = "gecko-ledger-import"
+description = "Exports a memory database of the mem-gecko schema to a file and imports the file into a new run-ledger database."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+gecko-engine = { path = "../gecko-engine" }
+gecko-extension-api = { path = "../gecko-extension-api" }
+gecko-ledger = { path = "../gecko-ledger" }
+anyhow.workspace = true
+chrono.workspace = true
+clap = { workspace = true, features = ["env"] }
+serde.workspace = true
+# Without `float_roundtrip` a number read back from the file can differ in its last digit.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+thiserror.workspace = true
+tokio.workspace = true
+ulid = "3"
+
+[dev-dependencies]
+futures-util = "0.3"
+gecko-semantic-index = { path = "../gecko-semantic-index" }
+cyber-gecko = { path = "../../extensions/cyber-gecko" }
+# The writer of the histories the live tests export. The tool itself reads an old database
+# by query alone.
+mem-gecko = { path = "../mem-gecko" }

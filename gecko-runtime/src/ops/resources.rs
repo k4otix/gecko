@@ -49,6 +49,11 @@ impl RunResources {
             .map(|(embedder, kind)| (Arc::clone(embedder), *kind))
     }
 
+    /// Keeps `embedder` as the one built. False when there is one already.
+    pub(crate) fn set_embedder(&self, embedder: Arc<dyn Embedder>) -> bool {
+        self.embedder.set((embedder, "given")).is_ok()
+    }
+
     /// Whether anything a run needs has been built.
     #[cfg(test)]
     pub(crate) fn is_untouched(&self) -> bool {

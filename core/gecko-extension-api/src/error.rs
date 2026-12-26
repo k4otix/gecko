@@ -52,10 +52,9 @@ pub enum EpistemicError {
         ended: Option<EndedBelief>,
     },
 
-    /// Invariant 7: a lower-entrenchment belief attempted to supersede a
-    /// higher-entrenchment one. The write is rejected and nothing is committed —
-    /// an `llm`/`inferred` synthesis is structurally forbidden from overwriting an
-    /// `axiom`/`user-stated` belief.
+    /// Invariant 7: the caller lacks the authority for the write, as when an agent ends a
+    /// belief above its cap or a successor would have a lower tier than the belief it
+    /// replaces. The write is rejected and nothing is committed.
     #[error("entrenchment violation: {0}")]
     EntrenchmentViolation(String),
 

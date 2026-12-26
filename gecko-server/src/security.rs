@@ -249,8 +249,8 @@ mod tests {
 
     fn app() -> Router {
         let router = Router::new()
-            .route("/api/v0/thing", get(|| async { "thing" }))
-            .route("/api/v0/echo", post(|body: String| async move { body }))
+            .route("/api/v1/thing", get(|| async { "thing" }))
+            .route("/api/v1/echo", post(|body: String| async move { body }))
             .fallback(fallback)
             .method_not_allowed_fallback(method_not_allowed);
         secure(router, &state())
@@ -292,7 +292,7 @@ mod tests {
     #[tokio::test]
     async fn no_token_is_401() {
         let a = send(
-            req(Method::GET, "/api/v0/thing")
+            req(Method::GET, "/api/v1/thing")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -310,7 +310,7 @@ mod tests {
             "Bearer ".to_string(),
         ] {
             let a = send(
-                req(Method::GET, "/api/v0/thing")
+                req(Method::GET, "/api/v1/thing")
                     .header(header::AUTHORIZATION, value.as_str())
                     .body(Body::empty())
                     .unwrap(),
@@ -323,7 +323,7 @@ mod tests {
     #[tokio::test]
     async fn token_in_query_is_401() {
         let a = send(
-            req(Method::GET, &format!("/api/v0/thing?token={TOKEN}"))
+            req(Method::GET, &format!("/api/v1/thing?token={TOKEN}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -335,7 +335,7 @@ mod tests {
     async fn right_token_passes() {
         let res = app()
             .oneshot(
-                authed(Method::GET, "/api/v0/thing")
+                authed(Method::GET, "/api/v1/thing")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -356,7 +356,7 @@ mod tests {
             "127.0.0.1".to_string(),
         ] {
             let a = send(
-                authed(Method::GET, "/api/v0/thing")
+                authed(Method::GET, "/api/v1/thing")
                     .header(header::HOST, host.as_str())
                     .body(Body::empty())
                     .unwrap(),
@@ -364,7 +364,7 @@ mod tests {
             .await;
             assert_eq!((a.status, code(&a)), (403, "FORBIDDEN_HOST"), "{host}");
         }
-        let mut request = authed(Method::GET, "/api/v0/thing")
+        let mut request = authed(Method::GET, "/api/v1/thing")
             .body(Body::empty())
             .unwrap();
         request.headers_mut().remove(header::HOST);
@@ -380,7 +380,7 @@ mod tests {
             format!("LocalHost:{PORT}"),
             format!("[::1]:{PORT}"),
         ] {
-            let mut request = authed(Method::GET, "/api/v0/thing")
+            let mut request = authed(Method::GET, "/api/v1/thing")
                 .body(Body::empty())
                 .unwrap();
             request
@@ -394,7 +394,7 @@ mod tests {
             format!("localhost:0{PORT}"),
             "localhost:7429".to_string(),
         ] {
-            let mut request = authed(Method::GET, "/api/v0/thing")
+            let mut request = authed(Method::GET, "/api/v1/thing")
                 .body(Body::empty())
                 .unwrap();
             request
@@ -424,7 +424,7 @@ mod tests {
     #[tokio::test]
     async fn no_origin_passes() {
         let a = send(
-            authed(Method::GET, "/api/v0/thing")
+            authed(Method::GET, "/api/v1/thing")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -436,7 +436,7 @@ mod tests {
     #[tokio::test]
     async fn allowed_origin_gets_cors_headers() {
         let a = send(
-            authed(Method::GET, "/api/v0/thing")
+            authed(Method::GET, "/api/v1/thing")
                 .header(header::ORIGIN, STUDIO)
                 .body(Body::empty())
                 .unwrap(),
@@ -453,7 +453,7 @@ mod tests {
                 .is_none()
         );
         let unauth = send(
-            req(Method::GET, "/api/v0/thing")
+            req(Method::GET, "/api/v1/thing")
                 .header(header::ORIGIN, STUDIO)
                 .body(Body::empty())
                 .unwrap(),
@@ -473,7 +473,7 @@ mod tests {
     async fn disallowed_origin_is_403() {
         for origin in ["http://evil.example", "http://localhost:5174", "null"] {
             let a = send(
-                authed(Method::GET, "/api/v0/thing")
+                authed(Method::GET, "/api/v1/thing")
                     .header(header::ORIGIN, origin)
                     .body(Body::empty())
                     .unwrap(),
@@ -488,7 +488,7 @@ mod tests {
     async fn two_origin_headers_are_403() {
         for second in [STUDIO, "http://evil.example"] {
             let a = send(
-                authed(Method::GET, "/api/v0/thing")
+                authed(Method::GET, "/api/v1/thing")
                     .header(header::ORIGIN, STUDIO)
                     .header(header::ORIGIN, second)
                     .body(Body::empty())
@@ -503,7 +503,7 @@ mod tests {
     #[tokio::test]
     async fn absolute_form_uri_with_foreign_authority_is_403() {
         let a = send(
-            authed(Method::GET, "http://evil.example/api/v0/thing")
+            authed(Method::GET, "http://evil.example/api/v1/thing")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -514,7 +514,7 @@ mod tests {
     #[tokio::test]
     async fn two_host_headers_are_403() {
         let a = send(
-            authed(Method::GET, "/api/v0/thing")
+            authed(Method::GET, "/api/v1/thing")
                 .header(header::HOST, format!("127.0.0.1:{PORT}"))
                 .body(Body::empty())
                 .unwrap(),
@@ -526,7 +526,7 @@ mod tests {
     #[tokio::test]
     async fn lowercase_bearer_scheme_passes() {
         let a = send(
-            req(Method::GET, "/api/v0/thing")
+            req(Method::GET, "/api/v1/thing")
                 .header(header::AUTHORIZATION, format!("bearer {TOKEN}"))
                 .body(Body::empty())
                 .unwrap(),
@@ -538,7 +538,7 @@ mod tests {
     #[tokio::test]
     async fn two_authorization_headers_are_401() {
         let a = send(
-            authed(Method::GET, "/api/v0/thing")
+            authed(Method::GET, "/api/v1/thing")
                 .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
                 .body(Body::empty())
                 .unwrap(),
@@ -561,7 +561,7 @@ mod tests {
 
     #[tokio::test]
     async fn preflight_from_allowed_origin_to_any_path_is_200() {
-        for path in ["/api/v0/thing", "/api/v0/echo", "/api/v0/nowhere", "/x"] {
+        for path in ["/api/v1/thing", "/api/v1/echo", "/api/v1/nowhere", "/x"] {
             let a = send(preflight(path, STUDIO)).await;
             assert_eq!(a.status, 200, "{path}");
             assert_eq!(
@@ -594,7 +594,7 @@ mod tests {
 
     #[tokio::test]
     async fn preflight_from_disallowed_origin_is_403() {
-        let a = send(preflight("/api/v0/thing", "http://evil.example")).await;
+        let a = send(preflight("/api/v1/thing", "http://evil.example")).await;
         assert_eq!((a.status, code(&a)), (403, "FORBIDDEN_ORIGIN"));
         assert!(a.headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
     }
@@ -603,7 +603,7 @@ mod tests {
     async fn unauthenticated_unknown_route_is_401_not_404() {
         for method in [Method::GET, Method::POST, Method::DELETE] {
             let a = send(
-                req(method.clone(), "/api/v0/nowhere")
+                req(method.clone(), "/api/v1/nowhere")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -611,14 +611,14 @@ mod tests {
             assert_eq!((a.status, code(&a)), (401, "UNAUTHORIZED"), "{method}");
         }
         let a = send(
-            req(Method::DELETE, "/api/v0/thing")
+            req(Method::DELETE, "/api/v1/thing")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await;
         assert_eq!((a.status, code(&a)), (401, "UNAUTHORIZED"), "wrong method");
         let a = send(
-            authed(Method::GET, "/api/v0/nowhere")
+            authed(Method::GET, "/api/v1/nowhere")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -629,7 +629,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_content_length_is_413_before_auth() {
         let a = send(
-            req(Method::POST, "/api/v0/echo")
+            req(Method::POST, "/api/v1/echo")
                 .header(header::CONTENT_LENGTH, (MAX_BODY_BYTES + 1).to_string())
                 .header(header::HOST, "evil.example")
                 .body(Body::empty())
@@ -644,7 +644,7 @@ mod tests {
         let body = "x".repeat(MAX_BODY_BYTES);
         let res = app()
             .oneshot(
-                authed(Method::POST, "/api/v0/echo")
+                authed(Method::POST, "/api/v1/echo")
                     .header(header::CONTENT_LENGTH, MAX_BODY_BYTES.to_string())
                     .body(Body::from(body))
                     .unwrap(),
@@ -656,7 +656,7 @@ mod tests {
             vec![Ok(vec![b'x'; MAX_BODY_BYTES]), Ok(vec![b'x'])];
         let res = app()
             .oneshot(
-                authed(Method::POST, "/api/v0/echo")
+                authed(Method::POST, "/api/v1/echo")
                     .body(Body::from_stream(futures_util::stream::iter(chunks)))
                     .unwrap(),
             )
@@ -668,7 +668,7 @@ mod tests {
     #[tokio::test]
     async fn options_without_preflight_headers_is_405() {
         let a = send(
-            authed(Method::OPTIONS, "/api/v0/thing")
+            authed(Method::OPTIONS, "/api/v1/thing")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -679,7 +679,7 @@ mod tests {
             "no Origin"
         );
         let a = send(
-            authed(Method::OPTIONS, "/api/v0/thing")
+            authed(Method::OPTIONS, "/api/v1/thing")
                 .header(header::ORIGIN, STUDIO)
                 .body(Body::empty())
                 .unwrap(),

@@ -9,14 +9,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use gecko_extension_api::visibility::visible_to_actor;
-use gecko_extension_api::{ActorId, BitemporalPoint, Entrenchment, GraphReader, GraphValue};
+use gecko_extension_api::{ActorId, BitemporalPoint, GraphReader, GraphValue};
 use serde_json::Value;
 
 use super::matrix::claim_order;
+use super::point::holds;
 use super::{
     ClaimCell, DetectError, EdgeClaim, EdgeKind, GraphEdge, GraphNode, Neighborhood,
     NeighborhoodBasis, NeighborhoodRequest, ReferenceBasis, Truncation, field, is_human_verified,
-    opt_str,
+    method, opt_str,
 };
 use crate::stix::{RelShape, relation_shape};
 
@@ -301,10 +302,10 @@ async fn claim_read(
                {} {} \
                $n isa! $nt; let $net = label($nt); \
          fetch {{ \"frontier\": $fid, \"neighbor\": $n.concept-id, \"entity_type\": $net, \
-                 \"belief_id\": $b.concept-id, \"entrenchment\": $b.entrenchment, \
+                 \"belief_id\": $b.concept-id, \"method\": $b.method, \
                  \"confidence\": $b.confidence }};",
         point.given_decls(),
-        point.held_at_clause("$b", "a"),
+        holds(point, "$b", "h"),
         visible_to_actor("$b", "c", "actor")
     );
     let (mut names, values) = point.params();
@@ -323,12 +324,6 @@ async fn claim_read(
     docs.iter()
         .map(|row| {
             let mut f = found(EdgeKind::TechniqueDetection, side, row)?;
-            let entrenchment = match opt_str(row, "entrenchment") {
-                None => None,
-                Some(e) => Some(Entrenchment::from_str(&e).ok_or_else(|| {
-                    DetectError::Malformed(format!("an unknown entrenchment `{e}`: {row}"))
-                })?),
-            };
             let confidence = match row.get("confidence") {
                 None | Some(Value::Null) => None,
                 Some(v) => Some(v.as_f64().ok_or_else(|| malformed(row, "confidence"))?),
@@ -336,7 +331,7 @@ async fn claim_read(
             f.claim = Some(ClaimCell {
                 belief_id: field(row, "belief_id")?,
                 logic_id: f.source.clone(),
-                entrenchment,
+                entrenchment: method(row)?.tier(),
                 confidence,
             });
             Ok(f)
@@ -486,7 +481,8 @@ mod tests {
     use super::*;
     use crate::detect::testing::ScriptedReader;
     use crate::detect::{GraphEdge, GraphNode, is_human_verified};
-    use gecko_extension_api::{Entrenchment, GraphValue};
+    use gecko_extension_api::GraphValue;
+    use gecko_extension_api::ledger::Tier;
     use serde_json::{Value, json};
 
     const G: &str = "stix/intrusion-set/g";
@@ -529,11 +525,11 @@ mod tests {
         neighbor: &str,
         ty: &str,
         belief: &str,
-        entrenchment: &str,
+        method: &str,
         confidence: f64,
     ) -> Value {
         json!({ "frontier": frontier, "neighbor": neighbor, "entity_type": ty,
-                "belief_id": belief, "entrenchment": entrenchment, "confidence": confidence })
+                "belief_id": belief, "method": method, "confidence": confidence })
     }
 
     /// The two enrichment reads' replies over the admitted `nodes` (id, type): one
@@ -651,7 +647,14 @@ mod tests {
         let t1 = tech(1);
         let graph = script(vec![
             vec![seed_row("concept")],
-            vec![vec![claim(RULE, &t1, "attack-pattern", "b1", "llm", 0.5)]],
+            vec![vec![claim(
+                RULE,
+                &t1,
+                "attack-pattern",
+                "b1",
+                "llm-synthesis",
+                0.5,
+            )]],
             enrichment(&[(RULE, "concept"), (t1.as_str(), "attack-pattern")], &[]),
         ]);
         let n = run(&graph, &req(RULE, 1)).await;
@@ -742,10 +745,10 @@ mod tests {
         );
         let hop2 = technique_hop(&ts, |read, i, t| match (read, i) {
             (1, 0) => order(vec![
-                claim(t, "rules/a", "concept", "b1", "llm", 0.4),
-                claim(t, "rules/a", "concept", "b2", "user-stated", 0.3),
+                claim(t, "rules/a", "concept", "b1", "llm-synthesis", 0.4),
+                claim(t, "rules/a", "concept", "b2", "human-assertion", 0.3),
             ]),
-            (1, 1) => vec![claim(t, "rules/b", "concept", "b3", "tool-derived", 0.9)],
+            (1, 1) => vec![claim(t, "rules/b", "concept", "b3", "external-tool", 0.9)],
             (6, 0) => order(
                 std::iter::once(rel(t, G, "intrusion-set", true))
                     .chain((1..=5).map(|g| {
@@ -923,8 +926,8 @@ mod tests {
         let hop2: Vec<Vec<Value>> = (0..9)
             .flat_map(|read| {
                 two.iter().enumerate().map(move |(i, t)| match (read, i) {
-                    (1, 0) => vec![claim(t, "rules/a", "concept", "b1", "llm", 0.4)],
-                    (1, 1) => vec![claim(t, "rules/b", "concept", "b2", "llm", 0.4)],
+                    (1, 0) => vec![claim(t, "rules/a", "concept", "b1", "llm-synthesis", 0.4)],
+                    (1, 1) => vec![claim(t, "rules/b", "concept", "b2", "llm-synthesis", 0.4)],
                     (2, 0) => vec![rel(t, &tech(2), "attack-pattern", true)],
                     (3, 1) => vec![rel(t, &tech(1), "attack-pattern", true)],
                     (6, 0) => vec![
@@ -1017,7 +1020,14 @@ mod tests {
         let t1 = tech(1);
         let graph = script(vec![
             vec![seed_row("concept")],
-            vec![vec![claim(RULE, &t1, "attack-pattern", "b1", "llm", 0.5)]],
+            vec![vec![claim(
+                RULE,
+                &t1,
+                "attack-pattern",
+                "b1",
+                "llm-synthesis",
+                0.5,
+            )]],
             enrichment(
                 &[(RULE, "concept"), (t1.as_str(), "attack-pattern")],
                 &[t1.as_str()],
@@ -1065,7 +1075,7 @@ mod tests {
         // the uses edge between the two admitted nodes is returned.
         let t1 = tech(1);
         let mut hop1 = empties(7);
-        hop1[0] = vec![claim(G, &t1, "attack-pattern", "b1", "llm", 0.5)];
+        hop1[0] = vec![claim(G, &t1, "attack-pattern", "b1", "llm-synthesis", 0.5)];
         hop1[5] = vec![rel(G, &t1, "attack-pattern", false)];
         let graph = script(vec![
             vec![seed_row("intrusion-set")],
@@ -1146,10 +1156,17 @@ mod tests {
         // `include_retired` off: the claim admits t1, and t1 is expanded.
         let (t1, t2) = (tech(1), tech(2));
         let mut hop2 = technique_seed_hop([vec![rel(&t1, &t2, "attack-pattern", true)], vec![]]);
-        hop2[1] = vec![claim(&t1, RULE, "concept", "b1", "llm", 0.5)];
+        hop2[1] = vec![claim(&t1, RULE, "concept", "b1", "llm-synthesis", 0.5)];
         let graph = script(vec![
             vec![seed_row("concept")],
-            vec![vec![claim(RULE, &t1, "attack-pattern", "b1", "llm", 0.5)]],
+            vec![vec![claim(
+                RULE,
+                &t1,
+                "attack-pattern",
+                "b1",
+                "llm-synthesis",
+                0.5,
+            )]],
             hop2,
             enrichment(
                 &[
@@ -1184,9 +1201,9 @@ mod tests {
         let graph = script(vec![
             vec![seed_row("concept")],
             vec![vec![
-                claim(RULE, &t1, "attack-pattern", "b1", "llm", 0.9),
-                claim(RULE, &t1, "attack-pattern", "b2", "user-stated", 0.5),
-                claim(RULE, &t1, "attack-pattern", "b2", "user-stated", 0.5),
+                claim(RULE, &t1, "attack-pattern", "b1", "llm-synthesis", 0.9),
+                claim(RULE, &t1, "attack-pattern", "b2", "human-assertion", 0.5),
+                claim(RULE, &t1, "attack-pattern", "b2", "human-assertion", 0.5),
             ]],
             enrichment(&[(RULE, "concept"), (t1.as_str(), "attack-pattern")], &[]),
         ]);
@@ -1202,7 +1219,7 @@ mod tests {
                 assert_eq!(*claim_count, 2);
                 assert!(*human_verified);
                 assert_eq!(strongest.belief_id, "b2");
-                assert_eq!(strongest.entrenchment, Some(Entrenchment::UserStated));
+                assert_eq!(strongest.entrenchment, Tier::UserStated);
                 assert_eq!(strongest.confidence, Some(0.5));
             }
             other => panic!("not a claim edge: {other:?}"),
@@ -1230,17 +1247,16 @@ mod tests {
 
     #[test]
     fn tool_derived_is_not_human_verified() {
-        assert!(!is_human_verified(Some(Entrenchment::ToolDerived)));
-        assert!(!is_human_verified(None));
-        assert!(is_human_verified(Some(Entrenchment::Axiom)));
-        assert!(is_human_verified(Some(Entrenchment::UserStated)));
+        assert!(!is_human_verified(Tier::Llm));
+        assert!(!is_human_verified(Tier::ToolDerived));
+        assert!(is_human_verified(Tier::UserStated));
     }
 
     #[tokio::test]
     async fn walk_never_fetches_cyber_attributes_on_claim_neighbors() {
         let t1 = tech(1);
         let mut hop = empties(9);
-        hop[1] = vec![claim(&t1, RULE, "concept", "b1", "llm", 0.5)];
+        hop[1] = vec![claim(&t1, RULE, "concept", "b1", "llm-synthesis", 0.5)];
         let graph = script(vec![
             vec![seed_row("attack-pattern")],
             hop,

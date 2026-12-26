@@ -9,13 +9,12 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gecko_engine::db::router::{DbConfig, SharedConnection, TlsMode};
-use gecko_engine::db::{CORE_SCHEMA, run_graph_writes};
-use gecko_extension_api::{GeckoExtension, GraphValue, GraphWrite};
+use gecko_engine::db::{CORE_SCHEMA, RouterGraphStore, run_graph_writes};
+use gecko_extension_api::{GraphValue, GraphWrite};
 use gecko_runtime::{
     ActorName, BundleInfo, CitationTarget, ConceptDetail, ConceptLink, ConceptListOpts,
-    ConceptListOutcome, ConnectionOpts, Database, DerivationMethod, DeriveOpts, GeckoConfig,
-    GeckoRuntime, MAX_CONCEPT_EDGES, MAX_CONCEPT_PAGE, PlaybookTimeout, ProvenanceSource,
-    RuntimeError, TrustTierFilter,
+    ConceptListOutcome, ConnectionOpts, Database, GeckoConfig, GeckoRuntime, MAX_CONCEPT_EDGES,
+    MAX_CONCEPT_PAGE, PlaybookTimeout, RuntimeError, TrustTierFilter,
 };
 
 const LIVE: &str = "127.0.0.1:1729";
@@ -203,16 +202,19 @@ async fn bundles_lists_metadata_and_counts() {
 }
 
 /// A bundle and one contained concept with no OKF fields, raw-inserted into a database
-/// holding the core and mem schemas.
+/// holding the core schema and an empty ledger.
 async fn raw_rig(prefix: &str) -> (String, Cleanup) {
     let name = unique(prefix);
     let cleanup = Cleanup(name.clone());
     let mut router = shared().router(&name);
     router.apply_schema(CORE_SCHEMA).await.expect("core schema");
     router
-        .apply_schema(mem_gecko::MemGecko::new().schema())
+        .apply_schema(gecko_ledger::SCHEMA)
         .await
-        .expect("mem schema");
+        .expect("ledger schema");
+    let store = RouterGraphStore::from_handle(router.graph_handle().await.expect("a handle"));
+    let ledger = gecko_ledger::Ledger::new(Arc::new(store), None);
+    ledger.init().await.expect("the head");
     insert_concept(&name, "notes/x").await;
     contain(&name, "raw", "notes/x").await;
     (name, cleanup)
@@ -862,7 +864,7 @@ sources:
     resource: /kb/other.md
 resource: https://example.com/full
 engine: quickjs
-scopes: [mem:recall, mem:derive]
+scopes: [mem:recall, mem:assert]
 timeout-ms: 5000
 owner: team-x
 ";
@@ -950,7 +952,7 @@ async fn concept_returns_every_section() {
     assert_eq!(full.code_blocks, blocks);
     assert_eq!(full.program.as_deref(), Some(FULL_PROGRAM));
     assert_eq!(full.engine.as_deref(), Some("quickjs"));
-    assert_eq!(full.scopes, just(&["mem:derive", "mem:recall"]));
+    assert_eq!(full.scopes, just(&["mem:assert", "mem:recall"]));
     assert_eq!(
         full.resource_uri.as_deref(),
         Some("https://example.com/full")
@@ -1152,23 +1154,23 @@ async fn source_link(db: &str, belief: &str, concept: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn concept_lists_its_linked_belief() {
     let (_tmp, name, _cleanup, db) = concept_rig("gecko_kn_linked").await;
-    let belief = db
-        .mem_session()
-        .derive(DeriveOpts {
-            visibility: None,
-            text: "plain is plain".into(),
-            evidence: vec![],
-            method: DerivationMethod::HumanAssertion,
-            confidence: Some(0.5),
-            valid_from: None,
-            valid_to: None,
-            source: ProvenanceSource::Tool {
-                name: "test".into(),
+    let session = db.mem_session(gecko_runtime::Surface::Http);
+    let asserted = session
+        .assert(gecko_runtime::AssertOpts {
+            draft: gecko_runtime::BeliefDraft {
+                text: "plain is plain".into(),
+                method: Some(gecko_runtime::Method::HumanAssertion),
+                ..Default::default()
             },
+            proceed: false,
+            replaces: None,
+            source: gecko_runtime::ProvenanceSource::Manual,
         })
         .await
-        .expect("derive")
-        .id;
+        .expect("assert");
+    let gecko_runtime::AssertOutcome::Written { id: belief, .. } = asserted else {
+        panic!("{asserted:?}");
+    };
     source_link(&name, &belief, "notes/plain").await;
 
     let detail = db.concept("notes/plain").await.expect("notes/plain");
