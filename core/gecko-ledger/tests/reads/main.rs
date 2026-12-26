@@ -9,5 +9,6 @@ mod card;
 mod domain_edges;
 mod linked;
 mod list;
+mod recall;
 mod statuses;
 mod views;

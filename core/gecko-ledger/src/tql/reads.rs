@@ -1,6 +1,7 @@
 //! What holds, what held, and what depends on a belief (SPEC 5.1 to 5.4), and below it the
 //! queries of the views.
 
+use gecko_extension_api::ledger::Method;
 use gecko_extension_api::{ActorId, DateTime, MemId};
 
 use super::{Params, Read, visible_to_actor};
@@ -37,6 +38,34 @@ pub(crate) fn shows_every_item(var: &str, tag: &str) -> String {
     )
 }
 
+/// `params`, with the match clause requiring belief `$b` to have come about by one of
+/// `methods`; no clause when these are all there are.
+pub(crate) fn by_method(mut params: Params, methods: &[Method]) -> (Params, String) {
+    if methods.len() == Method::ALL.len() {
+        return (params, String::new());
+    }
+    let mut branches = Vec::new();
+    for (i, method) in methods.iter().enumerate() {
+        params = params.string(&format!("method{i}"), method.as_str());
+        branches.push(format!("{{ $method == $method{i}; }}"));
+    }
+    let clause = format!("$b has method $method; {};\n  ", branches.join(" or "));
+    (params, clause)
+}
+
+/// `params`, with the match clause requiring belief `$b` to have an edge of relation `kind`
+/// that links no item hidden from the actor in parameter `$aid`.
+pub(crate) fn with_edge(params: Params, kind: &str) -> (Params, String) {
+    let clause = format!(
+        "not {{ not {{
+    $k isa! $kt, links ($b); let $kl = label($kt); $kl == $kind;
+    {} }}; }};
+  ",
+        shows_every_item("$k", "k")
+    );
+    (params.string("kind", kind), clause)
+}
+
 /// The match clause requiring belief `var` to hold at the world time in parameter `$t`, by
 /// all that is recorded now. Each use in one query needs its own `tag`.
 ///
@@ -45,7 +74,16 @@ pub(crate) fn shows_every_item(var: &str, tag: &str) -> String {
 pub(crate) fn holds(var: &str, tag: &str) -> String {
     format!(
         "{var} has valid-from $hf{tag}; $hf{tag} <= $t;
-  not {{ {var} has valid-to $ht{tag}; $ht{tag} <= $t; }};
+  {}",
+        not_over(var, tag)
+    )
+}
+
+/// The match clause requiring that belief `var` holds at the world time in parameter `$t` or
+/// may hold later: [`holds`] without its start.
+pub(crate) fn not_over(var: &str, tag: &str) -> String {
+    format!(
+        "not {{ {var} has valid-to $ht{tag}; $ht{tag} <= $t; }};
   not {{ $he{tag} isa ending, links (ended: {var});
         not {{ withdrawal (withdrawn: $he{tag}); }};
         not {{ $he{tag} has effective-at $hx{tag}; $t < $hx{tag}; }}; }};

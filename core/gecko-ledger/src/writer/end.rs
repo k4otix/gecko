@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
-use gecko_extension_api::ledger::{Audience, Draft, EndRequest, Ended, Tier};
+use gecko_extension_api::ledger::{Audience, Draft, EndRequest, Ended, Tier, UnderminedBeliefs};
 use gecko_extension_api::{
     DateTime, EdgeId, EndedBelief, EndedState, EpistemicError, GraphReader, GraphWrite, MemId,
     MissingIds, PendingObservation, RunContext,
@@ -59,10 +59,11 @@ impl Ledger {
             let text = &successor.checked.draft.text;
             successor.embedding = embed(self.embedder.as_ref(), text).await;
         }
-        let (ended, support) = head::commit(&*self.store, &call).await?;
+        let (mut ended, support) = head::commit(&*self.store, &call).await?;
         if let Some(support) = support {
             support.mark_persisted(ctx);
         }
+        ended.undermined = self.undermined_by(ctx, &ended.id).await;
         Ok(ended)
     }
 }
@@ -267,6 +268,7 @@ impl Attempt for End<'_> {
             edge: self.edge.clone(),
             successor: successor.cloned(),
             effective_at,
+            undermined: Ok(UnderminedBeliefs::default()),
         };
         Ok(Batch {
             ops,

@@ -5,8 +5,8 @@
 //! have them agree. A view writes nothing and shows only what its reader can see.
 
 use async_trait::async_trait;
-use gecko_extension_api::ledger::LedgerReader;
-use gecko_extension_api::{ActorId, DateTime, GraphReader, MemId, RunContext};
+use gecko_extension_api::ledger::{LedgerReader, RecallRequest};
+use gecko_extension_api::{ActorId, Chunk, DateTime, GraphReader, MemId, RunContext};
 
 use crate::tql::Read;
 use crate::{Ledger, Result, row};
@@ -16,8 +16,9 @@ mod blast;
 mod card;
 mod domain_edges;
 mod linked;
-mod list;
-mod rows;
+pub(crate) mod list;
+pub(crate) mod rows;
+pub(crate) mod scope_labels;
 
 pub use card::{
     AssumptionView, BeliefCardView, ContradictionView, EndingView, IntervalView, ReplacedView,
@@ -77,10 +78,14 @@ impl LedgerReader for Ledger {
     async fn blast_radius(&self, ctx: &RunContext, id: &MemId) -> Result<Vec<MemId>> {
         Ledger::blast_radius(self, ctx, id).await
     }
+
+    async fn recall(&self, ctx: &RunContext, req: RecallRequest) -> Result<Vec<Chunk>> {
+        Ledger::recall(self, ctx, req).await
+    }
 }
 
 /// The `id` of each document of `read`, in its order.
-async fn ids(reader: &(impl GraphReader + ?Sized), read: Read) -> Result<Vec<MemId>> {
+pub(crate) async fn ids(reader: &(impl GraphReader + ?Sized), read: Read) -> Result<Vec<MemId>> {
     read.run(reader)
         .await?
         .iter()

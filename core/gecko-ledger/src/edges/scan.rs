@@ -133,7 +133,7 @@ pub(crate) fn statements(fragment: &str) -> Vec<Statement> {
 /// Removes `#` comments up to the next `\n` or `\r` and `"…"` / `'…'` literals (honoring `\`
 /// escapes). An unterminated quote is kept as ordinary text, so it cannot hide the
 /// statements after it.
-fn strip_comments_and_strings(text: &str) -> String {
+pub(crate) fn strip_comments_and_strings(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;

@@ -87,6 +87,10 @@ impl Embedder for StubEmbedder {
     fn embed_document(&self, text: &str) -> Result<Vec<f32>, EpistemicError> {
         Ok(self.hash_embed(text))
     }
+
+    fn is_semantic(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
