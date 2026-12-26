@@ -24,9 +24,14 @@ use typedb_driver::answer::QueryAnswer;
 use typedb_driver::concept::Value;
 use typedb_driver::given::{GivenRowEntry, GivenRows};
 
-use crate::db::router::{DbError, GraphHandle, TypeDbRouter, classify, query_failed};
+use crate::db::router::{
+    DbError, GraphHandle, TypeDbRouter, WriteTransaction, classify, is_isolation_conflict,
+    query_failed,
+};
 use crate::db::unknown_label::schema_mismatch;
-use crate::db::write_stamp::{graph_datetime, resolve_write_stamp, unresolved_stamp};
+use crate::db::write_stamp::{
+    graph_datetime, has_write_stamp, resolve_write_stamp, unresolved_stamp, with_write_stamp,
+};
 
 /// A [`GraphStore`] backed by a TypeDB connection.
 ///
@@ -126,6 +131,25 @@ impl RouterGraphStore {
         }
     }
 
+    /// Runs `ops` in `wtx`, a transaction `handle` began, and commits it.
+    async fn run_and_commit(
+        &self,
+        handle: &GraphHandle,
+        wtx: WriteTransaction,
+        ops: &[GraphWrite],
+    ) -> Result<(), BatchError> {
+        run_writes(wtx.transaction(), ops)
+            .await
+            .map_err(|e| BatchError {
+                conflict: matches!(&e, GraphOpError::Driver(d) if is_isolation_conflict(d)),
+                error: self.op_error(handle, e),
+            })?;
+        wtx.commit_or_conflict().await.map_err(|e| BatchError {
+            conflict: e.conflict,
+            error: self.epistemic_error(e.error),
+        })
+    }
+
     /// The connection handle. A lazy store connects and caches it on first use; a
     /// failed connect is not cached, so a later call retries.
     async fn handle(&self) -> Result<&GraphHandle, EpistemicError> {
@@ -137,6 +161,13 @@ impl RouterGraphStore {
             ConnectionSource::Ready(handle) => Ok(handle),
         }
     }
+}
+
+/// Why a write batch failed. Nothing of it was written.
+struct BatchError {
+    /// A concurrent transaction committed a conflicting write first.
+    conflict: bool,
+    error: EpistemicError,
 }
 
 /// Maps a neutral [`GraphValue`] onto the driver's `given`-row value.
@@ -267,10 +298,37 @@ impl GraphStore for RouterGraphStore {
             .map_err(|e| self.epistemic_error(e))?;
         // Stamped under the writer gate, so stamps follow commit order.
         let (ops, stamp) = resolve_write_stamp(ops, Some(handle.stamper()))?;
-        run_writes(wtx.transaction(), &ops)
+        self.run_and_commit(handle, wtx, &ops)
             .await
-            .map_err(|e| self.op_error(handle, e))?;
-        wtx.commit().await.map_err(|e| self.epistemic_error(e))?;
+            .map_err(|e| e.error)?;
+        Ok(stamp)
+    }
+
+    async fn write_above(
+        &self,
+        ops: &[GraphWrite],
+        floor: DateTime,
+    ) -> Result<DateTime, EpistemicError> {
+        if !has_write_stamp(ops) {
+            return Err(EpistemicError::Storage(
+                "a batch stamped above a floor holds no write stamp".into(),
+            ));
+        }
+        let handle = self.handle().await?;
+        let wtx = handle
+            .begin_write()
+            .await
+            .map_err(|e| self.epistemic_error(e))?;
+        // Stamped under the writer gate, so stamps follow commit order.
+        let stamp = handle.stamper().stamp_above(floor);
+        self.run_and_commit(handle, wtx, &with_write_stamp(ops, stamp))
+            .await
+            .map_err(|e| match e.error {
+                EpistemicError::Storage(message) if e.conflict => {
+                    EpistemicError::Contended(message)
+                }
+                error => error,
+            })?;
         Ok(stamp)
     }
 }
