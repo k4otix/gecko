@@ -80,7 +80,8 @@ kebab_via_inherent!(
     crate::ledger::Method,
     crate::ledger::Tier,
     crate::ledger::Audience,
-    crate::ledger::Undermined
+    crate::ledger::Undermined,
+    crate::ledger::WithdrawnKind
 );
 
 /// Schema-only types: each describes its enum as the kebab-case string it is
@@ -130,6 +131,9 @@ kebab_schema!(
     /// The schema of an [`Undermined`](crate::ledger::Undermined) written as its kebab-case
     /// string.
     KebabUndermined => crate::ledger::Undermined,
+    /// The schema of a [`WithdrawnKind`](crate::ledger::WithdrawnKind) written as its
+    /// kebab-case string.
+    KebabWithdrawnKind => crate::ledger::WithdrawnKind,
 );
 
 #[cfg(test)]
