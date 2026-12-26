@@ -2,5 +2,6 @@
 
 mod assert;
 mod contest;
+mod host_observe;
 mod observe;
 mod rests_on;

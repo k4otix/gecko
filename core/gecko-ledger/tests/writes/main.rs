@@ -5,6 +5,7 @@ mod common;
 
 mod assert;
 mod head;
+mod host_observe;
 mod links;
 mod observe;
 mod run;
