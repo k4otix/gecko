@@ -4,13 +4,17 @@ ok   witness withdraw_with_successor_requires_ending_it
 ok   witness future_successor_not_resurrected_beside_old
 ok   witness withdraw_refused_along_a_chain
 ok   witness agent_cannot_withdraw_human_ending
-ok   witness agent_may_withdraw_human_ending_within_its_cap
+ok   witness agent_cannot_withdraw_human_ending_within_its_cap
+ok   witness agent_withdraws_an_agents_ending_within_its_cap
+ok   witness withdrawing_both_endings_leaves_old_and_successor_holding
 ok   witness agent_dismisses_own_contradiction_on_human_belief
 ok   witness own_writes_visible_when_run_time_is_behind_stamp
 ok   witness error_observation_does_not_promote
 ok   witness citation_through_a_belief_does_not_promote
 ok   witness same_claim_copies_assumptions
 ok   witness effective_at_equal_start_is_stored_without_effective_time
+ok   witness successor_window_starts_at_the_effective_time
+ok   witness declaring_a_pair_again_writes_nothing
 ok   witness effective_time_outside_the_window_is_refused
 ok   witness same_claim_needs_a_successor_and_no_effective_time
 ok   witness extension_edge_blocks_replacement_only
@@ -22,51 +26,55 @@ ok   witness agent_withdraws_only_its_own_links
 ok   witness malformed_requests_are_refused
 ok   witness blast_radius_follows_edges_in_force
 ok   witness undermined_is_refuted_or_expired
+ok   witness undermined_is_the_same_however_a_window_is_written
 ok   witness same_claim_with_a_past_window_undermines_dependents
 ok   witness changed_since_names_the_cause
-from an empty store, to depth 4: 6615972 states, 8833296 transitions
-from a contested human belief an agent's rests on, to depth 3: 137641 states, 211814 transitions
-from a withdrawn scheduled ending, to depth 3: 137223 states, 183744 transitions
-from a same-claim chain under a human belief, to depth 3: 531706 states, 663544 transitions
-states 7422542
-transitions 9892398
-refused 11408124
-      932721 a belief does not rest on itself
-     1198666 above the agent cap
-        7949 already withdrawn
-       31726 declarer or a human
-      827978 effective time inside the window
-      220542 extension edge
-        5370 filer or a human
-     3712413 not found
-       37354 one edge per pair
-     2842386 one ending in force
-       21602 the successor has an ending in force
-      227286 the successor must be ended
-      654209 tier never falls
-      687922 visibility never narrows
+from an empty store, to depth 4: 7103154 states, 9310468 transitions
+from a contested human belief an agent's rests on, to depth 3: 153142 states, 239398 transitions
+from a withdrawn scheduled ending, to depth 3: 165204 states, 217826 transitions
+from a same-claim chain under a human belief, to depth 3: 680205 states, 842217 transitions
+states 8101705
+transitions 10609909
+accepted without a write 51625
+refused 12015000
+      942788 a belief does not rest on itself
+       93210 a human's ending
+     1318474 above the agent cap
+        8388 already withdrawn
+       40376 declarer or a human
+      858768 effective time inside the window
+      220612 extension edge
+        5418 filer or a human
+     4120401 not found
+     2853039 one ending in force
+       19228 the successor has an ending in force
+      183378 the successor must be ended
+      657811 tier never falls
+      693109 visibility never narrows
 ok   H0 owner, visibility, method and confidence of a belief never change
-       exercised 9891856 times: a belief existed
+       exercised 10609367 times: a belief existed
 ok   N2 at most one ending in force per belief at every recorded time
-       exercised 114413 times: a belief has two or more endings
+       exercised 115678 times: a belief has two or more endings
 ok   P2 an agent write changes neither whether a belief above its cap holds nor what it rests on
-       exercised 1157321 times: an agent wrote beside a belief above its cap
+       exercised 1271675 times: an agent wrote beside a belief above its cap
 ok   N7 the same, for an agent's withdrawal
-       exercised 53172 times: an agent withdrew beside a belief above its cap
+       exercised 49641 times: an agent withdrew beside a belief above its cap
 ok   P3 no write changes a read as of a recorded time already reached
-       exercised 9006952 times: a belief existed
+       exercised 9718143 times: a belief existed
 ok   N6 the same, for a withdrawal
-       exercised 282403 times: a withdrawal
+       exercised 275292 times: a withdrawal
 ok   I6 a successor's tier is at least the ended belief's
-       exercised 578224 times: a belief above the lowest tier was replaced
+       exercised 579297 times: a belief above the lowest tier was replaced
 ok   I7 a team belief has no private successor
-       exercised 1012362 times: a team belief was replaced
+       exercised 1018887 times: a team belief was replaced
 ok   N5 a same-claim replacement that keeps the window leaves undermined no belief that was not
-       exercised 55563 times: the replaced belief supported one that was not undermined
+       exercised 57299 times: the replaced belief supported one that was not undermined
 ok   N8 an agent's external-tool belief directly cites an ok observation
-       exercised 55317 times: an agent wrote an external-tool belief
+       exercised 55270 times: an agent wrote an external-tool belief
 ok   N9 a belief whose ending is withdrawn holds as it did before that ending
-       exercised 176717 times: an ending was withdrawn
+       exercised 150402 times: an ending was withdrawn
+ok   N10 an agent never withdraws a human's ending
+       exercised 30023 times: an agent withdrew an ending
 
 # Mutation checks: python3 verification/ledger/ledger_model.py --mutations
 # Each breaks one rule in a copy of the model and searches it to depth 3. "caught by X" means
@@ -88,15 +96,15 @@ ok   N9 a belief whose ending is withdrawn holds as it did before that ending
 #        counterexample from an empty store:
 #          human: assert_belief(New(method='human-assertion', visibility='team'))
 #          human: assert_belief(New(method='human-assertion', visibility='team'))
-#          agent: rests_on(0, 1)
-# ok   caught by N7: an agent may withdraw the ending of a belief above its cap (also P2)
+#          agent: rests_on(0, (1,))
+# ok   caught by N7: an agent may withdraw the ending of a belief above its cap (also N10, P2)
 #        counterexample from an empty store:
 #          human: assert_belief(New(method='human-assertion', visibility='team'))
 #          human: end(0)
 #          agent: withdraw(0)
 # ok   caught by N7: an agent may withdraw a rests-on whoever declared it and whatever it is on (also P2)
 #        counterexample from a contested human belief an agent's rests on:
-#          human: rests_on(0, 1)
+#          human: rests_on(0, (1,))
 #          agent: withdraw(2)
 # ok   caught by P3: a stamp is not raised strictly above the head
 #        counterexample from an empty store:
@@ -106,6 +114,11 @@ ok   N9 a belief whose ending is withdrawn holds as it did before that ending
 #          human: assert_belief(New(method='human-assertion', visibility='team'))
 #          human: end(0)
 #          human: withdraw(0)
+# ok   caught by N10: an agent may withdraw a human's ending of a belief within its cap
+#        counterexample from an empty store:
+#          human: assert_belief(New(method='external-tool', visibility='team'))
+#          human: end(0)
+#          agent: withdraw(0)
 # ok   caught by I6: a successor may have a lower tier
 #        counterexample from an empty store:
 #          human: assert_belief(New(method='human-assertion', visibility='team'))

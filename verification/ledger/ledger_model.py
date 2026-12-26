@@ -191,8 +191,8 @@ def undermined(s, b, reader, now):
             continue
         last = last_version(s, support)
         ending = ending_of(s, last)
-        not_started = now < s.beliefs[last].valid_from and ending is None
-        if holds(s, last, now) or not_started:
+        # Before its window starts, a support is judged by whether it will hold at the start.
+        if holds(s, last, max(now, s.beliefs[last].valid_from)):
             continue
         if ending is not None and ending.effective is None:
             return "refuted"
@@ -318,6 +318,8 @@ def end(s, run, b, new=None, effective_at=None, same_claim=False, with_edges=Fal
         require(with_edges or not old.extension_edge, "extension edge")
         visibility = new.visibility or old.visibility
         require(old.visibility == PRIVATE or visibility != PRIVATE, "visibility never narrows")
+        require(effective_at is None or new.window is None or new.window[0] == effective_at,
+                "the successor starts at the effective time")
         inherited = (old.valid_from, old.valid_to) if effective_at is None else (effective_at, None)
         belief = new_belief(s, run, new, visibility, new.window or inherited, stamp)
         require(TIER[belief.method] >= TIER[old.method], "tier never falls")
@@ -344,9 +346,11 @@ def withdraw(s, run, edge, end_successor=False):
     stamp, endings = next_stamp(s, run), s.endings
     if isinstance(target, Ending):
         require_authority(run, visible_belief(s, run, target.ended))
+        require(run.actor_class == HUMAN or target.actor_class != HUMAN, "a human's ending")
         require(end_successor == (target.successor is not None), "the successor must be ended")
         if target.successor is not None:
             successor = visible_belief(s, run, target.successor)
+            # Never refuses while the rules above hold: an agent's ending has an agent's successor.
             require_authority(run, successor)
             require(ending_of(s, target.successor) is None, "the successor has an ending in force")
             require(not successor.extension_edge, "extension edge")
@@ -376,14 +380,28 @@ def contest(s, run, claims):
     return s._replace(head=stamp, contradictions=s.contradictions + (filed,))
 
 
-def rests_on(s, run, resting, assumption):
+def rests_on(s, run, resting, named):
+    """Declares that `resting` assumes each belief in `named`. A pair already in force is
+    left alone, and a call that names only such pairs writes nothing, not even a stamp. The
+    caller is answered with `declared_edges` of the state this returns."""
     require_authority(run, visible_belief(s, run, resting))
-    visible_belief(s, run, assumption)
-    require(resting != assumption, "a belief does not rest on itself")
-    require(assumption not in assumptions(s, resting), "one edge per pair")
+    require(named and len(set(named)) == len(named), "distinct assumptions")
+    require(resting not in named, "a belief does not rest on itself")
+    for assumption in named:
+        visible_belief(s, run, assumption)
+    missing = [x for x in named if x not in assumptions(s, resting)]
+    if not missing:
+        return s
     stamp = next_stamp(s, run)
-    edge = RestsOn(next_edge(s), resting, assumption, run.actor, stamp)
-    return s._replace(head=stamp, rests_on=s.rests_on + (edge,))
+    edges = tuple(RestsOn(next_edge(s) + i, resting, x, run.actor, stamp)
+                  for i, x in enumerate(missing))
+    return s._replace(head=stamp, rests_on=s.rests_on + edges)
+
+
+def declared_edges(s, resting, named):
+    """The id of the rests-on in force for each pair, in the order named."""
+    edges = {r.assumption: r.edge for r in s.rests_on if r.resting == resting and in_force(s, r)}
+    return tuple(edges[x] for x in named)
 
 
 # ── Witness traces ───────────────────────────────────────────────────────────
@@ -457,12 +475,28 @@ def witness_agent_cannot_withdraw_human_ending():
     expect_refused("above the agent cap", withdraw, s, A, s.endings[0].edge)
 
 
-def witness_agent_may_withdraw_human_ending_within_its_cap():
-    """Authority to withdraw follows the ended belief's tier, not who ended it."""
+def witness_agent_cannot_withdraw_human_ending_within_its_cap():
+    """Who ended a belief counts as well as its tier: a human's ending stands."""
     s = assert_belief(State(), A, AGENT_TEAM)
     s = end(s, H, 0)
-    s = withdraw(s, A, s.endings[0].edge)
-    expect(s.endings[0].actor_class == HUMAN and holds(s, 0, 0), "the agent brings it back")
+    expect_refused("a human's ending", withdraw, s, A, s.endings[0].edge)
+    expect(holds(withdraw(s, H, s.endings[0].edge), 0, 0), "a human may withdraw it")
+
+
+def witness_agent_withdraws_an_agents_ending_within_its_cap():
+    s = assert_belief(State(), H, New(TOOL, TEAM))
+    s = end(s, A._replace(actor="another agent"), 0)
+    expect(holds(withdraw(s, A, s.endings[0].edge), 0, 0), "the belief is back")
+
+
+def witness_withdrawing_both_endings_leaves_old_and_successor_holding():
+    """Bringing the old belief back ends its successor. Withdrawing that second ending is a
+    separate, permitted decision, after which both hold."""
+    s = assert_belief(State(), H, HUMAN_TEAM)
+    s = end(s, H, 0, New(STATED))
+    s = withdraw(s, H, s.endings[0].edge, end_successor=True)
+    s = withdraw(s, H, s.endings[1].edge)
+    expect(holds(s, 0, 0) and holds(s, 1, 0), "both hold")
 
 
 def witness_agent_dismisses_own_contradiction_on_human_belief():
@@ -506,7 +540,7 @@ def witness_same_claim_copies_assumptions():
     s = assert_belief(s, A, New(visibility=PRIVATE))
     s = assert_belief(s, A, AGENT_TEAM)
     for assumption in (0, 1, 2):
-        s = rests_on(s, A, 3, assumption)
+        s = rests_on(s, A, 3, (assumption,))
     s = withdraw(s, A, s.rests_on[1].edge)
     s = end(s, H, 3, New(STATED), same_claim=True)
     expect(assumptions(s, 4) == {0}, "in-force assumptions the caller can see, and no others")
@@ -518,6 +552,30 @@ def witness_effective_at_equal_start_is_stored_without_effective_time():
     s = end(s, H, 0, New(STATED), effective_at=3)
     expect(s.endings[0].effective is None, "stored as a correction")
     expect(not holds(s, 0, 3) and holds(s, 1, 3), "the successor replaces the whole window")
+
+
+def witness_successor_window_starts_at_the_effective_time():
+    s = assert_belief(State(), H, HUMAN_TEAM)
+    for start in (0, 2):
+        expect_refused("the successor starts at the effective time",
+                       end, s, H, 0, New(STATED, window=(start, 5)), effective_at=1)
+    expect_refused("empty window", end, s, H, 0, New(STATED, window=(1, 1)), effective_at=1)
+    s = end(s, H, 0, New(STATED, window=(1, 5)), effective_at=1)
+    expect([[holds(s, b, t) for t in (0, 1, 5)] for b in (0, 1)]
+           == [[True, False, False], [False, True, False]], "one gives way to the other")
+
+
+def witness_declaring_a_pair_again_writes_nothing():
+    s = assert_belief(assert_belief(State(), H, HUMAN_TEAM), H, HUMAN_TEAM)
+    s = assert_belief(s, A, AGENT_TEAM)
+    s = rests_on(s, A, 2, (0,))
+    expect(rests_on(s, H, 2, (0,)) == s, "no edge, no stamp, no head movement")
+    first = declared_edges(s, 2, (0,))
+    both = rests_on(s, A, 2, (0, 1))
+    expect(len(both.rests_on) == 2 and both.head == s.head + 1, "only the missing pair is written")
+    expect(declared_edges(both, 2, (0, 1)) == (*first, both.rests_on[1].edge), "the reply names both")
+    s = rests_on(withdraw(s, A, *first), A, 2, (0,))
+    expect(declared_edges(s, 2, (0,)) != first, "after a withdrawal the pair is a new edge")
 
 
 def witness_effective_time_outside_the_window_is_refused():
@@ -562,7 +620,7 @@ def witness_hidden_and_missing_are_refused_alike():
     for b in (0, 9):
         expect_refused("not found", end, s, A, b)
         expect_refused("not found", contest, s, A, (1, b))
-        expect_refused("not found", rests_on, s, A, 1, b)
+        expect_refused("not found", rests_on, s, A, 1, (b,))
         expect_refused("not found", assert_belief, s, A, New(sources=(b,)))
         expect_refused("not found", assert_belief, s, A, New(receipts=(b,)))
     s = end(s, H, 0)
@@ -573,36 +631,37 @@ def witness_hidden_and_missing_are_refused_alike():
 def witness_agent_withdraws_only_its_own_links():
     s = assert_belief(State(), A, AGENT_TEAM)
     s = assert_belief(s, H, HUMAN_TEAM)
-    s = contest(rests_on(s, H, 0, 1), H, (0, 1))
+    s = contest(rests_on(s, H, 0, (1,)), H, (0, 1))
     link, dispute = s.rests_on[0].edge, s.contradictions[0].edge
     expect_refused("declarer or a human", withdraw, s, A, link)
     expect_refused("filer or a human", withdraw, s, A, dispute)
     s = withdraw(withdraw(s, H, link), H, dispute)
     expect(len(s.withdrawals) == 2, "a human may withdraw both")
-    s = rests_on(s, H, 1, 0)
+    s = rests_on(s, H, 1, (0,))
     # The declarer's own playbook runs as an agent.
     expect_refused("above the agent cap", withdraw, s, H._replace(actor_class=AGENT), s.rests_on[1].edge)
 
 
 def witness_malformed_requests_are_refused():
     s = assert_belief(State(), H, HUMAN_TEAM)
-    s = rests_on(assert_belief(s, H, HUMAN_TEAM), H, 1, 0)
+    s = assert_belief(s, H, HUMAN_TEAM)
     expect_refused("empty window", assert_belief, s, H, HUMAN_TEAM._replace(window=(1, 1)))
     expect_refused("two distinct claims", contest, s, H, (0,))
     expect_refused("two distinct claims", contest, s, H, (0, 0))
-    expect_refused("a belief does not rest on itself", rests_on, s, H, 0, 0)
-    expect_refused("one edge per pair", rests_on, s, H, 1, 0)
+    expect_refused("a belief does not rest on itself", rests_on, s, H, 0, (0,))
+    for assumptions_named in ((), (1, 1)):
+        expect_refused("distinct assumptions", rests_on, s, H, 0, assumptions_named)
 
 
 def witness_blast_radius_follows_edges_in_force():
     s = assert_belief(State(), H, HUMAN_TEAM)
     s = assert_belief(s, A, AGENT_TEAM)
-    s = rests_on(s, A, 1, 0)
+    s = rests_on(s, A, 1, (0,))
     expect(blast_radius(end(s, H, 0, New(STATED)), 2) == set(), "a plain replacement is a new claim")
     s = end(s, H, 0, New(STATED), same_claim=True)
     expect(blast_radius(s, 2) == {1}, "a same-claim successor inherits the dependents")
     expect(blast_radius(withdraw(s, H, s.rests_on[0].edge), 2) == set(), "a withdrawn edge is not followed")
-    s = rests_on(s, H, 0, 1)
+    s = rests_on(s, H, 0, (1,))
     expect(blast_radius(s, 0) == {0, 1, 2}, "a cycle terminates and contains its root")
 
 
@@ -614,6 +673,20 @@ def witness_undermined_is_refuted_or_expired():
     scheduled = end(s, H, 0, effective_at=4)
     expect([undermined(scheduled, 1, "a", t) for t in (3, 4)] == [None, "expired"], "a scheduled end")
     expect(undermined(end(s, H, 0), 2, "a", 5) is None, "direct support only")
+
+
+def witness_undermined_is_the_same_however_a_window_is_written():
+    s = assert_belief(State(), H, HUMAN_TEAM._replace(window=(1, 2)))
+    s = assert_belief(s, H, HUMAN_TEAM._replace(window=(1, None)))
+    s = end(s, H, 1, effective_at=2)
+    s = assert_belief(s, A, AGENT_TEAM._replace(sources=(0,)))
+    s = assert_belief(s, A, AGENT_TEAM._replace(sources=(1,)))
+    given, scheduled = ([undermined(s, b, "a", t) for t in PROBES] for b in (2, 3))
+    expect(given == [None, None, "expired"], f"a given window: {given}")
+    expect(scheduled == given, f"the same window by a scheduled end: {scheduled}")
+    s = end(assert_belief(s, H, HUMAN_TEAM._replace(window=(1, None))), H, 4)
+    s = assert_belief(s, A, AGENT_TEAM._replace(sources=(4,)))
+    expect(undermined(s, 5, "a", 0) == "refuted", "one that will never hold is refuted before its start")
 
 
 def witness_same_claim_with_a_past_window_undermines_dependents():
@@ -677,6 +750,8 @@ CHECKS = {
            "an agent wrote an external-tool belief"),
     "N9": ("a belief whose ending is withdrawn holds as it did before that ending",
            "an ending was withdrawn"),
+    "N10": ("an agent never withdraws a human's ending",
+            "an agent withdrew an ending"),
 }
 
 
@@ -761,6 +836,8 @@ def check_transition(before, after, run, same_claim, record):
         for e in b.endings:
             if e.edge == w.edge:
                 record("N9", True, tuple(after.holds[e.ended]) == e.held_before)
+                if run.actor_class == AGENT:
+                    record("N10", True, e.actor_class != HUMAN)
 
 
 # ── Bounded search ───────────────────────────────────────────────────────────
@@ -802,12 +879,15 @@ def operations(s, slots):
                     given = new._replace(window=(0, 1))
                     yield run, end, (b, given), {}
                     yield run, end, (b, given), {"same_claim": True}
-                    yield run, end, (b, new._replace(window=(0, 2))), {"effective_at": 1}
+                    yield run, end, (b, new._replace(window=(1, 2))), {"effective_at": 1}
                 yield run, end, (b, New(methods[0], extension_edge=True)), {"with_edges": True}
             for other in ids:
-                yield run, rests_on, (b, other), {}
+                yield run, rests_on, (b, (other,)), {}
                 if b < other:
                     yield run, contest, ((b, other),), {}
+            others = tuple(x for x in ids if x != b)
+            if len(others) > 1:
+                yield run, rests_on, (b, others), {}
         for edge in range(next_edge(s)):
             yield run, withdraw, (edge,), {}
             yield run, withdraw, (edge,), {"end_successor": True}
@@ -819,7 +899,7 @@ def starts():
     yield "an empty store", 3, State()
     s = assert_belief(State(), H, HUMAN_TEAM)
     s = assert_belief(s, A, AGENT_TEAM)
-    linked = contest(rests_on(s, A, 1, 0), A, (0, 1))
+    linked = contest(rests_on(s, A, 1, (0,)), A, (0, 1))
     yield "a contested human belief an agent's rests on", 3, linked
     s = assert_belief(State(), H, HUMAN_TEAM)
     s = assert_belief(s, A, AGENT_TEAM._replace(sources=(0,)))
@@ -827,7 +907,7 @@ def starts():
     yield "a withdrawn scheduled ending", 3, withdraw(s, H, s.endings[0].edge)
     s = assert_belief(State(), A, AGENT_TEAM)
     s = assert_belief(s, H, HUMAN_TEAM)
-    s = rests_on(s, H, 1, 0)
+    s = rests_on(s, H, 1, (0,))
     yield "a same-claim chain under a human belief", 4, end(s, A, 0, New(), same_claim=True)
 
 
@@ -844,7 +924,7 @@ def expand(job):
     """Applies every operation to each (state, trace) of a chunk and checks the result."""
     chunk, slots, last = job
     refused, exercised, failures = collections.Counter(), collections.Counter(), {}
-    committed, reached = 0, {}
+    committed, unwritten, reached = 0, 0, {}
     for s, trace in chunk:
         before = Reads(s)
         for run, function, args, kwargs in operations(s, slots):
@@ -852,6 +932,9 @@ def expand(job):
                 t = function(s, run, *args, **kwargs)
             except Refused as refusal:
                 refused[refusal.rule] += 1
+                continue
+            if t is s:  # nothing was written
+                unwritten += 1
                 continue
             committed += 1
 
@@ -864,7 +947,7 @@ def expand(job):
             key = hash(t) if last else t
             if key not in reached:
                 reached[key] = None if last else trace + (describe((run, function, args, kwargs)),)
-    return committed, refused, exercised, failures, reached
+    return committed, unwritten, refused, exercised, failures, reached
 
 
 def search(depth, jobs, only=None, quiet=False):
@@ -882,8 +965,9 @@ def search(depth, jobs, only=None, quiet=False):
                 size = max(1, min(200, len(frontier) // (jobs * 8)))
                 chunks = [(frontier[i:i + size], slots, last) for i in range(0, len(frontier), size)]
                 fresh, hashes = [], set()
-                for committed, no, used, bad, reached in pool.imap(expand, chunks):
+                for committed, unwritten, no, used, bad, reached in pool.imap(expand, chunks):
                     total["transitions"] += committed
+                    total["unwritten"] += unwritten
                     refused += no
                     exercised += used
                     for check, trace in bad.items():
@@ -911,7 +995,8 @@ def search(depth, jobs, only=None, quiet=False):
 def run_search(depth, jobs):
     began = time.time()
     total, refused, exercised, failures = search(depth, jobs)
-    print(f"states {total['states']}\ntransitions {total['transitions']}\nrefused {refused.total()}")
+    print(f"states {total['states']}\ntransitions {total['transitions']}")
+    print(f"accepted without a write {total['unwritten']}\nrefused {refused.total()}")
     for rule, count in sorted(refused.items()):
         print(f"  {count:>10} {rule}")
     for name, (statement, when) in CHECKS.items():
@@ -948,7 +1033,8 @@ MUTATIONS = (
      "    require_authority(run, visible_belief(s, run, resting))\n",
      "    visible_belief(s, run, resting)\n"),
     ("N7", "an agent may withdraw the ending of a belief above its cap",
-     "        require_authority(run, visible_belief(s, run, target.ended))\n",
+     "        require_authority(run, visible_belief(s, run, target.ended))\n"
+     '        require(run.actor_class == HUMAN or target.actor_class != HUMAN, "a human\'s ending")\n',
      "        visible_belief(s, run, target.ended)\n"),
     ("N7", "an agent may withdraw a rests-on whoever declared it and whatever it is on",
      '        require(run.actor_class == HUMAN or run.actor == target.declarer, "declarer or a human")\n'
@@ -958,6 +1044,8 @@ MUTATIONS = (
     ("N6", "a withdrawal applies to every recorded time",
      "        w.edge == edge.edge and w.created <= recorded for w in s.withdrawals)",
      "        w.edge == edge.edge for w in s.withdrawals)"),
+    ("N10", "an agent may withdraw a human's ending of a belief within its cap",
+     '        require(run.actor_class == HUMAN or target.actor_class != HUMAN, "a human\'s ending")\n', ""),
     ("I6", "a successor may have a lower tier",
      '        require(TIER[belief.method] >= TIER[old.method], "tier never falls")\n', ""),
     ("I7", "a team belief may get a private successor",
