@@ -3,6 +3,9 @@
 //! Every connection goes through [`with_probe_db`], which [`guard`]s the server
 //! address and database name first and deletes the database afterwards.
 
+mod reads;
+mod seed;
+
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::time::Duration;
@@ -171,7 +174,7 @@ async fn main() -> anyhow::Result<()> {
             })
             .await
         }
-        Command::Reads => bail!("the `reads` probe is not implemented"),
+        Command::Reads => reads::run(&cli.addr).await,
         Command::Recursion => bail!("the `recursion` probe is not implemented"),
         Command::Head => bail!("the `head` probe is not implemented"),
     }

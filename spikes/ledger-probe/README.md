@@ -1,7 +1,9 @@
 # ledger-probe
 
 Probes of TypeDB behaviour. `schema` defines `schema/candidate.tql` in a fresh database;
-`reads`, `recursion` and `head` report that they are not implemented.
+`reads` writes one history of 10,000 beliefs to the shipped memory schema and to the candidate
+one, checks that both answer alike, and times the reads they share; build it with `--release`.
+`recursion` and `head` report that they are not implemented.
 
 The probe refuses port 1729. Each run creates a `ledgerprobe_<ulid>` database and deletes it
 when it ends; a run that is killed leaves its database behind.
