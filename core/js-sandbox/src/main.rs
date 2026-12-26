@@ -120,20 +120,22 @@ fn opt_arg(
     }
 }
 
-/// Reads the options bag at `args[idx]` into `payload`. The bag must be absent,
-/// `undefined`, `null` or an object; its own keys must each appear in `allowed`
-/// (`(guestKey, wire_key)` pairs), checked before any value is read; and each
+/// The fields of a request, by wire key.
+type Payload = serde_json::Map<String, Value>;
+
+/// Reads the bag at `args[idx]`: `None` when it is absent, `undefined` or `null`, and a
+/// `TypeError` naming `param` when it is no object. Its own keys must each appear in
+/// `allowed` (`(guestKey, wire_key)` pairs), checked before any value is read; and each
 /// value goes through [`to_wire`], an `undefined` value being omitted.
 fn read_bag(
     args: &[JsValue],
     idx: usize,
     param: &str,
     allowed: &[(&str, &str)],
-    payload: &mut serde_json::Map<String, Value>,
     context: &mut Context,
-) -> JsResult<()> {
+) -> JsResult<Option<Payload>> {
     let Some(bag) = args.get(idx).filter(|v| !v.is_undefined() && !v.is_null()) else {
-        return Ok(());
+        return Ok(None);
     };
     let obj = match bag.as_object() {
         Some(obj) if !bag.is_callable() && !obj.is_array() => obj,
@@ -161,43 +163,138 @@ fn read_bag(
         };
         keys.push((key, name, wire));
     }
+    let mut fields = Payload::new();
     for (key, name, wire) in keys {
         let value = obj.get(key, context)?;
         if let Some(json) = to_wire(&value, &name, context)? {
-            payload.insert(wire.to_string(), json);
+            fields.insert(wire.to_string(), json);
         }
     }
-    Ok(())
+    Ok(Some(fields))
 }
 
 // ── mem.* namespace ──────────────────────────────────────────────────────────
 //
 // Each guest method checks argument shape, renames its options to the snake_case
-// wire keys `dispatch_mem_call` / `dispatch_mem_recall` parse in the engine's
-// `mem_host.rs`, and forwards every value unconverted: the host is the single
-// authority on types and ranges. A key is omitted when its value is absent. The
-// host strips and stamps provenance (`run_id`/`actor`/`source`/`occurred_at`)
-// itself, so the guest never sends those.
+// wire keys that `sandbox/mem_host/request.rs` in the engine parses, and forwards every
+// value unconverted: the host is the single authority on types and ranges. A key is
+// omitted when its value is absent. Who the run is, and with what authority it acts, is
+// the host's to say; it refuses a payload that names them.
 
-/// `mem.recall(query, budget?)` → `{ text, max_chunks?, as_of?, known_at? }`.
-/// Unwraps the host's `{ chunks }` envelope, returning the array directly.
+/// The options of a new belief, in `mem.assert` and in the successor of `mem.end`.
+const BELIEF_OPTIONS: [(&str, &str); 5] = [
+    ("confidence", "confidence"),
+    ("validFrom", "valid_from"),
+    ("validTo", "valid_to"),
+    ("visibility", "visibility"),
+    ("method", "method"),
+];
+
+/// Calls the host's `mem` function `func` and returns its reply.
+fn call_mem(func: &str, payload: Payload, context: &mut Context) -> JsResult<JsValue> {
+    let reply = host_call("mem", func, &Value::Object(payload))?;
+    JsValue::from_json(&reply, context)
+}
+
+/// A payload that holds the required string argument `args[idx]` under `key`.
+fn payload_with(args: &[JsValue], idx: usize, name: &str, key: &str) -> JsResult<Payload> {
+    let text = require_str_arg(args, idx, name)?;
+    Ok(Payload::from_iter([(key.to_string(), json!(text))]))
+}
+
+/// Adds the optional argument `args[idx]` to `payload` under its own name.
+fn add_arg(
+    payload: &mut Payload,
+    args: &[JsValue],
+    idx: usize,
+    name: &str,
+    context: &mut Context,
+) -> JsResult<()> {
+    if let Some(value) = opt_arg(args, idx, name, context)? {
+        payload.insert(name.to_string(), value);
+    }
+    Ok(())
+}
+
+/// `mem.observe(text, { eventTime }?)` → `{ id }`.
+fn mem_observe(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let mut payload = payload_with(args, 0, "text", "text")?;
+    let opts = read_bag(args, 1, "opts", &[("eventTime", "event_time")], context)?;
+    payload.extend(opts.unwrap_or_default());
+    call_mem("observe", payload, context)
+}
+
+/// `mem.assert(text, evidence?, opts?)` → `{ id }`, with `replaced` beside it when
+/// `opts.replaces` names a belief, or `{ near_duplicates }` when nothing was written.
+fn mem_assert(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let mut payload = payload_with(args, 0, "text", "text")?;
+    add_arg(&mut payload, args, 1, "evidence", context)?;
+    let mut allowed = BELIEF_OPTIONS.to_vec();
+    allowed.extend([("proceed", "proceed"), ("replaces", "replaces")]);
+    let opts = read_bag(args, 2, "opts", &allowed, context)?;
+    payload.extend(opts.unwrap_or_default());
+    call_mem("assert", payload, context)
+}
+
+/// `mem.end(id, successor?, { reason, effectiveAt, sameClaim }?)` →
+/// `{ id, edge_id, successor, effective_at, undermined }`. `successor` is a new belief,
+/// `{ text, evidence, …options }`, or `null`.
+fn mem_end(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let mut payload = payload_with(args, 0, "id", "id")?;
+    let mut allowed = BELIEF_OPTIONS.to_vec();
+    allowed.extend([("text", "text"), ("evidence", "evidence")]);
+    if let Some(successor) = read_bag(args, 1, "successor", &allowed, context)? {
+        payload.insert("successor".to_string(), Value::Object(successor));
+    }
+    let allowed = [
+        ("reason", "reason"),
+        ("effectiveAt", "effective_at"),
+        ("sameClaim", "same_claim"),
+    ];
+    let opts = read_bag(args, 2, "opts", &allowed, context)?;
+    payload.extend(opts.unwrap_or_default());
+    call_mem("end", payload, context)
+}
+
+/// `mem.withdraw(id, reason?)` →
+/// `{ edge_id, kind, restored, ended_successor, undermined }`. `id` is that of an edge or
+/// an anomaly.
+fn mem_withdraw(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let mut payload = payload_with(args, 0, "id", "id")?;
+    add_arg(&mut payload, args, 1, "reason", context)?;
+    call_mem("withdraw", payload, context)
+}
+
+/// `mem.contest(claims)` → `{ anomaly, edge_id }`. A missing `claims` is sent as missing,
+/// and the host refuses it.
+fn mem_contest(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let mut payload = Payload::new();
+    add_arg(&mut payload, args, 0, "claims", context)?;
+    call_mem("contest", payload, context)
+}
+
+/// `mem.restsOn(resting, assumptions)` → `{ resting, edges }`. A missing `assumptions` is
+/// sent as missing, and the host refuses it.
+fn mem_rests_on(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let mut payload = payload_with(args, 0, "resting", "resting")?;
+    add_arg(&mut payload, args, 1, "assumptions", context)?;
+    call_mem("rests_on", payload, context)
+}
+
+/// `mem.recall(query, budget?)` → `[{ id, text, score }]`, unwrapped from the host's
+/// `{ chunks }`.
 fn mem_recall(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let query = require_str_arg(args, 0, "query")?;
-    let mut payload = serde_json::Map::new();
-    payload.insert("text".to_string(), json!(query));
-    read_bag(
-        args,
-        1,
-        "budget",
-        &[
-            ("maxChunks", "max_chunks"),
-            ("asOf", "as_of"),
-            ("knownAt", "known_at"),
-        ],
-        &mut payload,
-        context,
-    )?;
-
+    let mut payload = payload_with(args, 0, "query", "text")?;
+    let allowed = [
+        ("maxChunks", "max_chunks"),
+        ("asOf", "as_of"),
+        ("knownAt", "known_at"),
+        ("minTier", "min_tier"),
+        ("edgeKind", "edge_kind"),
+        ("excludeContested", "exclude_contested"),
+    ];
+    let budget = read_bag(args, 1, "budget", &allowed, context)?;
+    payload.extend(budget.unwrap_or_default());
     let reply = host_call("mem", "recall", &Value::Object(payload))?;
     match reply.get("chunks") {
         Some(chunks @ Value::Array(_)) => JsValue::from_json(chunks, context),
@@ -207,121 +304,29 @@ fn mem_recall(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
     }
 }
 
-/// `mem.remember(text, opts?)` → `{ text, event_time? }`.
-fn mem_remember(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let text = require_str_arg(args, 0, "text")?;
-    let mut payload = serde_json::Map::new();
-    payload.insert("text".to_string(), json!(text));
-    read_bag(
-        args,
-        1,
-        "opts",
-        &[("eventTime", "event_time")],
-        &mut payload,
-        context,
-    )?;
-
-    let reply = host_call("mem", "remember", &Value::Object(payload))?;
-    JsValue::from_json(&reply, context)
+/// `mem.observations()` → `[{ id, extension, function, outcome }]`, the calls this run made.
+fn mem_observations(
+    _this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    call_mem("observations", Payload::new(), context)
 }
 
-/// `mem.derive(text, evidence?, opts?)` →
-/// `{ text, evidence?, method?, confidence?, valid_from?, valid_to?, visibility? }`.
-fn mem_derive(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let text = require_str_arg(args, 0, "text")?;
-    let mut payload = serde_json::Map::new();
-    payload.insert("text".to_string(), json!(text));
-    if let Some(evidence) = opt_arg(args, 1, "evidence", context)? {
-        payload.insert("evidence".to_string(), evidence);
-    }
-    read_bag(
-        args,
-        2,
-        "opts",
-        &[
-            ("method", "method"),
-            ("confidence", "confidence"),
-            ("validFrom", "valid_from"),
-            ("validTo", "valid_to"),
-            ("visibility", "visibility"),
-        ],
-        &mut payload,
-        context,
-    )?;
+/// A function of the `mem` object.
+type GuestFn = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
 
-    let reply = host_call("mem", "derive", &Value::Object(payload))?;
-    JsValue::from_json(&reply, context)
-}
-
-/// `mem.supersede(old, text, reason?, opts?)` →
-/// `{ old, text, reason?, confidence?, valid_from?, valid_to?, mode?, method?, visibility? }`. The reply is
-/// `{ id, mode }`, where `mode` is the supersede mode the host applied.
-fn mem_supersede(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let old = require_str_arg(args, 0, "old")?;
-    let text = require_str_arg(args, 1, "text")?;
-    let mut payload = serde_json::Map::new();
-    payload.insert("old".to_string(), json!(old));
-    payload.insert("text".to_string(), json!(text));
-    if let Some(reason) = opt_arg(args, 2, "reason", context)? {
-        payload.insert("reason".to_string(), reason);
-    }
-    read_bag(
-        args,
-        3,
-        "opts",
-        &[
-            ("confidence", "confidence"),
-            ("validFrom", "valid_from"),
-            ("validTo", "valid_to"),
-            ("mode", "mode"),
-            ("method", "method"),
-            ("visibility", "visibility"),
-        ],
-        &mut payload,
-        context,
-    )?;
-
-    let reply = host_call("mem", "supersede", &Value::Object(payload))?;
-    JsValue::from_json(&reply, context)
-}
-
-/// `mem.retract(id, reason?)` → `{ id, reason? }`. The reply is
-/// `{ id, blast_radius }`.
-fn mem_retract(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let id = require_str_arg(args, 0, "id")?;
-    let mut payload = serde_json::Map::new();
-    payload.insert("id".to_string(), json!(id));
-    if let Some(reason) = opt_arg(args, 1, "reason", context)? {
-        payload.insert("reason".to_string(), reason);
-    }
-    let reply = host_call("mem", "retract", &Value::Object(payload))?;
-    JsValue::from_json(&reply, context)
-}
-
-/// `mem.restsOn(resting, assumptions)` → `{ resting, assumptions }`, and the reply
-/// echoes both. A missing `assumptions` is sent as missing, and the host refuses it.
-fn mem_rests_on(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let resting = require_str_arg(args, 0, "resting")?;
-    let mut payload = serde_json::Map::new();
-    payload.insert("resting".to_string(), json!(resting));
-    if let Some(assumptions) = opt_arg(args, 1, "assumptions", context)? {
-        payload.insert("assumptions".to_string(), assumptions);
-    }
-    let reply = host_call("mem", "rests_on", &Value::Object(payload))?;
-    JsValue::from_json(&reply, context)
-}
-
-/// `mem.contest(claims)` → `{ claims }`. A missing `claims` is sent as missing, and
-/// the host refuses it.
-fn mem_contest(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let mut payload = serde_json::Map::new();
-    if let Some(claims) = opt_arg(args, 0, "claims", context)? {
-        payload.insert("claims".to_string(), claims);
-    }
-
-    let reply = host_call("mem", "contest", &Value::Object(payload))?;
-    JsValue::from_json(&reply, context)
-}
+/// The functions of the `mem` object, each with its name and its number of parameters.
+const MEM_FUNCTIONS: [(&str, GuestFn, usize); 8] = [
+    ("observe", mem_observe, 2),
+    ("assert", mem_assert, 3),
+    ("end", mem_end, 3),
+    ("withdraw", mem_withdraw, 2),
+    ("contest", mem_contest, 1),
+    ("restsOn", mem_rests_on, 2),
+    ("recall", mem_recall, 2),
+    ("observations", mem_observations, 0),
+];
 
 /// `gecko.callExtension(ext, func, args?)` — the generic host-call surface. `ext`
 /// and `func` must be strings; an absent, `undefined` or `null` `args` is sent as
@@ -461,44 +466,16 @@ fn main() {
         .register_global_property(js_string!("gecko"), gecko, Attribute::all())
         .expect("Failed to register gecko");
 
-    // Register the `mem` global (ergonomic epistemic-memory surface).
-    let mem = ObjectInitializer::new(&mut context)
-        .function(
-            NativeFunction::from_fn_ptr(mem_recall),
-            js_string!("recall"),
-            2,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(mem_remember),
-            js_string!("remember"),
-            2,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(mem_derive),
-            js_string!("derive"),
-            3,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(mem_supersede),
-            js_string!("supersede"),
-            4,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(mem_contest),
-            js_string!("contest"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(mem_retract),
-            js_string!("retract"),
-            2,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(mem_rests_on),
-            js_string!("restsOn"),
-            2,
-        )
-        .build();
+    // Register the `mem` global: the run's memory.
+    let mut mem = ObjectInitializer::new(&mut context);
+    for (name, function, parameters) in MEM_FUNCTIONS {
+        mem.function(
+            NativeFunction::from_fn_ptr(function),
+            js_string!(name),
+            parameters,
+        );
+    }
+    let mem = mem.build();
 
     context
         .register_global_property(js_string!("mem"), mem, Attribute::all())

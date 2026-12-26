@@ -18,7 +18,9 @@ async-trait = "0.1"
 bytes = "1"
 tokio = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+# A guest's numbers keep their exact value, so the arguments an extension gets are the text the
+# guest sent.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 serde_yaml = { workspace = true }
 typedb-driver = { workspace = true }
 pulldown-cmark = { workspace = true }
