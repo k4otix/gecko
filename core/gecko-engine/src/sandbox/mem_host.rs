@@ -105,8 +105,7 @@ impl MemCallError {
             Self::Ledger(
                 EpistemicError::Storage(_)
                 | EpistemicError::Embedding(_)
-                | EpistemicError::Index(_)
-                | EpistemicError::Parse(_),
+                | EpistemicError::Index(_),
             ) => "STORAGE_ERROR",
         }
     }

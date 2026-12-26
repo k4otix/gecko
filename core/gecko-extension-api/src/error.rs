@@ -1,5 +1,4 @@
-//! The crate error type for the async epistemic traits and the (sync) embedder
-//! trait.
+//! The crate error type for the ledger's traits, the graph store and the embedder.
 //!
 //! A concrete crate error (`EpistemicError`) is used over `Box<dyn Error>` so
 //! callers can match on the failure mode.
@@ -8,7 +7,7 @@ use thiserror::Error;
 
 use crate::ids::{EdgeId, MemId};
 
-/// Errors surfaced by the epistemic write/read path and the embedder.
+/// Errors surfaced by the write and read paths and by the embedder.
 #[derive(Debug, Error)]
 pub enum EpistemicError {
     /// The authoritative graph write failed.
@@ -63,10 +62,6 @@ pub enum EpistemicError {
     /// ledger, that every attempt was lost.
     #[error("contended: {0}")]
     Contended(String),
-
-    /// An id or enum string could not be parsed against the schema contract.
-    #[error("parse error: {0}")]
-    Parse(String),
 
     /// The graph's schema lacks a type the operation needs, or defines it other than
     /// declared. `label` names the type when known; `message` says what failed.

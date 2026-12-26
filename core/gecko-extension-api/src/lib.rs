@@ -2,8 +2,7 @@
 //!
 //! The **extension contract** for the GECKO framework — and nothing else.
 //!
-//! Domain extensions (`cyber-gecko`) and the always-on `mem` substrate
-//! implement [`GeckoExtension`] to contribute a TypeQL schema and host-imported
+//! Domain extensions (`cyber-gecko`) implement [`GeckoExtension`] to contribute a TypeQL schema and host-imported
 //! functions. This crate isolates that contract from the rest of the engine
 //! (parser, sandbox, syncer, router), so an extension needs only this thin
 //! crate — never a dependency on the whole engine — to implement one trait.
@@ -45,19 +44,11 @@ pub mod scope;
 pub mod semantic;
 pub mod validation;
 pub mod visibility;
-pub mod write_policy;
 
-pub use belief_edge::{
-    AttrDecl, AttrValueType, BeliefEdge, BeliefEdgeDecl, BeliefEdgeWriter, Carry, EdgeScope,
-    RoleDecl,
-};
+pub use belief_edge::{AttrDecl, AttrValueType, BeliefEdge, BeliefEdgeDecl, EdgeScope, RoleDecl};
 pub use bitemporal::{BitemporalPoint, ClaimsBasis};
 pub use clock::{FixedClock, StepClock, SystemClock, WriteClock};
-pub use epistemic::{
-    BeliefDraft, Chunk, ContextBudget, DerivationMethod, EpisodeDraft, EpistemicReader,
-    EpistemicWriter, KnowledgeChange, Outcome, RecallQuery, SupersedeMode, SupersedeTier,
-    Superseded,
-};
+pub use epistemic::{Chunk, DerivationMethod};
 pub use error::{EndedBelief, EndedState, EpistemicError, MissingIds};
 pub use graph::{
     GraphReader, GraphSnapshots, GraphStore, GraphValue, GraphWrite, RowCountMismatch, SyncHook,
@@ -70,8 +61,7 @@ pub use provenance::{
     RunScratch, SharedScratch,
 };
 pub use scope::{Scope, is_scope_part};
-pub use semantic::{BeliefState, Embedder, Entrenchment, Visibility, validate_vector};
-pub use write_policy::WritePolicy;
+pub use semantic::{BeliefState, Embedder, validate_vector};
 
 /// Host-imported function definition exposed to sandboxed scripts.
 ///
@@ -112,8 +102,8 @@ pub trait GeckoExtension: Send + Sync {
     /// defined in the core schema (design §4).
     fn schema(&self) -> &str;
 
-    /// Relations this extension attaches to a belief, written atomically with it through
-    /// [`BeliefEdgeWriter`]. Empty when the extension adds no belief edges.
+    /// Relations this extension attaches to a belief, which the ledger writes atomically with
+    /// it. Empty when the extension adds no belief edges.
     fn belief_edges(&self) -> &[BeliefEdgeDecl] {
         &[]
     }
