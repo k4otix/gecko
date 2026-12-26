@@ -10,6 +10,7 @@ use crate::{Ledger, Result};
 mod assert;
 mod contest;
 mod end;
+mod host_observe;
 mod observe;
 mod rests_on;
 mod withdraw;

@@ -1104,6 +1104,18 @@ only `llm-synthesis` and `external-tool`, so an agent's claim or verdict lands i
   `known_at`; one used anywhere else is a `400` on `cursor`
   (`a_timeline_cursor_is_refused_on_anomalies`, `an_anomaly_cursor_is_bound_to_its_filters`).
 
+## Checks
+
+`[check.<name>]` tables name commands the owner allows to be run as checks, and
+`gecko_runtime::check::run_check` runs one and returns its receipt.
+
+- **No command, tool or route runs a check.** It is a library call.
+- **A process that leaves the check's process group is not stopped.** A daemon, or a
+  background job of a shell with job control on, outlives the check. The check does not
+  wait for it.
+- **A check is stopped by the host.** A host that is killed leaves the command running.
+- **Unix only.** Elsewhere every check is refused.
+
 ## Changing `[identity] actor` hides the previous actor's private beliefs
 
 Every run is stamped with the `[identity] actor` of `gecko.toml` (`system` when it is

@@ -6,6 +6,7 @@ mod common;
 mod assert;
 mod end;
 mod head;
+mod host_observe;
 mod links;
 mod observe;
 mod run;

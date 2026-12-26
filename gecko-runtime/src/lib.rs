@@ -14,6 +14,7 @@ use gecko_extension_api::GeckoExtension;
 
 pub mod bounded;
 pub(crate) mod builder;
+pub mod check;
 pub mod config;
 pub mod doctor;
 pub mod error;
@@ -29,7 +30,7 @@ pub(crate) mod prop;
 pub mod schema;
 
 pub use builder::{BridgeContext, EdgeWriterLookup, GeckoRuntimeBuilder};
-pub use config::{ActorName, ActorNameError, GeckoConfig};
+pub use config::{ActorName, ActorNameError, CheckConfig, GeckoConfig};
 #[cfg(feature = "cyber")]
 pub use cyber_gecko::detect::{
     ActiveClaim, AnalyticReport, DEFAULT_WINDOW_SECONDS, DetectionBasis, DetectionDetail,

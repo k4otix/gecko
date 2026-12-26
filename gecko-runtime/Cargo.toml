@@ -65,5 +65,7 @@ libc = "0.2"
 
 [dev-dependencies]
 async-trait = "0.1"
+# The store the receipts of checks are written to in the tests.
+gecko-ledger = { path = "../core/gecko-ledger" }
 tempfile = "3.27.0"
 proptest.workspace = true

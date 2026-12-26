@@ -35,6 +35,13 @@ pub struct GeckoConfig {
     /// The `[identity]` table. Absent ⇒ the `system` actor.
     #[serde(default)]
     pub identity: IdentityConfig,
+    /// The `[check.<name>]` tables, by name: the commands that may be run as checks.
+    #[serde(
+        default,
+        rename = "check",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub checks: std::collections::BTreeMap<String, CheckConfig>,
     /// Optional override for the GECKO cache root — where all RUNTIME assets
     /// (the ~1.3GB model, a downloaded TypeDB, and the compiled sandbox guest)
     /// live.
@@ -352,12 +359,16 @@ impl GeckoConfig {
     /// `identity.actor` when that key is present and is not a valid actor name,
     /// even if another key is also at fault; a config that parses but sets a
     /// removed `[semantic_index]` key is refused naming it
-    /// ([`refuse_removed_index_keys`]); any other failure names no field.
+    /// ([`refuse_removed_index_keys`]), and one with an unusable `[check.<name>]` value
+    /// naming that; any other failure names no field.
     pub fn parse(text: &str, path: &Path) -> Result<Self, RuntimeError> {
         let parse_err = match toml::from_str::<GeckoConfig>(text) {
             Ok(cfg) => {
                 if let Ok(raw) = toml::from_str::<toml::Table>(text) {
                     refuse_removed_index_keys(&raw)?;
+                }
+                for (name, check) in &cfg.checks {
+                    check.validate(name)?;
                 }
                 return Ok(cfg);
             }
@@ -395,7 +406,10 @@ impl GeckoConfig {
 // `paths` submodule (keeping this file focused on the config schema itself). Load-
 // bearing rule #1 — the model is a RUNTIME asset resolved to a PATH, never a build
 // dependency — is enforced there and covered by that module's own tests.
+mod checks;
 mod paths;
+pub(crate) use checks::check_field;
+pub use checks::{CheckConfig, MAX_CHECK_OUTPUT_BYTES};
 #[doc(hidden)]
 pub use paths::ensure_cache_root;
 pub use paths::{PathEnv, PathSource, cache_dir, cache_root, model_path, path_sources};
@@ -456,6 +470,16 @@ mode = "orchestrated"
 # actor hides the previous actor's private beliefs from later runs.
 # [identity]
 # actor = "system"
+
+# The commands that may be run as checks, one table each, by the name they are asked for.
+# A command runs without a shell, sees no environment variable `env` does not name, and is
+# stopped with every process of its group when its time is up.
+# [check.unit-tests]
+# command = ["cargo", "test"]
+# cwd = "/abs/project"       # required; absolute
+# timeout_secs = 300
+# env = ["PATH", "HOME"]     # names only; the values are the host's
+# max_output_bytes = 65536   # how much of the end of the output is kept; all of it is digested
 
 # The `gecko-mcp` server's tool policy. Absent, only `status`, `run`, `recall` and the belief
 # reads `beliefs`, `belief`, `provenance` and `blast_radius` are listed.
