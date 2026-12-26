@@ -67,7 +67,8 @@ pub(crate) fn check(ctx: &RunContext, draft: Draft, default_start: DateTime) -> 
         to: draft.valid_to,
     });
     if let Some(refusal) = window.and_then(|w| window_refusal(w.from, w.to)) {
-        return invalid(refusal);
+        // Where the draft gives no start, no caller could check the window before.
+        return invalid(format!("valid_to: {refusal}"));
     }
     Ok(Checked { draft, window })
 }

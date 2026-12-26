@@ -518,6 +518,38 @@ async fn a_successor_inherits_visibility_and_may_not_narrow_it() {
     assert_eq!(team_ids(&other).await, vec![successor]);
 }
 
+/// catches: a window refused on no field, or on a name the call has no field by, when only
+/// the start it takes by default shows that it is empty.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_window_without_a_start_is_refused_on_its_end() {
+    let (db, _cleanup) = fresh(&runtime(None), "gecko_mem_window").await;
+    let s = db.mem_session(Surface::Http);
+    let held = assert(&s, "it holds", &[]).await;
+    let ended_long_ago = || BeliefDraft {
+        valid_to: Some("2020-01-01T00:00:00Z".parse().unwrap()),
+        ..draft("it was so", &[], Some(Method::HumanAssertion))
+    };
+
+    let plain = s.assert(assert_opts(ended_long_ago())).await;
+    assert_eq!(refused_field(plain.unwrap_err()), "valid_to");
+    let replace = AssertOpts {
+        replaces: Some(held.clone()),
+        ..assert_opts(ended_long_ago())
+    };
+    let replaced = s.assert(replace).await;
+    assert_eq!(refused_field(replaced.unwrap_err()), "valid_to");
+    for effective_at in [None, Some(chrono::Utc::now())] {
+        let end = EndOpts {
+            successor: Some(ended_long_ago()),
+            effective_at,
+            ..end_opts(&held)
+        };
+        let ended = s.end(end).await;
+        assert_eq!(refused_field(ended.unwrap_err()), "successor.valid_to");
+    }
+    assert!(holds(&s, &held).await);
+}
+
 /// A runtime with the checks `passes`, `fails`, `missing`, a program that is not there,
 /// `broken`, one that cannot be started, and `waits`, which takes a minute.
 #[cfg(unix)]

@@ -556,6 +556,7 @@ impl MemSession {
                     .with_field_renamed("visibility", "successor.visibility")
                     .with_field_renamed("evidence", "successor.evidence")
                     .with_field_renamed("confidence", "successor.confidence")
+                    .with_field_renamed("valid_to", "successor.valid_to")
             })?;
             Ok(end_outcome(self.stamp(), ended))
         })
