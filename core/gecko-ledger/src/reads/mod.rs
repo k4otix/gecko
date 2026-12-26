@@ -117,6 +117,10 @@ impl LedgerReader for Ledger {
     async fn recall(&self, ctx: &RunContext, req: RecallRequest) -> Result<Vec<Chunk>> {
         Ledger::recall(self, ctx, req).await
     }
+
+    async fn recall_unrecorded(&self, ctx: &RunContext, req: RecallRequest) -> Result<Vec<Chunk>> {
+        Ledger::recall_unrecorded(self, ctx, req).await
+    }
 }
 
 /// The `id` of each document of `read`, in its order.

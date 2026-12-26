@@ -327,7 +327,7 @@ A repeated declaration therefore records no second affirmation. An edge an agent
 
 ### 4.10 `recall`
 
-Reads as in 5.10. It then records, for the returned beliefs only, one retrieval event with a `surfaced` edge to each, and remembers them in the run's scratch. It does not move the head.
+Reads as in 5.10. It then records, for the returned beliefs only, one retrieval event with a `surfaced` edge to each, and remembers them in the run's scratch. It does not move the head. A recall as of a past time that is asked outside a session, as over HTTP, belongs to no run: it is a read, which records nothing and takes no lock. One in a session or a playbook is recorded like any other.
 
 ## 5 Reads
 

@@ -41,6 +41,14 @@ pub struct RecallOpts {
     pub source: ProvenanceSource,
 }
 
+impl RecallOpts {
+    /// Whether this asks for a past time. Such a recall ranks by time and reads no text,
+    /// and [`Database::recall`] answers it without writing.
+    pub fn is_temporal(&self) -> bool {
+        self.as_of.is_some() || self.known_at.is_some()
+    }
+}
+
 /// One recalled memory.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -77,7 +85,8 @@ pub struct RecallOutcome {
     pub database: String,
     /// The actor the recall ran as.
     pub actor: String,
-    /// The run the recall was recorded in.
+    /// The recall's run id. A run with this id exists only when something was recorded
+    /// in it: a temporal recall over HTTP, and one that returns nothing, record nothing.
     pub run_id: String,
     /// How the chunks were chosen: [`RecallRanking::Time`] for a temporal recall,
     /// and only [`RecallRanking::Similarity`] reads the text.
@@ -87,37 +96,53 @@ pub struct RecallOutcome {
 }
 
 impl Database {
-    /// Recalls beliefs visible to this handle's actor, in a run of its own for `surface`. A
+    /// Recalls beliefs visible to this handle's actor, for `surface`. A
     /// present-state recall asks TypeDB's vector search for the beliefs most similar to
     /// `text` when semantic recall is enabled, or returns recent, confident beliefs whatever
     /// the text when it is not. A temporal recall reads the believed set at
     /// `as_of`/`known_at` from the graph and runs no vector search. The outcome's
     /// `ranking` says which.
+    ///
+    /// A present-state recall is recorded in a run of its own. A temporal recall is a read:
+    /// it writes nothing, so it needs no hold on the database and may act as any actor.
     pub async fn recall(
         &self,
         surface: Surface,
         opts: RecallOpts,
     ) -> Result<RecallOutcome, RuntimeError> {
-        self.mem_session(surface).recall(opts).await
+        let record = !opts.is_temporal();
+        self.mem_session(surface).logged_recall(opts, record).await
     }
 }
 
 impl MemSession {
-    /// Recalls as [`Database::recall`] does, in this session's run. The recall is recorded
-    /// in the session's scratch, so a later belief of the session that cites a recalled one
-    /// links to it.
+    /// Recalls as [`Database::recall`] does, in this session's run. The recall, a temporal
+    /// one too, is recorded in the graph and in the session's scratch, so a later belief of
+    /// the session that cites a recalled one links to it.
     pub async fn recall(&self, opts: RecallOpts) -> Result<RecallOutcome, RuntimeError> {
-        self.logged("recall", self.run_id(), self.recalled(opts))
+        self.logged_recall(opts, true).await
+    }
+
+    async fn logged_recall(
+        &self,
+        opts: RecallOpts,
+        record: bool,
+    ) -> Result<RecallOutcome, RuntimeError> {
+        self.logged("recall", self.run_id(), self.recalled(opts, record))
             .await
     }
 
-    async fn recalled(&self, opts: RecallOpts) -> Result<RecallOutcome, RuntimeError> {
+    async fn recalled(
+        &self,
+        opts: RecallOpts,
+        record: bool,
+    ) -> Result<RecallOutcome, RuntimeError> {
         let doing = "recalling";
         let max_chunks = opts
             .max_chunks
             .map_or(DEFAULT_RECALL_MAX_CHUNKS, NonZeroUsize::get);
         at_most("max_chunks", max_chunks, MAX_RECALL_CHUNKS)?;
-        let temporal = opts.as_of.is_some() || opts.known_at.is_some();
+        let temporal = opts.is_temporal();
         let req = Recall::new(RecallRequest {
             text: opts.text.unwrap_or_default(),
             as_of: opts.as_of,
@@ -145,10 +170,12 @@ impl MemSession {
         };
 
         let ctx = self.context(opts.source);
-        let chunks = req
-            .run(&*ledger, &ctx)
-            .await
-            .map_err(|e| self.epistemic(e, doing))?;
+        let chunks = if record {
+            req.run(&*ledger, &ctx).await
+        } else {
+            req.run_unrecorded(&*ledger, &ctx).await
+        }
+        .map_err(|e| self.epistemic(e, doing))?;
         let (database, actor, run_id) = self.stamp();
         Ok(RecallOutcome {
             database,

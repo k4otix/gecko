@@ -248,6 +248,51 @@ async fn temporal_recall_accepts_view_as() {
     assert!(!ids(&body["chunks"]).contains(&id.as_str()), "{body}");
 }
 
+/// catches: a temporal recall that writes: under the name `view_as` gives, or while something
+/// else holds the database alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_temporal_recall_writes_nothing() {
+    let guard = created().await;
+    let name = guard.0.clone();
+    let rt = indexed_runtime();
+    let db = rt.database(name.clone());
+    let state = state_with(rt, ServerConfig::default());
+    let (status, body) = send(
+        state.clone(),
+        Method::POST,
+        &format!("/api/v1/db/{name}/memory/beliefs"),
+        Some(json!({"text": "seen by all", "method": "human-assertion", "visibility": "team"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let id = body["id"].as_str().unwrap().to_string();
+    let trace = async || {
+        let mut trace = Vec::new();
+        for label in ["agent", "doc-run", "retrieval-event", "surfaced"] {
+            let tql = format!("match $x isa {label};");
+            let outcome = db.query(&tql, QueryOpts::default()).await.unwrap();
+            let outcome = serde_json::to_value(outcome).unwrap();
+            trace.push((label, outcome["rows"].as_array().unwrap().len()));
+        }
+        trace
+    };
+    let before = trace().await;
+    let _held = state
+        .locks
+        .try_exclusive(&name, Holder::request(HoldKind::SyncOkf))
+        .unwrap();
+
+    for (query, actor) in [("?view_as=mallory", "mallory"), ("", "system")] {
+        for time in ["as_of", "known_at"] {
+            let (status, body) = recall(state.clone(), &name, query, json!({ time: now() })).await;
+            assert_eq!(status, 200, "{query} {time}: {body}");
+            assert_eq!(body["actor"], actor);
+            assert_eq!(ids(&body["chunks"]), [id.as_str()], "{query} {time}");
+            assert_eq!(trace().await, before, "{query} {time}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn recall_is_refused_during_an_exclusive_hold() {
     let guard = created().await;

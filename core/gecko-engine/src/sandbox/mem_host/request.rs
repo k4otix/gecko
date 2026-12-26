@@ -344,6 +344,16 @@ impl Recall {
     pub async fn run(self, reader: &dyn LedgerReader, ctx: &RunContext) -> Written<Vec<Chunk>> {
         reader.recall(ctx, self.0).await
     }
+
+    /// Looks at the past without a record, for a reader that is not a run. A recall of the
+    /// present is refused.
+    pub async fn run_unrecorded(
+        self,
+        reader: &dyn LedgerReader,
+        ctx: &RunContext,
+    ) -> Written<Vec<Chunk>> {
+        reader.recall_unrecorded(ctx, self.0).await
+    }
 }
 
 /// Checks the payload of `mem.observations`, which takes no field.

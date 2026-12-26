@@ -98,6 +98,34 @@ impl Ledger {
     /// write start again.
     pub async fn recall(&self, ctx: &RunContext, req: RecallRequest) -> Result<Vec<Chunk>> {
         require_writer(ctx)?;
+        let (chunks, by_similarity) = self.answer(ctx, &req).await?;
+        if !chunks.is_empty() {
+            self.record_retrieval(ctx, &chunks, by_similarity).await?;
+        }
+        Ok(chunks)
+    }
+
+    /// What [`recall`](Self::recall) answers as of a past time, written down nowhere: for a
+    /// reader that is not a run. A `req` of the present is refused, since that recall is
+    /// always recorded.
+    pub async fn recall_unrecorded(
+        &self,
+        ctx: &RunContext,
+        req: RecallRequest,
+    ) -> Result<Vec<Chunk>> {
+        if req.as_of.is_none() && req.known_at.is_none() {
+            return invalid(
+                "as_of: a recall of the present is always recorded; give as_of or known_at to \
+                 look at the past without a record",
+            );
+        }
+        let (chunks, _) = self.answer(ctx, &req).await?;
+        Ok(chunks)
+    }
+
+    /// The beliefs that answer `req`, and whether similarity to its text chose them. It
+    /// writes nothing.
+    async fn answer(&self, ctx: &RunContext, req: &RecallRequest) -> Result<(Vec<Chunk>, bool)> {
         if req.max_chunks > MAX_CHUNKS {
             return invalid(format!(
                 "max_chunks: a recall returns at most {MAX_CHUNKS} beliefs, not {}",
@@ -106,7 +134,7 @@ impl Ledger {
         }
         check_edge_kind(req.edge_kind.as_deref())?;
         if req.max_chunks == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
 
         let started = Instant::now();
@@ -153,11 +181,6 @@ impl Ledger {
                 first_chunks(&*snapshot, &order, &filter, wanted).await?
             }
         };
-        drop(snapshot);
-
-        if !chunks.is_empty() {
-            self.record_retrieval(ctx, &chunks, query.is_some()).await?;
-        }
         let (logged, truncated) = first_chars(&req.text, MAX_LOGGED);
         info!(
             run_id = %ctx.run_id,
@@ -176,7 +199,7 @@ impl Ledger {
             query_truncated = truncated,
             "mem.recall"
         );
-        Ok(chunks)
+        Ok((chunks, query.is_some()))
     }
 
     /// Writes down that a recall of the run returned `returned`, and has the run remember it,

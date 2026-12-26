@@ -432,6 +432,12 @@ pub trait LedgerReader: Send + Sync {
     /// 0 where none was computed. It records what it returned, for the run and in the graph
     /// (SPEC 4.10).
     async fn recall(&self, ctx: &RunContext, req: RecallRequest) -> Result<Vec<Chunk>>;
+
+    /// The answer of [`recall`](Self::recall) as of a past time, for a reader that is not a
+    /// run: it writes nothing, neither in the graph nor in the run's scratch. A `req` with
+    /// neither `as_of` nor `known_at` is refused, since a recall of the present is always
+    /// recorded.
+    async fn recall_unrecorded(&self, ctx: &RunContext, req: RecallRequest) -> Result<Vec<Chunk>>;
 }
 
 #[cfg(test)]

@@ -6378,7 +6378,7 @@
       },
       "RecallBody": {
         "additionalProperties": false,
-        "description": "What to recall. With neither `as_of` nor `known_at` it is a present-state\nrecall, which needs `text`, records its retrieval and refuses `view_as`; with\neither it is a temporal recall, which reads the beliefs held at that time and\nignores `text`. The filters combine with AND.",
+        "description": "What to recall. With neither `as_of` nor `known_at` it is a present-state\nrecall, which needs `text`, records its retrieval and refuses `view_as`; with\neither it is a temporal recall, which reads the beliefs held at that time,\nignores `text` and records nothing. The filters combine with AND.",
         "properties": {
           "as_of": {
             "description": "World time, RFC 3339: recall what held then.",
@@ -6486,7 +6486,7 @@
             "description": "How the chunks were chosen: [`RecallRanking::Time`] for a temporal recall,\nand only [`RecallRanking::Similarity`] reads the text."
           },
           "run_id": {
-            "description": "The run the recall was recorded in.",
+            "description": "The recall's run id. A run with this id exists only when something was recorded\nin it: a temporal recall over HTTP, and one that returns nothing, record nothing.",
             "type": "string"
           }
         },

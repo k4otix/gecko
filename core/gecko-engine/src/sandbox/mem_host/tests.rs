@@ -161,6 +161,10 @@ impl LedgerReader for FakeLedger {
             score: 0.5,
         }])
     }
+
+    async fn recall_unrecorded(&self, _: &RunContext, _: RecallRequest) -> Answer<Vec<Chunk>> {
+        unreachable!("not a guest's read")
+    }
 }
 
 fn at(day: u32) -> DateTime {

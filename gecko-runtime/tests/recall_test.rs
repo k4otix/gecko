@@ -144,6 +144,40 @@ async fn a_known_at_recall_is_temporal() {
     assert_eq!(texts(&now), vec!["the sky is blue".to_string()]);
 }
 
+/// catches: a look at the past that writes when no session asked for it, or one that a
+/// session's later beliefs cannot be linked to.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_temporal_recall_is_recorded_only_in_a_session() {
+    let (db, _cleanup) = fresh(&runtime(None), "gecko_recall_trace").await;
+    let s = db.mem_session(Surface::Http);
+    let said = assert(&s, "the sky is blue", &[]).await;
+    let past = || RecallOpts {
+        text: None,
+        as_of: Some(chrono::Utc::now()),
+        ..present("")
+    };
+    let trace = async || {
+        let mut trace = Vec::new();
+        for label in ["agent", "doc-run", "retrieval-event", "surfaced"] {
+            trace.push(rows(&db, &format!("match $x isa {label};")).await);
+        }
+        trace
+    };
+    let before = trace().await;
+    for surface in [Surface::Cli, Surface::Http] {
+        let outcome = db.recall(surface, past()).await.expect("recall");
+        assert_eq!(outcome.chunks[0].id, said, "{surface:?}");
+    }
+    assert_eq!(trace().await, before);
+
+    s.recall(past()).await.expect("recall");
+    let [agents, runs, retrievals, surfaced] = before[..] else {
+        panic!("{before:?}");
+    };
+    let recorded = vec![agents, runs, retrievals + 1, surfaced + 1];
+    assert_eq!(trace().await, recorded);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_temporal_recall_builds_no_embedder() {
     let tmp = tempfile::tempdir().unwrap();

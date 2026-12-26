@@ -75,8 +75,8 @@ pub struct ProvenanceQuery {
 
 /// What to recall. With neither `as_of` nor `known_at` it is a present-state
 /// recall, which needs `text`, records its retrieval and refuses `view_as`; with
-/// either it is a temporal recall, which reads the beliefs held at that time and
-/// ignores `text`. The filters combine with AND.
+/// either it is a temporal recall, which reads the beliefs held at that time,
+/// ignores `text` and records nothing. The filters combine with AND.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RecallBody {
@@ -224,7 +224,6 @@ async fn recall(
     ReadDb { db, view_as }: ReadDb,
     ApiJson(body): ApiJson<RecallBody>,
 ) -> ApiResult<RecallOutcome> {
-    let temporal = body.as_of.is_some() || body.known_at.is_some();
     let opts = RecallOpts {
         text: body.text,
         as_of: body.as_of,
@@ -235,7 +234,8 @@ async fn recall(
         exclude_contested: body.exclude_contested,
         source: ProvenanceSource::Manual,
     };
-    if temporal {
+    // A temporal recall writes nothing, so it takes no hold and reads as `view_as`.
+    if opts.is_temporal() {
         return Ok(ApiJson(db.recall(Surface::Http, opts).await?));
     }
     if view_as.is_some() {

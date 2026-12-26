@@ -274,7 +274,8 @@ const STUB_FLOOR: f64 = -1.0;
 /// Refuses the obsolete `[semantic_index]` keys, each with guidance: `dir` and `path`
 /// (belief embeddings live in TypeDB, and the old `cache_dir/index/` directory may be
 /// deleted), `backend` and `recall_mode` (TypeDB's native vector search is the only backend,
-/// asked in one way) and `record_retrieval_provenance` (every recall is recorded).
+/// asked in one way) and `record_retrieval_provenance` (what a recall records is not
+/// configurable).
 pub(crate) fn refuse_removed_index_keys(raw: &toml::Table) -> Result<(), RuntimeError> {
     let Some(sic) = raw.get("semantic_index").and_then(toml::Value::as_table) else {
         return Ok(());
@@ -308,8 +309,8 @@ pub(crate) fn refuse_removed_index_keys(raw: &toml::Table) -> Result<(), Runtime
     if sic.contains_key("record_retrieval_provenance") {
         return Err(RuntimeError::config_message(
             Some("semantic_index.record_retrieval_provenance"),
-            "`[semantic_index] record_retrieval_provenance` is obsolete: every recall is \
-             recorded, so remove the key",
+            "`[semantic_index] record_retrieval_provenance` is obsolete: what a recall \
+             records is not configurable, so remove the key",
         ));
     }
     Ok(())
