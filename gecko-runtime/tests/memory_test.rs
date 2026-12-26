@@ -664,8 +664,8 @@ async fn a_cancelled_check_writes_nothing() {
     assert_eq!(stored(&db).await, before);
 }
 
-/// catches: a write, a recall or a check that succeeds on a database without a ledger, where
-/// nothing reads what it left.
+/// catches: a write, a recall or a check that succeeds, or a check said to be ready, on a
+/// database without a ledger, where nothing reads what it left.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_database_without_a_ledger_takes_no_memory() {
@@ -691,6 +691,7 @@ async fn a_database_without_a_ledger_takes_no_memory() {
             s.contest(contest).await.err(),
             s.recall(recall_opts("t")).await.err(),
             s.check("passes", tool("check"), pending()).await.err(),
+            s.check_ready("passes").await.err(),
             db.belief_list(Default::default()).await.err(),
             db.run_list(Default::default()).await.err(),
             db.observation_list(Default::default()).await.err(),

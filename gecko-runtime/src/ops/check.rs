@@ -8,9 +8,13 @@ use gecko_ledger::Ledger;
 use serde::{Deserialize, Serialize};
 
 use crate::check::{CheckRun, run_check};
+use crate::config::CheckConfig;
 use crate::error::RuntimeError;
 use crate::ops::non_blank;
 use crate::ops::session::MemSession;
+
+/// The operation, as errors word it.
+const DOING: &str = "checking";
 
 /// The receipt of a check, which holds none of its output.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58,6 +62,26 @@ pub enum CheckExit {
 }
 
 impl MemSession {
+    /// Refuses, as [`check`](Self::check) would, a check that the config does not have and
+    /// one that could not be recorded. It runs nothing, so a caller that starts checks in
+    /// the background can answer these at once.
+    pub async fn check_ready(&self, name: &str) -> Result<(), RuntimeError> {
+        self.configured(name)?;
+        self.store(DOING).await.map(drop)
+    }
+
+    /// The check `name` of the config.
+    fn configured(&self, name: &str) -> Result<&CheckConfig, RuntimeError> {
+        non_blank("name", name)?;
+        let checks = &self.database().inner.cfg.checks;
+        checks.get(name).ok_or_else(|| RuntimeError::InputNotFound {
+            field: "name",
+            resource: "check",
+            ids: MissingIds::one(MemId::new(name)),
+            message: format!("no check `{name}` is configured in gecko.toml"),
+        })
+    }
+
     /// Runs the check `name` of the config until it ends or `cancel` completes, and records
     /// its receipt as the host, for the session's actor. A failed command is a completed
     /// check whose outcome is `error`; one that cannot be started is
@@ -79,19 +103,10 @@ impl MemSession {
         ctx: &RunContext,
         cancel: impl Future<Output = ()>,
     ) -> Result<CheckExit, RuntimeError> {
-        let doing = "checking";
-        non_blank("name", name)?;
+        let check = self.configured(name)?;
         let db = self.database();
-        let Some(check) = db.inner.cfg.checks.get(name) else {
-            return Err(RuntimeError::InputNotFound {
-                field: "name",
-                resource: "check",
-                ids: MissingIds::one(MemId::new(name)),
-                message: format!("no check `{name}` is configured in gecko.toml"),
-            });
-        };
         // A check that could not be recorded is not run.
-        let store = self.store(doing).await?;
+        let store = self.store(DOING).await?;
         let CheckRun {
             observation,
             exit_code,
@@ -109,7 +124,7 @@ impl MemSession {
         let id = ledger
             .host_observe(ctx, vec![observation])
             .await
-            .map_err(|e| self.epistemic(e, doing))?
+            .map_err(|e| self.epistemic(e, DOING))?
             .pop()
             .ok_or_else(|| RuntimeError::Internal {
                 message: format!("the receipt of check `{name}` got no id"),
