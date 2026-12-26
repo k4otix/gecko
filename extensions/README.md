@@ -259,6 +259,9 @@ Notes and invariants:
   `belief_edges()` and written through the `BeliefEdgeWriter` the host binds to your
   extension (`assert_belief_with_edges`): the belief and its edges commit in one
   transaction or not at all. Only mem holds a `GraphStore`.
+  The declaration's `scope` says whether beliefs with the edge belong in default recall
+  and in the anomaly queue. Declare `EdgeScope::EVERYWHERE` unless they do not; mem's
+  reads apply no scope.
 - **Revising an edged belief.** Plain `supersede` refuses a belief that carries a domain
   edge, found from the graph (any relation that is not one of mem's own), so an edge is
   never dropped by accident whichever extensions are enabled. An extension revises its

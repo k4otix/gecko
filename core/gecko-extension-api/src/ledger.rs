@@ -11,6 +11,7 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+use crate::belief_edge::BeliefEdge;
 use crate::error::EpistemicError;
 use crate::ids::{AnomalyId, DateTime, EdgeId, MemId};
 use crate::provenance::RunContext;
@@ -263,6 +264,50 @@ pub trait LedgerWriter: Send + Sync {
         resting: &MemId,
         assumptions: &[MemId],
     ) -> Result<Vec<(MemId, EdgeId)>>;
+}
+
+/// A request to replace a belief and say what becomes of its extension edges (SPEC 4.6).
+///
+/// Every relation of an extension that the ended belief has an edge of must be one of
+/// `written`, `dropped` or, with `keep_others`, the calling extension's own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EdgedEnd {
+    /// The belief to end. It must name a successor.
+    pub end: EndRequest,
+    /// The edges to write with the successor, of relations the ended belief may or may not
+    /// have an edge of.
+    pub written: Vec<BeliefEdge>,
+    /// The relations whose edges end with the belief, each named once and not also written.
+    /// One the belief has no edge of changes nothing.
+    pub dropped: Vec<String>,
+    /// Gives the successor the same edges as the ended belief in every relation of the
+    /// calling extension that is neither written nor dropped.
+    pub keep_others: bool,
+    /// Gives the successor the assumptions of the ended belief that the caller can see, as
+    /// [`EndRequest::same_claim`] does, without saying that the claim is the same.
+    pub keep_assumptions: bool,
+}
+
+/// Writes beliefs together with the relations one extension
+/// [declares](crate::GeckoExtension::belief_edges). The host binds it to that extension,
+/// and it refuses to write or drop a relation of any other.
+///
+/// A call is the plain call of [`LedgerWriter`] with the edges in its batch: the same
+/// checks refuse it, and an edge is never written without its belief. The edges must fit
+/// their declaration, which is checked first, and link nodes that exist, which is checked
+/// last.
+#[async_trait]
+pub trait LedgerEdgeWriter: Send + Sync {
+    /// [`LedgerWriter::assert`] with one or more `edges` of the new belief.
+    async fn assert_with_edges(
+        &self,
+        ctx: &RunContext,
+        draft: Draft,
+        edges: &[BeliefEdge],
+    ) -> Result<MemId>;
+
+    /// [`LedgerWriter::end`] of a belief that may have edges of the extension.
+    async fn end_with_edges(&self, ctx: &RunContext, req: EdgedEnd) -> Result<Ended>;
 }
 
 /// Reads of the ledger's beliefs (SPEC 5), each limited to what the run's actor can see.

@@ -1,6 +1,8 @@
 //! Beliefs as the graph holds them, with what the checks of `end` and `withdraw` need to
 //! know of each.
 
+use std::collections::BTreeSet;
+
 use gecko_extension_api::ledger::{Audience, Method};
 use gecko_extension_api::{ActorId, EdgeId, EpistemicError, GraphReader, MemId, RunContext};
 use serde_json::Value;
@@ -20,8 +22,8 @@ pub(crate) struct StoredBelief {
     pub(crate) model: Option<String>,
     /// Its ending in force, also one whose effective time is still to come.
     pub(crate) ending: Option<EndingInForce>,
-    /// Whether it plays a role in a relation that is not the ledger's own.
-    pub(crate) extension_edge: bool,
+    /// The relations it plays a role in that are not the ledger's own.
+    pub(crate) extension_relations: BTreeSet<String>,
 }
 
 /// How a belief ended.
@@ -50,9 +52,12 @@ pub(crate) async fn read(
 
 impl StoredBelief {
     fn from_doc(doc: &Value) -> Result<Self> {
-        let mut extension_edge = false;
+        let mut extension_relations = BTreeSet::new();
         for relation in row::list(doc, "relations")? {
-            extension_edge |= !schema::is_own_relation(row::string(relation, "label")?);
+            let label = row::string(relation, "label")?;
+            if !schema::is_own_relation(label) {
+                extension_relations.insert(label.to_owned());
+            }
         }
         Ok(Self {
             id: row::string(doc, "id")?.into(),
@@ -68,7 +73,7 @@ impl StoredBelief {
                 .first()
                 .map(EndingInForce::from_doc)
                 .transpose()?,
-            extension_edge,
+            extension_relations,
         })
     }
 }

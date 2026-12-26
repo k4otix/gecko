@@ -738,6 +738,7 @@ static EDGE_EXT_EDGES: [gecko_extension_api::BeliefEdgeDecl; 1] =
             key: "concept-id",
         }],
         owned_attrs: &[],
+        scope: gecko_extension_api::EdgeScope::EVERYWHERE,
     }];
 
 #[cfg(test)]

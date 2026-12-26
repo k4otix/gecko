@@ -26,6 +26,7 @@ use gecko_ledger::Ledger;
 use gecko_semantic_index::StubEmbedder;
 use serde_json::Value;
 
+pub mod extension;
 pub mod refusal;
 pub mod rival;
 pub mod seed;

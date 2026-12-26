@@ -539,7 +539,7 @@ fn check_players(
 mod tests {
     use super::*;
     use crate::MemGecko;
-    use gecko_extension_api::{AttrDecl, AttrValueType, HostImportDef, RoleDecl};
+    use gecko_extension_api::{AttrDecl, AttrValueType, EdgeScope, HostImportDef, RoleDecl};
 
     const CORE: &str = include_str!("../../../gecko-engine/schema/core_schema.tql");
 
@@ -563,6 +563,7 @@ mod tests {
             belief_role: "claim",
             roles: CONCEPT_ROLE,
             owned_attrs: NOTE_ATTR,
+            scope: EdgeScope::EVERYWHERE,
         }
     }
 
@@ -577,6 +578,7 @@ mod tests {
             belief_role: "claim",
             roles,
             owned_attrs: &[],
+            scope: EdgeScope::EVERYWHERE,
         }
     }
 
@@ -910,6 +912,7 @@ mod tests {
             belief_role: "detection-claim",
             roles: CYBER_ROLES,
             owned_attrs: &[],
+            scope: EdgeScope::EVERYWHERE,
         }];
         let reg = build(&[frag("cyber-ext", CYBER_SHAPED, &decls)]).expect("builds");
         assert_eq!(reg.owner("technique-detection"), Some("cyber-ext"));
@@ -1297,6 +1300,7 @@ mod tests {
         belief_role: "claim",
         roles: CONCEPT_ROLE,
         owned_attrs: NOTE_ATTR,
+        scope: EdgeScope::EVERYWHERE,
     }];
 
     impl GeckoExtension for ProbeExt {

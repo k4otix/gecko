@@ -56,3 +56,10 @@ pub(crate) fn datetime(doc: &Value, key: &str) -> Result<DateTime> {
             EpistemicError::Storage(format!("a graph document's `{key}` is no datetime: {e}"))
         })
 }
+
+/// The boolean `key` of `doc`.
+pub(crate) fn boolean(doc: &Value, key: &str) -> Result<bool> {
+    doc.get(key).and_then(Value::as_bool).ok_or_else(|| {
+        EpistemicError::Storage(format!("a graph document lacks a boolean `{key}`: {doc}"))
+    })
+}
