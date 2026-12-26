@@ -7,8 +7,10 @@
 //! wiped before each one and dropped when the binary's tests end. The real `gecko`
 //! database is never touched.
 
+#![cfg(feature = "cyber")]
+
 mod check;
-#[path = "../common/ledger.rs"]
+#[path = "../common/cyber_ledger.rs"]
 mod common;
 mod coverage;
 mod graph;

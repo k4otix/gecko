@@ -1144,20 +1144,15 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
- "futures-util",
- "gecko-engine",
  "gecko-extension-api",
- "gecko-ledger",
  "proptest",
  "schemars",
  "serde",
  "serde_json",
  "serde_yaml",
  "sha2 0.11.3",
- "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "uuid",
 ]
 
 [[package]]
@@ -1816,10 +1811,12 @@ dependencies = [
  "gecko-engine",
  "gecko-extension-api",
  "gecko-ledger",
+ "gecko-mcp",
  "gecko-runtime",
  "gecko-semantic-index",
  "indicatif",
  "proptest",
+ "rmcp",
  "serde",
  "serde_json",
  "serde_yaml",

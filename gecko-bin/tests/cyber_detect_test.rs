@@ -5,7 +5,9 @@
 // sync a sensor file over the ATT&CK fixture and assert the whole report. Exercises the sync->async
 // bridge over a read-only graph handle and an edge writer bound to cyber-gecko.
 //
-// Needs the multi-thread runtime the bridge's block_in_place requires.
+// Gated on `cyber`; needs the multi-thread runtime the bridge's block_in_place
+// requires.
+#![cfg(feature = "cyber")]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -33,14 +35,14 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::Mutex;
 
-#[path = "../../../gecko-bin/tests/common/attack.rs"]
+#[path = "common/attack.rs"]
 mod attack;
 mod common;
 #[path = "common/stix_objects.rs"]
 mod stix_objects;
-#[path = "../../../gecko-bin/tests/common/structure.rs"]
+#[path = "common/structure.rs"]
 mod structure;
-use common::{BELIEF_TIER_ROOTS, TestDb};
+use common::TestDb;
 
 const LOGIC_ID: &str = "playbooks/detect-t1059";
 
@@ -67,7 +69,7 @@ async fn seed_detection_graph(test_db: &TestDb) {
     )
     .expect("write playbook");
     let playbooks = parse_bundle(dir.path()).expect("parse playbook bundle");
-    sync_bundle(&mut db, &playbooks, &[], BELIEF_TIER_ROOTS)
+    sync_bundle(&mut db, &playbooks, &[], gecko_ledger::TIER_ROOTS)
         .await
         .expect("sync playbook bundle");
 }
@@ -471,7 +473,7 @@ async fn sync_playbooks(test_db: &TestDb, logic_ids: &[&str]) {
     }
     let playbooks = parse_bundle(dir.path()).expect("parse playbook bundle");
     let mut db = test_db.router();
-    sync_bundle(&mut db, &playbooks, &[], BELIEF_TIER_ROOTS)
+    sync_bundle(&mut db, &playbooks, &[], gecko_ledger::TIER_ROOTS)
         .await
         .expect("sync playbook bundle");
 }
@@ -499,7 +501,7 @@ async fn resync_attack(test_db: &TestDb, json: &str) {
         &mut db,
         &manifest,
         &cyber_gecko::stix::cyber_post_sync(&rels),
-        BELIEF_TIER_ROOTS,
+        gecko_ledger::TIER_ROOTS,
     )
     .await
     .expect("re-sync the ATT&CK bundle");
@@ -513,7 +515,7 @@ async fn sync_sensor_file(test_db: &TestDb, yaml: &str, bundle_name: &str) {
         &mut db,
         &sensors::to_okf(&file, bundle_name),
         &[],
-        BELIEF_TIER_ROOTS,
+        gecko_ledger::TIER_ROOTS,
     )
     .await
     .expect("sync the sensor file");
@@ -2695,7 +2697,7 @@ fn sync_sensors(
                 &mut *router.lock().await,
                 &sensors::to_okf(&file, sensors::DEFAULT_BUNDLE_NAME),
                 &[],
-                BELIEF_TIER_ROOTS,
+                gecko_ledger::TIER_ROOTS,
             )
             .await
             .expect("the mid-call sensor sync commits");
