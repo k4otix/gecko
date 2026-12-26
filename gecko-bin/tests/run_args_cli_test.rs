@@ -104,6 +104,37 @@ async fn run_args_reach_the_playbook() {
     assert_eq!(run_output(&out), serde_json::json!({"echoed": "v"}));
 }
 
+/// catches: a playbook that writes with the authority of whoever typed the command, or a
+/// `--as-human` that never reaches the run.
+#[tokio::test]
+async fn a_playbook_has_a_persons_authority_only_when_told() {
+    let db = TestDb::new("run_as_human");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bundle = tmp.path().join("bundle");
+    std::fs::create_dir_all(bundle.join("playbooks")).unwrap();
+    let say = "---\ntype: playbook\ntitle: Say\nengine: quickjs\nscopes: [mem:assert]\n---\n\n\
+               # Say\n\n```javascript\n\
+               mem.assert(\"it rains\", [], { method: \"human-assertion\" })\n```\n";
+    std::fs::write(bundle.join("playbooks/say.md"), say).unwrap();
+    let run = async |args: &[&str]| {
+        gecko(tmp.path())
+            .arg("--database")
+            .arg(&db.name)
+            .args(args)
+            .output()
+            .await
+            .expect("spawn gecko")
+    };
+    let synced = run(&["sync", bundle.to_str().unwrap()]).await;
+    assert!(synced.status.success(), "sync failed\n{}", text(&synced));
+
+    let refused = run(&["run", "playbooks/say"]).await;
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+    assert!(text(&refused).contains("method"), "{}", text(&refused));
+    let said = run_output(&run(&["run", "playbooks/say", "--as-human"]).await);
+    assert!(said["id"].is_string(), "{said}");
+}
+
 #[tokio::test]
 async fn non_object_args_fail_before_connecting() {
     let tmp = tempfile::tempdir().expect("tempdir");
