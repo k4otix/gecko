@@ -4,7 +4,7 @@
 
 This is the normative description of a memory store in which beliefs are written once and never changed. It says what each operation accepts, refuses and does, and what each read answers. `ledger_model.py` beside it is the executable form of sections 2 to 6. Where the two disagree, one of them has a defect; neither silently wins.
 
-The present crate, `core/mem-gecko`, is called the *shipped store* here. Section 7 says when the two stores must agree.
+Some databases hold the memory schema that preceded this one, called the *earlier store* here. Section 7 says what an import of one must preserve and where the two differ.
 
 Words used exactly:
 
@@ -485,57 +485,13 @@ Limits that follow from the statements:
 - N10 protects the record, not the wording. After a human retracts a belief, an agent may assert the same text again.
 - `tool-derived` says that a receipt exists and can be opened. It does not say that the receipt supports the claim.
 
-## 7 Conformance
+## 7 The earlier store
 
-**N3.** For every trace in the subset below, run through both stores with the mapping below: each step is accepted by both or refused by both; and after each step, for every belief `b`, world time `t` and recorded time `c`, `holds(b, t)` equals `holds-at(b, t)` of the shipped store and `held(b, t, c)` equals its `held-as-of(b, t, c)`.
+**N3.** An imported history is believed alike: for every actor, world time `t` and recorded time `c`, the beliefs that hold, and that held, in the new database are those of the database it came from. `gecko-ledger-import` reads that database by query alone; its `verify` command reports each difference with its cause, and its live tests require no difference for the histories they write.
 
-### 7.1 The subset
+The ledger differs from the earlier store deliberately:
 
-A trace is in the subset when all of these are so. A harness drops, or never generates, every other step.
-
-1. Its steps are the shipped operations of 7.2.
-2. Every belief has one world window. No interval rows are seeded, and no resolution beliefs.
-3. Methods are `human-assertion`, `external-tool` and `llm-synthesis`. Every supersede names one. No step gives a tier other than the one the method gives.
-4. Visibility is `private` or `team`.
-5. One process writes. Both stores read the same clock, which advances by at least one microsecond between steps. The run's time of a step is the same in both.
-6. The shipped policy `Unrestricted` is class `human`, and `Agent` is class `agent`.
-7. An agent's step names `external-tool` exactly when its counterpart cites an `ok` observation of that agent, and `llm-synthesis` otherwise.
-8. A `rests_on` has a belief as its resting side; an agent's has one within the cap.
-9. Predictions are not used.
-10. No anomaly is cited as evidence or named as an assumption.
-11. A plain `supersede` carries assumptions exactly when it marks the same claim.
-
-### 7.2 The mapping
-
-| Shipped | New |
-|---|---|
-| `observe` | `observe` |
-| `assert_belief(draft, evidence, method)` | `assert(draft)` with the same evidence. A human names the method. |
-| `assert_belief_with_edges` | `assert_with_edges`, with the same evidence and edges |
-| `retract(id)`, with or without a tier cap | `end(id)`, with `max_tier` for the cap |
-| `supersede`, `Correction`, no bound given | `end(old, successor)` with no bound |
-| `supersede`, `Correction`, a bound given | `end(old, successor)` with the same bounds |
-| the same with `same_claim`, assumptions carried | the same with `same_claim` |
-| `supersede`, `WorldChange` | `end(old, successor, effective_at)`, where `effective_at` is the draft's `valid_from`, or else the run's time; `valid_to` as given |
-| `supersede_belief_with_edges` | `end_with_edges`, with its evidence, edges and dropped relations; carrying assumptions without the mark is `keep_assumptions` |
-| `contest`, `rests_on` | the same names |
-
-In each: an `external-tool` step of an agent adds an observation to the new side's evidence. It has no counterpart in the shipped store and affects neither `holds` nor `held`. The two stores mint different ids, so the harness pairs beliefs by the step that wrote them.
-
-What the shipped writer (`core/mem-gecko/src/writer/beliefs.rs`) does, and the new one must match:
-
-- A correction with only `valid_to` starts at the run's time. It does not inherit the old start.
-- A world change needs the old belief to hold, by its window, at the effective time.
-- A world change at exactly the old start is stored as a correction with no effective time. The successor starts there and does not inherit the old end.
-- A successor of a world change that gives no `valid_to` is unbounded, whatever the old window was.
-- A closed interval stops counting at the stamp that closed it, so at `c` equal to an ending's stamp the ending is in force.
-- A belief with any earlier end, a scheduled world change included, can be neither superseded nor retracted.
-
-### 7.3 Deliberate differences
-
-Outside the subset, or not compared:
-
-| Shipped | New |
+| Earlier store | Ledger |
 |---|---|
 | tiers `axiom` and `inferred`; a tier chosen apart from the method; a supersede with no method, which inherits the old tier | tier from the method; a human's successor always names one |
 | four further derivation methods; visibility `shared` | absent |
@@ -550,7 +506,7 @@ Outside the subset, or not compared:
 | a plain supersede takes no evidence | a successor may cite evidence |
 | `assert_belief_with_edges` accepts an empty list of edges | `assert_with_edges` needs at least one |
 | carrying assumptions and marking the same claim are independent for every writer-level caller | `same_claim` always copies; only the extension form copies without the mark |
-| a second end is refused after the checks of the successor; a time outside the window last of all | the order of 4.6. Compare acceptance, not the kind of refusal. |
+| a second end is refused after the checks of the successor; a time outside the window last of all | the order of 4.6 |
 | narrowing visibility and dropping an extension edge give `InvalidInput` | `Refused`, which names the field |
 | stamps increase within a process; an older clock can be refused as skew | stamps increase within a database; `Contended` replaces the skew refusal |
 | `retract` replies with the transitive blast radius | `end` replies with the direct dependents now undermined |
@@ -569,5 +525,5 @@ Outside the subset, or not compared:
 - Transport: routes, tool and function names, status codes, page sizes not given above.
 - Embedding: the model, the search, its failure handling beyond 4.4 and 4.7.
 - Synchronising bundles, except that it must not change anything of section 2.
-- Importing a database of the shipped store. An import writes past the rules of section 4 and must still leave N2 true and the head at the greatest imported stamp.
+- Importing a database of the earlier store. An import writes past the rules of section 4 and must still leave N2 true and the head at the greatest imported stamp.
 - Undoing a whole run.

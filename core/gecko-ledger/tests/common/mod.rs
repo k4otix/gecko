@@ -52,16 +52,10 @@ pub async fn with_ledger(test: impl AsyncFnOnce(&Db)) {
 
 /// [`with_ledger`] without the head.
 pub async fn with_schema(test: impl AsyncFnOnce(&Db)) {
-    with_memory(gecko_ledger::SCHEMA, test).await;
-}
-
-/// Runs `test` on a database with the core schema and that of one memory store, `memory`,
-/// and deletes the database as [`with_ledger`] does.
-pub async fn with_memory(memory: &str, test: impl AsyncFnOnce(&Db)) {
     let name = format!("ledgertest_{}", RunId::new().to_string().to_lowercase());
     let outcome = AssertUnwindSafe(async {
         let mut router = router(&name);
-        for schema in [CORE_SCHEMA, memory] {
+        for schema in [CORE_SCHEMA, gecko_ledger::SCHEMA] {
             router.apply_schema(schema).await.expect("apply a schema");
         }
         let store = Arc::new(RouterGraphStore::new(Arc::new(tokio::sync::Mutex::new(

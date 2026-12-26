@@ -1884,7 +1884,6 @@ dependencies = [
  "gecko-engine",
  "gecko-extension-api",
  "gecko-semantic-index",
- "mem-gecko",
  "proptest",
  "schemars",
  "serde",
@@ -2927,27 +2926,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "mem-gecko"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "futures-util",
- "gecko-engine",
- "gecko-extension-api",
- "gecko-semantic-index",
- "proptest",
- "schemars",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "typedb-driver",
- "ulid",
 ]
 
 [[package]]
