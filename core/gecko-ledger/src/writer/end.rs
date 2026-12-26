@@ -259,7 +259,11 @@ impl Attempt for End<'_> {
                 reason: self.reason.as_deref(),
             },
         ));
-        ops.push(tql::end::remove_embedding_op(&self.id, effective_at));
+        // One that held until some time keeps its pair: a run that began before then still
+        // recalls it, whenever the ending is written.
+        if effective_at.is_none() {
+            ops.push(tql::end::remove_embedding_op(&self.id));
+        }
         let ended = Ended {
             id: self.id.clone(),
             edge: self.edge.clone(),

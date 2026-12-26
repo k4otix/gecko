@@ -317,10 +317,11 @@ command, `databases`, `drop` and `status` included, with guidance to remove the 
   a warning, and a rebuild fills it in.
 - **A refusal decided inside the transaction still pays for one embed,** since the text is
   embedded before the transaction opens.
-- **An ending removes the embedding unless it lies in the future.** A scheduled ending keeps
-  the pair, and a belief whose window closes keeps it; neither is recalled once it has
-  stopped holding, and `gecko index rebuild` prunes them. Withdrawing an ending computes the
-  pair again.
+- **An ending with an effective time keeps the embedding,** as does a belief whose window
+  closes. Neither is recalled once it has stopped holding, but a run that began before then
+  still recalls it, until `gecko index rebuild` prunes the pair; each one left adds to the
+  cost of a recall. A correction or a retraction removes the pair at once, and withdrawing it
+  computes the pair again.
 - **Rebuild is one database at a time.** `gecko index rebuild` resolves one database like
   other single-database commands (`gecko` unless `--database` names another), in batches of
   64, each in its own transaction, so a failure part-way keeps the finished batches and a
