@@ -17,6 +17,8 @@ use crate::ids::{AnomalyId, DateTime, EdgeId, MemId};
 use crate::provenance::RunContext;
 use crate::semantic::kebab_enum;
 
+pub mod clauses;
+
 type Result<T> = std::result::Result<T, EpistemicError>;
 
 kebab_enum! {

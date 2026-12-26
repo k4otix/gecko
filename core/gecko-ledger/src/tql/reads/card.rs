@@ -1,8 +1,8 @@
 //! What a belief card shows beside the belief's row.
 
+use gecko_extension_api::ledger::clauses::in_force;
 use gecko_extension_api::{ActorId, MemId};
 
-use super::in_force;
 use crate::tql::{Params, Read, visible_to_actor};
 
 /// Reads the window of belief `id`, all its endings with their withdrawals, and its other

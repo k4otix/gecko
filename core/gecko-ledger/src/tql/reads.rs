@@ -1,6 +1,7 @@
 //! What holds, what held, and what depends on a belief (SPEC 5.1 to 5.4), and below it the
 //! queries of the views.
 
+use gecko_extension_api::ledger::clauses::{held, holds};
 use gecko_extension_api::{ActorId, DateTime, MemId};
 
 use super::{Params, Read, visible_to_actor};
@@ -15,21 +16,6 @@ pub(crate) mod recalls;
 pub(crate) mod rows;
 pub(crate) mod runs;
 
-/// The match clause requiring edge `var` to be in force, by all that is recorded now.
-pub(crate) fn in_force(var: &str) -> String {
-    format!("not {{ withdrawal (withdrawn: {var}); }};")
-}
-
-/// The match clause requiring edge `var` to be in force at the recorded time in parameter
-/// `$c`. Each use in one query needs its own `tag`.
-pub(crate) fn in_force_at(var: &str, tag: &str) -> String {
-    format!(
-        "{var} has created-at $fe{tag}; $fe{tag} <= $c;
-    not {{ $fw{tag} isa withdrawal, links (withdrawn: {var}), has created-at $fd{tag};
-          $fd{tag} <= $c; }};"
-    )
-}
-
 /// The match clause requiring every memory item that relation `var` links to be visible to
 /// the actor in parameter `$aid`. Each use in one query needs its own `tag`.
 pub(crate) fn shows_every_item(var: &str, tag: &str) -> String {
@@ -38,43 +24,6 @@ pub(crate) fn shows_every_item(var: &str, tag: &str) -> String {
           not {{ {} }}; }};
   ",
         visible_to_actor(&format!("$si{tag}"), &format!("i{tag}"))
-    )
-}
-
-/// The match clause requiring belief `var` to hold at the world time in parameter `$t`, by
-/// all that is recorded now. Each use in one query needs its own `tag`.
-///
-/// It does not look at when the belief was recorded: a run's own time can be earlier than
-/// the stamps of its writes, which it must still see.
-pub(crate) fn holds(var: &str, tag: &str) -> String {
-    format!(
-        "{var} has valid-from $hf{tag}; $hf{tag} <= $t;
-  not {{ {var} has valid-to $ht{tag}; $ht{tag} <= $t; }};
-  not {{ $he{tag} isa ending, links (ended: {var});
-        not {{ withdrawal (withdrawn: $he{tag}); }};
-        not {{ $he{tag} has effective-at $hx{tag}; $t < $hx{tag}; }}; }};
-  "
-    )
-}
-
-/// The match clause requiring that belief `var` held at the world time in parameter `$t`, by
-/// what was recorded up to `$c`. Each use in one query needs its own `tag`.
-///
-/// Every cut but the first is negated, and the two relations are matched by role alone,
-/// because a scan of all beliefs is a third cheaper that way. It means the same: each
-/// attribute cut is present exactly once, and each role belongs to one relation
-/// ([`crate::reserved_role`]).
-pub(crate) fn held(var: &str, tag: &str) -> String {
-    format!(
-        "{var} has created-at $hb{tag}; $hb{tag} <= $c;
-  not {{ {var} has valid-from $hf{tag}; $hf{tag} > $t; }};
-  not {{ {var} has valid-to $ht{tag}; $ht{tag} <= $t; }};
-  not {{ $he{tag} links (ended: {var});
-        not {{ $he{tag} has created-at $hc{tag}; $hc{tag} > $c; }};
-        not {{ $hw{tag} links (withdrawn: $he{tag});
-              not {{ $hw{tag} has created-at $hd{tag}; $hd{tag} > $c; }}; }};
-        not {{ $he{tag} has effective-at $hx{tag}; $t < $hx{tag}; }}; }};
-  "
     )
 }
 
@@ -95,7 +44,7 @@ pub(crate) fn believed_at_read(actor: &ActorId, t: DateTime) -> Read {
     let params = Params::default()
         .string("aid", actor.as_str())
         .datetime("t", t);
-    believed_read(params, &holds("$b", "b"))
+    believed_read(params, &holds("$b", "b", "t"))
 }
 
 /// Reads the beliefs `actor` can see that held at `t`, by what was recorded up to `c`.
@@ -104,7 +53,7 @@ pub(crate) fn believed_as_of_read(actor: &ActorId, t: DateTime, c: DateTime) -> 
         .string("aid", actor.as_str())
         .datetime("t", t)
         .datetime("c", c);
-    believed_read(params, &held("$b", "b"))
+    believed_read(params, &held("$b", "b", "t", "c"))
 }
 
 /// Reads the `id` of each belief in the blast radius of belief `root`, itself left out, that
@@ -121,7 +70,7 @@ pub(crate) fn blast_radius_read(actor: &ActorId, root: &MemId, t: DateTime) -> R
   $b has concept-id $id; $id != $root;
   {}{}sort $id asc;
 fetch {{ \"id\": $id }};",
-            holds("$b", "b"),
+            holds("$b", "b", "t"),
             visible_to_actor("$b", "b")
         ))
 }

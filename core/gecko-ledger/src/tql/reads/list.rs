@@ -1,10 +1,11 @@
 //! The page of the belief list.
 
 use gecko_extension_api::ledger::Method;
+use gecko_extension_api::ledger::clauses::{held, holds, in_force};
 use gecko_extension_api::{ActorId, BeliefState, BitemporalPoint, DateTime};
 
 use super::rows::contested;
-use super::{held, holds, in_force, shows_every_item};
+use super::shows_every_item;
 use crate::reads::BeliefQuery;
 use crate::tql::{Params, Read, visible_to_actor};
 
@@ -26,9 +27,9 @@ pub(crate) fn page_read(
         clauses.push_str(&match point.recorded_at() {
             Some(c) => {
                 params = params.datetime("c", c);
-                held("$b", "b")
+                held("$b", "b", "t", "c")
             }
-            None => holds("$b", "b"),
+            None => holds("$b", "b", "t"),
         });
     }
     if methods.len() < Method::ALL.len() {

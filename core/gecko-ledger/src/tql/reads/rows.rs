@@ -1,10 +1,10 @@
 //! Belief rows and the statuses computed for them (SPEC 5.5 to 5.7). Each read runs once
 //! over a whole page of ids, all of beliefs the reader can see.
 
+use gecko_extension_api::ledger::clauses::{holds, in_force, in_force_at};
 use gecko_extension_api::ledger::{CallOutcome, Method};
 use gecko_extension_api::{ActorId, DateTime, MemId};
 
-use super::{holds, in_force, in_force_at};
 use crate::tql::{Params, Read, visible_to_actor};
 
 fn each(params: Params, ids: &[MemId], body: &str) -> Read {
@@ -40,7 +40,7 @@ fetch {{
   ]
 }};",
             in_force("$e"),
-            holds("$b", "b")
+            holds("$b", "b", "t")
         ),
     )
 }
@@ -104,7 +104,7 @@ fetch {{
             in_force("$r"),
             visible_to_actor("$s", "s"),
             in_force("$q"),
-            holds("$last", "l"),
+            holds("$last", "l", "t"),
             in_force("$z")
         ),
     )
@@ -117,7 +117,7 @@ fetch {{
 /// One `links` never binds one player to two of its variables, so `$cp` is another claim.
 pub(crate) fn contested(var: &str, dated: bool) -> String {
     let in_force = if dated {
-        in_force_at("$cc", "cc")
+        in_force_at("$cc", "cc", "c")
     } else {
         in_force("$cc")
     };
