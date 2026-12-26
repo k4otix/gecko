@@ -5,7 +5,7 @@ use std::fmt::Display;
 use std::sync::{Arc, Mutex};
 
 use gecko_engine::db::graph_store::RouterGraphStore;
-use gecko_extension_api::ledger::{Draft, EndRequest};
+use gecko_extension_api::ledger::{Draft, EdgedEnd, EndRequest, LedgerEdgeWriter};
 use gecko_extension_api::{
     ActorId, DateTime, EpistemicError, GraphReader, GraphWrite, MemId, ProvenanceSource,
     RunContext, RunId, SharedScratch, WriteClock,
@@ -14,8 +14,9 @@ use gecko_ledger::Ledger;
 
 use crate::batched;
 use crate::cases::Failure;
+use crate::common::extension::{PAIR, registry};
 use crate::common::{self, Db};
-use crate::model::{Op, Reply, Run, Step, T};
+use crate::model::{CONCEPT, Op, Reply, Run, Step, T};
 
 /// A clock that reads what it was last set to. Every store of a comparison shares one.
 pub struct Dial(Mutex<DateTime>);
@@ -46,6 +47,11 @@ impl Runs {
         let actor = ActorId::new(run.actor);
         RunContext::with_scratch(actor, ProvenanceSource::Manual, time, id, scratch)
             .with_class(run.class)
+    }
+
+    /// The id of the run that the model calls `run`, once it has made a call.
+    pub fn id(&self, run: &str) -> Option<String> {
+        self.0.get(run).map(|(id, _)| id.to_string())
     }
 }
 
@@ -117,6 +123,14 @@ impl Ids {
             ..draft.clone()
         }
     }
+
+    fn end(&self, request: &EndRequest) -> EndRequest {
+        EndRequest {
+            id: self.store(&request.id),
+            successor: request.successor.as_ref().map(|d| self.draft(d)),
+            ..request.clone()
+        }
+    }
 }
 
 /// `err` met outside a refusal: a fault when the server is gone, else a store's own error.
@@ -127,23 +141,43 @@ pub fn unexpected(what: &str, err: &EpistemicError) -> Failure {
     }
 }
 
-/// Deletes all that a sequence wrote, in one transaction.
+/// Deletes all that a sequence wrote, in one transaction, and leaves the concept that
+/// extension edges link to.
 pub async fn clear(db: &Db) {
     use gecko_extension_api::GraphStore;
-    let deletes: Vec<GraphWrite> = ["relation", "entity", "attribute"]
+    let mut writes: Vec<GraphWrite> = ["relation", "entity", "attribute"]
         .iter()
         .map(|kind| GraphWrite::plain(format!("match {kind} $t; $x isa! $t; delete $x;")))
         .collect();
-    db.store.write(&deletes).await.expect("clear the database");
+    writes.push(GraphWrite::plain(format!(
+        "insert $c isa concept, has concept-id \"{CONCEPT}\";"
+    )));
+    db.store.write(&writes).await.expect("clear the database");
+}
+
+/// The relations of the extension edges that link belief `id` in `store` to the concept.
+pub async fn relations(store: &impl GraphReader, id: &MemId) -> Result<BTreeSet<String>, Failure> {
+    let query = "given $id: string;
+         match $b isa belief, has concept-id == $id;
+           $c isa concept, has concept-id $cc; $r isa! $type, links ($b, $c);
+           let $label = label($type);
+         fetch { \"label\": $label };";
+    let docs = store
+        .read(query, &["id".into()], &[id.as_str().into()])
+        .await;
+    let docs = docs.map_err(|e| unexpected("the read of a belief's extension edges", &e))?;
+    let label = |doc: &serde_json::Value| doc["label"].as_str().expect("a label").to_owned();
+    Ok(docs.iter().map(label).collect())
 }
 
 /// One sequence's ledger.
 pub struct Live {
-    pub ledger: Ledger,
+    pub ledger: Arc<Ledger>,
+    edges: Arc<dyn LedgerEdgeWriter>,
     pub store: Arc<RouterGraphStore>,
     pub ids: Ids,
     clock: Arc<Dial>,
-    runs: Runs,
+    pub runs: Runs,
 }
 
 impl Live {
@@ -152,8 +186,12 @@ impl Live {
         clear(db).await;
         db.ledger().init().await.expect("write the head");
         let store = db.store_with_clock(clock.clone()).await;
+        let ledger = Ledger::new(store.clone(), None).with_belief_edges(registry(&[&PAIR]));
+        let ledger = Arc::new(ledger);
+        let edges = ledger.edge_writer_for(PAIR.name);
         Self {
-            ledger: Ledger::new(store.clone(), None),
+            edges: edges.expect("the extension declares edges"),
+            ledger,
             store,
             ids: Ids::default(),
             clock,
@@ -170,13 +208,17 @@ impl Live {
             Op::HostCall(outcome) => Reply::Observed(ctx.push_observation(common::call(*outcome))),
             Op::Observe => Reply::Observed(self.ledger.observe(ctx, "an episode", None).await?),
             Op::Assert(draft) => Reply::Asserted(self.ledger.assert(ctx, ids.draft(draft)).await?),
-            Op::End(request) => {
-                let request = EndRequest {
-                    id: ids.store(&request.id),
-                    successor: request.successor.as_ref().map(|d| ids.draft(d)),
+            Op::AssertWithEdges(draft, edges) => {
+                let belief = self.edges.assert_with_edges(ctx, ids.draft(draft), edges);
+                Reply::Asserted(belief.await?)
+            }
+            Op::End(request) => Reply::Ended(self.ledger.end(ctx, ids.end(request)).await?),
+            Op::EndWithEdges(request) => {
+                let request = EdgedEnd {
+                    end: ids.end(&request.end),
                     ..request.clone()
                 };
-                Reply::Ended(self.ledger.end(ctx, request).await?)
+                Reply::Ended(self.edges.end_with_edges(ctx, request).await?)
             }
             Op::Withdraw(id) => {
                 let id = ids.store(id);
@@ -205,6 +247,11 @@ impl Live {
     ) -> Result<Vec<Result<Vec<MemId>, EpistemicError>>, Failure> {
         let answers = batched::all(&*self.store, calls, call).await;
         answers.map_err(|e| unexpected("a batch of reads", &e))
+    }
+
+    /// The relations of the extension edges that belief `id` of the model has in the store.
+    pub async fn relations(&self, id: &MemId) -> Result<BTreeSet<String>, Failure> {
+        relations(&*self.store, &self.ids.store(id)).await
     }
 
     /// The assumptions that belief `resting` of the model has in force in the store, each

@@ -11,7 +11,7 @@ pub mod sensors;
 pub mod stix;
 
 use gecko_extension_api::{
-    AttrDecl, AttrValueType, BeliefEdgeDecl, GeckoExtension, HostImportDef, RoleDecl,
+    AttrDecl, AttrValueType, BeliefEdgeDecl, EdgeScope, GeckoExtension, HostImportDef, RoleDecl,
 };
 
 /// The cyber-gecko TypeQL schema: cyber entities and relations subtyping the
@@ -38,6 +38,7 @@ pub static CYBER_BELIEF_EDGES: [BeliefEdgeDecl; 2] = [
             },
         ],
         owned_attrs: &[],
+        scope: EdgeScope::EVERYWHERE,
     },
     BeliefEdgeDecl {
         relation: "alert-disposition",
@@ -52,6 +53,7 @@ pub static CYBER_BELIEF_EDGES: [BeliefEdgeDecl; 2] = [
             value: AttrValueType::String,
             required: true,
         }],
+        scope: EdgeScope::EVERYWHERE,
     },
 ];
 

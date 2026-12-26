@@ -22,9 +22,9 @@ use gecko_engine::db::RouterGraphStore;
 use gecko_engine::db::router::{DbConfig, TlsMode, TypeDbRouter};
 use gecko_extension_api::{
     ActorId, AttrDecl, AttrValueType, BeliefDraft, BeliefEdge, BeliefEdgeDecl, BeliefEdgeWriter,
-    Carry, DerivationMethod, EpisodeDraft, EpistemicError, EpistemicWriter, GeckoExtension,
-    GraphReader, GraphStore, GraphValue, GraphWrite, MemId, ProvenanceSource, RoleDecl,
-    RowCountMismatch, RunContext, SupersedeMode, Visibility, WritePolicy,
+    Carry, DerivationMethod, EdgeScope, EpisodeDraft, EpistemicError, EpistemicWriter,
+    GeckoExtension, GraphReader, GraphStore, GraphValue, GraphWrite, MemId, ProvenanceSource,
+    RoleDecl, RowCountMismatch, RunContext, SupersedeMode, Visibility, WritePolicy,
 };
 use mem_gecko::{BeliefEdgeRegistry, ExtensionFragment, MemWriter};
 use ulid::Ulid;
@@ -352,6 +352,7 @@ static DECL_BY_REF: [BeliefEdgeDecl; 1] = [BeliefEdgeDecl {
     belief_role: "probe-claim",
     roles: ROLES_BY_REF,
     owned_attrs: VERDICT,
+    scope: EdgeScope::EVERYWHERE,
 }];
 
 static DECL_BY_TAG: [BeliefEdgeDecl; 1] = [BeliefEdgeDecl {
@@ -359,6 +360,7 @@ static DECL_BY_TAG: [BeliefEdgeDecl; 1] = [BeliefEdgeDecl {
     belief_role: "probe-claim",
     roles: ROLES_BY_TAG,
     owned_attrs: VERDICT,
+    scope: EdgeScope::EVERYWHERE,
 }];
 
 static DECL_MISSING: [BeliefEdgeDecl; 1] = [BeliefEdgeDecl {
@@ -366,6 +368,7 @@ static DECL_MISSING: [BeliefEdgeDecl; 1] = [BeliefEdgeDecl {
     belief_role: "probe-claim",
     roles: ROLES_MISSING,
     owned_attrs: &[],
+    scope: EdgeScope::EVERYWHERE,
 }];
 
 /// A fragment the registry accepts that gives `probe-link` a role the applied
@@ -1585,6 +1588,7 @@ static OTHER_DECL: [BeliefEdgeDecl; 1] = [BeliefEdgeDecl {
         key: "concept-id",
     }],
     owned_attrs: &[],
+    scope: EdgeScope::EVERYWHERE,
 }];
 
 /// [`registry`] with a second extension, `other-ext`, declaring `other-link`.

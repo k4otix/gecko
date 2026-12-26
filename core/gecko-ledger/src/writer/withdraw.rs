@@ -1,7 +1,7 @@
 //! `withdraw` (SPEC 4.7).
 
 use async_trait::async_trait;
-use gecko_extension_api::ledger::{ActorClass, Withdrawn, WithdrawnKind};
+use gecko_extension_api::ledger::{ActorClass, UnderminedBeliefs, Withdrawn, WithdrawnKind};
 use gecko_extension_api::{
     ActorId, EdgeId, EpistemicError, GraphReader, MemId, MissingIds, RunContext,
 };
@@ -44,7 +44,11 @@ impl Ledger {
                 call.embedding = embed(Some(embedder), &belief.text).await;
             }
         }
-        head::commit(&*self.store, &call).await
+        let mut withdrawn = head::commit(&*self.store, &call).await?;
+        if let Some((successor, _)) = &withdrawn.ended_successor {
+            withdrawn.undermined = self.undermined_by(ctx, successor).await;
+        }
+        Ok(withdrawn)
     }
 }
 
@@ -118,7 +122,7 @@ fn require_endable(successor: &StoredBelief) -> Result<()> {
             ),
         ));
     }
-    if successor.extension_edge {
+    if !successor.extension_relations.is_empty() {
         return Err(refused(
             "id",
             format!("the successor `{id}` carries an extension's edge, which its end would lose"),
@@ -164,6 +168,7 @@ impl Attempt for Withdraw<'_> {
                 kind,
                 restored,
                 ended_successor,
+                undermined: Ok(UnderminedBeliefs::default()),
             },
         })
     }

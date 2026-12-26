@@ -10,6 +10,7 @@ use crate::cases::Taken;
 use crate::model::{Model, Op, Rule};
 use crate::situations::Situation;
 
+/// An operation. A form with extension edges counts as the plain one, whose checks it shares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum OpKind {
     HostCall,
@@ -36,8 +37,8 @@ impl OpKind {
         match op {
             Op::HostCall(_) => Self::HostCall,
             Op::Observe => Self::Observe,
-            Op::Assert(_) => Self::Assert,
-            Op::End(_) => Self::End,
+            Op::Assert(_) | Op::AssertWithEdges(..) => Self::Assert,
+            Op::End(_) | Op::EndWithEdges(_) => Self::End,
             Op::Withdraw(_) => Self::Withdraw,
             Op::Contest(_) => Self::Contest,
             Op::RestsOn { .. } => Self::RestsOn,
@@ -160,7 +161,11 @@ fn expected() -> Vec<Event> {
             ];
             let (both, agents): (Vec<Rule>, &[Rule]) = match op {
                 OpKind::HostCall | OpKind::Observe => (vec![], &[]),
-                OpKind::Assert => (draft.to_vec(), &[]),
+                OpKind::Assert => {
+                    let mut rules = draft.to_vec();
+                    rules.extend([UnfitEdges, PlayersNotFound]);
+                    (rules, &[])
+                }
                 OpKind::End => {
                     let mut rules = draft.to_vec();
                     rules.extend([
@@ -172,11 +177,20 @@ fn expected() -> Vec<Event> {
                         EffectiveTimeInsideWindow,
                         TierNeverFalls,
                         VisibilityNeverNarrows,
+                        UnfitEdges,
+                        EdgeLost,
+                        ExtensionEdge,
+                        PlayersNotFound,
                     ]);
                     (rules, &[AboveAgentCap])
                 }
                 OpKind::Withdraw => (
-                    vec![IdNotFound, AlreadyWithdrawn, SuccessorHasEnding],
+                    vec![
+                        IdNotFound,
+                        AlreadyWithdrawn,
+                        SuccessorHasEnding,
+                        ExtensionEdge,
+                    ],
                     &[HumansEdge, DeclarerOrHuman, FilerOrHuman],
                 ),
                 OpKind::Contest => (vec![TwoDistinctClaims, ClaimsNotFound], &[]),

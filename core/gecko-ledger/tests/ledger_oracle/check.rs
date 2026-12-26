@@ -3,16 +3,20 @@
 
 use std::collections::BTreeSet;
 
-use gecko_extension_api::ledger::{Ended, Withdrawn};
+use gecko_extension_api::ledger::{EdgedEnd, Ended, UnderminedBeliefs, Withdrawn};
 use gecko_extension_api::{EndedBelief, EndedState, EpistemicError, MemId};
 
 use crate::cases::{Failure, Taken, Trace, Walk};
 use crate::common::{Counts, Db};
 use crate::coverage::Coverage;
-use crate::harness::{Dial, Live, reading, unexpected};
+use crate::harness::{Dial, Ids, Live, reading, unexpected};
 use crate::instants::Instants;
 use crate::model::{Kind, Link, Model, Op, Refusal, Reply, T};
 use crate::ops::{Plan, READERS};
+use crate::views::{self, Shown};
+
+/// The views are compared after every so many steps, and after the last.
+const VIEWED: usize = 7;
 
 /// How much was compared.
 #[derive(Debug, Default)]
@@ -26,6 +30,7 @@ pub struct Tally {
     pub inhabited: usize,
     /// Blast radii with a member.
     pub dependents: usize,
+    pub views: Shown,
 }
 
 impl Tally {
@@ -37,10 +42,11 @@ impl Tally {
         self.blast_radius += other.blast_radius;
         self.inhabited += other.inhabited;
         self.dependents += other.dependents;
+        self.views.add(&other.views);
     }
 }
 
-fn differ(what: impl std::fmt::Display, model: impl std::fmt::Debug, store: String) -> Failure {
+pub fn differ(what: impl std::fmt::Display, model: impl std::fmt::Debug, store: String) -> Failure {
     Failure::Mismatch(format!(
         "{what}\n  the model: {model:?}\n  the store: {store}"
     ))
@@ -58,7 +64,7 @@ pub async fn compare(
     let mut walk = Walk::new();
     let mut last = None;
     let mut contents = db.counts().await;
-    for plan in plans {
+    for (i, plan) in plans.iter().enumerate() {
         trace.begin();
         let step = walk.resolve(plan);
         last = Some(step.time);
@@ -70,11 +76,17 @@ pub async fn compare(
         tally.steps.record(&taken, &walk.model);
         let times = Instants::after(&taken, &walk.model);
         compare_reads(&live, &walk.model, &times, tally).await?;
+        tally.views.replies(&taken.outcome);
+        if i % VIEWED == VIEWED - 1 {
+            views::compare(&live, &walk.model, taken.step.time, 3, &mut tally.views).await?;
+        }
     }
     if let Some(time) = last {
         let times = Instants::all(&walk.model, time, final_pairs);
         compare_reads(&live, &walk.model, &times, tally).await?;
         compare_single_reads(&live, &walk.model, time).await?;
+        views::compare(&live, &walk.model, time, 8, &mut tally.views).await?;
+        views::compare_single(&live, &walk.model, time).await?;
     }
     tally.cases += 1;
     Ok(())
@@ -98,6 +110,7 @@ async fn compare_answers(
         (Ok(reply), Ok(stored)) => {
             let text = format!("{stored:?}");
             if pair_replies(live, reply, stored)? {
+                compare_extension_edges(live, after, reply).await?;
                 pair_copies(live, after, reply).await
             } else {
                 Err(differ(what, reply, text))
@@ -130,7 +143,9 @@ fn is_refusal(live: &Live, taken: &Taken, refusal: &Refusal, err: &EpistemicErro
             },
         ) => {
             let expected = ended.as_ref().map(|how| {
-                let Op::End(request) = &taken.step.op else {
+                let (Op::End(request) | Op::EndWithEdges(EdgedEnd { end: request, .. })) =
+                    &taken.step.op
+                else {
                     unreachable!("only `end` is refused for an ending")
                 };
                 EndedBelief {
@@ -166,6 +181,7 @@ fn pair_replies(live: &mut Live, reply: &Reply, stored: Reply) -> Result<bool, F
                 edge,
                 successor,
                 effective_at,
+                undermined,
             } = stored;
             ids.pair(&ended.edge, edge)?;
             let paired = match (&ended.successor, successor) {
@@ -173,7 +189,10 @@ fn pair_replies(live: &mut Live, reply: &Reply, stored: Reply) -> Result<bool, F
                 (None, None) => true,
                 _ => false,
             };
-            paired && id == ids.store(&ended.id) && effective_at == ended.effective_at
+            paired
+                && id == ids.store(&ended.id)
+                && effective_at == ended.effective_at
+                && same_undermined(ids, &ended.undermined, &undermined)
         }
         (Reply::Withdrawn(withdrawn), Reply::Withdrawn(stored)) => {
             let Withdrawn {
@@ -181,6 +200,7 @@ fn pair_replies(live: &mut Live, reply: &Reply, stored: Reply) -> Result<bool, F
                 kind,
                 restored,
                 ended_successor,
+                undermined,
             } = stored;
             let paired = match (&withdrawn.ended_successor, ended_successor) {
                 (Some((successor, new)), Some((id, edge))) => {
@@ -194,6 +214,7 @@ fn pair_replies(live: &mut Live, reply: &Reply, stored: Reply) -> Result<bool, F
                 && edge.as_str() == ids.store(&withdrawn.edge).as_str()
                 && kind == withdrawn.kind
                 && restored == withdrawn.restored.as_ref().map(|b| ids.store(b))
+                && same_undermined(ids, &withdrawn.undermined, &undermined)
         }
         (Reply::Contested(contested), Reply::Contested(stored)) => {
             ids.pair(&contested.anomaly, stored.anomaly)?;
@@ -215,7 +236,42 @@ fn pair_replies(live: &mut Live, reply: &Reply, stored: Reply) -> Result<bool, F
     })
 }
 
-/// Pairs the rests-on edges that a same-claim successor took over, which no reply names,
+/// Whether a reply names the undermined beliefs of the `model`, sorted by its own ids.
+fn same_undermined(
+    ids: &Ids,
+    model: &Result<UnderminedBeliefs, String>,
+    stored: &Result<UnderminedBeliefs, String>,
+) -> bool {
+    let expected = model.clone().map(|mut named| {
+        for (id, _) in &mut named.beliefs {
+            *id = ids.store(&*id);
+        }
+        named.beliefs.sort_by(|(a, _), (b, _)| a.cmp(b));
+        named
+    });
+    *stored == expected
+}
+
+/// Compares the relations of the extension edges of a new belief.
+async fn compare_extension_edges(live: &Live, after: &Model, reply: &Reply) -> Result<(), Failure> {
+    let (Reply::Asserted(new)
+    | Reply::Ended(Ended {
+        successor: Some(new),
+        ..
+    })) = reply
+    else {
+        return Ok(());
+    };
+    let (expected, stored) = (&after.beliefs[new].relations, live.relations(new).await?);
+    if stored == *expected {
+        Ok(())
+    } else {
+        let what = format!("the extension edges of {new}");
+        Err(differ(what, expected, format!("{stored:?}")))
+    }
+}
+
+/// Pairs the rests-on edges that a successor took over, which no reply names,
 /// and compares what the successor assumes.
 async fn pair_copies(live: &mut Live, after: &Model, reply: &Reply) -> Result<(), Failure> {
     let Reply::Ended(Ended {

@@ -70,6 +70,32 @@ pub struct AttrDecl {
     pub required: bool,
 }
 
+/// Where a belief that carries an edge appears without being asked for by the edge's kind.
+///
+/// The run ledger stores it with the graph, so that a read applies it whether or not the
+/// extension is loaded. mem-gecko's reads do not apply it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EdgeScope {
+    /// Whether a default recall returns the belief.
+    pub recall: bool,
+    /// Whether the anomaly queue shows the contradictions the belief is a claim of.
+    pub anomaly_queue: bool,
+}
+
+impl EdgeScope {
+    /// In default recall and in the anomaly queue, as a belief without edges is.
+    pub const EVERYWHERE: Self = Self {
+        recall: true,
+        anomaly_queue: true,
+    };
+}
+
+impl Default for EdgeScope {
+    fn default() -> Self {
+        Self::EVERYWHERE
+    }
+}
+
 /// An extension's declaration of a relation that links a belief to other entities.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BeliefEdgeDecl {
@@ -81,6 +107,8 @@ pub struct BeliefEdgeDecl {
     pub roles: &'static [RoleDecl],
     /// The attributes the relation owns.
     pub owned_attrs: &'static [AttrDecl],
+    /// Where the beliefs that carry the edge appear by default.
+    pub scope: EdgeScope,
 }
 
 /// One edge to write alongside a belief, keyed by role and attribute labels.

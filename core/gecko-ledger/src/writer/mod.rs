@@ -2,7 +2,9 @@
 //! them.
 
 use async_trait::async_trait;
-use gecko_extension_api::ledger::{Contested, Draft, EndRequest, Ended, LedgerWriter, Withdrawn};
+use gecko_extension_api::ledger::{
+    AssertRequest, Asserted, Contested, Draft, EndRequest, Ended, LedgerWriter, Withdrawn,
+};
 use gecko_extension_api::{DateTime, EdgeId, MemId, RunContext};
 
 use crate::{Ledger, Result};
@@ -10,8 +12,10 @@ use crate::{Ledger, Result};
 mod assert;
 mod contest;
 mod end;
+mod host_observe;
 mod observe;
 mod rests_on;
+mod undermined;
 mod withdraw;
 
 #[async_trait]
@@ -27,6 +31,10 @@ impl LedgerWriter for Ledger {
 
     async fn assert(&self, ctx: &RunContext, draft: Draft) -> Result<MemId> {
         self.assert(ctx, draft).await
+    }
+
+    async fn assert_request(&self, ctx: &RunContext, req: AssertRequest) -> Result<Asserted> {
+        self.assert_request(ctx, req).await
     }
 
     async fn end(&self, ctx: &RunContext, req: EndRequest) -> Result<Ended> {

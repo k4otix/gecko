@@ -13,16 +13,24 @@ use std::sync::Arc;
 use gecko_extension_api::{Embedder, EpistemicError, GraphSnapshots, GraphStore, MemId};
 
 mod draft;
+mod edges;
 mod embed;
 mod head;
+mod index;
 mod items;
-mod reads;
+pub mod reads;
+mod recall;
+#[cfg(test)]
+mod recursion;
 mod row;
 mod schema;
 mod stored;
 mod tql;
 mod writer;
 
+pub use edges::{BeliefEdgeRegistry, ExtensionFragment, RegistryError};
+pub use index::{EmbeddingRebuild, EmbeddingStatus};
+pub use recall::{MAX_CHUNKS, Thresholds};
 pub use schema::{SCHEMA, reserved_role};
 
 type Result<T> = std::result::Result<T, EpistemicError>;
@@ -40,19 +48,40 @@ impl<T: GraphStore + GraphSnapshots + ?Sized> Store for T {}
 pub struct Ledger {
     store: Arc<dyn Store>,
     embedder: Option<Arc<dyn Embedder>>,
+    edges: edges::Edges,
+    thresholds: Thresholds,
 }
 
 impl Ledger {
     /// The ledger in `store`. Without an `embedder` its beliefs carry no embedding.
     pub fn new(store: Arc<dyn Store>, embedder: Option<Arc<dyn Embedder>>) -> Self {
-        Self { store, embedder }
+        Self {
+            store,
+            embedder,
+            edges: edges::Edges::default(),
+            thresholds: Thresholds::default(),
+        }
+    }
+
+    /// This ledger going by `thresholds` where it compares embeddings.
+    pub fn with_thresholds(self, thresholds: Thresholds) -> Self {
+        Self { thresholds, ..self }
+    }
+
+    /// This ledger with the extension edges of `registry`, which [`Ledger::init`] stores the
+    /// scopes of and [`Ledger::edge_writer_for`] writes.
+    pub fn with_belief_edges(mut self, registry: BeliefEdgeRegistry) -> Self {
+        self.edges = edges::Edges::new(registry);
+        self
     }
 
     /// Makes a database that holds [`SCHEMA`] ready to write to: gives it its head when it
-    /// has none, and otherwise changes nothing. Any number of processes may call it at
-    /// once.
+    /// has none, and stores the scope of each registered extension edge as now declared.
+    /// Otherwise it changes nothing; the scope of an edge no registered extension declares
+    /// stays. Any number of processes may call it at once.
     pub async fn init(&self) -> Result<()> {
-        head::init(&*self.store).await
+        head::init(&*self.store).await?;
+        edges::store_scopes(&*self.store, &self.edges).await
     }
 }
 

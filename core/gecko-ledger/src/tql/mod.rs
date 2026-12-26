@@ -7,12 +7,16 @@ use serde_json::Value;
 
 use crate::Result;
 
+pub(crate) mod edges;
 pub(crate) mod end;
 pub(crate) mod head;
+pub(crate) mod index;
 pub(crate) mod items;
 pub(crate) mod links;
 pub(crate) mod reads;
+pub(crate) mod recall;
 pub(crate) mod run;
+pub(crate) mod undermined;
 
 /// The match clause requiring item `var` to be visible to the actor in parameter `$aid`.
 /// Each use in one query needs its own `tag`.
@@ -57,6 +61,19 @@ impl Params {
         self.add(name, "integer", GraphValue::Long(value))
     }
 
+    /// A value whose type only its variant tells.
+    pub(crate) fn value(self, name: &str, value: GraphValue) -> Self {
+        let ty = match &value {
+            GraphValue::String(_) => "string",
+            GraphValue::Datetime(_) | GraphValue::WriteStamp => "datetime",
+            GraphValue::Double(_) => "double",
+            GraphValue::Long(_) => "integer",
+            GraphValue::Boolean(_) => "boolean",
+            GraphValue::Vector(vector) => return self.vector(name, vector.clone()),
+        };
+        self.add(name, ty, value)
+    }
+
     pub(crate) fn vector(self, name: &str, value: Vec<f32>) -> Self {
         let ty = format!("vector({}, \"float32\")", value.len());
         self.add(name, &ty, GraphValue::Vector(value))
@@ -80,6 +97,15 @@ impl Params {
             query: self.query(body),
             rows: vec![self.row],
             vars: self.names,
+        }
+    }
+
+    /// A read whose `body` calls `functions`, which the query itself declares.
+    pub(crate) fn read_with(self, functions: &str, body: &str) -> Read {
+        let read = self.read(body);
+        Read {
+            query: format!("{functions}{}", read.query),
+            ..read
         }
     }
 

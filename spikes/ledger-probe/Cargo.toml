@@ -13,6 +13,7 @@ futures-util = "0.3"
 gecko-engine = { path = "../../core/gecko-engine", default-features = false }
 gecko-extension-api = { path = "../../core/gecko-extension-api" }
 gecko-ledger = { path = "../../core/gecko-ledger" }
+gecko-semantic-index = { path = "../../core/gecko-semantic-index", default-features = false }
 mem-gecko = { path = "../../core/mem-gecko" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 typedb-driver = "=3.16.0-rc0"

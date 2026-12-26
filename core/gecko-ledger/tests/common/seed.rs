@@ -59,6 +59,7 @@ pub struct Belief<'a> {
     pub method: Method,
     pub from: DateTime,
     pub to: Option<DateTime>,
+    pub confidence: Option<f64>,
 }
 
 impl Default for Belief<'_> {
@@ -71,6 +72,7 @@ impl Default for Belief<'_> {
             method: Method::HumanAssertion,
             from: at(CREATED),
             to: None,
+            confidence: None,
         }
     }
 }
@@ -255,6 +257,12 @@ fn row_op(row: &Row<'_>) -> GraphWrite {
             if let Some(to) = belief.to {
                 op.datetime("to", to);
                 attributes.push_str(", has valid-to == $to");
+            }
+            if let Some(confidence) = belief.confidence {
+                op.vars.push("confidence".into());
+                op.decls.push("$confidence: double".into());
+                op.row.push(GraphValue::Double(confidence));
+                attributes.push_str(", has confidence == $confidence");
             }
             op.insert_item("belief", belief.id, belief.visibility, &attributes);
             op.write()

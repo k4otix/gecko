@@ -1104,6 +1104,18 @@ only `llm-synthesis` and `external-tool`, so an agent's claim or verdict lands i
   `known_at`; one used anywhere else is a `400` on `cursor`
   (`a_timeline_cursor_is_refused_on_anomalies`, `an_anomaly_cursor_is_bound_to_its_filters`).
 
+## Checks
+
+`[check.<name>]` tables name commands the owner allows to be run as checks, and
+`gecko_runtime::check::run_check` runs one and returns its receipt.
+
+- **No command, tool or route runs a check.** It is a library call.
+- **A process that leaves the check's process group is not stopped.** A daemon, or a
+  background job of a shell with job control on, outlives the check. The check does not
+  wait for it.
+- **A check is stopped by the host.** A host that is killed leaves the command running.
+- **Unix only.** Elsewhere every check is refused.
+
 ## Changing `[identity] actor` hides the previous actor's private beliefs
 
 Every run is stamped with the `[identity] actor` of `gecko.toml` (`system` when it is
@@ -1293,3 +1305,14 @@ nothing converts one into the other.
 - **A replaced belief whose successor carries an extension's edge cannot be brought back.**
   The withdrawal would have to end that successor, and its edge with it.
 - **A retraction does not stop the same text being asserted again,** by an agent either.
+- **A recall over embeddings compares its text with every embedded belief.** The vector index
+  leaves out matches when there are many and does not say so, so the ledger does not ask it to
+  choose. The cost grows with the number of beliefs; `spikes/ledger-probe/README.md` has the
+  times. A recall reads every match, and not only the most similar ones, when those cannot
+  settle the answer, for example because most of them are hidden from the reader.
+- **The watermark counts writes the reader cannot see.** Who polls it learns that something
+  changed, not what.
+- **A reader can tell that something hidden exists.** Provenance shows a derivation with no
+  sources when every source is hidden from the reader, so it tells that the belief cites
+  something. A belief whose successor is hidden is still shown as "superseded".
+- **A blast radius preview lists at most 500 beliefs,** with the total and a flag beside them.

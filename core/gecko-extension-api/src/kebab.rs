@@ -76,7 +76,14 @@ kebab_via_inherent!(
     crate::BeliefState,
     crate::Entrenchment,
     crate::Visibility,
-    crate::DerivationMethod
+    crate::DerivationMethod,
+    crate::ledger::Method,
+    crate::ledger::Tier,
+    crate::ledger::Audience,
+    crate::ledger::Undermined,
+    crate::ledger::ActorClass,
+    crate::ledger::WithdrawnKind,
+    crate::ledger::CallOutcome
 );
 
 /// Schema-only types: each describes its enum as the kebab-case string it is
@@ -117,6 +124,24 @@ kebab_schema!(
     /// The schema of a [`DerivationMethod`](crate::DerivationMethod) written as its
     /// kebab-case string.
     KebabDerivationMethod => crate::DerivationMethod,
+    /// The schema of a [`Method`](crate::ledger::Method) written as its kebab-case string.
+    KebabMethod => crate::ledger::Method,
+    /// The schema of a [`Tier`](crate::ledger::Tier) written as its kebab-case string.
+    KebabTier => crate::ledger::Tier,
+    /// The schema of an [`Audience`](crate::ledger::Audience) written as its kebab-case string.
+    KebabAudience => crate::ledger::Audience,
+    /// The schema of an [`Undermined`](crate::ledger::Undermined) written as its kebab-case
+    /// string.
+    KebabUndermined => crate::ledger::Undermined,
+    /// The schema of an [`ActorClass`](crate::ledger::ActorClass) written as its kebab-case
+    /// string.
+    KebabActorClass => crate::ledger::ActorClass,
+    /// The schema of a [`WithdrawnKind`](crate::ledger::WithdrawnKind) written as its
+    /// kebab-case string.
+    KebabWithdrawnKind => crate::ledger::WithdrawnKind,
+    /// The schema of a [`CallOutcome`](crate::ledger::CallOutcome) written as its kebab-case
+    /// string.
+    KebabCallOutcome => crate::ledger::CallOutcome,
 );
 
 #[cfg(test)]

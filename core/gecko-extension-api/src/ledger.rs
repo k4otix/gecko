@@ -11,6 +11,8 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+use crate::belief_edge::BeliefEdge;
+use crate::epistemic::Chunk;
 use crate::error::EpistemicError;
 use crate::ids::{AnomalyId, DateTime, EdgeId, MemId};
 use crate::provenance::RunContext;
@@ -95,6 +97,17 @@ kebab_enum! {
     }
 }
 
+kebab_enum! {
+    /// What became of a direct support of a belief (SPEC 5.6), a source it derives from or an
+    /// assumption it rests on.
+    Undermined {
+        /// Its claim was ended as one that never held.
+        Refuted => "refuted",
+        /// Its claim held and holds no longer.
+        Expired => "expired",
+    }
+}
+
 /// A belief to write (SPEC 4.4), owned by the actor of the run that writes it.
 ///
 /// Only the text is required of an agent, the text and the method of a human.
@@ -118,6 +131,48 @@ pub struct Draft {
     /// `None` is [`Audience::Private`] for a new belief, and the ended belief's for a
     /// successor.
     pub visibility: Option<Audience>,
+}
+
+/// A request to assert a belief (SPEC 4.5).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AssertRequest {
+    /// The belief to write.
+    pub draft: Draft,
+    /// Writes it even when there are beliefs nearly identical in text.
+    pub proceed: bool,
+    /// Also ends this belief, as [`LedgerWriter::end`] does, with the new one as its
+    /// successor: a correction. Not together with `proceed`.
+    pub replaces: Option<MemId>,
+}
+
+/// What [`LedgerWriter::assert_request`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Asserted {
+    /// It wrote the belief with this id.
+    Written(MemId),
+    /// It ended the belief to replace; the new one is the successor.
+    Replaced(Ended),
+    /// It wrote nothing at all, because these beliefs nearly say the same.
+    NearDuplicates(NearDuplicates),
+}
+
+/// Beliefs that hold, that the caller can see, and whose text is nearly identical to that
+/// of a draft.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NearDuplicates {
+    /// The most similar first, then by id.
+    pub beliefs: Vec<NearDuplicate>,
+    /// There are more than the ones listed.
+    pub more: bool,
+}
+
+/// One of [`NearDuplicates`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct NearDuplicate {
+    pub id: MemId,
+    pub text: String,
+    /// The cosine similarity of the two texts' embeddings.
+    pub similarity: f64,
 }
 
 /// A request to end a belief (SPEC 4.6).
@@ -173,6 +228,15 @@ pub struct ObservationDraft {
     pub summary: serde_json::Value,
 }
 
+/// The beliefs a write left without a support that is intact (SPEC 4.6).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnderminedBeliefs {
+    /// Those the caller can see, sorted by id, each with what became of its supports.
+    pub beliefs: Vec<(MemId, Undermined)>,
+    /// There are more than the ones listed.
+    pub more: bool,
+}
+
 /// What [`LedgerWriter::end`] wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ended {
@@ -185,6 +249,10 @@ pub struct Ended {
     /// The effective time as stored: `None` also when the one asked for was the start of
     /// the belief's window.
     pub effective_at: Option<DateTime>,
+    /// The beliefs that cite or rest on the ended one, or on an earlier version of it, and
+    /// are now undermined. It is read after the commit: an `Err` says why it could not be,
+    /// and the belief ended all the same.
+    pub undermined: std::result::Result<UnderminedBeliefs, String>,
 }
 
 kebab_enum! {
@@ -210,6 +278,8 @@ pub struct Withdrawn {
     pub restored: Option<MemId>,
     /// The successor that ended with it, and that new ending.
     pub ended_successor: Option<(MemId, EdgeId)>,
+    /// As [`Ended::undermined`], for the successor that ended; none without one.
+    pub undermined: std::result::Result<UnderminedBeliefs, String>,
 }
 
 /// What [`LedgerWriter::contest`] wrote. Either id withdraws the contradiction.
@@ -239,8 +309,13 @@ pub trait LedgerWriter: Send + Sync {
         event_time: Option<DateTime>,
     ) -> Result<MemId>;
 
-    /// Writes a new belief, and with it the pending observations it cites.
+    /// Writes a new belief, and with it the pending observations it cites, whatever near
+    /// duplicates it has.
     async fn assert(&self, ctx: &RunContext, draft: Draft) -> Result<MemId>;
+
+    /// Writes a new belief as a caller asked for it: it may replace another, and unless
+    /// told to proceed it is not written beside a near duplicate.
+    async fn assert_request(&self, ctx: &RunContext, req: AssertRequest) -> Result<Asserted>;
 
     /// Ends a belief, with or without a successor.
     async fn end(&self, ctx: &RunContext, req: EndRequest) -> Result<Ended>;
@@ -265,6 +340,73 @@ pub trait LedgerWriter: Send + Sync {
     ) -> Result<Vec<(MemId, EdgeId)>>;
 }
 
+/// A request to replace a belief and say what becomes of its extension edges (SPEC 4.6).
+///
+/// Every relation of an extension that the ended belief has an edge of must be one of
+/// `written`, `dropped` or, with `keep_others`, the calling extension's own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EdgedEnd {
+    /// The belief to end. It must name a successor.
+    pub end: EndRequest,
+    /// The edges to write with the successor, of relations the ended belief may or may not
+    /// have an edge of.
+    pub written: Vec<BeliefEdge>,
+    /// The relations whose edges end with the belief, each named once and not also written.
+    /// One the belief has no edge of changes nothing.
+    pub dropped: Vec<String>,
+    /// Gives the successor the same edges as the ended belief in every relation of the
+    /// calling extension that is neither written nor dropped.
+    pub keep_others: bool,
+    /// Gives the successor the assumptions of the ended belief that the caller can see, as
+    /// [`EndRequest::same_claim`] does, without saying that the claim is the same.
+    pub keep_assumptions: bool,
+}
+
+/// Writes beliefs together with the relations one extension
+/// [declares](crate::GeckoExtension::belief_edges). The host binds it to that extension,
+/// and it refuses to write or drop a relation of any other.
+///
+/// A call is the plain call of [`LedgerWriter`] with the edges in its batch: the same
+/// checks refuse it, and an edge is never written without its belief. The edges must fit
+/// their declaration, which is checked first, and link nodes that exist, which is checked
+/// last.
+#[async_trait]
+pub trait LedgerEdgeWriter: Send + Sync {
+    /// [`LedgerWriter::assert`] with one or more `edges` of the new belief.
+    async fn assert_with_edges(
+        &self,
+        ctx: &RunContext,
+        draft: Draft,
+        edges: &[BeliefEdge],
+    ) -> Result<MemId>;
+
+    /// [`LedgerWriter::end`] of a belief that may have edges of the extension.
+    async fn end_with_edges(&self, ctx: &RunContext, req: EdgedEnd) -> Result<Ended>;
+}
+
+/// What to recall (SPEC 5.10). The filters combine with AND.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RecallRequest {
+    /// What the beliefs should be similar to. A recall at a past time, and one without a
+    /// vector index, does not look at it.
+    pub text: String,
+    /// World time: recall what held then. Without a `known_at`, by all that is recorded now.
+    pub as_of: Option<DateTime>,
+    /// Recorded time: recall by what was recorded up to then. Alone, it is also the world
+    /// time.
+    pub known_at: Option<DateTime>,
+    /// The most beliefs to return.
+    pub max_chunks: usize,
+    /// Beliefs of this tier or a higher one.
+    pub min_tier: Option<Tier>,
+    /// Beliefs with an edge of this relation, which an extension defines, also when that
+    /// relation is outside the default recall.
+    pub edge_kind: Option<String>,
+    /// Leaves out a belief that a contradiction in force sets against another one the
+    /// reader can see.
+    pub exclude_contested: bool,
+}
+
 /// Reads of the ledger's beliefs (SPEC 5), each limited to what the run's actor can see.
 #[async_trait]
 pub trait LedgerReader: Send + Sync {
@@ -283,6 +425,11 @@ pub trait LedgerReader: Send + Sync {
     /// directly or through others, and hold at the run's time, sorted by id. An `id` that
     /// is hidden or missing is [`EpistemicError::NotFound`].
     async fn blast_radius(&self, ctx: &RunContext, id: &MemId) -> Result<Vec<MemId>>;
+
+    /// The beliefs that answer `req` best, the best first, each scored by its similarity, or
+    /// 0 where none was computed. It records what it returned, for the run and in the graph
+    /// (SPEC 4.10).
+    async fn recall(&self, ctx: &RunContext, req: RecallRequest) -> Result<Vec<Chunk>>;
 }
 
 #[cfg(test)]

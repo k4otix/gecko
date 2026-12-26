@@ -833,7 +833,8 @@ mod edges {
     use crate::belief_edge::{BeliefEdgeRegistry, ExtensionFragment};
     use crate::tql;
     use gecko_extension_api::{
-        AttrDecl, AttrValueType, BeliefEdge, BeliefEdgeDecl, GeckoExtension, GraphValue, RoleDecl,
+        AttrDecl, AttrValueType, BeliefEdge, BeliefEdgeDecl, EdgeScope, GeckoExtension, GraphValue,
+        RoleDecl,
     };
     use serde_json::json;
 
@@ -882,6 +883,7 @@ mod edges {
             value: AttrValueType::String,
             required: true,
         }],
+        scope: EdgeScope::EVERYWHERE,
     }];
 
     const Y_DECLS: &[BeliefEdgeDecl] = &[BeliefEdgeDecl {
@@ -893,6 +895,7 @@ mod edges {
             key: "concept-id",
         }],
         owned_attrs: &[],
+        scope: EdgeScope::EVERYWHERE,
     }];
 
     fn registry() -> BeliefEdgeRegistry {

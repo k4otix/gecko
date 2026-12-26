@@ -31,3 +31,21 @@
            not { withdrawal (withdrawn: $g); };
            let $depends = false; };
     return { $d, $depends };
+
+  fun earlier-version($b: belief) -> { belief } @doc("The beliefs whose claim b restates, one ending in force after the other."):
+    match
+      { $e isa ending, links (ended: $old, successor: $b), has same-claim true;
+        not { withdrawal (withdrawn: $e); }; }
+      or { let $new in earlier-version($b);
+           $f isa ending, links (ended: $old, successor: $new), has same-claim true;
+           not { withdrawal (withdrawn: $f); }; };
+    return { $old };
+
+  fun later-version($b: belief) -> { belief } @doc("The beliefs that restate the claim of b after it, one ending in force after the other."):
+    match
+      { $e isa ending, links (ended: $b, successor: $new), has same-claim true;
+        not { withdrawal (withdrawn: $e); }; }
+      or { let $old in later-version($b);
+           $f isa ending, links (ended: $old, successor: $new), has same-claim true;
+           not { withdrawal (withdrawn: $f); }; };
+    return { $new };

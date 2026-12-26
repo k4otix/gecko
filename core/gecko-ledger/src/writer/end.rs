@@ -3,13 +3,14 @@
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
-use gecko_extension_api::ledger::{Audience, Draft, EndRequest, Ended, Tier};
+use gecko_extension_api::ledger::{Audience, Draft, EndRequest, Ended, Tier, UnderminedBeliefs};
 use gecko_extension_api::{
-    DateTime, EdgeId, EndedBelief, EndedState, EpistemicError, GraphReader, MemId, MissingIds,
-    PendingObservation, RunContext,
+    DateTime, EdgeId, EndedBelief, EndedState, EpistemicError, GraphReader, GraphWrite, MemId,
+    MissingIds, PendingObservation, RunContext,
 };
 
 use crate::draft::{self, Checked, NewBelief, Support, Window, invalid};
+use crate::edges::{self, Handover};
 use crate::embed::{Embedding, embed};
 use crate::head::{self, Attempt, Batch};
 use crate::items::{self, Kind};
@@ -21,6 +22,16 @@ impl Ledger {
     /// Ends a belief, with or without a successor.
     pub async fn end(&self, ctx: &RunContext, req: EndRequest) -> Result<Ended> {
         draft::require_writer(ctx)?;
+        self.end_carrying(ctx, req, None).await
+    }
+
+    /// `end` after its check 1. `handover` is what the owning extension's form adds.
+    pub(crate) async fn end_carrying(
+        &self,
+        ctx: &RunContext,
+        req: EndRequest,
+        handover: Option<Handover<'_>>,
+    ) -> Result<Ended> {
         if req.same_claim && (req.successor.is_none() || req.effective_at.is_some()) {
             return invalid("same_claim needs a successor and no effective_at");
         }
@@ -37,6 +48,7 @@ impl Ledger {
             same_claim: req.same_claim,
             reason: req.reason,
             max_tier: req.max_tier,
+            handover,
         };
         if self.embedder.is_some() && call.successor.is_some() {
             // A refused call must not pay for an embedding.
@@ -47,10 +59,11 @@ impl Ledger {
             let text = &successor.checked.draft.text;
             successor.embedding = embed(self.embedder.as_ref(), text).await;
         }
-        let (ended, support) = head::commit(&*self.store, &call).await?;
+        let (mut ended, support) = head::commit(&*self.store, &call).await?;
         if let Some(support) = support {
             support.mark_persisted(ctx);
         }
+        ended.undermined = self.undermined_by(ctx, &ended.id).await;
         Ok(ended)
     }
 }
@@ -83,7 +96,7 @@ impl Successor {
         })
     }
 
-    /// Checks 10 to 13, for the successor of `old`.
+    /// Checks 10 to 12, for the successor of `old`.
     async fn support(
         &self,
         snapshot: &dyn GraphReader,
@@ -105,15 +118,6 @@ impl Successor {
                 "visibility",
                 format!(
                     "`{}` is visible to the team, so its successor cannot be private",
-                    old.id
-                ),
-            ));
-        }
-        if old.extension_edge {
-            return Err(refused(
-                "id",
-                format!(
-                    "`{}` carries an extension's edge, which a successor would lose",
                     old.id
                 ),
             ));
@@ -143,6 +147,7 @@ struct End<'a> {
     same_claim: bool,
     reason: Option<String>,
     max_tier: Option<Tier>,
+    handover: Option<Handover<'a>>,
 }
 
 impl End<'_> {
@@ -179,9 +184,26 @@ impl End<'_> {
         Ok(belief)
     }
 
+    /// Check 13, and the ops that give `successor` its extension edges.
+    async fn edge_ops(
+        &self,
+        snapshot: &dyn GraphReader,
+        old: &StoredBelief,
+        successor: &MemId,
+    ) -> Result<Vec<GraphWrite>> {
+        match &self.handover {
+            Some(handover) => handover.ops(snapshot, old, successor).await,
+            None => {
+                edges::require_none_lost(old, old.extension_relations.iter())?;
+                Ok(Vec::new())
+            }
+        }
+    }
+
     /// The assumptions of the ended belief that pass to the successor.
     async fn passed_on(&self, snapshot: &dyn GraphReader) -> Result<BTreeSet<String>> {
-        if !self.same_claim {
+        let kept = self.handover.as_ref().is_some_and(|h| h.keep_assumptions);
+        if !self.same_claim && !kept {
             return Ok(BTreeSet::new());
         }
         tql::end::assumptions_read(&self.ctx.actor, &self.id)
@@ -213,6 +235,7 @@ impl Attempt for End<'_> {
                 embedding: successor.embedding.as_ref(),
             };
             ops.extend(draft::belief_ops(ctx, &belief));
+            ops.extend(self.edge_ops(snapshot, &old, &successor.id).await?);
             for (i, assumption) in self.passed_on(snapshot).await?.into_iter().enumerate() {
                 // Derived from an id minted once, so that a retry mints nothing.
                 let edge = EdgeId(format!("{}/{i}", self.edge));
@@ -245,6 +268,7 @@ impl Attempt for End<'_> {
             edge: self.edge.clone(),
             successor: successor.cloned(),
             effective_at,
+            undermined: Ok(UnderminedBeliefs::default()),
         };
         Ok(Batch {
             ops,

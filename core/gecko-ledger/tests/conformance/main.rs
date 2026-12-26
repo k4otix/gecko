@@ -2,6 +2,10 @@
 //! of 7.1 runs on both, in two databases of a live TypeDB and by one clock, and after each
 //! step both accept or both refuse, and the same beliefs hold and held.
 
+#[allow(dead_code, reason = "the comparison with the model uses the rest")]
+#[path = "../ledger_oracle/answers.rs"]
+mod answers;
+#[allow(dead_code, reason = "the comparison with the model uses the rest")]
 #[path = "../ledger_oracle/batched.rs"]
 mod batched;
 #[path = "../ledger_oracle/cases.rs"]
@@ -33,6 +37,8 @@ use std::sync::Mutex;
 use gecko_extension_api::GeckoExtension;
 use mem_gecko::MemGecko;
 
+use common::extension::PAIR;
+
 use cases::{Queue, REPLAYED, choose, final_pairs, live_cases, steps_of};
 use compare::Tally;
 use coverage::{Coverage, Goal};
@@ -58,7 +64,9 @@ fn the_ledger_believes_what_the_shipped_store_does() {
     let total = Mutex::new(Tally::default());
     Queue::drain(&cases, DATABASES, async |queue| {
         common::with_ledger(async |new| {
+            new.define(PAIR.schema).await;
             common::with_memory(MemGecko::new().schema(), async |old| {
+                old.define(PAIR.schema).await;
                 let mut tally = Tally::default();
                 queue
                     .run(async |plans, trace| {

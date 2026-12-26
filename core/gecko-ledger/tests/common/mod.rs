@@ -26,6 +26,8 @@ use gecko_ledger::Ledger;
 use gecko_semantic_index::StubEmbedder;
 use serde_json::Value;
 
+pub mod angle;
+pub mod extension;
 pub mod refusal;
 pub mod rival;
 pub mod seed;
@@ -373,5 +375,9 @@ impl Embedder for CountingEmbedder {
     fn embed_document(&self, text: &str) -> Result<Vec<f32>, EpistemicError> {
         self.embedded.fetch_add(1, Ordering::SeqCst);
         self.stub.embed_document(text)
+    }
+
+    fn is_semantic(&self) -> bool {
+        self.stub.is_semantic()
     }
 }
