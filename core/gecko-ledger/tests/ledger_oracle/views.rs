@@ -252,7 +252,6 @@ fn expected_queue(
             id: live.ids.store(&id).0,
             edge_id: live.ids.store(&anomaly.edge.id).0,
             status,
-            condition: None,
             created_at: anomaly.edge.created,
             run_id: live.runs.id(anomaly.edge.run),
             blast_radius_size: known_at.is_none().then_some(blast.len() as u64),

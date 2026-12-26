@@ -145,7 +145,7 @@ async fn a_known_at_recall_is_temporal() {
 }
 
 /// catches: a look at the past that writes when no session asked for it, or one that a
-/// session's later beliefs cannot be linked to.
+/// session's later beliefs cannot be linked to, and a run named for a recall it does not hold.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_temporal_recall_is_recorded_only_in_a_session() {
     let (db, _cleanup) = fresh(&runtime(None), "gecko_recall_trace").await;
@@ -167,10 +167,17 @@ async fn a_temporal_recall_is_recorded_only_in_a_session() {
     for surface in [Surface::Cli, Surface::Http] {
         let outcome = db.recall(surface, past()).await.expect("recall");
         assert_eq!(outcome.chunks[0].id, said, "{surface:?}");
+        assert_eq!(outcome.run_id, None, "{surface:?}");
     }
+    let empty = RecallOpts {
+        as_of: Some(chrono::DateTime::UNIX_EPOCH),
+        ..past()
+    };
+    assert_eq!(s.recall(empty).await.expect("recall").run_id, None);
     assert_eq!(trace().await, before);
 
-    s.recall(past()).await.expect("recall");
+    let outcome = s.recall(past()).await.expect("recall");
+    assert_eq!(outcome.run_id, Some(s.run_id().to_string()));
     let [agents, runs, retrievals, surfaced] = before[..] else {
         panic!("{before:?}");
     };

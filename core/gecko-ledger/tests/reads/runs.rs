@@ -99,8 +99,8 @@ fn set<'a>(ids: impl IntoIterator<Item = &'a str>) -> BTreeSet<&'a str> {
 }
 
 /// catches: a section that misses what the run wrote, holds what another run wrote or what
-/// the reader cannot see, a list whose counts differ from the page, and a withdrawn ending
-/// not marked.
+/// the reader cannot see, a list whose counts differ from the page, a withdrawn ending not
+/// marked, and an assumption or a contradiction in force marked as withdrawn.
 #[tokio::test]
 async fn a_run_page_holds_what_the_run_wrote_that_the_reader_may_see() {
     with_ledger(async |db| {
@@ -217,8 +217,8 @@ async fn a_run_page_holds_what_the_run_wrote_that_the_reader_may_see() {
                 anomaly: both.anomaly.to_string(),
                 edge_id: both.edge.to_string(),
                 claims,
-                condition: None,
                 created_at: db.created(&mem(both.anomaly.as_str())).await,
+                withdrawn: false,
             }
         );
         let rests = &view.rests_on.items[0];
@@ -231,6 +231,7 @@ async fn a_run_page_holds_what_the_run_wrote_that_the_reader_may_see() {
                     assumption: t2.to_string(),
                     declarer: Some("a".into()),
                     created_at: rests.created_at,
+                    withdrawn: false,
                 },
                 true
             )
@@ -306,7 +307,8 @@ async fn a_run_page_holds_what_the_run_wrote_that_the_reader_may_see() {
 }
 
 /// catches: an edge or a withdrawal shown though an item it touches is hidden, a hidden
-/// item named, and an anomaly seen through one visible claim.
+/// item named, an anomaly seen through one visible claim, and a withdrawn assumption or
+/// contradiction not marked.
 #[tokio::test]
 async fn an_edge_is_shown_only_with_every_item_it_must_show() {
     with_ledger(async |db| {
@@ -360,10 +362,12 @@ async fn an_edge_is_shown_only_with_every_item_it_must_show() {
             .map(|e| e.edge_id.as_str())
             .collect();
         assert_eq!(ids(rests), ids(vec!["r-seen"]));
+        assert!(view.rests_on.items[0].withdrawn);
         let [contradiction] = view.contradictions.items.as_slice() else {
             panic!("one contradiction: {:?}", view.contradictions.items);
         };
         assert_eq!(contradiction.claims, ["t1", "t2"]);
+        assert!(contradiction.withdrawn);
         let withdrawals: BTreeSet<(&str, &str, Vec<String>)> = view
             .withdrawals
             .items

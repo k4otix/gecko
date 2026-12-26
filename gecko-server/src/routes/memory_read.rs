@@ -43,7 +43,7 @@ pub struct BeliefListQuery {
     #[schemars(with = "Option<KebabTier>")]
     pub min_tier: Option<Tier>,
     /// Beliefs with an edge of this relation, which an extension defines
-    /// (`technique-detection`, for example); one the database lacks matches nothing.
+    /// (`technique-detection`, for example); one the database lacks is refused.
     pub edge_kind: Option<String>,
     /// Beliefs this actor owns; visibility still applies.
     pub owner: Option<String>,
@@ -92,7 +92,8 @@ pub struct RecallBody {
     #[serde(default, with = "kebab::option")]
     #[schemars(with = "Option<KebabTier>")]
     pub min_tier: Option<Tier>,
-    /// Only beliefs with an edge of this relation, which an extension defines.
+    /// Only beliefs with an edge of this relation, which an extension defines; one the
+    /// database lacks is refused.
     pub edge_kind: Option<String>,
     /// Leaves out a belief that is contested as the actor sees it. False when absent.
     #[serde(default)]

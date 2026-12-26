@@ -253,7 +253,8 @@ pub(crate) struct RecallInput {
     #[serde(default)]
     #[schemars(extend("enum" = ["user-stated", "tool-derived", "llm", null]))]
     pub(crate) min_tier: Option<String>,
-    /// Only beliefs with an edge of this relation, which an extension defines.
+    /// Only beliefs with an edge of this relation, which an extension defines; one the
+    /// database lacks is refused.
     #[serde(default)]
     pub(crate) edge_kind: Option<String>,
     /// Leave out the beliefs that are contested.

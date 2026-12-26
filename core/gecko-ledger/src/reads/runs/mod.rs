@@ -138,6 +138,8 @@ pub struct RunRestsOn {
     pub assumption: String,
     pub declarer: Option<String>,
     pub created_at: DateTime,
+    /// Whether it has since been withdrawn, and no longer counts.
+    pub withdrawn: bool,
 }
 
 /// A contradiction the run filed.
@@ -148,9 +150,9 @@ pub struct RunContradiction {
     pub edge_id: String,
     /// The visible claims, sorted; at least two.
     pub claims: Vec<String>,
-    /// The ledger records none.
-    pub condition: Option<String>,
     pub created_at: DateTime,
+    /// Whether it has since been withdrawn, which dismissed the anomaly.
+    pub withdrawn: bool,
 }
 
 /// A withdrawal the run wrote.

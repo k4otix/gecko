@@ -224,12 +224,17 @@ async fn contradictions(scope: &ReadScope<'_>, page: Page) -> Result<Section<Run
                 anomaly: row::string(doc, "id")?.to_owned(),
                 edge_id: row::string(doc, "edge")?.to_owned(),
                 claims: ids_of(doc, "claims")?,
-                condition: None,
                 created_at: row::datetime(doc, "at")?,
+                withdrawn: is_withdrawn(doc)?,
             })
         })
         .collect::<Result<_>>()?;
     Ok(page.section(items))
+}
+
+/// Whether the edge of `doc` has a withdrawal.
+fn is_withdrawn(doc: &Value) -> Result<bool> {
+    Ok(!row::list(doc, "withdrawal")?.is_empty())
 }
 
 /// The ids of the subquery `key` of `doc`, sorted.
@@ -277,6 +282,7 @@ async fn rests_on(scope: &ReadScope<'_>, run: &str) -> Result<Section<RunRestsOn
                 assumption: row::string(&doc, "assumption")?.to_owned(),
                 declarer: Some(row::string(&doc, "by")?.to_owned()),
                 created_at,
+                withdrawn: is_withdrawn(&doc)?,
             })
         })
         .collect::<Result<_>>()?;
@@ -320,7 +326,7 @@ async fn ended(scope: &ReadScope<'_>, run: &str) -> Result<Section<RunEnding>> {
                 reason: text(&doc, "reason")?,
                 ender: row::string(&doc, "by")?.to_owned(),
                 created_at,
-                withdrawn: !row::list(&doc, "withdrawal")?.is_empty(),
+                withdrawn: is_withdrawn(&doc)?,
             })
         })
         .collect::<Result<_>>()?;

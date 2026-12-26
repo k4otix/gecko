@@ -1693,7 +1693,7 @@ mod tests {
         let outcome = gecko_runtime::RecallOutcome {
             database: "d".into(),
             actor: "a".into(),
-            run_id: "r".into(),
+            run_id: Some("r".into()),
             ranking: gecko_runtime::RecallRanking::Similarity,
             chunks: vec![chunk; 100],
         };
@@ -1712,7 +1712,7 @@ mod tests {
         let outcome = gecko_runtime::RecallOutcome {
             database: "d".into(),
             actor: "a".into(),
-            run_id: "r".into(),
+            run_id: Some("r".into()),
             ranking: gecko_runtime::RecallRanking::Time,
             chunks: Vec::new(),
         };

@@ -20,6 +20,11 @@ pub(crate) enum Section {
     Retrievals,
 }
 
+/// A fetch entry that lists the withdrawal of the edge `$e`, if it has one.
+const WITHDRAWAL: &str = "\"withdrawal\": [
+    match $z isa withdrawal, links (withdrawn: $e); fetch { \"at\": $z.created-at };
+  ]";
+
 impl Section {
     pub(crate) const ALL: [Section; 8] = [
         Section::Beliefs,
@@ -126,7 +131,7 @@ pub(crate) fn keys_read(actor: &ActorId, section: Section, runs: &[String]) -> R
     section_read(actor, section, runs, "", "")
 }
 
-/// Reads each rests-on of run `run` that `actor` may see.
+/// Reads each rests-on of run `run` that `actor` may see, withdrawn ones included.
 pub(crate) fn rests_on_read(actor: &ActorId, run: &str) -> Read {
     section_read(
         actor,
@@ -134,7 +139,9 @@ pub(crate) fn rests_on_read(actor: &ActorId, run: &str) -> Read {
         &[run.to_owned()],
         "$e links (resting: $x, assumption: $a), has created-at $at;
   $x has concept-id $resting; $a has concept-id $assumption; $run has run-actor $by;",
-        ", \"resting\": $resting, \"assumption\": $assumption, \"by\": $by, \"at\": $at",
+        &format!(
+            ", \"resting\": $resting, \"assumption\": $assumption, \"by\": $by, \"at\": $at, {WITHDRAWAL}"
+        ),
     )
 }
 
@@ -145,10 +152,10 @@ pub(crate) fn endings_read(actor: &ActorId, run: &str) -> Read {
         Section::Ended,
         &[run.to_owned()],
         "$e has created-at $at; $x has concept-id $belief; $run has run-actor $by;",
-        ", \"belief\": $belief, \"by\": $by, \"at\": $at,
+        &format!(", \"belief\": $belief, \"by\": $by, \"at\": $at,
   \"effective\": $e.effective-at, \"reason\": $e.reason,
-  \"successor\": [ match $e links (successor: $s); $s has concept-id $sc; fetch { \"id\": $sc }; ],
-  \"withdrawal\": [ match $z isa withdrawal, links (withdrawn: $e); fetch { \"at\": $z.created-at }; ]",
+  \"successor\": [ match $e links (successor: $s); $s has concept-id $sc; fetch {{ \"id\": $sc }}; ],
+  {WITHDRAWAL}"),
     )
 }
 
@@ -184,7 +191,7 @@ pub(crate) fn contradictions_read(actor: &ActorId, ids: &[String]) -> Read {
 match
   $e isa contradiction, links (hub: $h), has edge-id $edge, has created-at $at;
 fetch {{
-  \"id\": $hc, \"edge\": $edge, \"at\": $at,
+  \"id\": $hc, \"edge\": $edge, \"at\": $at, {WITHDRAWAL},
   \"claims\": [
     match $e links (claim: $c); $c has concept-id $cc;
       {}fetch {{ \"id\": $cc }};
