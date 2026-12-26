@@ -10,10 +10,13 @@ use crate::Result;
 pub(crate) mod edges;
 pub(crate) mod end;
 pub(crate) mod head;
+pub(crate) mod index;
 pub(crate) mod items;
 pub(crate) mod links;
 pub(crate) mod reads;
+pub(crate) mod recall;
 pub(crate) mod run;
+pub(crate) mod undermined;
 
 /// The match clause requiring item `var` to be visible to the actor in parameter `$aid`.
 /// Each use in one query needs its own `tag`.
@@ -94,6 +97,15 @@ impl Params {
             query: self.query(body),
             rows: vec![self.row],
             vars: self.names,
+        }
+    }
+
+    /// A read whose `body` calls `functions`, which the query itself declares.
+    pub(crate) fn read_with(self, functions: &str, body: &str) -> Read {
+        let read = self.read(body);
+        Read {
+            query: format!("{functions}{}", read.query),
+            ..read
         }
     }
 

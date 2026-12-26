@@ -1,7 +1,7 @@
 //! `withdraw` (SPEC 4.7).
 
 use async_trait::async_trait;
-use gecko_extension_api::ledger::{ActorClass, Withdrawn, WithdrawnKind};
+use gecko_extension_api::ledger::{ActorClass, UnderminedBeliefs, Withdrawn, WithdrawnKind};
 use gecko_extension_api::{
     ActorId, EdgeId, EpistemicError, GraphReader, MemId, MissingIds, RunContext,
 };
@@ -44,7 +44,11 @@ impl Ledger {
                 call.embedding = embed(Some(embedder), &belief.text).await;
             }
         }
-        head::commit(&*self.store, &call).await
+        let mut withdrawn = head::commit(&*self.store, &call).await?;
+        if let Some((successor, _)) = &withdrawn.ended_successor {
+            withdrawn.undermined = self.undermined_by(ctx, successor).await;
+        }
+        Ok(withdrawn)
     }
 }
 
@@ -164,6 +168,7 @@ impl Attempt for Withdraw<'_> {
                 kind,
                 restored,
                 ended_successor,
+                undermined: Ok(UnderminedBeliefs::default()),
             },
         })
     }

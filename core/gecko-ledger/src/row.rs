@@ -20,6 +20,13 @@ pub(crate) fn double(doc: &Value, key: &str) -> Result<f64> {
     })
 }
 
+/// The count `key` of `doc`.
+pub(crate) fn count(doc: &Value, key: &str) -> Result<u64> {
+    doc.get(key).and_then(Value::as_u64).ok_or_else(|| {
+        EpistemicError::Storage(format!("a graph document lacks a count `{key}`: {doc}"))
+    })
+}
+
 /// The boolean `key` of `doc`.
 pub(crate) fn boolean(doc: &Value, key: &str) -> Result<bool> {
     doc.get(key).and_then(Value::as_bool).ok_or_else(|| {

@@ -72,6 +72,17 @@ pub struct BeliefPage {
     pub next_cursor: Option<String>,
 }
 
+/// Refuses to filter by one of the ledger's own relations: whether a belief has one can tell of
+/// what the reader cannot see.
+pub(crate) fn check_edge_kind(kind: Option<&str>) -> Result<()> {
+    match kind.filter(|kind| schema::is_own_relation(kind)) {
+        Some(kind) => Err(EpistemicError::InvalidInput(format!(
+            "edge_kind: `{kind}` is the ledger's own relation, not an extension's edge"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// The beliefs the scope's actor can see that match `query`, newest first by id.
 ///
 /// Its number of queries does not depend on the size of the page.
@@ -82,13 +93,7 @@ pub async fn belief_list(scope: &ReadScope<'_>, query: &BeliefQuery) -> Result<B
             "limit: a page has at most {MAX_PAGE} beliefs, not {limit}"
         )));
     }
-    if let Some(kind) = &query.edge_kind
-        && schema::is_own_relation(kind)
-    {
-        return Err(EpistemicError::InvalidInput(format!(
-            "edge_kind: `{kind}` is the ledger's own relation, not an extension's edge"
-        )));
-    }
+    check_edge_kind(query.edge_kind.as_deref())?;
     let methods: Vec<Method> = Method::ALL
         .into_iter()
         .filter(|method| {

@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use gecko_extension_api::{EdgeScope, GraphWrite};
+use gecko_extension_api::{EdgeScope, GraphReader, GraphWrite};
 
 use super::Edges;
 use crate::{Result, Store, row, tql};
@@ -30,17 +30,28 @@ async fn outdated(store: &dyn Store, edges: &Edges) -> Result<Vec<GraphWrite>> {
     if declared.is_empty() {
         return Ok(Vec::new());
     }
-    let mut stored = HashMap::new();
-    for doc in tql::edges::scopes_read().run(store).await? {
-        let scope = EdgeScope {
-            recall: row::boolean(&doc, "recall")?,
-            anomaly_queue: row::boolean(&doc, "queue")?,
-        };
-        stored.insert(row::string(&doc, "relation")?.to_owned(), scope);
-    }
+    let stored = stored(store).await?;
     Ok(declared
         .into_iter()
         .filter(|decl| stored.get(decl.relation) != Some(&decl.scope))
         .map(|decl| tql::edges::scope_op(decl.relation, decl.scope))
         .collect())
+}
+
+/// The scope stored for each relation that has one.
+pub(crate) async fn stored(
+    reader: &(impl GraphReader + ?Sized),
+) -> Result<HashMap<String, EdgeScope>> {
+    tql::edges::scopes_read()
+        .run(reader)
+        .await?
+        .iter()
+        .map(|doc| {
+            let scope = EdgeScope {
+                recall: row::boolean(doc, "recall")?,
+                anomaly_queue: row::boolean(doc, "queue")?,
+            };
+            Ok((row::string(doc, "relation")?.to_owned(), scope))
+        })
+        .collect()
 }

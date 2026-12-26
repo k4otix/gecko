@@ -10,6 +10,7 @@ mod domain_edges;
 mod linked;
 mod list;
 mod provenance;
+mod recall;
 mod receipts;
 mod runs;
 mod statuses;

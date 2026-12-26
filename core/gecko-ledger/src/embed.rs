@@ -7,7 +7,7 @@ use gecko_extension_api::{Embedder, EpistemicError, validate_vector};
 use tracing::warn;
 
 /// The width of a stored `belief-embedding`.
-const DIM: usize = 1024;
+pub(crate) const DIM: usize = 1024;
 
 /// A belief's embedding pair.
 #[derive(Debug, Clone)]

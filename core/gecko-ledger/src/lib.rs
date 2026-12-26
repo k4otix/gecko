@@ -16,8 +16,12 @@ mod draft;
 mod edges;
 mod embed;
 mod head;
+mod index;
 mod items;
 pub mod reads;
+mod recall;
+#[cfg(test)]
+mod recursion;
 mod row;
 mod schema;
 mod stored;
@@ -25,6 +29,8 @@ mod tql;
 mod writer;
 
 pub use edges::{BeliefEdgeRegistry, ExtensionFragment, RegistryError};
+pub use index::{EmbeddingRebuild, EmbeddingStatus};
+pub use recall::{MAX_CHUNKS, Thresholds};
 pub use schema::{SCHEMA, reserved_role};
 
 type Result<T> = std::result::Result<T, EpistemicError>;
@@ -43,6 +49,7 @@ pub struct Ledger {
     store: Arc<dyn Store>,
     embedder: Option<Arc<dyn Embedder>>,
     edges: edges::Edges,
+    thresholds: Thresholds,
 }
 
 impl Ledger {
@@ -52,7 +59,13 @@ impl Ledger {
             store,
             embedder,
             edges: edges::Edges::default(),
+            thresholds: Thresholds::default(),
         }
+    }
+
+    /// This ledger going by `thresholds` where it compares embeddings.
+    pub fn with_thresholds(self, thresholds: Thresholds) -> Self {
+        Self { thresholds, ..self }
     }
 
     /// This ledger with the extension edges of `registry`, which [`Ledger::init`] stores the

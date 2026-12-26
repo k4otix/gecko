@@ -4,7 +4,7 @@ use gecko_extension_api::ledger::Method;
 use gecko_extension_api::{ActorId, BeliefState, BitemporalPoint, DateTime};
 
 use super::rows::contested;
-use super::{held, holds, in_force, shows_every_item};
+use super::{by_method, held, holds, in_force, with_edge};
 use crate::reads::BeliefQuery;
 use crate::tql::{Params, Read, visible_to_actor};
 
@@ -31,20 +31,8 @@ pub(crate) fn page_read(
             None => holds("$b", "b"),
         });
     }
-    if methods.len() < Method::ALL.len() {
-        let branches: Vec<String> = methods
-            .iter()
-            .enumerate()
-            .map(|(i, _)| format!("{{ $method == $method{i}; }}"))
-            .collect();
-        for (i, method) in methods.iter().enumerate() {
-            params = params.string(&format!("method{i}"), method.as_str());
-        }
-        clauses.push_str(&format!(
-            "$b has method $method; {};\n  ",
-            branches.join(" or ")
-        ));
-    }
+    let (mut params, by_method) = by_method(params, methods);
+    clauses.push_str(&by_method);
     if let Some(state) = query.state {
         clauses.push_str(&in_state(state));
     }
@@ -68,14 +56,9 @@ pub(crate) fn page_read(
         });
     }
     if let Some(kind) = &query.edge_kind {
-        params = params.string("kind", kind);
-        clauses.push_str(&format!(
-            "not {{ not {{
-    $k isa! $kt, links ($b); let $kl = label($kt); $kl == $kind;
-    {} }}; }};
-  ",
-            shows_every_item("$k", "k")
-        ));
+        let (with_kind, with_edge) = with_edge(params, kind);
+        params = with_kind;
+        clauses.push_str(&with_edge);
     }
     if let Some(cursor) = &query.cursor {
         params = params.string("cursor", cursor);

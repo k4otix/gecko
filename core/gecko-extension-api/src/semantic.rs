@@ -137,6 +137,12 @@ pub trait Embedder: Send + Sync {
     fn is_ready(&self) -> bool {
         true
     }
+
+    /// Whether two texts that mean nearly the same get nearly the same vector. A stand-in
+    /// that hashes words says no, and nothing is then concluded from a high similarity.
+    fn is_semantic(&self) -> bool {
+        true
+    }
 }
 
 /// The smallest squared norm the cosine distance computes soundly: below it the

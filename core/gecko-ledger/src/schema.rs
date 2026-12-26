@@ -108,6 +108,7 @@ mod tests {
             ("src/tql/edges.rs", include_str!("tql/edges.rs")),
             ("src/tql/end.rs", include_str!("tql/end.rs")),
             ("src/tql/head.rs", include_str!("tql/head.rs")),
+            ("src/tql/index.rs", include_str!("tql/index.rs")),
             ("src/tql/items.rs", include_str!("tql/items.rs")),
             ("src/tql/links.rs", include_str!("tql/links.rs")),
             ("src/tql/reads.rs", include_str!("tql/reads.rs")),
@@ -135,7 +136,9 @@ mod tests {
                 include_str!("tql/reads/recalls.rs"),
             ),
             ("src/tql/reads/runs.rs", include_str!("tql/reads/runs.rs")),
+            ("src/tql/recall.rs", include_str!("tql/recall.rs")),
             ("src/tql/run.rs", include_str!("tql/run.rs")),
+            ("src/tql/undermined.rs", include_str!("tql/undermined.rs")),
         ] {
             let lines = deprecated_relation_lines(text);
             assert!(
