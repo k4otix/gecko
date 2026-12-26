@@ -1898,6 +1898,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "gecko-ledger-import"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "cyber-gecko",
+ "futures-util",
+ "gecko-engine",
+ "gecko-extension-api",
+ "gecko-ledger",
+ "gecko-semantic-index",
+ "mem-gecko",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "ulid",
+]
+
+[[package]]
 name = "gecko-mcp"
 version = "0.1.0"
 dependencies = [
