@@ -157,7 +157,7 @@ Inputs: the run the call belongs to; the call; digests, size, outcome, summary.
 |---|---|---|---|
 | 1 | the class is `host` | `InvalidInput` | host only |
 
-Effect: one observation, owned by the actor of the run. For a call made inside a playbook the host keeps it in the run's scratch and writes it in the batch of the first belief that cites it; if none does, it is never written. For a command run outside the sandbox it is written at once. Written on its own, it does not move the head.
+Effect: one observation, owned by the actor of the run. For a call made inside a playbook the host keeps it in the run's scratch and writes it in the batch of the first belief that cites it or the first rests-on that assumes it; if there is neither, it is never written. For a command run outside the sandbox it is written at once. Written on its own, it does not move the head.
 
 ### 4.4 A new belief
 
@@ -447,7 +447,7 @@ One event per ending and one per withdrawal, of all three kinds of edge.
 | Event | Contents |
 |---|---|
 | `end` | edge id; belief; successor or null; effective time or null; same-claim mark; reason; actor; run; created |
-| `withdrawal` | the withdrawn edge's id and kind; the beliefs that edge touches; reason; actor; run; created |
+| `withdrawal` | the withdrawn edge's id and kind; the items that edge touches; reason; actor; run; created |
 
 Order: `created` descending, then `end` before `withdrawal`, then edge id descending. A cursor is that triple. A belief can have several `end` events, and an ending that was withdrawn stays listed. An `end` is shown to a reader who sees the belief and the successor; a withdrawal of a contradiction to one who sees two of its claims; any other withdrawal to one who sees every item the edge touches, and only visible items are named.
 
