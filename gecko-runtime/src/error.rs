@@ -1269,6 +1269,7 @@ mod tests {
             (ConceptIdCollision, 409),
             (BeliefTierWrite, 409),
             (EntrenchmentViolation, 409),
+            (LedgerContended, 409),
             (TypeChangeReferenced, 409),
             (TypeChangeShared, 409),
             (SchemaMissing, 409),
