@@ -3,9 +3,10 @@
 
 use gecko_extension_api::ledger::Undermined::{self, Expired, Refuted};
 use gecko_extension_api::ledger::{CallOutcome, Method};
+use gecko_extension_api::{GraphStore, GraphWrite};
 use gecko_ledger::reads::BeliefQuery;
 
-use crate::common::seed::{Belief, CREATED, by};
+use crate::common::seed::{Belief, CREATED, Row, by};
 use crate::common::{RUN_TIME, at, with_ledger};
 use crate::views::{History, READER, by_id, card, whole_page};
 
@@ -218,6 +219,37 @@ async fn undermined_follows_the_direct_supports() {
         assert_eq!(as_stranger[id].undermined, Some(Refuted));
         assert_eq!(card(db, "stranger", id).await.row, as_stranger[id]);
         assert_eq!(card(db, READER, id).await.row, rows[id]);
+    })
+    .await;
+}
+
+/// catches: a belief told as undermined by what a recall it drew on returned, which it neither
+/// cites nor rests on.
+#[tokio::test]
+async fn what_a_recall_returned_undermines_nothing() {
+    with_ledger(async |db| {
+        let mut h = History::default();
+        h.beliefs(&["retracted"]);
+        h.end("retracted", None);
+        dependent(&mut h, "drew on a recall");
+        h.rows.push(Row::Retrieval {
+            id: "recall",
+            by: by("dependent"),
+            surfaced: &["retracted"],
+        });
+        db.seed(&h.rows).await;
+        let link = GraphWrite::plain(
+            "match $b isa belief, has concept-id \"drew on a recall\";
+               $r isa retrieval-event, has concept-id \"recall\";
+             insert informs-synthesis (synthesized: $b, retrieval: $r);",
+        );
+        db.store
+            .write(&[link.expecting(1)])
+            .await
+            .expect("link the belief to the recall");
+
+        let rows = by_id(db, READER, &dependents()).await;
+        assert_eq!(rows["drew on a recall"].undermined, None);
     })
     .await;
 }
