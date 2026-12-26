@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use gecko_extension_api::ledger::{EdgedEnd, Ended};
 use gecko_extension_api::{EpistemicError, MemId};
 
 use crate::cases::{Failure, Taken, Trace, Walk};
@@ -9,7 +10,7 @@ use crate::common::Db;
 use crate::coverage::Coverage;
 use crate::harness::{Dial, Live, reading, unexpected};
 use crate::instants::Instants;
-use crate::model::{Model, Reply};
+use crate::model::{CONCEPT, Model, Op, Reply};
 use crate::ops::{Plan, READERS};
 use crate::shipped::Shipped;
 use crate::subset::{Breach, confine};
@@ -105,6 +106,7 @@ pub async fn compare(
             ledger.apply(&taken.step).await,
         );
         compare_acceptance(&mut shipped, &mut ledger, &taken, answers)?;
+        compare_carried(&shipped, &ledger, &walk.model, &taken).await?;
         let times = Instants::after(&taken, &walk.model);
         compare_beliefs(&shipped, &ledger, &walk.model, &times, tally).await?;
     }
@@ -134,9 +136,10 @@ fn compare_acceptance(
         ))
     };
     let (old, new) = match (&taken.outcome, answers) {
-        (_, (Err(e), _) | (_, Err(e))) if !is_refusal(&e) => {
+        (_, (Err(e), _)) if !is_refusal(&e) && !lacks_a_player(&taken.step.op, &e) => {
             return Err(unexpected("the last step", &e));
         }
+        (_, (_, Err(e))) if !is_refusal(&e) => return Err(unexpected("the last step", &e)),
         (Ok(_), (Ok(old), Ok(new))) => (old, new),
         (Err(_), (Err(_), Err(_))) => return Ok(()),
         (_, answers) => return Err(differ(&answers)),
@@ -161,6 +164,36 @@ fn compare_acceptance(
     Ok(())
 }
 
+/// Requires both stores and the model to have given a new belief the same extension edges and
+/// assumptions, which later steps turn on.
+async fn compare_carried(
+    shipped: &Shipped,
+    ledger: &Live,
+    model: &Model,
+    taken: &Taken,
+) -> Result<(), Failure> {
+    let new = match &taken.outcome {
+        Ok(Reply::Asserted(new)) => new,
+        Ok(Reply::Ended(Ended {
+            successor: Some(new),
+            ..
+        })) => new,
+        _ => return Ok(()),
+    };
+    let expected = (model.beliefs[new].relations.clone(), model.assumptions(new));
+    let old = shipped.carried(new).await?;
+    let assumed = ledger.assumptions(new).await?.into_iter().map(|(id, _)| id);
+    let assumed = ledger.ids.models(&assumed.collect::<Vec<_>>())?;
+    let stored = (ledger.relations(new).await?, assumed);
+    if old == expected && stored == expected {
+        return Ok(());
+    }
+    Err(Failure::Mismatch(format!(
+        "the extension edges and assumptions of {new}\n  the shipped store: {old:?}\n  \
+         the ledger: {stored:?}\n  the model: {expected:?}"
+    )))
+}
+
 /// Whether `err` says that the caller may not do this, not that something broke.
 fn is_refusal(err: &EpistemicError) -> bool {
     matches!(
@@ -170,6 +203,18 @@ fn is_refusal(err: &EpistemicError) -> bool {
             | EpistemicError::EntrenchmentViolation(_)
             | EpistemicError::Refused { .. }
     )
+}
+
+/// Whether `err` is how the shipped store, which has no refusal for it, says that `op` links
+/// a concept that does not exist.
+fn lacks_a_player(op: &Op, err: &EpistemicError) -> bool {
+    let written = match op {
+        Op::AssertWithEdges(_, written) | Op::EndWithEdges(EdgedEnd { written, .. }) => written,
+        _ => return false,
+    };
+    let mut players = written.iter().flat_map(|edge| &edge.players);
+    matches!(err, EpistemicError::Storage(message) if message.starts_with("belief edge "))
+        && players.any(|(_, key)| *key != CONCEPT.into())
 }
 
 /// Requires the same beliefs of both stores and the model at each instant, of all there

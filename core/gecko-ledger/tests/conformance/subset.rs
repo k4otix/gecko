@@ -6,15 +6,8 @@
 //! windows are single (2), visibilities are the ledger's two (4), one clock serves both
 //! stores (5), there are no predictions (9), and `same_claim` stands for both flags of a
 //! shipped `Carry` (11).
-//!
-//! # The forms with extension edges
-//!
-//! `assert_belief_with_edges` and `supersede_belief_with_edges`, which 7.2 maps to
-//! `assert_with_edges` and `end_with_edges`, are not compared. To add them: give them
-//! operations in `model::Op` and `ops`, which makes the matches here and in
-//! `Shipped::apply` incomplete, and rows in [`goals`].
 
-use gecko_extension_api::ledger::{ActorClass, CallOutcome, Draft, EndRequest, Method};
+use gecko_extension_api::ledger::{ActorClass, CallOutcome, Draft, EdgedEnd, EndRequest, Method};
 use gecko_extension_api::{DerivationMethod, MemId};
 
 use crate::coverage::{self, Goal, OpKind};
@@ -37,6 +30,9 @@ pub enum Breach {
     SecondStart,
     /// 1: observations do not exist there, so nothing rests on one.
     AssumedObservation,
+    /// 1: a form with extension edges writes at least one with a new belief, and has a
+    /// successor to carry them.
+    NothingToCarry,
     /// 3: a human's belief names no method.
     MissingMethod,
     /// 6: the host's class has no shipped policy.
@@ -55,10 +51,11 @@ pub enum Breach {
 
 impl Breach {
     /// Those for which the whole step is left out.
-    pub const DROPS: [Self; 9] = [
+    pub const DROPS: [Self; 10] = [
         Self::Withdrawal,
         Self::EndWithoutSuccessor,
         Self::AssumedObservation,
+        Self::NothingToCarry,
         Self::MissingMethod,
         Self::HostClass,
         Self::AgentsMethod,
@@ -88,13 +85,12 @@ pub fn confine(mut step: Step, model: &Model) -> Result<(Step, Vec<Breach>), Bre
     match &mut step.op {
         Op::HostCall(_) | Op::Observe | Op::Contest(_) => {}
         Op::Withdraw(_) => return Err(Breach::Withdrawal),
-        Op::Assert(draft) => {
-            confine_method(run, draft)?;
-            refuse_anomalies(model, &draft.evidence)?;
-            if cut(&mut draft.evidence, |id| idle(model, run, id)) {
-                cuts.push(Breach::IdleObservation);
-            }
-            cuts.extend(cut_repeated_receipts(model, draft));
+        Op::AssertWithEdges(_, edges) if edges.is_empty() => return Err(Breach::NothingToCarry),
+        Op::EndWithEdges(EdgedEnd { end, .. }) if end.successor.is_none() => {
+            return Err(Breach::NothingToCarry);
+        }
+        Op::Assert(draft) | Op::AssertWithEdges(draft, _) => {
+            cuts.extend(confine_draft(run, draft, model)?);
         }
         Op::End(EndRequest {
             successor: None,
@@ -106,25 +102,21 @@ pub fn confine(mut step: Step, model: &Model) -> Result<(Step, Vec<Breach>), Bre
                 return Err(Breach::EndWithoutSuccessor);
             }
         }
-        Op::End(EndRequest {
-            successor: Some(draft),
-            effective_at,
-            max_tier,
-            ..
-        }) => {
-            confine_method(run, draft)?;
-            if cut(&mut draft.evidence, |id| !receipt(model, run, id)) {
-                cuts.push(Breach::SuccessorEvidence);
+        Op::End(request) => {
+            if let Some(draft) = &mut request.successor {
+                confine_method(run, draft)?;
+                if cut(&mut draft.evidence, |id| !receipt(model, run, id)) {
+                    cuts.push(Breach::SuccessorEvidence);
+                }
+                cuts.extend(cut_repeated_receipts(model, draft));
             }
-            cuts.extend(cut_repeated_receipts(model, draft));
-            if max_tier.take().is_some() {
-                cuts.push(Breach::SuccessorCap);
+            cuts.extend(confine_supersede(request));
+        }
+        Op::EndWithEdges(EdgedEnd { end, .. }) => {
+            if let Some(draft) = &mut end.successor {
+                cuts.extend(confine_draft(run, draft, model)?);
             }
-            if effective_at.is_some() && draft.valid_from.is_some_and(|f| Some(f) != *effective_at)
-            {
-                draft.valid_from = None;
-                cuts.push(Breach::SecondStart);
-            }
+            cuts.extend(confine_supersede(end));
         }
         Op::RestsOn {
             resting,
@@ -151,6 +143,30 @@ pub fn confine(mut step: Step, model: &Model) -> Result<(Step, Vec<Breach>), Bre
         }
     }
     Ok((step, cuts))
+}
+
+/// Confines a draft whose evidence the shipped store takes too.
+fn confine_draft(run: Run, draft: &mut Draft, model: &Model) -> Result<Vec<Breach>, Breach> {
+    confine_method(run, draft)?;
+    refuse_anomalies(model, &draft.evidence)?;
+    let idle = cut(&mut draft.evidence, |id| idle(model, run, id));
+    let idle = idle.then_some(Breach::IdleObservation).into_iter();
+    Ok(idle.chain(cut_repeated_receipts(model, draft)).collect())
+}
+
+/// Cuts from an end with a successor what no supersede can say.
+fn confine_supersede(request: &mut EndRequest) -> Vec<Breach> {
+    let mut cuts = Vec::new();
+    if request.max_tier.take().is_some() {
+        cuts.push(Breach::SuccessorCap);
+    }
+    if let (Some(at), Some(draft)) = (request.effective_at, &mut request.successor)
+        && draft.valid_from.is_some_and(|from| from != at)
+    {
+        draft.valid_from = None;
+        cuts.push(Breach::SecondStart);
+    }
+    cuts
 }
 
 fn confine_method(run: Run, draft: &Draft) -> Result<(), Breach> {
@@ -240,6 +256,9 @@ pub fn goals() -> Vec<Goal> {
                 | Situation::WithdrawalUndermines
                 | Situation::HiddenClaimWithdrawn
                 | Situation::DependentsLost
+                | Situation::NoEdgeToWrite
+                | Situation::WithdrawalOfEdged
+                | Situation::WithdrawnAssumptionLeft
         ),
     });
     goals
@@ -247,15 +266,11 @@ pub fn goals() -> Vec<Goal> {
 
 fn outside(op: OpKind, rule: Option<Rule>) -> bool {
     use Rule::{
-        AboveAgentCap, AgentNamesNoMethod, DistinctEvidence, EvidenceNotFound, HumanNamesAMethod,
-        SuccessorStartsAtEffectiveTime,
+        AboveAgentCap, AgentNamesNoMethod, HumanNamesAMethod, SuccessorStartsAtEffectiveTime,
     };
     match (op, rule) {
         (OpKind::Withdraw, _) | (_, Some(HumanNamesAMethod | AgentNamesNoMethod)) => true,
-        (OpKind::End, Some(rule)) => matches!(
-            rule,
-            SuccessorStartsAtEffectiveTime | DistinctEvidence | EvidenceNotFound
-        ),
+        (OpKind::End, Some(rule)) => matches!(rule, SuccessorStartsAtEffectiveTime),
         (OpKind::RestsOn, Some(rule)) => rule == AboveAgentCap,
         _ => false,
     }

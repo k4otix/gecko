@@ -3,29 +3,38 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use gecko_engine::db::CORE_SCHEMA;
 use gecko_engine::db::graph_store::RouterGraphStore;
-use gecko_extension_api::ledger::{self, ActorClass, Audience, Draft, EndRequest, Tier};
+use gecko_extension_api::ledger::{self, ActorClass, Audience, Draft, EdgedEnd, EndRequest, Tier};
 use gecko_extension_api::{
-    BeliefDraft, Carry, DerivationMethod, Entrenchment, EpisodeDraft, EpistemicError,
-    EpistemicWriter, GraphValue, MemId, RunContext, SupersedeMode, Visibility, WritePolicy,
+    BeliefDraft, BeliefEdgeWriter, Carry, DerivationMethod, Entrenchment, EpisodeDraft,
+    EpistemicError, EpistemicWriter, GeckoExtension, GraphReader, GraphValue, MemId, SupersedeMode,
+    Visibility, WritePolicy,
 };
-use mem_gecko::MemWriter;
+use mem_gecko::{BeliefEdgeRegistry, ExtensionFragment, MemGecko, MemWriter};
 
 use crate::batched;
 use crate::cases::Failure;
 use crate::common::Db;
-use crate::harness::{Dial, Ids, Runs, clear, unexpected};
+use crate::common::extension::PAIR;
+use crate::harness::{self, Dial, Ids, Runs, clear, unexpected};
 use crate::model::{Model, Op, Step, T};
 use crate::subset;
 
 /// One sequence's shipped store.
 pub struct Shipped {
     store: Arc<RouterGraphStore>,
-    human: MemWriter,
-    agent: MemWriter,
+    human: Writer,
+    agent: Writer,
     pub ids: Ids,
     clock: Arc<Dial>,
     runs: Runs,
+}
+
+/// The two writers of one class.
+struct Writer {
+    plain: Arc<MemWriter>,
+    edges: Arc<dyn BeliefEdgeWriter>,
 }
 
 /// The new item of an accepted call; `None` for a call that writes none.
@@ -36,10 +45,25 @@ impl Shipped {
     pub async fn start(db: &Db, clock: Arc<Dial>) -> Self {
         clear(db).await;
         let store = db.store_with_clock(clock.clone()).await;
+        let fragment = ExtensionFragment {
+            name: PAIR.name,
+            schema: PAIR.schema,
+            decls: PAIR.decls,
+        };
+        let registry =
+            BeliefEdgeRegistry::build(CORE_SCHEMA, MemGecko::new().schema(), &[fragment])
+                .expect("the shipped registry accepts the extension");
         let writer = |policy| {
-            MemWriter::without_embedder(store.clone())
+            let plain = MemWriter::without_embedder(store.clone())
                 .with_clock(clock.clone())
                 .with_write_policy(policy)
+                .with_belief_edges(registry.clone());
+            let plain = Arc::new(plain);
+            let edges = plain.edge_writer_for(PAIR.name);
+            Writer {
+                edges: edges.expect("the extension declares edges"),
+                plain,
+            }
         };
         Self {
             human: writer(WritePolicy::Unrestricted),
@@ -56,15 +80,20 @@ impl Shipped {
     pub async fn apply(&mut self, step: &Step, before: &Model) -> Result<Written, EpistemicError> {
         self.clock.set(step.stamp);
         let ctx = &self.runs.context(step.run, step.time);
-        let writer = match step.run.class {
+        let Writer { plain, edges } = match step.run.class {
             ActorClass::Human => &self.human,
             ActorClass::Agent => &self.agent,
             ActorClass::Host => unreachable!("not in the subset"),
         };
         let ids = &self.ids;
         let method = |draft: &Draft| subset::method(step, draft, before);
+        // An observation has no counterpart: its receipt decides the method alone.
+        let evidence = |draft: &Draft| -> Vec<MemId> {
+            let evidence = draft.evidence.iter();
+            let evidence = evidence.filter(|id| !before.observations.contains_key(*id));
+            evidence.map(|id| ids.store(id)).collect()
+        };
         Ok(match &step.op {
-            // An observation has no counterpart: its receipt decides the method alone.
             Op::HostCall(_) => None,
             Op::Observe => {
                 let episode = EpisodeDraft {
@@ -72,15 +101,19 @@ impl Shipped {
                     event_time: step.time,
                     ingest_time: step.time,
                 };
-                Some(writer.observe(ctx, episode).await?)
+                Some(plain.observe(ctx, episode).await?)
             }
             Op::Assert(draft) => {
-                let evidence = draft.evidence.iter();
-                let evidence = evidence.filter(|id| !before.observations.contains_key(*id));
-                let evidence: Vec<MemId> = evidence.map(|id| ids.store(id)).collect();
                 let new = belief(draft, draft.valid_from);
-                let method = method(draft);
-                Some(writer.assert_belief(ctx, new, &evidence, method).await?)
+                let (evidence, method) = (evidence(draft), method(draft));
+                let written = plain.assert_belief(ctx, new, &evidence, method);
+                Some(written.await?)
+            }
+            Op::AssertWithEdges(draft, written) => {
+                let new = belief(draft, draft.valid_from);
+                let (evidence, method) = (evidence(draft), method(draft));
+                let written = edges.assert_belief_with_edges(ctx, new, &evidence, method, written);
+                Some(written.await?)
             }
             Op::End(EndRequest {
                 id,
@@ -89,24 +122,86 @@ impl Shipped {
                 ..
             }) => {
                 let cap = max_tier.map(tier);
-                let report = writer.retract_committed(ctx, ids.store(id), None, cap);
+                let report = plain.retract_committed(ctx, ids.store(id), None, cap);
                 report.await?.radius?;
                 None
             }
-            Op::End(request) => Some(supersede(writer, ctx, ids, step, request, method).await?),
-            Op::Contest(claims) => Some(writer.contest(ctx, &ids.stores(claims)).await?.0.into()),
+            Op::End(request) => {
+                let Superseding { draft, mode, new } = superseding(step, request);
+                let carry = Carry {
+                    assumptions: request.same_claim,
+                    same_claim: request.same_claim,
+                };
+                let (old, method) = (ids.store(&request.id), Some(method(draft)));
+                let written = plain.supersede_with(ctx, old, new, REASON, mode, method, carry);
+                Some(written.await?.id)
+            }
+            Op::EndWithEdges(EdgedEnd {
+                end,
+                written,
+                dropped,
+                keep_others,
+                keep_assumptions,
+            }) => {
+                assert!(!keep_others, "the shipped store cannot be asked for this");
+                let Superseding { draft, mode, new } = superseding(step, end);
+                let carry = Carry {
+                    assumptions: end.same_claim || *keep_assumptions,
+                    same_claim: end.same_claim,
+                };
+                let dropped: Vec<&str> = dropped.iter().map(String::as_str).collect();
+                let evidence = evidence(draft);
+                let written = edges.supersede_belief_with_edges(
+                    ctx,
+                    ids.store(&end.id),
+                    new,
+                    REASON,
+                    mode,
+                    method(draft),
+                    &evidence,
+                    written,
+                    &dropped,
+                    carry,
+                );
+                Some(written.await?.id)
+            }
+            Op::Contest(claims) => Some(plain.contest(ctx, &ids.stores(claims)).await?.0.into()),
             Op::RestsOn {
                 resting,
                 assumptions,
             } => {
                 let assumptions = ids.stores(assumptions);
-                writer
+                plain
                     .rests_on(ctx, ids.store(resting), &assumptions)
                     .await?;
                 None
             }
             Op::Withdraw(_) => unreachable!("not in the subset"),
         })
+    }
+
+    /// The relations of the extension edges of belief `id`, and what it assumes, in the
+    /// model's ids.
+    pub async fn carried(
+        &self,
+        id: &MemId,
+    ) -> Result<(BTreeSet<String>, BTreeSet<MemId>), Failure> {
+        let id = self.ids.store(id);
+        let query = "given $id: string;
+             match $b isa belief, has concept-id == $id;
+               rests-on (resting: $b, assumption: $a); $a has concept-id $assumption;
+             distinct;
+             fetch { \"assumption\": $assumption };";
+        let (vars, row) = (["id".into()], [id.as_str().into()]);
+        let docs = self.store.read(query, &vars, &row).await;
+        let docs = docs.map_err(|e| unexpected("the read of a belief's assumptions", &e))?;
+        let assumed = docs
+            .iter()
+            .map(|doc| MemId::new(doc["assumption"].as_str().expect("an id")));
+        // Two edges can assume one item.
+        let assumed: BTreeSet<MemId> = assumed.collect();
+        let assumed = self.ids.models(&Vec::from_iter(assumed))?;
+        Ok((harness::relations(&*self.store, &id).await?, assumed))
     }
 
     /// Every belief that the stored function `held-as-of` says held at each of `pairs`,
@@ -161,14 +256,16 @@ impl Shipped {
     }
 }
 
-async fn supersede(
-    writer: &MemWriter,
-    ctx: &RunContext,
-    ids: &Ids,
-    step: &Step,
-    request: &EndRequest,
-    method: impl Fn(&Draft) -> DerivationMethod,
-) -> Result<MemId, EpistemicError> {
+const REASON: &str = "a reason";
+
+/// The shipped terms of an end with a successor.
+struct Superseding<'a> {
+    draft: &'a Draft,
+    mode: SupersedeMode,
+    new: BeliefDraft,
+}
+
+fn superseding<'a>(step: &Step, request: &'a EndRequest) -> Superseding<'a> {
     let draft = request.successor.as_ref().expect("a successor");
     let (mode, valid_from) = match request.effective_at {
         None => (SupersedeMode::Correction, draft.valid_from),
@@ -178,21 +275,11 @@ async fn supersede(
         }
         Some(at) => (SupersedeMode::WorldChange, Some(at)),
     };
-    let superseded = writer
-        .supersede_with(
-            ctx,
-            ids.store(&request.id),
-            belief(draft, valid_from),
-            "a reason",
-            mode,
-            Some(method(draft)),
-            Carry {
-                assumptions: request.same_claim,
-                same_claim: request.same_claim,
-            },
-        )
-        .await?;
-    Ok(superseded.id)
+    Superseding {
+        draft,
+        mode,
+        new: belief(draft, valid_from),
+    }
 }
 
 fn belief(draft: &Draft, valid_from: Option<T>) -> BeliefDraft {

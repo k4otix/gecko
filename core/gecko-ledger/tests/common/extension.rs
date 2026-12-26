@@ -119,6 +119,18 @@ pub const OTHER: Extension = Extension {
     decls: &[plain("other-mark")],
 };
 
+/// Declares two relations alike, so that a belief can carry both, either or none. Each
+/// memory store of the tests accepts it.
+pub const PAIR: Extension = Extension {
+    name: "pair",
+    schema: "define
+  relation mark, relates claim, relates about;
+  relation tick, relates claim, relates about;
+  belief plays mark:claim, plays tick:claim;
+  concept plays mark:about, plays tick:about;",
+    decls: &[plain("mark"), plain("tick")],
+};
+
 /// Another version of [`PROBE`]'s declarations, naming a key that several targets share.
 pub const GROUPED: Extension = Extension {
     name: "probe",

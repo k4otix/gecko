@@ -10,13 +10,13 @@
 use std::ops::RangeInclusive;
 
 use chrono::{Duration, TimeZone, Utc};
-use gecko_extension_api::MemId;
 use gecko_extension_api::ledger::{
-    ActorClass, Audience, CallOutcome, Draft, EndRequest, Method, Tier,
+    ActorClass, Audience, CallOutcome, Draft, EdgedEnd, EndRequest, Method, Tier,
 };
+use gecko_extension_api::{BeliefEdge, MemId};
 use proptest::prelude::*;
 
-use crate::model::{Link, Model, Op, Refusal, Reply, Rule, Run, Step, T, UNIT};
+use crate::model::{CONCEPT, Link, Model, Op, RELATIONS, Refusal, Reply, Rule, Run, Step, T, UNIT};
 
 const fn run(id: &'static str, actor: &'static str, class: ActorClass) -> Run {
     Run { id, actor, class }
@@ -109,17 +109,52 @@ pub struct DraftPlan {
     pub visibility: Option<Audience>,
 }
 
+/// What is wrong with the edges of a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flaw {
+    /// None is written.
+    Missing,
+    /// One is of a relation nobody declares.
+    Undeclared,
+    /// One links a concept that does not exist.
+    UnknownConcept,
+    /// A relation is dropped twice.
+    DroppedTwice,
+    /// A relation is dropped and written.
+    DroppedAndWritten,
+    /// An edge of the ended belief is neither written nor dropped.
+    Lost,
+}
+
+/// The extension edges of a request.
+#[derive(Debug, Clone)]
+pub struct EdgePlan {
+    /// Which of [`RELATIONS`] to write. An assert writes at least the first.
+    pub written: [bool; RELATIONS.len()],
+    pub flaw: Option<Flaw>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EndPlan {
+    pub target: Pick,
+    pub successor: Option<DraftPlan>,
+    pub when: Option<When>,
+    pub same_claim: bool,
+    pub max_tier: Option<Tier>,
+}
+
 #[derive(Debug, Clone)]
 pub enum OpPlan {
     HostCall(CallOutcome),
     Observe,
     Assert(DraftPlan),
-    End {
-        target: Pick,
-        successor: Option<DraftPlan>,
-        when: Option<When>,
-        same_claim: bool,
-        max_tier: Option<Tier>,
+    AssertWithEdges(DraftPlan, EdgePlan),
+    End(EndPlan),
+    /// Every edge of the ended belief that is not written is dropped.
+    EndWithEdges {
+        end: EndPlan,
+        edges: EdgePlan,
+        keep_assumptions: bool,
     },
     Withdraw(EdgePick),
     Contest {
@@ -170,6 +205,14 @@ struct Resolver<'a> {
     time: T,
 }
 
+fn edge(relation: &str, concept: &str) -> BeliefEdge {
+    BeliefEdge {
+        relation: relation.into(),
+        players: vec![("about".into(), concept.into())],
+        attrs: vec![],
+    }
+}
+
 fn nth<X: Clone>(candidates: &[X], i: usize) -> Option<X> {
     (!candidates.is_empty()).then(|| candidates[i % candidates.len()].clone())
 }
@@ -181,41 +224,56 @@ impl Resolver<'_> {
             OpPlan::HostCall(outcome) => Op::HostCall(*outcome),
             OpPlan::Observe => Op::Observe,
             OpPlan::Assert(draft) => Op::Assert(self.draft(draft, self.time, None)),
-            OpPlan::End {
-                target,
-                successor,
-                when,
-                same_claim,
-                max_tier,
+            OpPlan::AssertWithEdges(draft, edges) => {
+                let mut written = self.edges(edges);
+                if written.is_empty() && edges.flaw != Some(Flaw::Missing) {
+                    written.push(edge(RELATIONS[0], CONCEPT));
+                }
+                Op::AssertWithEdges(self.draft(draft, self.time, None), written)
+            }
+            OpPlan::End(end) => {
+                // Only the owning extension may replace a belief with edges.
+                let plain = |b: &MemId| {
+                    end.successor.is_none() || self.model.beliefs[b].relations.is_empty()
+                };
+                Op::End(self.end(end, plain)?)
+            }
+            OpPlan::EndWithEdges {
+                end,
+                edges,
+                keep_assumptions,
             } => {
-                let id = self.find(*target, |b| self.within_cap(b) && self.unended(b), &[])?;
-                let old = self.model.beliefs.get(&id);
-                let effective_at = when.map(|when| {
-                    let (start, end) =
-                        old.map_or((self.time, None), |b| (b.valid_from, b.valid_to));
-                    match when {
-                        When::Now => self.time,
-                        When::AtStart => start,
-                        When::Inside(s) => {
-                            let t = start + Duration::seconds(s);
-                            if end.is_none_or(|end| t < end) {
-                                t
-                            } else {
-                                start
-                            }
-                        }
-                        When::Outside => end.unwrap_or(start - UNIT),
+                let carries = |b: &MemId| {
+                    edges.flaw != Some(Flaw::Lost) || !self.model.beliefs[b].relations.is_empty()
+                };
+                let end = self.end(end, carries)?;
+                let mut written = self.edges(edges);
+                let old = self.model.beliefs.get(&end.id);
+                let mut dropped = Vec::from_iter(old.into_iter().flat_map(|b| b.relations.clone()));
+                dropped.retain(|r| written.iter().all(|e| e.relation != *r));
+                match edges.flaw {
+                    Some(Flaw::DroppedTwice) => {
+                        written.retain(|e| e.relation != RELATIONS[0]);
+                        dropped = vec![RELATIONS[0].to_string(); 2];
                     }
-                });
-                let start = effective_at.unwrap_or(self.time);
-                let tier = old.map(|b| b.method.tier());
-                Op::End(EndRequest {
-                    id,
-                    successor: successor.as_ref().map(|d| self.draft(d, start, tier)),
-                    effective_at,
-                    same_claim: *same_claim,
-                    reason: Some(format!("reason {}", self.model.edges.len())),
-                    max_tier: *max_tier,
+                    Some(Flaw::DroppedAndWritten) => {
+                        written.push(edge(RELATIONS[0], CONCEPT));
+                        dropped.push(RELATIONS[0].to_string());
+                    }
+                    Some(Flaw::Lost) => {
+                        dropped.clear();
+                        let carried = |r: &str| old.is_some_and(|b| b.relations.contains(r));
+                        written.retain(|e| !carried(&e.relation));
+                    }
+                    _ => {}
+                }
+                Op::EndWithEdges(EdgedEnd {
+                    end,
+                    written,
+                    dropped,
+                    // It writes edges the caller could also name.
+                    keep_others: false,
+                    keep_assumptions: *keep_assumptions,
                 })
             }
             OpPlan::Withdraw(pick) => Op::Withdraw(self.edge(*pick)?),
@@ -247,6 +305,53 @@ impl Resolver<'_> {
                 }
             }
         })
+    }
+
+    /// The request of `plan` for a belief that also `fits`, if the plan asks for one that does.
+    fn end(&self, plan: &EndPlan, fits: impl Fn(&MemId) -> bool) -> Option<EndRequest> {
+        let fits = |b: &MemId| self.within_cap(b) && self.unended(b) && fits(b);
+        let id = self.find(plan.target, fits, &[])?;
+        let old = self.model.beliefs.get(&id);
+        let effective_at = plan.when.map(|when| {
+            let (start, end) = old.map_or((self.time, None), |b| (b.valid_from, b.valid_to));
+            match when {
+                When::Now => self.time,
+                When::AtStart => start,
+                When::Inside(s) => {
+                    let t = start + Duration::seconds(s);
+                    if end.is_none_or(|end| t < end) {
+                        t
+                    } else {
+                        start
+                    }
+                }
+                When::Outside => end.unwrap_or(start - UNIT),
+            }
+        });
+        let start = effective_at.unwrap_or(self.time);
+        let tier = old.map(|b| b.method.tier());
+        let successor = plan.successor.as_ref();
+        Some(EndRequest {
+            id,
+            successor: successor.map(|d| self.draft(d, start, tier)),
+            effective_at,
+            same_claim: plan.same_claim,
+            reason: Some(format!("reason {}", self.model.edges.len())),
+            max_tier: plan.max_tier,
+        })
+    }
+
+    /// The edges `plan` writes, with its flaw when that is one of theirs.
+    fn edges(&self, plan: &EdgePlan) -> Vec<BeliefEdge> {
+        let written = RELATIONS.iter().zip(plan.written).filter(|(_, w)| *w);
+        let mut edges: Vec<BeliefEdge> = written.map(|(r, _)| edge(r, CONCEPT)).collect();
+        match plan.flaw {
+            Some(Flaw::Missing) => edges.clear(),
+            Some(Flaw::Undeclared) => edges.push(edge("undeclared", CONCEPT)),
+            Some(Flaw::UnknownConcept) => edges.push(edge(RELATIONS[1], MISSING)),
+            _ => {}
+        }
+        edges
     }
 
     /// A shared belief, on a receipt when the run has one.
@@ -430,7 +535,7 @@ fn cited() -> impl Strategy<Value = Pick> {
     ]
 }
 
-fn edge() -> impl Strategy<Value = EdgePick> {
+fn withdrawable() -> impl Strategy<Value = EdgePick> {
     prop_oneof![
         12 => index().prop_map(EdgePick::Fit),
         5 => index().prop_map(EdgePick::Barred),
@@ -450,7 +555,7 @@ fn confidence() -> impl Strategy<Value = Option<f64>> {
         12 => Just(None),
         12 => Just(Some(0.5)),
         1 => Just(Some(0.0)),
-        2 => Just(Some(1.0)),
+        3 => Just(Some(1.0)),
         1 => proptest::sample::select(vec![Some(-0.1), Some(1.1)]),
     ]
 }
@@ -462,7 +567,7 @@ fn draft() -> impl Strategy<Value = DraftPlan> {
         prop::bool::weighted(0.85),
         confidence(),
         prop::collection::vec(cited(), 0..=3),
-        prop::bool::weighted(0.03),
+        prop::bool::weighted(0.05),
         prop::option::weighted(0.3, -8i64..=8),
         prop::option::weighted(0.3, prop_oneof![10 => 1i64..=12, 1 => -1i64..=0]),
         prop::option::weighted(
@@ -506,10 +611,11 @@ fn when() -> impl Strategy<Value = When> {
     ]
 }
 
-fn end() -> impl Strategy<Value = OpPlan> {
+/// An end that has a successor with probability `replacing`.
+fn end(replacing: f64) -> impl Strategy<Value = EndPlan> {
     (
         target(),
-        prop::option::weighted(0.6, draft()),
+        prop::option::weighted(replacing, draft()),
         prop::option::weighted(0.4, when()),
         prop::bool::weighted(0.5),
         // Asks for the mark even where it is not allowed.
@@ -532,7 +638,7 @@ fn end() -> impl Strategy<Value = OpPlan> {
                     draft.from = draft.from.map(|_| 0);
                 }
                 let allowed = successor.is_some() && when.is_none();
-                OpPlan::End {
+                EndPlan {
                     target,
                     successor,
                     when,
@@ -541,6 +647,20 @@ fn end() -> impl Strategy<Value = OpPlan> {
                 }
             },
         )
+}
+
+fn edges() -> impl Strategy<Value = EdgePlan> {
+    let flaw = proptest::sample::select(vec![
+        Flaw::Missing,
+        Flaw::Undeclared,
+        Flaw::UnknownConcept,
+        Flaw::DroppedTwice,
+        Flaw::DroppedAndWritten,
+        Flaw::Lost,
+        Flaw::Lost,
+    ]);
+    (any::<[bool; 2]>(), prop::option::weighted(0.3, flaw))
+        .prop_map(|(written, flaw)| EdgePlan { written, flaw })
 }
 
 fn contest() -> impl Strategy<Value = OpPlan> {
@@ -595,18 +715,26 @@ pub fn sequence(len: RangeInclusive<usize>) -> impl Strategy<Value = Vec<Plan>> 
         3 => draft().prop_map(OpPlan::Assert),
         2 => outcome().prop_map(OpPlan::HostCall),
     ];
-    let any = prop_oneof![
+    let step = prop_oneof![
         4 => draft().prop_map(OpPlan::Assert),
         2 => outcome().prop_map(OpPlan::HostCall),
         1 => Just(OpPlan::Observe),
-        6 => end(),
-        4 => edge().prop_map(OpPlan::Withdraw),
+        6 => end(0.6).prop_map(OpPlan::End),
+        2 => (draft(), edges()).prop_map(|(draft, edges)| OpPlan::AssertWithEdges(draft, edges)),
+        4 => (end(0.97), edges(), any::<bool>()).prop_map(|(end, edges, keep_assumptions)| {
+            OpPlan::EndWithEdges {
+                end,
+                edges,
+                keep_assumptions,
+            }
+        }),
+        4 => withdrawable().prop_map(OpPlan::Withdraw),
         2 => contest(),
         4 => rests_on(),
     ];
     (
         prop::collection::vec(plan(opening), 3..=5),
-        prop::collection::vec(plan(any), len),
+        prop::collection::vec(plan(step), len),
     )
         .prop_map(|(mut opening, rest)| {
             opening.extend(rest);

@@ -28,6 +28,10 @@ pub const REPLAYED: usize = 400;
 /// How long a failing case is made smaller before it is reported.
 const SHRINKING: Duration = Duration::from_secs(60);
 
+/// The stack of a thread that runs cases. Unoptimized, one comparison's nested futures take
+/// more than the default.
+const STACK: usize = 8 << 20;
+
 /// The steps of case `case`.
 pub fn steps_of(case: usize) -> Vec<Plan> {
     let mut runner = TestRunner::new(Config {
@@ -210,13 +214,15 @@ impl Queue<'_> {
         };
         std::thread::scope(|scope| {
             for _ in 0..threads {
-                scope.spawn(|| {
+                let run = || {
                     tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
                         .expect("a runtime")
                         .block_on(work(&queue));
-                });
+                };
+                let thread = std::thread::Builder::new().stack_size(STACK);
+                thread.spawn_scoped(scope, run).expect("a thread");
             }
         });
         if let Some(failure) = queue.failure.into_inner().expect("no thread panicked") {

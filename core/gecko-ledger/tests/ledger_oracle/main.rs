@@ -137,7 +137,7 @@ fn a_write_changes_nothing_recorded_before_it() {
 const DATABASES: usize = 4;
 
 /// The cases of the live comparison unless the environment names others.
-const LIVE: usize = 16;
+const LIVE: usize = 20;
 
 /// SPEC 3 to 5, over generated sequences on a live TypeDB.
 /// catches: a ledger that accepts, refuses, answers, stores, believes or shows anything else
@@ -149,6 +149,7 @@ fn the_ledger_does_what_the_model_does() {
     let total = Mutex::new(Tally::default());
     Queue::drain(&cases, DATABASES, async |queue| {
         common::with_ledger(async |db| {
+            db.define(common::extension::PAIR.schema).await;
             let mut tally = Tally::default();
             queue
                 .run(async |plans, trace| check::compare(db, plans, pairs, trace, &mut tally).await)

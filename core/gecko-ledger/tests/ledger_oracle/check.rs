@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use gecko_extension_api::ledger::{Ended, UnderminedBeliefs, Withdrawn};
+use gecko_extension_api::ledger::{EdgedEnd, Ended, UnderminedBeliefs, Withdrawn};
 use gecko_extension_api::{EndedBelief, EndedState, EpistemicError, MemId};
 
 use crate::cases::{Failure, Taken, Trace, Walk};
@@ -110,6 +110,7 @@ async fn compare_answers(
         (Ok(reply), Ok(stored)) => {
             let text = format!("{stored:?}");
             if pair_replies(live, reply, stored)? {
+                compare_extension_edges(live, after, reply).await?;
                 pair_copies(live, after, reply).await
             } else {
                 Err(differ(what, reply, text))
@@ -142,7 +143,9 @@ fn is_refusal(live: &Live, taken: &Taken, refusal: &Refusal, err: &EpistemicErro
             },
         ) => {
             let expected = ended.as_ref().map(|how| {
-                let Op::End(request) = &taken.step.op else {
+                let (Op::End(request) | Op::EndWithEdges(EdgedEnd { end: request, .. })) =
+                    &taken.step.op
+                else {
                     unreachable!("only `end` is refused for an ending")
                 };
                 EndedBelief {
@@ -249,7 +252,26 @@ fn same_undermined(
     *stored == expected
 }
 
-/// Pairs the rests-on edges that a same-claim successor took over, which no reply names,
+/// Compares the relations of the extension edges of a new belief.
+async fn compare_extension_edges(live: &Live, after: &Model, reply: &Reply) -> Result<(), Failure> {
+    let (Reply::Asserted(new)
+    | Reply::Ended(Ended {
+        successor: Some(new),
+        ..
+    })) = reply
+    else {
+        return Ok(());
+    };
+    let (expected, stored) = (&after.beliefs[new].relations, live.relations(new).await?);
+    if stored == *expected {
+        Ok(())
+    } else {
+        let what = format!("the extension edges of {new}");
+        Err(differ(what, expected, format!("{stored:?}")))
+    }
+}
+
+/// Pairs the rests-on edges that a successor took over, which no reply names,
 /// and compares what the successor assumes.
 async fn pair_copies(live: &mut Live, after: &Model, reply: &Reply) -> Result<(), Failure> {
     let Reply::Ended(Ended {
