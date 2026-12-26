@@ -9,7 +9,7 @@ mod common;
 
 use common::*;
 use gecko_engine::db::CORE_SCHEMA;
-use gecko_extension_api::{GeckoExtension, HostImportDef};
+use gecko_extension_api::{GeckoExtension, GraphStore, GraphWrite, HostImportDef};
 use gecko_runtime::config::ExtSel;
 use gecko_runtime::{ErrorCode, GeckoConfig, GeckoRuntime, RuntimeError, Surface};
 use serde_json::Value;
@@ -256,6 +256,12 @@ async fn a_schema_apply_stores_the_scope_of_every_extension_edge() {
 #[tokio::test(flavor = "multi_thread")]
 async fn every_memory_operation_sends_a_database_of_the_earlier_memory_to_the_import() {
     let (name, _cleanup) = earlier_memory("gecko_si_earlier_ops").await;
+    let store = store(&name).await;
+    let concept = "insert $c isa concept, has concept-id \"notes/a\", has concept-type \"note\";";
+    store
+        .write(&[GraphWrite::plain(concept)])
+        .await
+        .expect("a concept");
     let before = schema_of(&name).await;
     let db = runtime(Some("stub")).database(&name);
     let s = db.mem_session(Surface::Http);
@@ -315,10 +321,17 @@ async fn every_memory_operation_sends_a_database_of_the_earlier_memory_to_the_im
         ("anomalies", db.anomaly_list(Default::default()).await.err()),
         ("runs", db.run_list(Default::default()).await.err()),
         (
+            "run",
+            db.run_detail("01MASCZJE1SKPHTTWT757AJN16").await.err(),
+        ),
+        (
             "observations",
             db.observation_list(Default::default()).await.err(),
         ),
+        ("observation", db.observation("mem/ep/x").await.err()),
         ("watermark", db.watermark().await.err()),
+        ("concept", db.concept("notes/a").await.err()),
+        ("missing concept", db.concept("notes/b").await.err()),
         ("rebuild", db.rebuild_embeddings(rebuild).await.err()),
     ] {
         let refused = refused.unwrap_or_else(|| panic!("{what} answered"));
@@ -331,4 +344,30 @@ async fn every_memory_operation_sends_a_database_of_the_earlier_memory_to_the_im
         );
     }
     assert_eq!(schema_of(&name).await, before);
+}
+
+/// catches: a refusal over the memory of an earlier version that also locks its owner out of
+/// what does not read memory, and so out of the way to look at it before moving it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_reads_no_memory_answers_on_a_database_of_the_earlier_memory() {
+    let (name, _cleanup) = earlier_memory("gecko_si_earlier_plain").await;
+    let db = runtime(None).database(&name);
+    for (what, refused) in [
+        ("status", db.status().await.err()),
+        (
+            "query",
+            db.query("match $b isa bundle;", Default::default())
+                .await
+                .err(),
+        ),
+        ("schema", db.schema_text().await.err()),
+        ("bundles", db.bundles().await.err()),
+        ("concepts", db.concept_list(Default::default()).await.err()),
+        (
+            "playbooks",
+            db.playbook_list(Default::default()).await.err(),
+        ),
+    ] {
+        assert!(refused.is_none(), "{what}: {refused:?}");
+    }
 }

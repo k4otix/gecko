@@ -4,7 +4,7 @@
 use std::num::NonZeroUsize;
 
 use chrono::{DateTime, Utc};
-use gecko_engine::db::TransactionReader;
+use gecko_engine::db::{GraphHandle, TransactionReader};
 use gecko_extension_api::ledger::{Audience, Tier};
 use gecko_extension_api::{ActorId, BeliefState, EpistemicError, MemId};
 use gecko_ledger::reads::{
@@ -119,6 +119,15 @@ impl Database {
             .graph_handle()
             .await
             .map_err(|e| self.inner.db_error(e, Some(doing)))?;
+        self.snapshot_on(handle, doing).await
+    }
+
+    /// [`snapshot`](Self::snapshot) over `handle`, for a read that needs the handle too.
+    pub(crate) async fn snapshot_on(
+        &self,
+        handle: GraphHandle,
+        doing: &str,
+    ) -> Result<TransactionReader, RuntimeError> {
         let reader = TransactionReader::open(handle)
             .await
             .map_err(|e| self.inner.db_error(e, Some(doing)))?;

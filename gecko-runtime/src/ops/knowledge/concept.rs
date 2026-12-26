@@ -793,9 +793,7 @@ impl Database {
             .graph_handle()
             .await
             .map_err(|e| self.inner.db_error(e, Some(doing)))?;
-        let reader = TransactionReader::open(handle.clone())
-            .await
-            .map_err(|e| self.inner.db_error(e, Some(doing)))?;
+        let reader = self.snapshot_on(handle.clone(), doing).await?;
         let doc = self
             .concept_doc_on(&reader, id, now)
             .await?
