@@ -538,14 +538,14 @@ mod tests {
         assert_eq!(serde_json::to_value(&sup).unwrap()["mode"], "correction");
     }
 
-    /// An empty `rests_on` id is refused in the runtime's own wording, naming its field.
+    /// A blank `rests_on` id is refused on its field, before any connection is tried.
     #[tokio::test]
-    async fn rests_on_empty_ids_use_the_runtime_wording() {
+    async fn a_blank_id_is_refused_before_connecting() {
         let s = runtime_at("127.0.0.1:1", GeckoConfig::default())
             .database("d")
             .mem_session();
         for (resting, assumptions, field) in [
-            ("", vec!["b".to_string()], "resting"),
+            (" ", vec!["b".to_string()], "resting"),
             ("a", vec![String::new()], "assumptions"),
         ] {
             let err = s
@@ -559,7 +559,7 @@ mod tests {
             match err {
                 RuntimeError::InvalidInput { field: f, message } => {
                     assert_eq!(f, field);
-                    assert_eq!(message, format!("{field} must not hold an empty id"));
+                    assert_eq!(message, format!("{field} must not hold a blank id"));
                 }
                 other => panic!("{other:?}"),
             }
