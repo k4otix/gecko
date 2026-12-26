@@ -1,6 +1,6 @@
 // Several OKF bundles synced into one database: each sync owns, updates and
 // garbage-collects only the concepts its bundle contains, and refuses a concept
-// ID another bundle holds. Core + mem schema only, so it runs on every push.
+// ID another bundle holds. Core and ledger schema only, so it runs on every push.
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
@@ -10,10 +10,8 @@ use tempfile::TempDir;
 
 use gecko_engine::db::CORE_SCHEMA;
 use gecko_engine::db::router::DbError;
-use gecko_engine::extension::GeckoExtension;
 use gecko_engine::okf::parser::parse_bundle;
 use gecko_engine::syncer::bundle::{SyncResult, sync_bundle};
-use mem_gecko::MemGecko;
 
 mod common;
 use common::TestDb;
@@ -63,14 +61,14 @@ async fn apply_schemas(db: &TestDb) {
         .await
         .expect("apply core schema");
     router
-        .apply_schema(MemGecko::new().schema())
+        .apply_schema(gecko_ledger::SCHEMA)
         .await
-        .expect("apply mem schema");
+        .expect("apply the ledger schema");
 }
 
 async fn sync_dir(db: &TestDb, dir: &Path) -> Result<SyncResult, DbError> {
     let bundle = parse_bundle(dir).expect("parse bundle");
-    sync_bundle(&mut db.router(), &bundle, &[], mem_gecko::BELIEF_TIER_ROOTS).await
+    sync_bundle(&mut db.router(), &bundle, &[], gecko_ledger::TIER_ROOTS).await
 }
 
 /// Runs a raw write query and commits it.
@@ -719,7 +717,7 @@ scopes: [cyber-gecko:claim]
 # Detect T1059
 
 ```js
-gecko.callExtension("cyber-gecko", "claim", { logic_id: "playbooks/detect-t1059", technique_id: "T1059", method: "external-tool", confidence: 0.9 });
+gecko.callExtension("cyber-gecko", "claim", { logic_id: "playbooks/detect-t1059", technique_id: "T1059", confidence: 0.9 });
 ```
 "#;
 
@@ -802,13 +800,7 @@ async fn a_changed_type_hint_on_a_shared_concept_is_refused() {
 
     let mut retyped = parse_bundle(alpha.path()).expect("parse alpha");
     retyped.concepts[0].type_hint = Some("retype-probe".into());
-    let result = sync_bundle(
-        &mut db.router(),
-        &retyped,
-        &[],
-        mem_gecko::BELIEF_TIER_ROOTS,
-    )
-    .await;
+    let result = sync_bundle(&mut db.router(), &retyped, &[], gecko_ledger::TIER_ROOTS).await;
     let Err(e @ DbError::TypeChangeShared { .. }) = result else {
         panic!("expected TypeChangeShared, got {result:?}");
     };

@@ -1,13 +1,12 @@
 //! The runtime reconciliation rig: every production path that changes the belief
-//! tier is reproduced by in-process `MemWriter` calls.
+//! tier is reproduced by in-process calls of the ledger.
 //!
 //! A production database is driven only through the real `gecko` binary. A
-//! reference database gets the same setup through the binary, then only direct
-//! `MemWriter` / `edge_writer_for("cyber-gecko")` calls. Each step compares the
-//! production database's per-label belief-tier delta against the reference's, so
-//! a write the binary makes outside `MemWriter` surfaces as an unaccounted label.
-//! A disposition table then ratchets every introspected belief-tier label: each is
-//! either reached by a production step or recorded as writer-only or owed.
+//! reference database gets the same setup, then only direct calls of `Ledger` and of its
+//! `edge_writer_for("cyber-gecko")`. Each step compares the production database's per-label
+//! belief-tier delta against the reference's, so a write the binary makes outside the ledger
+//! surfaces as an unaccounted label. Every introspected belief-tier label must be reached by
+//! some step, so a label nothing here writes fails too.
 //!
 //! Requires a live TypeDB service (`localhost:1729`, admin/password). Both
 //! databases are throwaway `TestDb`s; the real `gecko` database is untouched.
@@ -26,13 +25,15 @@ use gecko_engine::db::surface::{
 use gecko_engine::db::{CORE_SCHEMA, RouterGraphStore, run_graph_writes};
 use gecko_engine::okf::parser::parse_bundle;
 use gecko_engine::syncer::bundle::sync_bundle;
-use gecko_extension_api::{
-    ActorId, BeliefDraft, BeliefEdge, ConceptId, ContextBudget, DerivationMethod, EpisodeDraft,
-    EpistemicWriter, GraphValue, GraphWrite, MemId, Outcome, ProvenanceSource, RecallQuery,
-    RunContext, SupersedeMode,
+use gecko_extension_api::ledger::{
+    CallOutcome, Draft, EndRequest, ObservationDraft, RecallRequest,
 };
+use gecko_extension_api::{
+    ActorId, BeliefEdge, ConceptId, GeckoExtension, GraphValue, GraphWrite, MemId,
+    ProvenanceSource, RunContext,
+};
+use gecko_ledger::{BeliefEdgeRegistry, ExtensionFragment, Ledger, TIER_ROOTS, Thresholds};
 use gecko_semantic_index::StubEmbedder;
-use mem_gecko::{BELIEF_TIER_ROOTS, BeliefEdgeRegistry, MemWriter};
 use typedb_driver::concept::Value;
 use typedb_driver::given::{GivenRowEntry, GivenRows};
 
@@ -44,17 +45,19 @@ use common::TestDb;
 const MEM_PLAYBOOK: &str = "playbooks/rig_mem";
 const CYBER_PLAYBOOK: &str = "playbooks/rig_cyber";
 
-/// The episode `rig_mem` remembers. Recall returns beliefs only, so it never
+/// The episode `rig_mem` observes. Recall returns beliefs only, so it never
 /// surfaces this.
 const T_EP: &str = "smb lateral movement observed";
 /// The query `rig_mem` recalls with.
 const T_Q: &str = "lateral movement";
-/// The belief derived from the recalled chunks.
+/// The belief that cites the recalled chunks.
 const T_B1: &str = "host is compromised via smb";
-/// The belief derived from no evidence.
+/// The belief that cites nothing.
 const T_B2: &str = "host is not compromised";
-/// The belief superseding [`T_B1`].
+/// The successor of [`T_B1`].
 const T_S: &str = "host is compromised via smb and rdp";
+/// The belief that cites the claim call of `rig_cyber`.
+const T_C: &str = "the claim call succeeded";
 
 /// The STIX 2.1 / ATT&CK bundle `cyber_stix_sync_test` syncs.
 const STIX_BUNDLE: &str = r#"{
@@ -178,29 +181,30 @@ fn js(s: &str) -> String {
 }
 
 /// The `rig_mem` playbook: every `mem.*` write a guest can reach, in one run. `b2`
-/// is derived before the recall because recall surfaces beliefs only, so `b1` then
-/// derives from a recalled belief and the retrieval-provenance edges are written.
+/// is asserted before the recall because recall surfaces beliefs only, so `b1` then
+/// cites a recalled belief and is linked to the recall.
 fn mem_playbook() -> String {
     format!(
         r#"---
 type: playbook
 title: Rig mem
 engine: quickjs
-scopes: [mem:remember, mem:recall, mem:derive, mem:supersede, mem:contest, mem:rests_on, mem:retract]
+scopes: [mem:observe, mem:recall, mem:assert, mem:end, mem:contest, mem:rests_on, mem:withdraw]
 ---
 
 # Rig mem
 
 ```javascript
-const e = mem.remember({ep});
-const b2 = mem.derive({b2}, []);
+const e = mem.observe({ep});
+const b2 = mem.assert({b2}, []);
 const chunks = mem.recall({q}, {{ maxChunks: 5 }});
-const b1 = mem.derive({b1}, chunks.map(c => c.id), {{ confidence: 0.6 }});
-const s = mem.supersede(b1.id, {s}, "revised");
-const a = mem.contest([s.id, b2.id]);
-mem.restsOn(s.id, [b2.id]);
-const r = mem.retract(b2.id, "rig retraction");
-({{ episode: e.id, recalled: chunks.length, b1: b1.id, b2: b2.id, s: s.id, anomaly: a.anomaly, retracted: r.id }})
+const b1 = mem.assert({b1}, chunks.map(c => c.id), {{ confidence: 0.6 }});
+const s = mem.end(b1.id, {{ text: {s} }}, {{ reason: "revised" }}).successor;
+const a = mem.contest([s, b2.id]);
+mem.restsOn(s, [b2.id]);
+mem.withdraw(a.anomaly, "both hold");
+const r = mem.end(b2.id, null, {{ reason: "rig retraction" }});
+({{ episode: e.id, recalled: chunks.length, b1: b1.id, b2: b2.id, s, anomaly: a.anomaly, ended: r.id }})
 ```
 "#,
         ep = js(T_EP),
@@ -211,25 +215,28 @@ const r = mem.retract(b2.id, "rig retraction");
     )
 }
 
-/// The `rig_cyber` playbook: cyber-gecko's two belief-writing detect imports.
+/// The `rig_cyber` playbook: cyber-gecko's two belief-writing detect imports, and a belief
+/// that cites the first call, which stores the host's observation of it.
 fn cyber_playbook() -> String {
     format!(
         r#"---
 type: playbook
 title: Rig cyber
 engine: quickjs
-scopes: [cyber-gecko:claim, cyber-gecko:disposition]
+scopes: [cyber-gecko:claim, cyber-gecko:disposition, mem:observations, mem:assert]
 ---
 
 # Rig cyber
 
 ```javascript
-const c = gecko.callExtension("cyber-gecko", "claim", {{ logic_id: {logic}, technique_id: "T1059", method: "external-tool", confidence: 0.9 }});
+const c = gecko.callExtension("cyber-gecko", "claim", {{ logic_id: {logic}, technique_id: "T1059", confidence: 0.9 }});
 const d = gecko.callExtension("cyber-gecko", "disposition", {{ logic_id: {logic}, verdict: "true-positive" }});
-({{ claim: c.belief_id, disposition: d.belief_id }})
+const o = mem.assert({cites}, [mem.observations()[0].id]);
+({{ claim: c.belief_id, disposition: d.belief_id, cites: o.id }})
 ```
 "#,
         logic = js(CYBER_PLAYBOOK),
+        cites = js(T_C),
     )
 }
 
@@ -253,8 +260,7 @@ impl Rig {
             &config,
             "[typedb]\nendpoint = \"localhost:1729\"\nmode = \"external\"\n\n\
              [extensions]\nenabled = [\"cyber\"]\n\n\
-             [semantic_index]\nenabled = true\nembedder = \"stub\"\n\
-             record_retrieval_provenance = true\n",
+             [semantic_index]\nenabled = true\nembedder = \"stub\"\n",
         )
         .expect("write gecko.toml");
 
@@ -363,7 +369,7 @@ async fn setup(rig: &Rig, db: &TestDb) {
 async fn fingerprint(db: &TestDb) -> BeliefTierFingerprint {
     let mut router = db.router();
     let tx = router.begin_read().await.expect("read tx");
-    let surface = belief_tier_surface(&tx, BELIEF_TIER_ROOTS)
+    let surface = belief_tier_surface(&tx, TIER_ROOTS)
         .await
         .expect("belief-tier surface");
     belief_tier_fingerprint(&tx, &surface)
@@ -445,43 +451,41 @@ async fn retired_at_second(db: &TestDb, id: &str) -> String {
         .replace(' ', "T")
 }
 
-/// Every `belief-validity` row as `belief|valid-from|valid-to|recorded-from|recorded-to`
-/// (`-` for an absent bound), sorted.
-async fn validity_rows(db: &TestDb) -> Vec<String> {
+/// Every belief as `belief|valid-from|valid-to`, and every ending as
+/// `belief|ending|effective-at|created-at` (`-` for an absent value), sorted.
+async fn windows(db: &TestDb) -> Vec<String> {
     let mut router = db.router();
     let tx = router.begin_read().await.expect("read tx");
-    let answer = tx
-        .query(
-            "match $v isa belief-validity, links (subject: $b); $b has concept-id $id; \
-             try { $v has valid-from $vf; }; try { $v has valid-to $vt; }; \
-             try { $v has recorded-from $rf; }; try { $v has recorded-to $rt; }; \
-             select $id, $vf, $vt, $rf, $rt;",
-        )
-        .await
-        .expect("validity rows query");
-    let mut rows = answer.into_rows();
     let mut out = Vec::new();
-    while let Some(item) = rows.next().await {
-        let row = item.expect("validity row");
-        let cell = |name: &str| {
-            row.get(name)
-                .unwrap_or_else(|e| panic!("column {name}: {e}"))
-                .map(|c| {
-                    c.try_get_datetime()
-                        .map(|d| d.to_string())
-                        .or_else(|| c.try_get_string().map(str::to_string))
-                        .unwrap_or_else(|| panic!("column {name} is neither datetime nor string"))
-                })
-                .unwrap_or_else(|| "-".to_string())
-        };
-        out.push(format!(
-            "{}|{}|{}|{}|{}",
-            cell("id"),
-            cell("vf"),
-            cell("vt"),
-            cell("rf"),
-            cell("rt")
-        ));
+    for (query, columns) in [
+        (
+            "match $b isa belief, has concept-id $id, has valid-from $vf; \
+             try { $b has valid-to $vt; }; select $id, $vf, $vt;",
+            ["id", "vf", "vt"].as_slice(),
+        ),
+        (
+            "match $e isa ending, links (ended: $b), has edge-id $edge, has created-at $at; \
+             $b has concept-id $id; try { $e has effective-at $eff; }; \
+             select $id, $edge, $eff, $at;",
+            ["id", "edge", "eff", "at"].as_slice(),
+        ),
+    ] {
+        let mut rows = tx.query(query).await.expect("windows query").into_rows();
+        while let Some(item) = rows.next().await {
+            let row = item.expect("a row");
+            let cell = |name: &&str| {
+                row.get(name)
+                    .unwrap_or_else(|e| panic!("column {name}: {e}"))
+                    .map(|c| {
+                        c.try_get_datetime()
+                            .map(|d| d.to_string())
+                            .or_else(|| c.try_get_string().map(str::to_string))
+                            .unwrap_or_else(|| panic!("column {name}: neither datetime nor string"))
+                    })
+                    .unwrap_or_else(|| "-".to_string())
+            };
+            out.push(columns.iter().map(cell).collect::<Vec<_>>().join("|"));
+        }
     }
     out.sort();
     out
@@ -514,44 +518,6 @@ async fn count_with(db: &TestDb, query: &str, value: &str) -> i64 {
     counts[0]
 }
 
-/// How a belief-tier label no production step reaches is accounted for; a label in
-/// neither class must be accounted by a production step.
-#[derive(Debug)]
-enum LabelDisposition {
-    /// Written only by these `MemWriter` methods, which no production path calls.
-    WriterOnly {
-        methods: &'static [&'static str],
-        owner: &'static str,
-    },
-    /// In the schema with no writer yet; `owner` owes one.
-    Owed { owner: &'static str },
-}
-
-impl LabelDisposition {
-    fn owner(&self) -> &'static str {
-        match self {
-            Self::WriterOnly { owner, .. } | Self::Owed { owner } => owner,
-        }
-    }
-}
-
-/// The ledger items that may own a disposition.
-const KNOWN_OWNERS: &[&str] = &["M1", "M2", "M3-r"];
-
-/// Every belief-tier label no production step reaches, with how it is accounted for.
-const DISPOSITIONS: &[(&str, LabelDisposition)] = &[
-    (
-        "prediction-resolution",
-        LabelDisposition::WriterOnly {
-            methods: &["record_prediction", "resolve_prediction"],
-            owner: "M2",
-        },
-    ),
-    ("resolution", LabelDisposition::Owed { owner: "M3-r" }),
-    ("resolves", LabelDisposition::Owed { owner: "M3-r" }),
-    ("pivot", LabelDisposition::Owed { owner: "M1" }),
-];
-
 /// The run context `gecko run` mints for `concept_id`.
 fn run_ctx(concept_id: &str) -> RunContext {
     RunContext::new(
@@ -563,16 +529,31 @@ fn run_ctx(concept_id: &str) -> RunContext {
     )
 }
 
-/// The draft `mem.derive` / `mem.supersede` build from a payload.
-fn guest_draft(text: &str, confidence: Option<f64>) -> BeliefDraft {
-    BeliefDraft {
+/// The draft a playbook's payload makes.
+fn guest_draft(text: &str, confidence: Option<f64>, evidence: &[MemId]) -> Draft {
+    Draft {
         text: text.to_string(),
-        visibility: None,
         confidence,
-        entrenchment: None,
-        valid_from: None,
-        valid_to: None,
+        evidence: evidence.to_vec(),
+        ..Draft::default()
     }
+}
+
+/// The ledger of `db` as the binary makes it for this rig's config.
+fn ledger(db: &TestDb) -> Arc<Ledger> {
+    let store = Arc::new(RouterGraphStore::new(Arc::new(tokio::sync::Mutex::new(
+        db.router(),
+    ))));
+    let registry = BeliefEdgeRegistry::build(
+        CORE_SCHEMA,
+        &[ExtensionFragment::of(&cyber_gecko::CyberGecko::new())],
+    )
+    .expect("belief-edge registry");
+    let floor = Thresholds::default().with_recall(0.0).expect("a floor");
+    let ledger = Ledger::new(store, Some(Arc::new(StubEmbedder::new(1024))))
+        .with_thresholds(floor)
+        .with_belief_edges(registry);
+    Arc::new(ledger)
 }
 
 /// Raw belief-tier writes a hostile extension could send: a belief with the
@@ -581,13 +562,9 @@ fn guest_draft(text: &str, confidence: Option<f64>) -> BeliefDraft {
 fn hostile_writes(belief_id: &str) -> Vec<GraphWrite> {
     let writes = vec![
         GraphWrite::single(
-            "given $id: string, $st: string; \
-             insert $b isa belief, has concept-id == $id, has belief-state == $st;",
-            vec!["id".to_string(), "st".to_string()],
-            vec![
-                GraphValue::from("mem/bel/hostile"),
-                GraphValue::from("asserted"),
-            ],
+            "given $id: string; insert $b isa belief, has concept-id == $id;",
+            vec!["id".to_string()],
+            vec![GraphValue::from("mem/bel/hostile")],
         )
         .expecting(1),
         GraphWrite::single(
@@ -609,35 +586,40 @@ fn hostile_writes(belief_id: &str) -> Vec<GraphWrite> {
     [writes, provenance::seed_provenance()].concat()
 }
 
-/// A writer-only drive on the reference database and the delta it caused.
-struct Drive {
-    name: &'static str,
-    delta: Delta,
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn memwriter_is_the_sole_belief_tier_writer() {
+async fn the_ledger_is_the_sole_belief_tier_writer() {
     let rig_prod = TestDb::new("gecko_test_rig_prod");
     let rig_ref = TestDb::new("gecko_test_rig_ref");
     let rig = Rig::new();
 
-    // Step 1: schema-init leaves the belief tier empty on both sides.
+    // Step 1: schema-init writes what `Ledger::init` does, the head and the edge scopes.
     gecko(&rig, &rig_prod, &["schema-init"]).await;
-    gecko(&rig, &rig_ref, &["schema-init"]).await;
-    let mut prod_fp = fingerprint(&rig_prod).await;
-    for (db, fp) in [("prod", &prod_fp), ("ref", &fingerprint(&rig_ref).await)] {
-        assert!(
-            !fp.counts.is_empty(),
-            "step 1 {db}: the fingerprint counts nothing"
-        );
-        let nonzero: Vec<_> = fp.counts.iter().filter(|(_, n)| **n != 0).collect();
-        assert!(
-            nonzero.is_empty(),
-            "step 1 {db}: non-empty belief tier {nonzero:?}"
-        );
+    let mut router = rig_ref.router();
+    for schema in [
+        CORE_SCHEMA,
+        gecko_ledger::SCHEMA,
+        cyber_gecko::CyberGecko::new().schema(),
+    ] {
+        router.apply_schema(schema).await.expect("a schema applies");
     }
+    drop(router);
+    let ref_ledger = ledger(&rig_ref);
+    ref_ledger.init().await.expect("ref init");
+    let mut prod_fp = fingerprint(&rig_prod).await;
+    assert_eq!(prod_fp, fingerprint(&rig_ref).await, "step 1 schema-init");
+    let mut reached: BTreeSet<String> = prod_fp
+        .counts
+        .iter()
+        .filter(|(_, n)| **n != 0)
+        .map(|((label, _), _)| label.clone())
+        .collect();
+    let initial = ["ledger-head", "edge-scope"].map(String::from);
+    assert_eq!(
+        reached,
+        initial.into(),
+        "step 1: the belief tier is not empty"
+    );
 
-    let mut deltas: Vec<(String, Delta)> = Vec::new();
     let empty = Delta::new();
 
     // Steps 2-4: syncs never change the belief tier.
@@ -657,9 +639,7 @@ async fn memwriter_is_the_sole_belief_tier_writer() {
             gecko(&rig, &rig_prod, args).await;
         }
         let after = fingerprint(&rig_prod).await;
-        let p = delta(&prod_fp, &after);
-        assert_reconciled(step, &empty, &p);
-        deltas.push((step.to_string(), p));
+        assert_reconciled(step, &empty, &delta(&prod_fp, &after));
         prod_fp = after;
     }
     for id in [MEM_PLAYBOOK, CYBER_PLAYBOOK] {
@@ -681,22 +661,8 @@ async fn memwriter_is_the_sole_belief_tier_writer() {
     .await;
     assert!(techniques >= 1, "step 4: no attack-pattern T1059");
 
-    // The reference database: the same setup, then in-process writer calls only.
+    // The reference database: the same setup, then in-process calls of the ledger only.
     setup(&rig, &rig_ref).await;
-    let ref_store = Arc::new(RouterGraphStore::new(Arc::new(tokio::sync::Mutex::new(
-        rig_ref.router(),
-    ))));
-    let embedder = Arc::new(StubEmbedder::new(1024));
-    let registry = BeliefEdgeRegistry::from_extensions(
-        CORE_SCHEMA,
-        &[mem_gecko::extension(), cyber_gecko::extension()],
-    )
-    .expect("belief-edge registry");
-    let ref_writer = Arc::new(
-        MemWriter::new(ref_store, Some(embedder))
-            .with_retrieval_provenance(true)
-            .with_belief_edges(registry),
-    );
     let mut ref_fp = fingerprint(&rig_ref).await;
 
     // Step 5: every guest mem write.
@@ -708,81 +674,61 @@ async fn memwriter_is_the_sole_belief_tier_writer() {
     prod_fp = after;
 
     let ctx = run_ctx(MEM_PLAYBOOK);
-    ref_writer
-        .observe(
-            &ctx,
-            EpisodeDraft {
-                text: T_EP.to_string(),
-                event_time: ctx.occurred_at,
-                ingest_time: ctx.occurred_at,
-            },
-        )
+    ref_ledger
+        .observe(&ctx, T_EP, None)
         .await
         .expect("ref observe");
     // Recall surfaces beliefs only, so b2 precedes it, as in `rig_mem`.
-    let b2 = ref_writer
-        .assert_belief(
-            &ctx,
-            guest_draft(T_B2, None),
-            &[],
-            DerivationMethod::LlmSynthesis,
-        )
+    let b2 = ref_ledger
+        .assert(&ctx, guest_draft(T_B2, None, &[]))
         .await
-        .expect("ref derive b2");
-    let reader = ref_writer
-        .clone()
-        .as_epistemic_reader()
-        .expect("mem writer is a reader");
-    let chunks = reader
-        .recall(
-            &ctx,
-            RecallQuery {
-                text: T_Q.to_string(),
-                as_of: None,
-                known_at: None,
-            },
-            ContextBudget { max_chunks: 5 },
-        )
-        .await
-        .expect("ref recall");
+        .expect("ref assert b2");
+    let query = RecallRequest {
+        text: T_Q.to_string(),
+        max_chunks: 5,
+        ..RecallRequest::default()
+    };
+    let chunks = ref_ledger.recall(&ctx, query).await.expect("ref recall");
     assert_eq!(
         chunks.len() as u64,
         recalled,
         "step 5: the reference recall surfaced a different number of chunks"
     );
     let recalled_ids: Vec<MemId> = chunks.iter().map(|c| c.id.clone()).collect();
-    let b1 = ref_writer
-        .assert_belief(
-            &ctx,
-            guest_draft(T_B1, Some(0.6)),
-            &recalled_ids,
-            DerivationMethod::LlmSynthesis,
-        )
+    let b1 = ref_ledger
+        .assert(&ctx, guest_draft(T_B1, Some(0.6), &recalled_ids))
         .await
-        .expect("ref derive b1");
-    let s = ref_writer
-        .supersede(
-            &ctx,
-            b1,
-            guest_draft(T_S, None),
-            "revised",
-            SupersedeMode::WorldChange,
-        )
+        .expect("ref assert b1");
+    let end = |id: MemId, successor: Option<Draft>, reason: &str| EndRequest {
+        id,
+        successor,
+        effective_at: None,
+        same_claim: false,
+        reason: Some(reason.to_string()),
+        max_tier: None,
+    };
+    let s = ref_ledger
+        .end(&ctx, end(b1, Some(guest_draft(T_S, None, &[])), "revised"))
         .await
-        .map(|s| s.id)
-        .expect("ref supersede");
-    ref_writer
+        .expect("ref end b1")
+        .successor
+        .expect("a successor");
+    let contested = ref_ledger
         .contest(&ctx, &[s.clone(), b2.clone()])
         .await
         .expect("ref contest");
-    ref_writer
-        .rests_on(&ctx, s.clone(), std::slice::from_ref(&b2))
+    ref_ledger
+        .rests_on(&ctx, &s, std::slice::from_ref(&b2))
         .await
         .expect("ref rests_on");
-    ref_writer
-        .retract(&ctx, b2.clone(), Some("rig retraction"))
+    ref_ledger
+        .withdraw(&ctx, contested.anomaly.as_str(), Some("both hold"))
         .await
-        .expect("ref retract");
+        .expect("ref withdraw");
+    ref_ledger
+        .end(&ctx, end(b2, None, "rig retraction"))
+        .await
+        .expect("ref end b2");
     let after = fingerprint(&rig_ref).await;
     let r5 = delta(&ref_fp, &after);
     ref_fp = after;
@@ -799,25 +745,14 @@ async fn memwriter_is_the_sole_belief_tier_writer() {
     prod_fp = after;
 
     let cyber_ctx = run_ctx(CYBER_PLAYBOOK);
-    let cyber_edges = ref_writer
+    let cyber_edges = ref_ledger
         .edge_writer_for("cyber-gecko")
         .expect("cyber-gecko edge writer");
-    let confidence = 0.9_f64;
+    let claim = format!("detection '{CYBER_PLAYBOOK}' detects technique 'T1059' (confidence 0.9)");
     cyber_edges
-        .assert_belief_with_edges(
+        .assert_with_edges(
             &cyber_ctx,
-            BeliefDraft {
-                text: format!(
-                    "detection '{CYBER_PLAYBOOK}' detects technique 'T1059' (confidence {confidence})"
-                ),
-                visibility: None,
-                confidence: Some(confidence),
-                entrenchment: None,
-                valid_from: None,
-                valid_to: None,
-            },
-            &[],
-            DerivationMethod::ExternalTool,
+            guest_draft(&claim, Some(0.9), &[]),
             &[BeliefEdge {
                 relation: "technique-detection".into(),
                 players: vec![
@@ -829,19 +764,11 @@ async fn memwriter_is_the_sole_belief_tier_writer() {
         )
         .await
         .expect("ref claim");
+    let disposition = format!("disposition of detection '{CYBER_PLAYBOOK}': true-positive");
     cyber_edges
-        .assert_belief_with_edges(
+        .assert_with_edges(
             &cyber_ctx,
-            BeliefDraft {
-                text: format!("disposition of detection '{CYBER_PLAYBOOK}': true-positive"),
-                visibility: None,
-                confidence: None,
-                entrenchment: None,
-                valid_from: None,
-                valid_to: None,
-            },
-            &[],
-            DerivationMethod::HumanAssertion,
+            guest_draft(&disposition, None, &[]),
             &[BeliefEdge {
                 relation: "alert-disposition".into(),
                 players: vec![(
@@ -856,135 +783,47 @@ async fn memwriter_is_the_sole_belief_tier_writer() {
         )
         .await
         .expect("ref disposition");
+    let call = cyber_ctx.push_observation(ObservationDraft {
+        extension: "cyber-gecko".into(),
+        function: "claim".into(),
+        args_digest: "sha256:args".into(),
+        result_digest: "sha256:result".into(),
+        result_size: 1,
+        outcome: CallOutcome::Ok,
+        summary: serde_json::json!({}),
+    });
+    ref_ledger
+        .assert(&cyber_ctx, guest_draft(T_C, None, &[call]))
+        .await
+        .expect("ref assert citing the call");
     let after = fingerprint(&rig_ref).await;
     let r6 = delta(&ref_fp, &after);
-    ref_fp = after;
     assert_reconciled("step 6 run rig_cyber", &r6, &p6);
 
     // Step 7: status is a read.
     gecko(&rig, &rig_prod, &["status"]).await;
     let after = fingerprint(&rig_prod).await;
-    let p7 = delta(&prod_fp, &after);
-    assert_reconciled("step 7 status", &empty, &p7);
+    assert_reconciled("step 7 status", &empty, &delta(&prod_fp, &after));
 
-    let accounted: BTreeSet<String> = labels(&p5).union(&labels(&p6)).cloned().collect();
-    deltas.push(("step 5 prod".into(), p5));
-    deltas.push(("step 5 ref".into(), r5));
-    deltas.push(("step 6 prod".into(), p6));
-    deltas.push(("step 6 ref".into(), r6));
-    deltas.push(("step 7 status".into(), p7));
-
-    // Writer-only drives, on the reference database only, each its own delta.
-    let mut drives: Vec<Drive> = Vec::new();
-    macro_rules! drive {
-        ($name:literal, $body:expr) => {{
-            $body;
-            let before = std::mem::replace(&mut ref_fp, fingerprint(&rig_ref).await);
-            drives.push(Drive {
-                name: $name,
-                delta: delta(&before, &ref_fp),
-            });
-        }};
-    }
-    drive!(
-        "record_prediction",
-        ref_writer
-            .record_prediction(&cyber_ctx, b2.clone(), 0.7)
-            .await
-            .expect("record_prediction")
-    );
-    drive!(
-        "resolve_prediction",
-        ref_writer
-            .resolve_prediction(&cyber_ctx, b2.clone(), Outcome::Confirmed)
-            .await
-            .expect("resolve_prediction")
-    );
-
-    // The disposition ratchet over the production surface.
+    // Every label of the production surface was written by some step.
     let surface = {
         let mut router = rig_prod.router();
         let tx = router.begin_read().await.expect("read tx");
-        belief_tier_surface(&tx, BELIEF_TIER_ROOTS)
+        belief_tier_surface(&tx, TIER_ROOTS)
             .await
             .expect("production surface")
     };
+    reached.extend(labels(&p5));
+    reached.extend(labels(&p6));
     let surface: BTreeSet<String> = surface
         .entities
         .union(&surface.relations)
         .cloned()
         .collect();
-    let table: BTreeMap<&str, &LabelDisposition> =
-        DISPOSITIONS.iter().map(|(l, d)| (*l, d)).collect();
     assert_eq!(
-        table.len(),
-        DISPOSITIONS.len(),
-        "duplicate disposition entry"
+        reached, surface,
+        "a belief-tier label no step of this rig writes, or one off the surface"
     );
-
-    for label in &surface {
-        let in_accounted = accounted.contains(label);
-        let in_table = table.contains_key(label.as_str());
-        assert!(
-            in_accounted != in_table,
-            "belief-tier label `{label}` must be in exactly one of accounted ({in_accounted}) \
-             or the disposition table ({in_table})"
-        );
-    }
-    for (label, disposition) in &table {
-        assert!(
-            surface.contains(*label),
-            "disposition entry `{label}` is not on the belief-tier surface"
-        );
-        assert!(
-            KNOWN_OWNERS.contains(&disposition.owner()),
-            "disposition entry `{label}` names unknown owner `{}`",
-            disposition.owner()
-        );
-    }
-    for (label, disposition) in &table {
-        if let LabelDisposition::WriterOnly { methods, .. } = disposition {
-            assert!(
-                drives
-                    .iter()
-                    .any(|d| methods.contains(&d.name) && labels(&d.delta).contains(*label)),
-                "writer-only `{label}` is changed by none of its methods {methods:?}"
-            );
-        }
-    }
-    for drive in &drives {
-        for label in labels(&drive.delta) {
-            if accounted.contains(&label) {
-                continue;
-            }
-            let named = matches!(
-                table.get(label.as_str()),
-                Some(LabelDisposition::WriterOnly { methods, .. }) if methods.contains(&drive.name)
-            );
-            assert!(
-                named,
-                "drive `{}` changed `{label}`, which is neither accounted nor a writer-only \
-                 entry naming it: {:?}",
-                drive.name, drive.delta
-            );
-        }
-    }
-
-    for (step, d) in deltas
-        .iter()
-        .map(|(s, d)| (s.as_str(), d))
-        .chain(drives.iter().map(|d| (d.name, &d.delta)))
-    {
-        for label in labels(d) {
-            assert!(
-                !matches!(
-                    table.get(label.as_str()),
-                    Some(LabelDisposition::Owed { .. })
-                ),
-                "{step} changed owed label `{label}`: {d:?}"
-            );
-        }
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1003,7 +842,7 @@ async fn hostile_extension_raw_belief_write_is_flagged() {
 
     // Raw belief and belief-edge inserts alongside the real extension writes.
     let writes = [cyber_post_sync(&rels), hostile_writes(&belief_id)].concat();
-    let refused = match sync_bundle(&mut db.router(), &manifest, &writes, BELIEF_TIER_ROOTS).await {
+    let refused = match sync_bundle(&mut db.router(), &manifest, &writes, TIER_ROOTS).await {
         Err(DbError::BeliefTierWrite { changes }) => changes,
         other => panic!("raw belief writes: expected BeliefTierWrite, got {other:?}"),
     };
@@ -1015,7 +854,6 @@ async fn hostile_extension_raw_belief_write_is_flagged() {
             "doc-run",
             "memory-item",
             "belief",
-            "belief-validity",
             "ownership",
             "source-link",
             "technique-detection",
@@ -1041,7 +879,7 @@ async fn hostile_extension_raw_belief_write_is_flagged() {
         &mut db.router(),
         &manifest,
         std::slice::from_ref(&confidence),
-        BELIEF_TIER_ROOTS,
+        TIER_ROOTS,
     )
     .await
     {
@@ -1072,7 +910,7 @@ async fn hostile_extension_raw_belief_write_is_flagged() {
     hostile.typed_attributes = Vec::new();
     hostile.file_hash = "hostile-anomaly".to_string();
     imported.concepts.push(hostile);
-    match sync_bundle(&mut db.router(), &imported, &[], BELIEF_TIER_ROOTS).await {
+    match sync_bundle(&mut db.router(), &imported, &[], TIER_ROOTS).await {
         Err(DbError::Schema(m)) => assert!(
             m.contains("type_hint \"anomaly\" is not a subtype of `concept`"),
             "importer type_hint: error does not refuse anomaly as a non-concept: {m}"
@@ -1107,7 +945,7 @@ async fn gc_of_a_concept_a_belief_edge_references_retires_it() {
     let f0 = fingerprint(&db).await;
 
     let without_cyber = parse_bundle(&rig.okf_dir_without_cyber).expect("parse");
-    let result = sync_bundle(&mut db.router(), &without_cyber, &[], BELIEF_TIER_ROOTS)
+    let result = sync_bundle(&mut db.router(), &without_cyber, &[], TIER_ROOTS)
         .await
         .expect("dropping a referenced concept retires it");
     assert_eq!(result.concepts_retired, 1);
@@ -1164,52 +1002,39 @@ async fn gc_of_a_concept_a_belief_edge_references_retires_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_sync_leaves_intervals_unchanged() {
+async fn a_sync_leaves_every_window_unchanged() {
     let db = TestDb::new("gecko_test_rig_intervals");
     let rig = Rig::new();
     setup(&rig, &db).await;
     run_playbook(&rig, &db, MEM_PLAYBOOK).await;
-    let before = validity_rows(&db).await;
-    // One row each: the retracted b2 and the superseded b1 (its world change is effective
-    // at its own start, so nothing is truncated) closed in recorded time, s open.
-    assert_eq!(
-        before.len(),
-        3,
-        "one belief-validity row per belief the playbook wrote: {before:?}"
-    );
-    assert_eq!(
-        before
-            .iter()
-            .filter(|r| r.split('|').nth(4) != Some("-"))
-            .count(),
-        2,
-        "the retracted and the superseded belief's rows are closed in recorded time: {before:?}"
-    );
+    let before = windows(&db).await;
+    // Three beliefs, and the endings of b1 and b2.
+    assert_eq!(before.len(), 5, "{before:?}");
 
     gecko(&rig, &db, &["sync", path_str(&rig.okf_dir)]).await;
     assert_eq!(
-        validity_rows(&db).await,
+        windows(&db).await,
         before,
-        "the binary's re-sync changed the belief-validity rows"
+        "the binary's re-sync changed a window or an ending"
     );
 
     let bundle = parse_bundle(&rig.okf_dir).expect("parse");
-    sync_bundle(&mut db.router(), &bundle, &[], BELIEF_TIER_ROOTS)
+    sync_bundle(&mut db.router(), &bundle, &[], TIER_ROOTS)
         .await
         .expect("in-process re-sync");
     assert_eq!(
-        validity_rows(&db).await,
+        windows(&db).await,
         before,
-        "an in-process sync changed the belief-validity rows"
+        "an in-process sync changed a window or an ending"
     );
 
     let without_cyber = parse_bundle(&rig.okf_dir_without_cyber).expect("parse");
-    sync_bundle(&mut db.router(), &without_cyber, &[], BELIEF_TIER_ROOTS)
+    sync_bundle(&mut db.router(), &without_cyber, &[], TIER_ROOTS)
         .await
         .expect("sync that drops a concept");
     assert_eq!(
-        validity_rows(&db).await,
+        windows(&db).await,
         before,
-        "a sync that retires a concept changed the belief-validity rows"
+        "a sync that retires a concept changed a window or an ending"
     );
 }

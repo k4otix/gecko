@@ -4,10 +4,11 @@
 
 #[cfg(feature = "cyber")]
 #[test]
-fn from_extensions_accepts_the_shipped_extensions() {
-    use gecko_engine::extension::GeckoExtension;
+fn the_registry_accepts_the_shipped_extensions() {
+    use gecko_ledger::{BeliefEdgeRegistry, ExtensionFragment};
 
-    let exts: Vec<Box<dyn GeckoExtension>> = vec![mem_gecko::extension(), cyber_gecko::extension()];
-    mem_gecko::BeliefEdgeRegistry::from_extensions(gecko_engine::db::CORE_SCHEMA, &exts)
+    let cyber = cyber_gecko::extension();
+    let fragments = [ExtensionFragment::of(&*cyber)];
+    BeliefEdgeRegistry::build(gecko_engine::db::CORE_SCHEMA, &fragments)
         .expect("the shipped extensions register");
 }

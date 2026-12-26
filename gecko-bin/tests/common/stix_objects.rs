@@ -9,7 +9,6 @@ use cyber_gecko::stix::{cyber_post_sync, to_okf};
 use gecko_engine::db::CORE_SCHEMA;
 use gecko_engine::extension::GeckoExtension;
 use gecko_engine::syncer::bundle::sync_bundle;
-use mem_gecko::MemGecko;
 use serde_json::{Value, json};
 
 use super::common::TestDb;
@@ -44,26 +43,20 @@ pub fn analytic(stix_id: &str, attack_id: &str, platform: &str, sources: Vec<Val
     a
 }
 
-/// Applies the core, mem and cyber schemas to `db`, then syncs the STIX bundle
+/// Applies the core, ledger and cyber schemas to `db`, then syncs the STIX bundle
 /// `stix` with its post-sync writes; `what` names the bundle in a failure.
 pub async fn sync_stix_fixture(db: &TestDb, stix: &str, what: &str) {
     let mut router = db.router();
-    router.apply_schema(CORE_SCHEMA).await.expect("core schema");
-    for ext in [
-        Box::new(MemGecko::new()) as Box<dyn GeckoExtension>,
-        Box::new(CyberGecko::new()),
-    ] {
-        router
-            .apply_schema(ext.schema())
-            .await
-            .unwrap_or_else(|e| panic!("{} schema: {e}", ext.name()));
+    let cyber = CyberGecko::new();
+    for schema in [CORE_SCHEMA, gecko_ledger::SCHEMA, cyber.schema()] {
+        router.apply_schema(schema).await.expect("a schema applies");
     }
     let (manifest, rels) = to_okf(stix).expect("fixture converts");
     sync_bundle(
         &mut router,
         &manifest,
         &cyber_post_sync(&rels),
-        mem_gecko::BELIEF_TIER_ROOTS,
+        gecko_ledger::TIER_ROOTS,
     )
     .await
     .unwrap_or_else(|e| panic!("sync {what}: {e:?}"));

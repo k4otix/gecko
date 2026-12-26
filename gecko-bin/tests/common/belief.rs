@@ -12,10 +12,9 @@ pub async fn claim_with_belief(db: &mut TypeDbRouter, belief_id: &str, concept_i
     let tx = db.begin_write().await.expect("begin write");
     let setup = [
         GraphWrite::single(
-            "given $id: string, $st: string; \
-             insert $b isa belief, has concept-id == $id, has belief-state == $st;",
-            vec!["id".into(), "st".into()],
-            vec![belief_id.into(), "asserted".into()],
+            "given $id: string; insert $b isa belief, has concept-id == $id;",
+            vec!["id".into()],
+            vec![belief_id.into()],
         )
         .expecting(1),
         GraphWrite::single(

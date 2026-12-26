@@ -1,9 +1,9 @@
 //! The **no-drag proof** (a load-bearing regression guard), plus the
 //! sparse-overlay guardrails on the record tier.
 //!
-//! With `enabled=[]` (the mem substrate forced-on, no domain), a plain
+//! With `enabled=[]` (the ledger forced-on, no domain), a plain
 //! `gecko sync sample-bundle` runs the **record path** (the syncer) — which bypasses
-//! [`EpistemicWriter`] and the embedder entirely (invariant 1/2). The proof: core
+//! the ledger and the embedder entirely (invariant 1/2). The proof: core
 //! concepts + OKF links ARE created, while **zero** `belief` / `derivation` /
 //! `source-link` instances and so **zero** embeddings appear. Plain
 //! documentation → DB is drag-free.
@@ -16,7 +16,6 @@ use futures_util::StreamExt;
 use gecko_engine::db::router::TypeDbRouter;
 use gecko_engine::okf::parser::parse_bundle;
 use gecko_engine::syncer::bundle::sync_bundle;
-use gecko_extension_api::GeckoExtension;
 
 mod common;
 use common::TestDb;
@@ -41,7 +40,7 @@ async fn count(router: &mut TypeDbRouter, isa_type: &str) -> i64 {
 
 #[tokio::test]
 async fn no_drag_sync_creates_records_and_zero_epistemic_apparatus() {
-    // enabled=[]: apply core + mem substrate schema (mem is always-on). The mem
+    // enabled=[]: apply core + ledger schema (the ledger is always on). The ledger
     // functions/types and — crucially — the belief/derivation/source-link types all
     // EXIST in the schema; the proof is that syncing populates NONE of them.
     let test_db = TestDb::new("gecko_test_nodrag");
@@ -49,15 +48,15 @@ async fn no_drag_sync_creates_records_and_zero_epistemic_apparatus() {
     db.apply_schema(CORE_SCHEMA)
         .await
         .expect("core schema applies");
-    db.apply_schema(mem_gecko::MemGecko::new().schema())
+    db.apply_schema(gecko_ledger::SCHEMA)
         .await
-        .expect("mem substrate schema applies");
+        .expect("ledger schema applies");
 
     // Run the record path exactly as `gecko sync` does: parse the bundle, then
-    // sync_bundle over the plain engine writer. No EpistemicWriter, no embedder — the
+    // sync_bundle over the plain engine writer. No ledger, no embedder — the
     // sync path constructs neither, which is *why* zero embeddings are possible.
     let manifest = parse_bundle(std::path::Path::new(SAMPLE_BUNDLE)).expect("parse sample-bundle");
-    let result = sync_bundle(&mut db, &manifest, &[], mem_gecko::BELIEF_TIER_ROOTS)
+    let result = sync_bundle(&mut db, &manifest, &[], gecko_ledger::TIER_ROOTS)
         .await
         .expect("sync sample-bundle");
 
@@ -95,8 +94,8 @@ async fn no_drag_sync_creates_records_and_zero_epistemic_apparatus() {
     );
 
     // Zero embeddings holds by construction: the sync path (`sync_bundle`) has no
-    // `EpistemicWriter`/`Embedder` in scope at all — a belief's embedding is written
-    // only by `EpistemicWriter::assert_belief` and its kin, which the record path
+    // ledger or `Embedder` in scope at all — a belief's embedding is written
+    // only by the ledger's own writes, which the record path
     // never calls. The zero belief/derivation counts above are the
     // observable consequence of that bypass.
 }
@@ -105,21 +104,15 @@ async fn no_drag_sync_creates_records_and_zero_epistemic_apparatus() {
 
 /// The belief-tier attributes a record-tier type must never own.
 const BELIEF_ATTRS: &[&str] = &[
-    "belief-state",
-    "belief-embedding",
-    "embedding-model",
+    "method",
     "confidence",
-    "entrenchment",
-    "derivation-method",
     "valid-from",
     "valid-to",
-    "recorded-from",
-    "recorded-to",
-    "supersession-reason",
-    "supersession-mode",
+    "belief-embedding",
+    "embedding-model",
     "effective-at",
     "same-claim",
-    "retraction-reason",
+    "reason",
 ];
 
 /// The epistemic *bearer* roles a record-tier type must never play. (Playing
@@ -131,12 +124,10 @@ const BEARER_ROLES: &[&str] = &[
     "source-link:memory",
     "contradiction:hub",
     "contradiction:claim",
-    "supersession:superseded",
-    "supersession:superseding",
-    "retraction:retracted",
+    "ending:ended",
+    "ending:successor",
     "rests-on:resting",
     "rests-on:assumption",
-    "belief-validity:subject",
 ];
 
 /// Extracts the `plays`/`owns` clauses attached to `type_name` — every additive
@@ -164,8 +155,8 @@ fn wiring_for(schema: &str, type_name: &str) -> String {
 
 #[test]
 fn record_tier_owns_no_belief_apparatus_and_plays_no_bearer_role() {
-    // The applied schema the assertion inspects = core + mem substrate (enabled=[]).
-    let schema = format!("{}\n{}", CORE_SCHEMA, mem_gecko::MemGecko::new().schema());
+    // The applied schema the assertion inspects = core + ledger (enabled=[]).
+    let schema = format!("{}\n{}", CORE_SCHEMA, gecko_ledger::SCHEMA);
 
     for record_type in ["concept", "external-resource", "bundle"] {
         let wiring = wiring_for(&schema, record_type);

@@ -18,7 +18,6 @@ use gecko_engine::db::graph_store::RouterGraphStore;
 use gecko_engine::extension::GeckoExtension;
 use gecko_engine::syncer::bundle::{SyncResult, sync_bundle};
 use gecko_extension_api::{GraphReader, GraphValue};
-use mem_gecko::MemGecko;
 use serde_json::Value;
 use tokio::sync::Mutex;
 
@@ -42,7 +41,7 @@ async fn sync_sensors(test_db: &TestDb, file: &SensorFile) -> SyncResult {
         &mut db,
         &to_okf(file, cyber_gecko::sensors::DEFAULT_BUNDLE_NAME),
         &[],
-        mem_gecko::BELIEF_TIER_ROOTS,
+        gecko_ledger::TIER_ROOTS,
     )
     .await
     .expect("sync the sensor file")
@@ -103,13 +102,8 @@ async fn refuses_a_database_without_attack() {
     let test_db = TestDb::new("gecko_test_sensors_no_attack");
     let mut db = test_db.router();
     db.apply_schema(CORE_SCHEMA).await.expect("core schema");
-    for ext in [
-        Box::new(MemGecko::new()) as Box<dyn GeckoExtension>,
-        Box::new(CyberGecko::new()),
-    ] {
-        db.apply_schema(ext.schema())
-            .await
-            .unwrap_or_else(|e| panic!("{} schema: {e}", ext.name()));
+    for schema in [gecko_ledger::SCHEMA, CyberGecko::new().schema()] {
+        db.apply_schema(schema).await.expect("a schema applies");
     }
 
     let file = parse(WITHOUT_COMPONENT).expect("parses");
@@ -386,7 +380,7 @@ async fn resync_deprecated(test_db: &TestDb, deprecate: &[&str]) {
         &mut db,
         &manifest,
         &cyber_gecko::stix::cyber_post_sync(&rels),
-        mem_gecko::BELIEF_TIER_ROOTS,
+        gecko_ledger::TIER_ROOTS,
     )
     .await
     .expect("re-sync the ATT&CK fixture");

@@ -9,11 +9,9 @@ use std::process::{Command, Output};
 use std::sync::Arc;
 
 use gecko_engine::db::RouterGraphStore;
-use gecko_extension_api::{
-    ActorId, BeliefDraft, DerivationMethod, EpistemicWriter, GeckoExtension, ProvenanceSource,
-    RunContext,
-};
-use mem_gecko::MemWriter;
+use gecko_extension_api::ledger::Draft;
+use gecko_extension_api::{ActorId, ProvenanceSource, RunContext};
+use gecko_ledger::Ledger;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
@@ -50,30 +48,23 @@ async fn dry_run_counts_and_writes_nothing_then_rebuild_settles_the_counts() {
     let mut router = db.router();
     router.apply_schema(CORE_SCHEMA).await.expect("core schema");
     router
-        .apply_schema(mem_gecko::MemGecko::new().schema())
+        .apply_schema(gecko_ledger::SCHEMA)
         .await
-        .expect("mem schema");
-    let writer = MemWriter::without_embedder(Arc::new(RouterGraphStore::new(Arc::new(
-        Mutex::new(router),
-    ))));
+        .expect("ledger schema");
+    let store = RouterGraphStore::new(Arc::new(Mutex::new(router)));
+    let ledger = Ledger::new(Arc::new(store), None);
+    ledger.init().await.expect("the ledger's head");
     let ctx = RunContext::new(
         ActorId::new("agent-1"),
         ProvenanceSource::Manual,
         chrono::Utc::now(),
     );
     for text in ["first fact", "second fact"] {
-        let draft = BeliefDraft {
+        let draft = Draft {
             text: text.into(),
-            visibility: None,
-            confidence: Some(0.8),
-            entrenchment: None,
-            valid_from: None,
-            valid_to: None,
+            ..Draft::default()
         };
-        writer
-            .assert_belief(&ctx, draft, &[], DerivationMethod::HumanAssertion)
-            .await
-            .unwrap();
+        ledger.assert(&ctx, draft).await.unwrap();
     }
 
     let tmp = tempfile::tempdir().unwrap();
