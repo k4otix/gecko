@@ -11,8 +11,7 @@ the `cyber` feature and is activated with `"cyber"` in `gecko.toml`'s `[extensio
 An agent on `gecko-mcp` reaches the same operations as the tools `cyber_claim`,
 `cyber_promote_claim`, `cyber_disposition`, `cyber_revise_disposition`,
 `cyber_coverage_gaps`, `cyber_blinded`, `cyber_recommend_sources` and `cyber_precision`
-(the writes only with `[mcp] allow_writes`, and only with the methods `llm-synthesis` and
-`external-tool`). The [worked example](#worked-example) walks through all of them but the
+(the writes only with `[mcp] allow_writes`; an agent names no `method`). The [worked example](#worked-example) walks through all of them but the
 two revisions. The
 extension contract it follows is [`extensions/README.md`](../README.md); its caveats
 are in [`docs/KNOWN-LIMITATIONS.md`](../../docs/KNOWN-LIMITATIONS.md).
@@ -134,8 +133,8 @@ gecko run playbooks/claim_detection --database attack --args '{"logic_id":"detec
 ```
 
 ```json
-{"belief_id":"mem/bel/01M8AZG4N109YGHA1M9GBQB8GZ","logic_id":"detections/encoded_powershell","technique_id":"T1059.001"}
-{"belief_id":"mem/bel/01M8AZG5ERZ2PBWGRPSZ8YM5G0","logic_id":"detections/scheduled_task_persistence","technique_id":"T1053.005"}
+{"belief_id":"mem/bel/01MASAYCF94NRRT2PTGB769K77","logic_id":"detections/encoded_powershell","technique_id":"T1059.001"}
+{"belief_id":"mem/bel/01MASAYCKWWNTS39C3CWFVSM1E","logic_id":"detections/scheduled_task_persistence","technique_id":"T1053.005"}
 ```
 
 **5. Read the coverage.** Both techniques leave `undetected` (706 before the claims, 704
@@ -170,7 +169,7 @@ gecko run playbooks/record_verdict --database attack --as-human --args '{"logic_
 ```
 
 ```json
-{"assumes":["mem/bel/01M8AZG4N109YGHA1M9GBQB8GZ"],"belief_id":"mem/bel/01M8AZG74BF7V660F8XDJ39Q5Z","logic_id":"detections/encoded_powershell","verdict":"true-positive"}
+{"assumes":["mem/bel/01MASAYCF94NRRT2PTGB769K77"],"belief_id":"mem/bel/01MASAYH5NYTHBP9NEP5EAR4QJ","logic_id":"detections/encoded_powershell","verdict":"true-positive"}
 ```
 
 `assumes` records a `rests-on` edge from the verdict to the claim. `evidence` (a derivation)
@@ -195,7 +194,7 @@ gecko run playbooks/withdraw_claim --database attack --args '{"belief_id":"<sche
 ```
 
 ```json
-{"edge_id":"mem/edge/01M8AZG8T2R5K0W3QJ7XN4CDVE","effective_at":null,"id":"mem/bel/01M8AZG5ERZ2PBWGRPSZ8YM5G0","successor":null,"undermined":[]}
+{"edge_id":"mem/edge/01MASAYHD0A66Y45FKKCRB3N9J","effective_at":null,"id":"mem/bel/01MASAYCKWWNTS39C3CWFVSM1E","successor":null,"undermined":[],"undermined_more":false}
 ```
 
 **9. Withdraw the PowerShell claim.** The verdict from step 6 rested on it, so the reply
@@ -207,7 +206,7 @@ gecko run playbooks/withdraw_claim --database attack --args '{"belief_id":"<powe
 ```
 
 ```json
-{"edge_id":"mem/edge/01M8AZG9H6D1Y8S4BTMZP3FKRA","effective_at":null,"id":"mem/bel/01M8AZG4N109YGHA1M9GBQB8GZ","successor":null,"undermined":[{"id":"mem/bel/01M8AZG74BF7V660F8XDJ39Q5Z","undermined":"refuted"}]}
+{"edge_id":"mem/edge/01MASAYHR1SBZZWWASVZEXH8WS","effective_at":null,"id":"mem/bel/01MASAYCF94NRRT2PTGB769K77","successor":null,"undermined":[{"id":"mem/bel/01MASAYH5NYTHBP9NEP5EAR4QJ","undermined":"refuted"}],"undermined_more":false}
 ```
 
 ## `claim`

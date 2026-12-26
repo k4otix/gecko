@@ -12,8 +12,9 @@ conventions that apply repo-wide (parameterized TQL, greenfield comments, never
 fabricate success on bad input) live in the root `CLAUDE.md`; this file covers the
 extension **seams**.
 
-`mem-gecko` (`core/mem-gecko`) and `cyber-gecko` (`extensions/cyber-gecko`) are the
-two reference implementations. When in doubt, copy their shape.
+`cyber-gecko` (`extensions/cyber-gecko`) is the reference implementation. When in
+doubt, copy its shape. The memory itself is the run ledger (`core/gecko-ledger`), whose
+schema the `mem` substrate carries.
 
 ## The `GeckoExtension` trait
 
@@ -23,8 +24,8 @@ constructor the Assembler can register:
 | Method | Purpose |
 | --- | --- |
 | `name()` | Stable identifier, e.g. `"cyber-gecko"`. Used for host-call routing and the S3 scope prefix. |
-| `schema()` | The extension's TypeQL, applied after core + mem in registration order. Return `""` for none. |
-| `belief_edges()` | Declares the relations this extension writes alongside a belief, through `BeliefEdgeWriter`. |
+| `schema()` | The extension's TypeQL, applied after core + the ledger in registration order. Return `""` for none. |
+| `belief_edges()` | Declares the relations this extension writes alongside a belief, through `LedgerEdgeWriter`. |
 | `host_imports()` | Declares the callable host functions (`HostImportDef { name, description }`). |
 | `call_import(name, args)` | **Synchronous** dispatch for host imports that need nothing but their arguments. |
 | `observation_summary(function, result)` | Optional: a few typed facts about a call, stored with its observation. Whoever can see a belief citing the call reads them, so keep out anything raw or secret; the host drops a summary over 4 KiB. |
@@ -50,7 +51,7 @@ enabled = ["my-ext"]
 ```
 
 - The extension is assembled only when `enabled` lists its key, lazily, like a built-in
-  one, and its schema goes through the same core/mem checks and belief-edge registry.
+  one, and its schema goes through the same core and ledger checks and belief-edge registry.
 - The keys `mem` and `cyber` are reserved, and registering one, an empty or padded key,
   or a key twice panics. An unregistered key in `enabled` is the usual
   `unknown or not-compiled extension` error.
@@ -89,9 +90,9 @@ extension's `name()`, not its `enabled` key; the two differ for the built-ins
 lost through `ctx.graph` is reported with the run as `TYPEDB_UNREACHABLE`. A layer
 never receives mem's writer; `edge_writer_for` gives it the writer bound to the edges
 an extension's schema declares. That writer carries the run's write policy: in a run an MCP
-server starts, a belief derived by any method but `llm-synthesis` or `external-tool`, or
-written above `tool-derived`, is refused with an `EntrenchmentViolation` before anything
-is written, so a layer reports it to the playbook as the call's error.
+server starts, as in any run that is not a person's own, a belief names no method and
+an `end` of a belief above `tool-derived` is refused with an `EntrenchmentViolation`
+before anything is written, so a layer reports it to the playbook as the call's error.
 
 ## The schema fragment
 
@@ -99,7 +100,7 @@ is written, so a layer reports it to the playbook as the call's error.
   concrete, so an unrecognized input can be ingested as a bare `concept` subtype.
   Do **not** subtype the abstract `okf-concept` unless your type is itself abstract
   (TypeDB requires an abstract type to have an abstract supertype).
-- **Cross-fragment `plays`/`owns` additions** onto core or mem types (e.g.
+- **Cross-fragment `plays`/`owns` additions** onto core or ledger types (e.g.
   `belief plays technique-detection:detection-claim;`) are applied additively from
   your fragment. Validate them against live TypeDB — `plays` additions are
   reliable; `owns` additions onto a foreign type are riskier.
@@ -123,26 +124,29 @@ is written, so a layer reports it to the playbook as the call's error.
   renames a type or role (`redefine <type> label <new>;`,
   `redefine <relation>:<role> label <new>;`), including the extension's own types: it
   resolves every type by the label the fragments declare.
-- **No modifying core or mem.** The registry refuses an extension fragment
-  that `undefine`s or `redefine`s anything core or mem introduces, or that defines a
-  function with a core or mem function name. It runs before any extension schema is
+- **No role named `ended` or `withdrawn`.** The ledger's reads find what stops a belief by
+  those roles alone, so the registry refuses a relation that declares one.
+- **No modifying core or the ledger.** The registry refuses an extension fragment
+  that `undefine`s or `redefine`s anything core or the ledger introduces, or that defines a
+  function with a core or ledger function name. It runs before any extension schema is
   applied (`schema-init`, `sync`, `sync-stix`) and again when `run` builds the bridge.
 - **A schema is a `define` fragment.** The registry refuses any `undefine` or `redefine`
   statement in it. There are no schema migrations during alpha (D-ALPHA): edit your
   `define` fragment, and a database built on the earlier text is dropped and
   re-initialized (`gecko drop <db>`, `gecko schema-init --database <db>`). Functions are
   the exception: the engine redefines changed functions itself on an existing database.
-- **A domain function never reads `belief-state` or interval attributes to decide whether
-  a claim counts.** It calls mem's `holds-at($b, $now)` (present state) or
-  `held-as-of($b, $vt, $tt)` (as of a recorded time), and takes `$now` as a parameter
-  that the host-bridge handler binds to the run's `occurred_at`. Changing a function's
-  parameters is an ordinary edit to your `define` fragment: the engine redefines it,
-  callees first.
+- **What holds is not restated.** A query that asks whether a claim counts inlines the
+  clauses of `gecko_extension_api::ledger::clauses` (`holds`, `held`, `in_force`,
+  `in_force_at`) and visibility from `gecko_extension_api::visibility`, and binds `$now`
+  to the run's `occurred_at`. A stored function of the extension takes `$now` as a
+  parameter and gets the same clauses when its schema is composed, as cyber's do.
+  Changing a function's parameters is an ordinary edit to your `define` fragment: the
+  engine redefines it, callees first.
 - **Every graph `datetime` is UTC.** A bound passed to a function, a window written
   through a draft, and a value read back are all UTC instants; the host normalizes an
   offset spelling to the same instant.
 - **A belief edge shows on the belief card.** The card reads every relation a belief
-  plays a role in that is not mem's, from the live schema, so it needs no registration:
+  plays a role in that is not the ledger's, from the live schema, so it needs no registration:
   the relation's own attributes, and for each other player its type, `concept-id`,
   `title` and `retired-at` when its type owns them, plus the `RoleDecl.key` the
   declaration names. Never a player's other attributes, so a document's `body` stays
@@ -202,7 +206,7 @@ Two reference bridges exist, wired in `build_host_bridge` (`gecko-runtime/src/op
   routes `mem.*` to the `LedgerWriter`/`LedgerReader`.
 - **cyber** — `cyber_extension_callback` (`extensions/cyber-gecko/src/detect/mod.rs`)
   routes the detect imports to a `GraphSnapshots` (one snapshot per detect read call)
-  and a `BeliefEdgeWriter`.
+  and a `LedgerEdgeWriter`.
 
 When a host also calls an extension's operations directly (as `gecko-runtime` and
 `gecko-mcp` call cyber's), keep one typed API under the bridge, as `cyber_gecko::detect`
@@ -216,7 +220,7 @@ The shape (copy it):
 ```rust
 pub fn my_extension_callback(
     graph: Arc<dyn GraphReader>,         // parameterized reads only
-    edges: Arc<dyn BeliefEdgeWriter>,    // writes a belief with this extension's declared edges
+    edges: Arc<dyn LedgerEdgeWriter>,    // writes a belief with this extension's declared edges
     ctx: RunContext,                     // host-minted run identity (never sandbox-forged)
     base: ExtensionCallback,             // the inner callback to fall through to
 ) -> ExtensionCallback {
@@ -257,28 +261,24 @@ Notes and invariants:
   differs from `vars` is refused. A read of either kind must end in `fetch`; any
   other query is refused.
 - **Belief edges.** A relation that attaches to a belief is declared in
-  `belief_edges()` and written through the `BeliefEdgeWriter` the host binds to your
-  extension (`assert_belief_with_edges`): the belief and its edges commit in one
-  transaction or not at all. Only mem holds a `GraphStore`.
+  `belief_edges()` and written through the `LedgerEdgeWriter` the host binds to your
+  extension (`assert_with_edges`): the belief and its edges commit in one transaction or
+  not at all. Only the ledger writes the belief tier.
   The declaration's `scope` says whether beliefs with the edge belong in default recall
-  and in the anomaly queue. Declare `EdgeScope::EVERYWHERE` unless they do not; mem's
-  reads apply no scope.
-- **Revising an edged belief.** Plain `supersede` refuses a belief that carries a domain
-  edge, found from the graph (any relation that is not one of mem's own), so an edge is
-  never dropped by accident whichever extensions are enabled. An extension revises its
-  own edged belief through `supersede_belief_with_edges(ctx, old, draft, reason, mode,
-  method, evidence, edges, dropped, carry)`: it writes the successor, the `edges` and the
-  `supersession` lineage in one transaction. Every domain edge `old` carries must be
-  re-supplied in `edges` or named in `dropped`, and `dropped` may name only relations
-  the bound extension declares. A named relation ends with `old` and is not carried to
-  the successor; one `old` does not carry is accepted and does nothing. A relation named
-  twice in `dropped`, or in both `dropped` and `edges`, is refused.
-  `Carry` says what is kept: `assumptions` copies to the successor each `rests-on`
-  assumption of `old` that the actor may see, and `same_claim` marks the supersession so
-  that the successor's blast radius reaches what depends on `old`. Set both when the
-  successor makes the same claim, as a promotion does; `same_claim` is refused with
-  `world-change`. `Carry::default()` keeps neither. An edged belief is
-  revised or ended only through its own extension.
+  and in the anomaly queue. Declare `EdgeScope::EVERYWHERE` unless they do not. The scope
+  is stored with the graph, so it applies whether or not the extension is loaded.
+- **Revising an edged belief.** `end` with a successor refuses a belief that carries a
+  domain edge, found from the graph (any relation that is not one of the ledger's own),
+  so an edge is never dropped by accident whichever extensions are enabled. An extension
+  revises its own edged belief through `end_with_edges` with an `EdgedEnd`: the ending
+  (which must name a successor), the edges `written` with the successor, the relations
+  `dropped`, `keep_others` (give the successor the old edges of every relation of this
+  extension that is neither) and `keep_assumptions` (give it the old belief's visible
+  assumptions without saying the claim is the same, which `end.same_claim` does).
+  Every extension edge of the old belief must be accounted for by one of these, and the
+  writer refuses a relation the bound extension does not declare. A belief with an
+  extension edge can be ended without a successor by any caller within its authority;
+  an ending whose successor carries an edge cannot be withdrawn.
 - **Import-time writes.** An import-time post-sync step (e.g. cyber's
   `cyber_post_sync`) returns a `Vec<GraphWrite>`, which the engine runs inside the
   sync transaction. The sync is guarded: a sync whose writes (or whose importer's
@@ -305,7 +305,7 @@ Notes and invariants:
 `ExtensionCallback` lives in `gecko-extension-api`, beside `GeckoExtension`, so an
 extension can define its bridge without depending on the engine. The bridge is
 still composed in `build_host_bridge`, because the host owns everything a bridge
-captures: the `GraphReader`, the `BeliefEdgeWriter` bound to the extension, and the
+captures: the `GraphReader`, the `LedgerEdgeWriter` bound to the extension, and the
 `RunContext`. Adding a new bridged extension means adding one fold there, next to
 mem's and cyber's.
 
@@ -318,7 +318,7 @@ mem's and cyber's.
 3. Validate the schema against live TypeDB (a schema-init test on a throwaway DB).
 4. Plain imports → `call_import`. Graph-read/belief/identity imports → a host
    bridge wired in `build_host_bridge`, over a `GraphReader` and a
-   `BeliefEdgeWriter`.
+   `LedgerEdgeWriter`.
 5. Persist queryable record fields as `typed_attributes`, not `metadata-json`.
 6. Register in `build_extensions`, activate via `gecko.toml`, grant scopes in
    playbook frontmatter (`scopes: [<name>:<func>]`; neither half may hold `:` or
