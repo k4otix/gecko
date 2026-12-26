@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use gecko_extension_api::ledger::{ActorClass, Audience, Method, RecallRequest, Tier};
+use gecko_extension_api::ledger::{
+    ActorClass, Audience, Draft, EndRequest, Method, RecallRequest, Tier,
+};
 use gecko_extension_api::{Chunk, Embedder, EpistemicError, MemId, RunContext};
 use gecko_ledger::{Ledger, MAX_CHUNKS, Thresholds};
 
@@ -369,7 +371,7 @@ async fn filters_and_the_default_scope_apply_to_every_recall() {
             change(&mut req);
             req
         };
-        let cases: [(&str, RecallRequest, &[&str]); 7] = [
+        let cases: [(&str, RecallRequest, &[&str]); 6] = [
             (
                 "nothing",
                 ask(|_| {}),
@@ -396,11 +398,6 @@ async fn filters_and_the_default_scope_apply_to_every_recall() {
                 &["e-mark"],
             ),
             (
-                "an edge nobody defined",
-                ask(|r| r.edge_kind = Some("nothing".into())),
-                &[],
-            ),
-            (
                 "no contested ones",
                 ask(|r| r.exclude_contested = true),
                 &["c-llm", "e-mark"],
@@ -423,12 +420,18 @@ async fn filters_and_the_default_scope_apply_to_every_recall() {
             }
         }
 
-        let own = ask(|r| r.edge_kind = Some("contradiction".into()));
-        let err = without.recall(&agent("reader"), own).await.unwrap_err();
-        assert!(
-            matches!(&err, EpistemicError::InvalidInput(m) if m.starts_with("edge_kind")),
-            "{err:?}"
-        );
+        // One of the ledger's own, and one the schema does not have.
+        for kind in ["contradiction", "nothing"] {
+            let req = RecallRequest {
+                edge_kind: Some(kind.into()),
+                ..ask(|_| {})
+            };
+            let err = without.recall(&agent("reader"), req).await.unwrap_err();
+            assert!(
+                matches!(&err, EpistemicError::InvalidInput(m) if m.starts_with("edge_kind")),
+                "{kind}: {err:?}"
+            );
+        }
     })
     .await;
 }
@@ -809,7 +812,7 @@ async fn a_belief_brought_back_is_recalled_by_similarity_again() {
         let ended = ledger
             .end(
                 &ctx,
-                gecko_extension_api::ledger::EndRequest {
+                EndRequest {
                     id,
                     successor: Some(draft(&ctx, "successor", &[])),
                     effective_at: None,
@@ -826,6 +829,55 @@ async fn a_belief_brought_back_is_recalled_by_similarity_again() {
             .await
             .unwrap();
         close(texts().await, &[("ended", 0.8), ("kept", 0.2)]);
+    })
+    .await;
+}
+
+/// catches: a run that recalls neither version of a belief another session changed after the run
+/// began, although one of them holds at the run's time.
+#[tokio::test]
+async fn a_run_recalls_what_held_when_it_began() {
+    with_ledger(async |db| {
+        let reader = human("reader");
+        let mut other = human("other");
+        other.occurred_at = reader.occurred_at + chrono::Duration::hours(1);
+        let changed = Some(other.occurred_at);
+        for (semantic, effective_at, expected) in [
+            (true, None, "new"),
+            (true, changed, "old"),
+            (false, None, "new"),
+            (false, changed, "old"),
+        ] {
+            let case = format!("{semantic}, {effective_at:?}");
+            let [old, new] = ["old", "new"].map(|version| format!("{version}, {case}"));
+            let embedder = AngleEmbedder::new([(old.as_str(), 0.8), (new.as_str(), 0.7)]);
+            let ledger = Ledger::new(db.store.clone(), semantic.then_some(embedder as _));
+            let team = |text: &str| Draft {
+                visibility: Some(Audience::Team),
+                ..draft(&other, text, &[])
+            };
+            let before = Draft {
+                valid_from: Some(at(LONG_AGO)),
+                ..team(&old)
+            };
+            let id = ledger.assert(&other, before).await.unwrap();
+            let change = EndRequest {
+                id,
+                successor: Some(team(&new)),
+                effective_at,
+                same_claim: false,
+                reason: None,
+                max_tier: None,
+            };
+            ledger.end(&other, change).await.unwrap();
+
+            let found = ledger.recall(&reader, request(9)).await.unwrap();
+            let texts: Vec<&str> = found
+                .iter()
+                .filter_map(|chunk| chunk.text.strip_suffix(&format!(", {case}")))
+                .collect();
+            assert_eq!(texts, [expected], "{case}");
+        }
     })
     .await;
 }

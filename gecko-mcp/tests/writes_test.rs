@@ -508,7 +508,9 @@ async fn recall_forwards_its_filters() {
         std::slice::from_ref(&tool)
     );
     assert_eq!(recalled(json!({"exclude_contested": true})).await, [tool]);
-    assert!(recalled(json!({"edge_kind": "nope"})).await.is_empty());
+    let unknown = json!({"text": "calm", "edge_kind": "nope"});
+    let refused = error(&call(&client, "recall", unknown).await);
+    assert_eq!(refused["field"], "edge_kind", "{refused}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

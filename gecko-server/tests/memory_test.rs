@@ -101,8 +101,9 @@ async fn belief_reads_round_trip() {
     assert!(!ids(&body["beliefs"]).contains(&id.as_str()), "{body}");
 
     let (status, body) = get(&name, "memory/beliefs?edge_kind=technique-detection").await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["beliefs"], json!([]), "neither belief has an edge");
+    assert_eq!(status, 400, "no extension of this database: {body}");
+    assert_eq!(body["error"]["code"], "INVALID_INPUT");
+    assert_eq!(body["error"]["field"], "edge_kind");
 
     let (status, body) = get(&name, "memory/beliefs?state=gone").await;
     assert_eq!(status, 400, "{body}");
@@ -287,6 +288,7 @@ async fn a_temporal_recall_writes_nothing() {
             let (status, body) = recall(state.clone(), &name, query, json!({ time: now() })).await;
             assert_eq!(status, 200, "{query} {time}: {body}");
             assert_eq!(body["actor"], actor);
+            assert_eq!(body.get("run_id"), Some(&Value::Null), "{query} {time}");
             assert_eq!(ids(&body["chunks"]), [id.as_str()], "{query} {time}");
             assert_eq!(trace().await, before, "{query} {time}");
         }
@@ -1073,7 +1075,6 @@ async fn recall_takes_its_filters() {
             json!({"exclude_contested": true}),
             vec![calm.as_str(), guess],
         ),
-        (json!({"edge_kind": "technique-detection"}), vec![]),
     ] {
         let mut body = filter.clone();
         body["text"] = json!("sky and sea");
@@ -1085,4 +1086,11 @@ async fn recall_takes_its_filters() {
         want.sort_unstable();
         assert_eq!(got, want, "{filter}: {out}");
     }
+
+    // No extension of this database defines it.
+    let body = json!({"text": "sky and sea", "edge_kind": "technique-detection"});
+    let (status, out) = recall(state, &name, "", body).await;
+    assert_eq!(status, 400, "{out}");
+    assert_eq!(out["error"]["code"], "INVALID_INPUT", "{out}");
+    assert_eq!(out["error"]["field"], "edge_kind", "{out}");
 }

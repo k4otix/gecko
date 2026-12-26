@@ -3,7 +3,6 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use gecko_engine::db::write_stamp::FixedClock;
 use gecko_extension_api::ledger::{
     ActorClass, Audience, CallOutcome, Draft, EndRequest, Method, Tier,
 };
@@ -788,22 +787,19 @@ async fn the_same_claim_takes_over_the_assumptions_the_caller_sees() {
     .await;
 }
 
-/// catches: a belief that still holds hidden from recall, one that never holds again left in
-/// it, and either decided by another clock than the one that stamps the batch.
+/// catches: a belief hidden from a recall at a time it still held, and one that never held left
+/// for recall to compare.
 #[tokio::test]
-async fn an_ended_belief_loses_its_embedding_unless_the_end_is_still_to_come() {
+async fn an_ended_belief_loses_its_embedding_only_when_it_never_held() {
     with_ledger(async |db| {
-        let stamp = at("2098-01-01T00:00:00Z");
-        let store = db.store_with_clock(Arc::new(FixedClock(stamp))).await;
         let embedder = CountingEmbedder::new();
-        let ledger = Ledger::new(store, Some(embedder.clone()));
+        let ledger = Ledger::new(db.store.clone(), Some(embedder.clone()));
         let ctx = human("a");
         let later = "2099-01-01T00:00:00Z";
         // (case, start of the belief, effective time, whether the pair stays)
         for (case, from, effective_at, stays) in [
             ("a retraction", RUN_TIME, None, false),
-            // It lies after the wall clock and before the stamp.
-            ("in effect", RUN_TIME, Some("2097-01-01T00:00:00Z"), false),
+            ("in effect", RUN_TIME, Some("2026-04-01T00:00:00Z"), true),
             ("to come", RUN_TIME, Some(later), true),
             ("at a start to come", later, Some(later), false),
         ] {
