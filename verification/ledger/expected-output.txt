@@ -9,12 +9,19 @@ ok   witness agent_withdraws_an_agents_ending_within_its_cap
 ok   witness withdrawing_both_endings_leaves_old_and_successor_holding
 ok   witness agent_dismisses_own_contradiction_on_human_belief
 ok   witness own_writes_visible_when_run_time_is_behind_stamp
+ok   witness a_batch_prepared_on_an_older_head_is_refused
 ok   witness error_observation_does_not_promote
 ok   witness citation_through_a_belief_does_not_promote
+ok   witness a_reported_episode_does_not_promote
+ok   witness assert_may_replace_a_belief
 ok   witness same_claim_copies_assumptions
 ok   witness effective_at_equal_start_is_stored_without_effective_time
 ok   witness successor_window_starts_at_the_effective_time
 ok   witness declaring_a_pair_again_writes_nothing
+ok   witness a_window_may_give_one_bound
+ok   witness a_caller_may_cap_the_tier_it_ends
+ok   witness an_extension_may_keep_assumptions_of_a_new_claim
+ok   witness an_anomaly_is_active_while_two_visible_claims_hold
 ok   witness effective_time_outside_the_window_is_refused
 ok   witness same_claim_needs_a_successor_and_no_effective_time
 ok   witness extension_edge_blocks_replacement_only
@@ -40,20 +47,20 @@ states 8101705
 transitions 10570960
 accepted without a write 51625
 refused 12450567
-      942788 a belief does not rest on itself
+     1311760 a belief does not rest on itself
       453702 a human's edge
-     1285382 above the agent cap
+     1045954 above the agent cap
        19416 already withdrawn
        20666 declarer or a human
       858768 effective time inside the window
-      222134 extension edge
+      109338 extension edge
        15796 filer or a human
-     4137545 not found
+     4030053 not found
      2853039 one ending in force
        22173 the successor has an ending in force
       268238 the successor must be ended
-      657811 tier never falls
-      693109 visibility never narrows
+      903235 tier never falls
+      538429 visibility never narrows
 ok   H0 owner, visibility, method and confidence of a belief never change
        exercised 10570418 times: a belief existed
 ok   N2 at most one ending in force per belief at every recorded time

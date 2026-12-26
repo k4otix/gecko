@@ -95,7 +95,7 @@ class Withdrawal(NamedTuple):
 
 class Observation(NamedTuple):
     owner: str  # the actor of the run whose host call it records
-    outcome: str
+    outcome: Optional[str]  # None for an episode a caller reports
 
 
 class State(NamedTuple):
@@ -202,9 +202,23 @@ def undermined(s, b, reader, now):
     return result
 
 
-def contested(s, b, now):
-    return any(b in c.claims and in_force(s, c) and all(holds(s, x, now) for x in c.claims)
+def visible_claims(s, contradiction, reader):
+    return [c for c in contradiction.claims if visible(s.beliefs[c], reader)]
+
+
+def contested(s, b, reader):
+    """Whether a contradiction in force sets `b` against another claim `reader` can see,
+    whether or not either holds."""
+    return any(b in c.claims and in_force(s, c) and set(visible_claims(s, c, reader)) - {b}
                for c in s.contradictions)
+
+
+def anomaly_status(s, index, reader, now):
+    contradiction = s.contradictions[index]
+    if not in_force(s, contradiction):
+        return "dismissed"
+    holding = [c for c in visible_claims(s, contradiction, reader) if holds(s, c, now)]
+    return "active" if len(holding) >= 2 else "resolved"
 
 
 def _versions(s, b, later):
@@ -238,11 +252,18 @@ def blast_radius(s, b):
 def changed_since(s, recorded, now):
     """The beliefs that hold now but did not as recorded then, or the reverse, with the
     cause. Only beliefs a later record touches are candidates."""
-    causes = {b: "asserted" for b, belief in enumerate(s.beliefs) if belief.created > recorded}
     withdrawn = {w.edge for w in s.withdrawals if w.created > recorded}
-    causes |= {e.ended: "withdrawn" for e in s.endings if e.edge in withdrawn}
-    causes |= {e.ended: "ended" for e in s.endings if e.created > recorded and in_force(s, e)}
-    return {b: cause for b, cause in causes.items() if holds(s, b, now) != held(s, b, now, recorded)}
+    touched = {b for b, belief in enumerate(s.beliefs) if belief.created > recorded} | {
+        e.ended for e in s.endings if e.created > recorded or e.edge in withdrawn}
+    causes = {}
+    for b in touched:
+        if holds(s, b, now) == held(s, b, now, recorded):
+            continue
+        if holds(s, b, now):
+            causes[b] = "learned" if s.beliefs[b].created > recorded else "restored"
+        else:
+            causes[b] = "retracted" if ending_of(s, b).successor is None else "superseded"
+    return causes
 
 
 # ── Operations ───────────────────────────────────────────────────────────────
@@ -253,9 +274,12 @@ def require(condition, rule):
         raise Refused(rule)
 
 
+def require_writer(run):
+    require(run.actor_class in (HUMAN, AGENT), "the host writes observations only")
+
+
 def next_stamp(s, run):
     """Strictly above the head, whatever the wall clock says."""
-    require(run.actor_class in (HUMAN, AGENT), "the host writes observations only")
     return max(run.clock, s.head + 1)
 
 
@@ -273,23 +297,36 @@ def require_authority(run, belief):
     require(run.actor_class == HUMAN or TIER[belief.method] <= AGENT_CAP, "above the agent cap")
 
 
+def check_draft(run, new, default_start):
+    """The checks of a new belief that need nothing stored. Returns its window, or None when
+    the caller gives neither bound; a missing start is `default_start`."""
+    if run.actor_class == HUMAN:
+        require(new.method in TIER, "a human names a method")
+    else:
+        require(new.method is None, "an agent names no method")
+    require(len(set(new.sources)) == len(new.sources)
+            and len(set(new.receipts)) == len(new.receipts), "distinct evidence")
+    require(new.confidence is None or 0 <= new.confidence <= 100, "confidence between zero and one")
+    if new.window is None:
+        return None
+    valid_from, valid_to = new.window
+    valid_from = default_start if valid_from is None else valid_from
+    require(valid_to is None or valid_from < valid_to, "empty window")
+    return valid_from, valid_to
+
+
 def new_belief(s, run, new, visibility, window, stamp):
     for source in new.sources:
         visible_belief(s, run, source)
     for o in new.receipts:
         require(0 <= o < len(s.observations) and s.observations[o].owner == run.actor, "not found")
-    if run.actor_class == HUMAN:
-        require(new.method in TIER, "a human names a method")
-        method = new.method
-    else:
-        require(new.method is None, "an agent names no method")
+    method = new.method
+    if run.actor_class == AGENT:
         promoted = any(s.observations[o].outcome == OK for o in new.receipts)
         method = TOOL if promoted else LLM
     require(method != LLM or new.confidence is None or new.confidence < 100,
             "llm confidence below one")
-    valid_from, valid_to = window
-    require(valid_to is None or valid_from < valid_to, "empty window")
-    return Belief(run.actor, visibility, method, new.confidence, valid_from, valid_to, stamp,
+    return Belief(run.actor, visibility, method, new.confidence, *window, stamp,
                   run.actor_class, new.sources, new.receipts, new.extension_edge)
 
 
@@ -300,34 +337,55 @@ def host_observe(s, run, owner, outcome):
     return s._replace(observations=s.observations + (Observation(owner, outcome),))
 
 
-def assert_belief(s, run, new):
+def observe(s, run):
+    """Records an episode the caller reports: an observation with no outcome."""
+    require_writer(run)
+    return s._replace(observations=s.observations + (Observation(run.actor, None),))
+
+
+def assert_belief(s, run, new, proceed=False, replaces=None):
+    """`proceed` skips a comparison of texts that is not modelled; `replaces` makes this a
+    correction of that belief."""
+    require_writer(run)
+    require(not proceed or replaces is None, "proceed or replace")
+    if replaces is not None:
+        return end(s, run, replaces, new)
+    window = check_draft(run, new, run.time) or (run.time, None)
     stamp = next_stamp(s, run)
-    belief = new_belief(s, run, new, new.visibility or PRIVATE, new.window or (run.time, None), stamp)
+    belief = new_belief(s, run, new, new.visibility or PRIVATE, window, stamp)
     return s._replace(head=stamp, beliefs=s.beliefs + (belief,))
 
 
-def end(s, run, b, new=None, effective_at=None, same_claim=False, with_edges=False):
+def end(s, run, b, new=None, effective_at=None, same_claim=False, max_tier=None,
+        with_edges=False, keep_assumptions=False):
     """Ends `b`, replacing it by `new` when given. `with_edges` is the owning extension's
-    form, which rewrites the extension edge the replacement would otherwise drop."""
+    form, which rewrites the extension edge the replacement would otherwise drop and may
+    keep the assumptions of a belief whose successor states another claim."""
+    require_writer(run)
+    require(not same_claim or (new is not None and effective_at is None), "same claim")
+    require(not keep_assumptions or (new is not None and with_edges), "keeping assumptions")
+    if new is not None:
+        start = None if new.window is None else new.window[0]
+        require(effective_at is None or start in (None, effective_at),
+                "the successor starts at the effective time")
+        given = check_draft(run, new, run.time if effective_at is None else effective_at)
     old = visible_belief(s, run, b)
     require_authority(run, old)
+    require(max_tier is None or TIER[old.method] <= TIER[max_tier], "above the caller's cap")
     require(ending_of(s, b) is None, "one ending in force")
-    require(not same_claim or (new is not None and effective_at is None), "same claim")
     require(effective_at is None or in_window(old, effective_at), "effective time inside the window")
     stamp, edge = next_stamp(s, run), next_edge(s)
     beliefs, copied, successor = s.beliefs, (), None
     if new is not None:
-        require(with_edges or not old.extension_edge, "extension edge")
         visibility = new.visibility or old.visibility
-        require(old.visibility == PRIVATE or visibility != PRIVATE, "visibility never narrows")
-        require(effective_at is None or new.window is None or new.window[0] == effective_at,
-                "the successor starts at the effective time")
         inherited = (old.valid_from, old.valid_to) if effective_at is None else (effective_at, None)
-        belief = new_belief(s, run, new, visibility, new.window or inherited, stamp)
+        belief = new_belief(s, run, new, visibility, given or inherited, stamp)
         require(TIER[belief.method] >= TIER[old.method], "tier never falls")
+        require(old.visibility == PRIVATE or visibility != PRIVATE, "visibility never narrows")
+        require(with_edges or not old.extension_edge, "extension edge")
         successor = len(beliefs)
         beliefs += (belief,)
-        if same_claim:
+        if same_claim or keep_assumptions:
             kept = [x for x in sorted(assumptions(s, b)) if visible(s.beliefs[x], run.actor)]
             copied = tuple(RestsOn(edge + 1 + i, successor, x, run.actor, run.actor_class, stamp)
                            for i, x in enumerate(kept))
@@ -343,6 +401,7 @@ def withdraw(s, run, edge, end_successor=False):
     """Withdraws an ending, a rests-on or a contradiction. `end_successor` ends, in the same
     batch and with no effective time, the successor the withdrawn ending introduced. The
     caller must see every belief the edge touches."""
+    require_writer(run)
     target = next((e for e in s.endings + s.rests_on + s.contradictions if e.edge == edge), None)
     require(target is not None, "not found")
     successor = None
@@ -378,6 +437,7 @@ def withdraw(s, run, edge, end_successor=False):
 
 
 def contest(s, run, claims):
+    require_writer(run)
     require(len(claims) >= 2 and len(set(claims)) == len(claims), "two distinct claims")
     for claim in claims:
         visible_belief(s, run, claim)
@@ -390,11 +450,12 @@ def rests_on(s, run, resting, named):
     """Declares that `resting` assumes each belief in `named`. A pair already in force is
     left alone, and a call that names only such pairs writes nothing, not even a stamp. The
     caller is answered with `declared_edges` of the state this returns."""
-    require_authority(run, visible_belief(s, run, resting))
+    require_writer(run)
     require(named and len(set(named)) == len(named), "distinct assumptions")
     require(resting not in named, "a belief does not rest on itself")
-    for assumption in named:
-        visible_belief(s, run, assumption)
+    for b in (resting, *named):
+        visible_belief(s, run, b)
+    require_authority(run, s.beliefs[resting])
     missing = [x for x in named if x not in assumptions(s, resting)]
     if not missing:
         return s
@@ -408,6 +469,14 @@ def declared_edges(s, resting, named):
     """The id of the rests-on in force for each pair, in the order named."""
     edges = {r.assumption: r.edge for r in s.rests_on if r.resting == resting and in_force(s, r)}
     return tuple(edges[x] for x in named)
+
+
+def commit(current, read, operation, run, *args, **kwargs):
+    """Commits onto `current` an operation whose preconditions were read in `read`. Its batch
+    matches the very head it read, so any write committed in between refuses it."""
+    require(operation(read, run, *args, **kwargs).head == read.head or current.head == read.head,
+            "retry")
+    return operation(current, run, *args, **kwargs)
 
 
 # ── Witness traces ───────────────────────────────────────────────────────────
@@ -511,9 +580,9 @@ def witness_agent_dismisses_own_contradiction_on_human_belief():
     s = assert_belief(s, A, AGENT_TEAM)
     before = [holds(s, 0, t) for t in PROBES]
     s = contest(s, A, (0, 1))
-    expect(contested(s, 0, 0), "contested while the contradiction is in force")
+    expect(contested(s, 0, "h"), "contested while the contradiction is in force")
     s = withdraw(s, A, s.contradictions[0].edge)
-    expect(not contested(s, 0, 0), "no longer contested")
+    expect(not contested(s, 0, "h"), "no longer contested")
     expect([holds(s, 0, t) for t in PROBES] == before, "the human belief holds as before")
 
 
@@ -523,6 +592,20 @@ def witness_own_writes_visible_when_run_time_is_behind_stamp():
     expect(run.time < s.beliefs[0].created, "the run's time is behind the stamp")
     expect(holds(s, 0, run.time), "the run sees its own write")
     expect(not held(s, 0, run.time, run.time), "it was not recorded yet at that time")
+
+
+def witness_a_batch_prepared_on_an_older_head_is_refused():
+    """A stamp above the head is not enough: the late batch's clock is ahead of everything,
+    and committing it would give the belief a second ending in force."""
+    read = assert_belief(State(), H, HUMAN_TEAM)
+    first = commit(read, read, end, H, 0)
+    late = H._replace(clock=50)
+    expect(end(read, late, 0).head > first.head, "its stamp is above the head")
+    expect_refused("retry", commit, first, read, end, late, 0)
+    expect_refused("one ending in force", commit, first, first, end, late, 0)
+    seen = host_observe(first, SYS, "h", OK)
+    expect(commit(seen, first, assert_belief, H, HUMAN_TEAM).head == first.head + 1,
+           "an observation leaves the head alone, so it refuses nobody")
 
 
 def witness_error_observation_does_not_promote():
@@ -539,6 +622,17 @@ def witness_citation_through_a_belief_does_not_promote():
     s = assert_belief(s, A, AGENT_TEAM._replace(receipts=(0,)))
     s = assert_belief(s, A, AGENT_TEAM._replace(sources=(0,)))
     expect([b.method for b in s.beliefs] == [TOOL, LLM], "only the direct citation promotes")
+
+
+def witness_a_reported_episode_does_not_promote():
+    s = assert_belief(observe(State(), A), A, AGENT_TEAM._replace(receipts=(0,)))
+    expect(s.beliefs[0].method == LLM, "only the host's observations promote")
+
+
+def witness_assert_may_replace_a_belief():
+    s = assert_belief(State(), H, HUMAN_TEAM)
+    expect_refused("proceed or replace", assert_belief, s, H, HUMAN_TEAM, proceed=True, replaces=0)
+    expect(assert_belief(s, H, HUMAN_TEAM, replaces=0) == end(s, H, 0, HUMAN_TEAM), "a correction")
 
 
 def witness_same_claim_copies_assumptions():
@@ -585,6 +679,42 @@ def witness_declaring_a_pair_again_writes_nothing():
     expect(declared_edges(s, 2, (0,)) != first, "after a withdrawal the pair is a new edge")
 
 
+def witness_a_window_may_give_one_bound():
+    run = H._replace(time=3)
+    s = assert_belief(State(), run, HUMAN_TEAM._replace(window=(None, 5)))
+    s = end(s, H, 0, New(STATED, window=(None, 9)), effective_at=4)
+    windows = [(b.valid_from, b.valid_to) for b in s.beliefs]
+    expect(windows == [(3, 5), (4, 9)], "the start defaults to the run's or the effective time")
+    s = end(s, run, 1, New(STATED, window=(None, 9)))
+    expect((s.beliefs[2].valid_from, s.beliefs[2].valid_to) == (3, 9), "one bound does not inherit")
+
+
+def witness_a_caller_may_cap_the_tier_it_ends():
+    s = assert_belief(State(), H, HUMAN_TEAM)
+    expect_refused("above the caller's cap", end, s, H, 0, max_tier=TOOL)
+    expect(not holds(end(s, H, 0, max_tier=STATED), 0, 0), "at the cap it is allowed")
+
+
+def witness_an_extension_may_keep_assumptions_of_a_new_claim():
+    s = assert_belief(assert_belief(State(), H, HUMAN_TEAM), H, HUMAN_TEAM)
+    s = rests_on(s, H, 0, (1,))
+    expect_refused("keeping assumptions", end, s, H, 0, New(STATED), keep_assumptions=True)
+    s = end(s, H, 0, New(STATED), with_edges=True, keep_assumptions=True)
+    expect(assumptions(s, 2) == {1} and not s.endings[0].same_claim, "kept, and not marked")
+
+
+def witness_an_anomaly_is_active_while_two_visible_claims_hold():
+    s = assert_belief(State(), H, HUMAN_TEAM)
+    s = assert_belief(assert_belief(s, H, HUMAN_TEAM), A, New(visibility=PRIVATE))
+    s = contest(s, A, (0, 1, 2))
+    s = end(s, H, 0)
+    seen = [anomaly_status(s, 0, reader, 0) for reader in ("a", "h")]
+    expect(seen == ["active", "resolved"], f"two claims hold, one of them hidden from h: {seen}")
+    expect(contested(s, 0, "h"), "an ended claim is still contested by its visible peer")
+    s = withdraw(s, A, s.contradictions[0].edge)
+    expect(anomaly_status(s, 0, "a", 0) == "dismissed", "withdrawn")
+
+
 def witness_effective_time_outside_the_window_is_refused():
     s = assert_belief(State(), H, HUMAN_TEAM._replace(window=(2, 4)))
     for effective_at in (1, 4):
@@ -613,7 +743,10 @@ def witness_llm_confidence_stays_below_one():
 def witness_only_the_host_observes():
     for run in (H, A):
         expect_refused("host only", host_observe, State(), run, run.actor, OK)
-    expect_refused("the host writes observations only", assert_belief, State(), SYS, HUMAN_TEAM)
+    s = linked_by(A)
+    for operation, *args in ((observe,), (assert_belief, HUMAN_TEAM), (end, 0), (withdraw, 0),
+                             (contest, (0, 1)), (rests_on, 0, (1,))):
+        expect_refused("the host writes observations only", operation, s, SYS, *args)
 
 
 def witness_only_a_human_names_a_method():
@@ -680,6 +813,10 @@ def witness_malformed_requests_are_refused():
     s = assert_belief(State(), H, HUMAN_TEAM)
     s = assert_belief(s, H, HUMAN_TEAM)
     expect_refused("empty window", assert_belief, s, H, HUMAN_TEAM._replace(window=(1, 1)))
+    for confidence in (-1, 101):
+        expect_refused("confidence between zero and one",
+                       assert_belief, s, H, HUMAN_TEAM._replace(confidence=confidence))
+    expect_refused("distinct evidence", assert_belief, s, H, HUMAN_TEAM._replace(sources=(0, 0)))
     expect_refused("two distinct claims", contest, s, H, (0,))
     expect_refused("two distinct claims", contest, s, H, (0, 0))
     expect_refused("a belief does not rest on itself", rests_on, s, H, 0, (0,))
@@ -738,8 +875,14 @@ def witness_changed_since_names_the_cause():
     s = assert_belief(s, H, HUMAN_TEAM)
     s = end(s, H, 0, New(STATED))
     s = withdraw(s, H, s.endings[0].edge, end_successor=True)
-    expect(changed_since(s, 1, 0) == {1: "asserted"}, "a change that was undone is not one")
-    expect(changed_since(s, 3, 0) == {0: "withdrawn", 2: "ended"}, "each change has its cause")
+    expect(changed_since(s, 1, 0) == {1: "learned"}, "a change that was undone is not one")
+    expect(changed_since(s, 3, 0) == {0: "restored", 2: "retracted"}, "each change has its cause")
+    s = end(assert_belief(s, H, HUMAN_TEAM), H, 3, effective_at=2)
+    expect(changed_since(s, 4, 0) == {3: "learned"}, "a scheduled end is not the cause of holding")
+    late = end(s, H, 0, New(STATED))
+    expect(changed_since(late, 6, 0) == {0: "superseded", 4: "learned"}, "a replacement")
+    amended = end(withdraw(late, H, late.endings[-1].edge, end_successor=True), H, 0, effective_at=2)
+    expect(changed_since(amended, 7, 0) == {0: "restored", 4: "retracted"}, "ended later instead")
 
 
 WITNESSES = {name[len("witness_"):]: function
@@ -752,7 +895,7 @@ def run_witnesses():
         try:
             function()
             print(f"ok   witness {name}")
-        except (WitnessFailed, Refused, NotImplementedError) as problem:
+        except (WitnessFailed, Refused) as problem:
             failed += 1
             print(f"FAIL witness {name}: {problem}")
     return failed
@@ -1062,11 +1205,9 @@ MUTATIONS = (
     ("N2", "end accepts a belief that already has an ending in force",
      '    require(ending_of(s, b) is None, "one ending in force")\n', ""),
     ("P2", "an agent may end a belief above its cap",
-     '    old = visible_belief(s, run, b)\n    require_authority(run, old)\n',
-     '    old = visible_belief(s, run, b)\n'),
+     "    require_authority(run, old)\n", ""),
     ("P2", "an agent may attach a rests-on to a belief above its cap",
-     "    require_authority(run, visible_belief(s, run, resting))\n",
-     "    visible_belief(s, run, resting)\n"),
+     "    require_authority(run, s.beliefs[resting])\n", ""),
     ("N7", "an agent may withdraw the ending of a belief above its cap",
      '    require(run.actor_class == HUMAN or target.actor_class != HUMAN, "a human\'s edge")\n'
      "    # An agent's own writes never change a belief above its cap, but an imported edge may.\n"
