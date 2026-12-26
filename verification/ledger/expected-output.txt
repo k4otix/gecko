@@ -1,0 +1,130 @@
+# python3 verification/ledger/ledger_model.py --depth 4
+ok   witness amend_scheduled_end
+ok   witness withdraw_with_successor_requires_ending_it
+ok   witness future_successor_not_resurrected_beside_old
+ok   witness withdraw_refused_along_a_chain
+ok   witness agent_cannot_withdraw_human_ending
+ok   witness agent_may_withdraw_human_ending_within_its_cap
+ok   witness agent_dismisses_own_contradiction_on_human_belief
+ok   witness own_writes_visible_when_run_time_is_behind_stamp
+ok   witness error_observation_does_not_promote
+ok   witness citation_through_a_belief_does_not_promote
+ok   witness same_claim_copies_assumptions
+ok   witness effective_at_equal_start_is_stored_without_effective_time
+ok   witness effective_time_outside_the_window_is_refused
+ok   witness same_claim_needs_a_successor_and_no_effective_time
+ok   witness extension_edge_blocks_replacement_only
+ok   witness llm_confidence_stays_below_one
+ok   witness only_the_host_observes
+ok   witness only_a_human_names_a_method
+ok   witness hidden_and_missing_are_refused_alike
+ok   witness agent_withdraws_only_its_own_links
+ok   witness malformed_requests_are_refused
+ok   witness blast_radius_follows_edges_in_force
+ok   witness undermined_is_refuted_or_expired
+ok   witness same_claim_with_a_past_window_undermines_dependents
+ok   witness changed_since_names_the_cause
+from an empty store, to depth 4: 6615972 states, 8833296 transitions
+from a contested human belief an agent's rests on, to depth 3: 137641 states, 211814 transitions
+from a withdrawn scheduled ending, to depth 3: 137223 states, 183744 transitions
+from a same-claim chain under a human belief, to depth 3: 531706 states, 663544 transitions
+states 7422542
+transitions 9892398
+refused 11408124
+      932721 a belief does not rest on itself
+     1198666 above the agent cap
+        7949 already withdrawn
+       31726 declarer or a human
+      827978 effective time inside the window
+      220542 extension edge
+        5370 filer or a human
+     3712413 not found
+       37354 one edge per pair
+     2842386 one ending in force
+       21602 the successor has an ending in force
+      227286 the successor must be ended
+      654209 tier never falls
+      687922 visibility never narrows
+ok   H0 owner, visibility, method and confidence of a belief never change
+       exercised 9891856 times: a belief existed
+ok   N2 at most one ending in force per belief at every recorded time
+       exercised 114413 times: a belief has two or more endings
+ok   P2 an agent write changes neither whether a belief above its cap holds nor what it rests on
+       exercised 1157321 times: an agent wrote beside a belief above its cap
+ok   N7 the same, for an agent's withdrawal
+       exercised 53172 times: an agent withdrew beside a belief above its cap
+ok   P3 no write changes a read as of a recorded time already reached
+       exercised 9006952 times: a belief existed
+ok   N6 the same, for a withdrawal
+       exercised 282403 times: a withdrawal
+ok   I6 a successor's tier is at least the ended belief's
+       exercised 578224 times: a belief above the lowest tier was replaced
+ok   I7 a team belief has no private successor
+       exercised 1012362 times: a team belief was replaced
+ok   N5 a same-claim replacement that keeps the window leaves undermined no belief that was not
+       exercised 55563 times: the replaced belief supported one that was not undermined
+ok   N8 an agent's external-tool belief directly cites an ok observation
+       exercised 55317 times: an agent wrote an external-tool belief
+ok   N9 a belief whose ending is withdrawn holds as it did before that ending
+       exercised 176717 times: an ending was withdrawn
+
+# Mutation checks: python3 verification/ledger/ledger_model.py --mutations
+# Each breaks one rule in a copy of the model and searches it to depth 3. "caught by X" means
+# check X reported FAIL on the broken model; the shortest trace that shows it follows.
+# ok   caught by H0: an ending makes the ended belief private
+#        counterexample from an empty store:
+#          human: assert_belief(New(method='human-assertion', visibility='team'))
+#          human: end(0)
+# ok   caught by N2: end accepts a belief that already has an ending in force
+#        counterexample from an empty store:
+#          human: assert_belief(New(method='human-assertion', visibility='team'))
+#          human: end(0)
+#          human: end(0)
+# ok   caught by P2: an agent may end a belief above its cap
+#        counterexample from an empty store:
+#          human: assert_belief(New(method='human-assertion', visibility='team'))
+#          agent: end(0)
+# ok   caught by P2: an agent may attach a rests-on to a belief above its cap
+#        counterexample from an empty store:
+#          human: assert_belief(New(method='human-assertion', visibility='team'))
+#          human: assert_belief(New(method='human-assertion', visibility='team'))
+#          agent: rests_on(0, 1)
+# ok   caught by N7: an agent may withdraw the ending of a belief above its cap (also P2)
+#        counterexample from an empty store:
+#          human: assert_belief(New(method='human-assertion', visibility='team'))
+#          human: end(0)
+#          agent: withdraw(0)
+# ok   caught by N7: an agent may withdraw a rests-on whoever declared it and whatever it is on (also P2)
+#        counterexample from a contested human belief an agent's rests on:
+#          human: rests_on(0, 1)
+#          agent: withdraw(2)
+# ok   caught by P3: a stamp is not raised strictly above the head
+#        counterexample from an empty store:
+#          human: assert_belief(New(method='human-assertion', visibility='team'))
+# ok   caught by N6: a withdrawal applies to every recorded time (also P3)
+#        counterexample from an empty store:
+#          human: assert_belief(New(method='human-assertion', visibility='team'))
+#          human: end(0)
+#          human: withdraw(0)
+# ok   caught by I6: a successor may have a lower tier
+#        counterexample from an empty store:
+#          human: assert_belief(New(method='human-assertion', visibility='team'))
+#          human: end(0, New(method='external-tool'))
+# ok   caught by I7: a team belief may get a private successor
+#        counterexample from an empty store:
+#          human: assert_belief(New(method='human-assertion', visibility='team'))
+#          human: end(0, New(method='human-assertion', visibility='private'))
+# ok   caught by N5: a same-claim replacement is stored without its mark
+#        counterexample from an empty store:
+#          human: assert_belief(New(method='human-assertion', visibility='team'))
+#          human: assert_belief(New(method='human-assertion', visibility='team', sources=(0,)))
+#          human: end(0, New(method='human-assertion'), same_claim=True)
+# ok   caught by N8: any cited observation promotes
+#        counterexample from an empty store:
+#          host: host_observe('a', 'error')
+#          agent: assert_belief(New(visibility='team', receipts=(0,)))
+# ok   caught by N9: holds ignores withdrawals
+#        counterexample from an empty store:
+#          human: assert_belief(New(method='human-assertion', visibility='team'))
+#          human: end(0)
+#          human: withdraw(0)
