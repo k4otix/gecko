@@ -153,7 +153,10 @@ impl Attempt for Withdraw<'_> {
                     reason: None,
                 };
                 ops.push(tql::end::ending_op(ctx, &ending));
-                ops.push(tql::end::remove_embedding_op(&successor));
+                // A person who ends it has retracted it, and an agent that says it again is told.
+                if ctx.class != ActorClass::Human {
+                    ops.push(tql::end::remove_embedding_op(&successor));
+                }
                 ended_successor = Some((successor, self.successor_edge.clone()));
             }
             if let Some(embedding) = &self.embedding {

@@ -1,9 +1,9 @@
 //! What holds, what held, and what depends on a belief (SPEC 5.1 to 5.4), and below it the
 //! queries of the views.
 
-use gecko_extension_api::ledger::Method;
 use gecko_extension_api::ledger::clauses;
 pub(crate) use gecko_extension_api::ledger::clauses::in_force;
+use gecko_extension_api::ledger::{ActorClass, Method};
 use gecko_extension_api::{ActorId, DateTime, MemId};
 
 use super::{Params, Read, visible_to_actor};
@@ -64,6 +64,19 @@ pub(crate) fn with_edge(params: Params, kind: &str) -> (Params, String) {
         shows_every_item("$k", "k")
     );
     (params.string("kind", kind), clause)
+}
+
+/// The match clause binding `$e` to the ending in force by which a person, in run `$run`, ended
+/// belief `var` as never having held. One that only rewords the claim does not count.
+pub(crate) fn retracted_by_person(var: &str) -> String {
+    format!(
+        "$e isa ending, links (ended: {var}, run: $run); {}
+  not {{ $e has effective-at $dated; }}; not {{ $e has same-claim true; }};
+  $run has actor-class \"{}\";
+  ",
+        in_force("$e"),
+        ActorClass::Human.as_str()
+    )
 }
 
 /// [`clauses::holds`] at the world time in parameter `$t`.

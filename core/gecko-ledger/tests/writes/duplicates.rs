@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use gecko_extension_api::ledger::{
-    AssertRequest, Asserted, Audience, CallOutcome, Draft, NearDuplicates,
+    ActorClass, AssertRequest, Asserted, Audience, CallOutcome, Draft, EndRequest, NearDuplicates,
+    Retraction,
 };
 use gecko_extension_api::{EndedBelief, EndedState, EpistemicError, MemId};
 use gecko_ledger::{Ledger, Thresholds};
@@ -11,7 +12,7 @@ use gecko_ledger::{Ledger, Thresholds};
 use crate::common::angle::{AngleEmbedder, MODEL, QUERY};
 use crate::common::refusal::Refusal;
 use crate::common::rival::{Moment, RivalStore, rival};
-use crate::common::seed::{Belief, Row, by, mem};
+use crate::common::seed::{Belief, CREATED, Row, by, mem};
 use crate::common::{
     CountingEmbedder, Db, RUN_TIME, agent, at, call, draft, host, human, with_ledger,
 };
@@ -37,8 +38,8 @@ fn written(asserted: Asserted) -> MemId {
     }
 }
 
-/// Beliefs as similar to [`QUERY`] as given, of which "hidden", "ended" and "over" are what
-/// they say.
+/// Beliefs as similar to [`QUERY`] as given, of which "hidden", "over" and "ended", by an agent,
+/// are what they say.
 async fn seed(db: &Db, similarities: &[(&str, f64)]) {
     let mut rows: Vec<Row<'_>> = similarities
         .iter()
@@ -63,7 +64,7 @@ async fn seed(db: &Db, similarities: &[(&str, f64)]) {
     if similarities.iter().any(|(id, _)| *id == "ended") {
         rows.push(Row::Ending {
             edge: "e1",
-            by: by("seeder"),
+            by: by("seeder").class(ActorClass::Agent),
             ended: "ended",
             successor: None,
             effective_at: None,
@@ -82,10 +83,10 @@ async fn near_duplicates_are_returned_and_nothing_is_written() {
         seed(
             db,
             &[
-                ("close", 0.96),
+                ("close", 0.93),
                 ("same-b", 0.99),
                 ("same-a", 0.99),
-                ("apart", 0.94),
+                ("apart", 0.91),
                 ("hidden", 1.0),
                 ("ended", 1.0),
                 ("over", 1.0),
@@ -99,7 +100,7 @@ async fn near_duplicates_are_returned_and_nothing_is_written() {
         let before = db.counts().await;
 
         let found = duplicates(ledger.assert_request(&ctx, request(new())).await.unwrap());
-        let expected = [("same-a", 0.99), ("same-b", 0.99), ("close", 0.96)];
+        let expected = [("same-a", 0.99), ("same-b", 0.99), ("close", 0.93)];
         assert_eq!(found.beliefs.len(), expected.len(), "{found:?}");
         for (duplicate, (id, similarity)) in found.beliefs.iter().zip(expected) {
             assert_eq!((duplicate.id.as_str(), duplicate.text.as_str()), (id, id));
@@ -311,6 +312,220 @@ async fn a_replacement_ends_the_old_belief_in_the_same_batch() {
             edge: Some(ended.edge),
         })
         .assert_is("again", &err);
+    })
+    .await;
+}
+
+fn ending<'a>(ended: &'a str, successor: Option<&'a str>) -> Row<'a> {
+    Row::Ending {
+        edge: ended,
+        by: by("person"),
+        ended,
+        successor,
+        effective_at: None,
+        same_claim: false,
+    }
+}
+
+/// catches: an agent not told that a person retracted what it is about to say, or told so of a
+/// belief that was true once, that was only reworded, that an agent ended, whose ending was
+/// undone or that it cannot see; a hidden successor named; and a person held back by a
+/// retraction.
+#[tokio::test]
+async fn an_agent_is_told_what_a_person_retracted() {
+    with_ledger(async |db| {
+        let beliefs = [
+            ("retracted", 0.99),
+            ("replaced", 0.98),
+            ("replaced-unseen", 0.97),
+            ("undone", 0.96),
+            ("holds", 0.95),
+            ("dated", 1.0),
+            ("reworded", 1.0),
+            ("by-an-agent", 1.0),
+            ("private", 1.0),
+            ("unlike", 0.91),
+            ("next", 0.5),
+            ("next-unseen", 0.5),
+        ];
+        let mut rows: Vec<Row<'_>> = beliefs
+            .iter()
+            .map(|(id, _)| {
+                let unseen = ["private", "next-unseen"].contains(id);
+                Row::Belief(Belief {
+                    id,
+                    visibility: if unseen {
+                        Audience::Private
+                    } else {
+                        Audience::Team
+                    },
+                    ..Belief::default()
+                })
+            })
+            .collect();
+        rows.extend([
+            ending("retracted", None),
+            ending("replaced", Some("next")),
+            ending("replaced-unseen", Some("next-unseen")),
+            ending("undone", None),
+            Row::Withdrawal {
+                edge: "undone",
+                by: by("person"),
+            },
+            Row::Ending {
+                edge: "dated",
+                by: by("person"),
+                ended: "dated",
+                successor: None,
+                effective_at: Some(at("2026-02-01T00:00:00Z")),
+                same_claim: false,
+            },
+            Row::Ending {
+                edge: "reworded",
+                by: by("person"),
+                ended: "reworded",
+                successor: Some("next"),
+                effective_at: None,
+                same_claim: true,
+            },
+            Row::Ending {
+                edge: "by-an-agent",
+                by: by("person").class(ActorClass::Agent),
+                ended: "by-an-agent",
+                successor: None,
+                effective_at: None,
+                same_claim: false,
+            },
+            ending("private", None),
+            ending("unlike", None),
+        ]);
+        db.seed(&rows).await;
+        db.embed(MODEL, &beliefs).await;
+        let ledger = db.ledger_with(&[]);
+
+        let retraction = |edge: &str, successor: Option<&str>| {
+            Some(Retraction {
+                edge: edge.into(),
+                ender: "person".into(),
+                at: at(CREATED),
+                reason: None,
+                successor: successor.map(mem),
+            })
+        };
+        let holding = [("undone", None), ("holds", None)];
+        let told = [
+            ("retracted", retraction("retracted", None)),
+            ("replaced", retraction("replaced", Some("next"))),
+            ("replaced-unseen", retraction("replaced-unseen", None)),
+        ];
+        let before = db.counts().await;
+        for (ctx, expected) in [
+            (human("a"), holding.to_vec()),
+            (agent("a"), told.into_iter().chain(holding).collect()),
+        ] {
+            let new = request(draft(&ctx, QUERY, &[]));
+            let found = duplicates(ledger.assert_request(&ctx, new).await.unwrap());
+            let found: Vec<(&str, Option<Retraction>)> = found
+                .beliefs
+                .iter()
+                .map(|b| (b.id.as_str(), b.retracted.clone()))
+                .collect();
+            assert_eq!(found, expected, "{:?}", ctx.class);
+        }
+        assert_eq!(db.counts().await, before);
+
+        let ctx = agent("a");
+        let proceeding = AssertRequest {
+            proceed: true,
+            ..request(draft(&ctx, QUERY, &[]))
+        };
+        written(ledger.assert_request(&ctx, proceeding).await.unwrap());
+    })
+    .await;
+}
+
+/// catches: retracted beliefs left out of the ten at most or of the flag for more, and the two
+/// kinds listed one after the other and not by similarity and then id.
+#[tokio::test]
+async fn retracted_and_holding_beliefs_share_one_list() {
+    with_ledger(async |db| {
+        let near = [
+            ("a-holds", 0.99),
+            ("b-retracted", 0.99),
+            ("c-holds", 0.98),
+            ("d-retracted", 0.97),
+            ("e-holds", 0.965),
+            ("f-retracted", 0.96),
+            ("g-holds", 0.955),
+            ("h-retracted", 0.95),
+            ("i-holds", 0.945),
+            ("j-retracted", 0.94),
+        ];
+        let expected: Vec<&str> = near.iter().map(|(id, _)| *id).collect();
+        let seed = async |ids: &[(&str, f64)]| {
+            let mut rows = Vec::new();
+            for (id, _) in ids {
+                rows.push(Row::Belief(Belief {
+                    id,
+                    ..Belief::default()
+                }));
+                if id.ends_with("retracted") {
+                    rows.push(ending(id, None));
+                }
+            }
+            db.seed(&rows).await;
+            db.embed(MODEL, ids).await;
+        };
+        let ledger = db.ledger_with(&[]);
+        let ctx = agent("a");
+        for (more, seeded) in [(false, &near[..]), (true, &[("k-retracted", 0.93)][..])] {
+            seed(seeded).await;
+            let new = request(draft(&ctx, QUERY, &[]));
+            let found = duplicates(ledger.assert_request(&ctx, new).await.unwrap());
+            let ids: Vec<&str> = found.beliefs.iter().map(|b| b.id.as_str()).collect();
+            assert_eq!((ids, found.more), (expected.clone(), more));
+        }
+    })
+    .await;
+}
+
+/// catches: a warning lost with the embedding of the retracted belief, when it is ended or by
+/// a rebuild, and a reason not passed on.
+#[tokio::test]
+async fn the_warning_outlives_the_retraction_and_a_rebuild() {
+    with_ledger(async |db| {
+        let ledger = db.ledger_with(&[]);
+        let person = human("person");
+        let theirs = Draft {
+            visibility: Some(Audience::Team),
+            ..draft(&person, QUERY, &[])
+        };
+        let id = ledger.assert(&person, theirs).await.unwrap();
+        let retract = EndRequest {
+            id: id.clone(),
+            successor: None,
+            effective_at: None,
+            same_claim: false,
+            reason: Some("it was a guess".into()),
+            max_tier: None,
+        };
+        ledger.end(&person, retract).await.unwrap();
+        for case in ["ended", "rebuilt"] {
+            let ctx = agent("a");
+            let new = request(draft(&ctx, QUERY, &[]));
+            let found = duplicates(ledger.assert_request(&ctx, new).await.unwrap());
+            let [told] = found.beliefs.as_slice() else {
+                panic!("{case}: {found:?}");
+            };
+            let retraction = told.retracted.as_ref().expect(case);
+            assert_eq!(
+                (&told.id, retraction.reason.as_deref()),
+                (&id, Some("it was a guess")),
+                "{case}"
+            );
+            let now = ctx.occurred_at;
+            ledger.rebuild_embeddings(false, now).await.unwrap();
+        }
     })
     .await;
 }

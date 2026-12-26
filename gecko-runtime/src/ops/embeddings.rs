@@ -16,8 +16,8 @@ use crate::ops::build_ledger;
 /// How to rebuild.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RebuildOpts {
-    /// Re-embed every belief that holds or may hold later, not only those missing an embedding or holding
-    /// another model's.
+    /// Re-embed every belief that holds, may hold later or was retracted by a person, not only
+    /// those missing an embedding or holding another model's.
     pub force: bool,
     /// Count what a rebuild would change and write nothing.
     pub dry_run: bool,

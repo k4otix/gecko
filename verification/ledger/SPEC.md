@@ -199,7 +199,7 @@ With `replaces`, once checks 1 and 2 below have passed, the call is `end(replace
 
 Effect: the belief, with `visibility` or else `private`, and the window `[valid_from or default start, valid_to)`. The head moves. Reply: its id.
 
-**Near-duplicates.** When a real embedder and the vector index are configured, and `proceed` is not given, the call first looks for beliefs that hold now, are visible to the caller and are nearly identical in text. If there are any it returns them with their similarity and writes nothing. That is a successful reply, not a refusal. It never happens for `assert_with_edges`.
+**Near-duplicates.** When a real embedder and the vector index are configured, and `proceed` is not given, the call first looks for beliefs that hold now, are visible to the caller and are nearly identical in text. For an agent it also looks for beliefs, visible to it and as alike, that a human ended as never having held: by an ending in force, without effective time and not marked as the same claim. If there are any of either it returns them with their similarity, and with each of the latter its ending (its edge, actor, time and reason, and the successor if visible), and writes nothing. That is a successful reply, not a refusal. It never happens for `assert_with_edges`.
 
 **`assert_with_edges`** is the form for extensions: the same, plus one or more extension edges written in the same batch.
 
@@ -247,7 +247,7 @@ Effect, in one batch, moving the head:
 
 - One ending. Its effective time is `effective_at`, except that a time equal to the belief's `valid_from` is stored as none, because nothing of the old window is left.
 - With `same_claim`, one new rests-on from the successor to each assumption that the belief has in force and the caller can see, declared by the caller in this run. The belief keeps its own.
-- The belief's embedding pair is removed if the ending has no effective time. One that held until some time keeps it, so that a run that began before then still recalls it; an index rebuild removes it once the belief is over.
+- The belief's embedding pair is removed if the ending has no effective time, unless a human wrote it and it is not marked as the same claim: 4.5 still compares with that belief. One that held until some time keeps it, so that a run that began before then still recalls it; an index rebuild removes it once the belief is over.
 
 Reply: the ended id; the edge id; the successor's id; the effective time as stored; and `undermined`: the beliefs visible to the caller that directly cite or rest on the ended belief or on one of its earlier versions (5.4), and are now undermined, sorted by id, at most 100, with a flag when there are more.
 
@@ -279,8 +279,8 @@ Rule 4 cannot refuse for edges written by these operations, since an agent's own
 Effect, in one batch, moving the head:
 
 - One withdrawal of the edge.
-- If the edge is an ending with a successor, also one ending of that successor, without successor, effective time or mark, and the removal of its embedding pair. The caller does not ask for it; the reply reports it. A batch without it is never committed (model: the successor must be ended).
-- If the edge is an ending, the ended belief gets its embedding pair again, computed before the transaction. A pair that is still there, because the ending had an effective time, is left as it is, unless another model than the configured one produced it. If the embedder is not ready the batch commits without it and an index rebuild restores it.
+- If the edge is an ending with a successor, also one ending of that successor, without successor, effective time or mark, and, unless the caller is a human, the removal of its embedding pair. The caller does not ask for it; the reply reports it. A batch without it is never committed (model: the successor must be ended).
+- If the edge is an ending, the ended belief gets its embedding pair again, computed before the transaction. A pair that is still there, because the ending had an effective time or a human retracted the belief, is left as it is, unless another model than the configured one produced it. If the embedder is not ready the batch commits without it and an index rebuild restores it.
 
 Reply: the edge id and its kind; the belief brought back, if any; the successor ended with its new edge id, if any; and `undermined` as in 4.6, for the successor.
 
@@ -482,7 +482,7 @@ N3 is section 7.
 Limits that follow from the statements:
 
 - N5 needs its condition. A same-claim successor given a window that is already over does not hold, so its dependents become `expired`: witness `same_claim_with_a_past_window_undermines_dependents`.
-- N10 protects the record, not the wording. After a human retracts a belief, an agent may assert the same text again.
+- N10 protects the record, not the wording. After a human retracts a belief, an agent may assert the same text again; 4.5 warns it.
 - `tool-derived` says that a receipt exists and can be opened. It does not say that the receipt supports the claim.
 
 ## 7 The earlier store

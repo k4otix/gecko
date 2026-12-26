@@ -1,9 +1,9 @@
 //! The embedding pairs a rebuild restores and prunes. A belief should have one while it holds
-//! or may hold later.
+//! or may hold later, and when a person retracted it, so that who says it again can be told.
 
 use gecko_extension_api::{DateTime, GraphWrite, MemId};
 
-use super::reads::not_over;
+use super::reads::{not_over, retracted_by_person};
 use super::{Params, Read};
 use crate::embed::Embedding;
 
@@ -11,15 +11,31 @@ use crate::embed::Embedding;
 /// rule of a rebuild goes by it.
 const STAMPED: &str = "let $written = $stamp;\n  ";
 
-/// The match clause requiring that belief `$b` neither holds at `$t` nor will.
-fn over() -> String {
-    format!("not {{ $b isa belief; {} }};", not_over("$b", "b"))
+/// The match clause requiring that belief `$b` should have a pair at `$t`. At most one of its
+/// branches matches: a belief that a person retracted is over at every time.
+fn wanted() -> String {
+    format!(
+        "{{ $b isa belief; {} }} or {{ $b isa belief; {} }};
+  ",
+        not_over("$b", "b"),
+        retracted_by_person("$b")
+    )
+}
+
+/// The match clause requiring that belief `$b` should have no pair at `$t`.
+fn unwanted() -> String {
+    format!(
+        "not {{ $b isa belief; {} }};
+  not {{ $b isa belief; {} }};",
+        not_over("$b", "b"),
+        retracted_by_person("$b")
+    )
 }
 
 /// Reads, in one document, how many beliefs a rebuild at `now` would give a pair (`missing`),
 /// give one of `model` in place of another's (`mismatched`), or take theirs from (`stale`).
 pub(crate) fn status_read(model: &str, now: DateTime) -> Read {
-    let current = not_over("$b", "b");
+    let wanted = wanted();
     Params::default()
         .datetime("t", now)
         .string("model", model)
@@ -27,16 +43,16 @@ pub(crate) fn status_read(model: &str, now: DateTime) -> Read {
             &format!(
                 "with fun missing($t: datetime) -> integer:
   match $b isa belief; not {{ $b has belief-embedding $v; }};
-  {current}return count($b);
+  {wanted}return count($b);
 with fun mismatched($t: datetime, $model: string) -> integer:
   match $b isa belief, has embedding-model $m; $m != $model;
-  {current}return count($b);
+  {wanted}return count($b);
 with fun stale($t: datetime) -> integer:
   match $b isa belief, has belief-embedding $v;
   {}
   return count($b);
 ",
-                over()
+                unwanted()
             ),
             "match let $one = 1;
 fetch { \"missing\": missing($t), \"mismatched\": mismatched($t, $model), \"stale\": stale($t) };",
@@ -62,7 +78,7 @@ pub(crate) fn candidates_read(
   $b isa belief, has concept-id $id, has title $text; $id > $after;
   {lacking}{}sort $id asc; limit {limit};
 fetch {{ \"id\": $id, \"text\": $text }};",
-        not_over("$b", "b")
+        wanted()
     ))
 }
 
@@ -78,12 +94,12 @@ pub(crate) fn stale_read(now: DateTime, after: &str, limit: usize) -> Read {
   {}
 sort $id asc; limit {limit};
 fetch {{ \"id\": $id }};",
-            over()
+            unwanted()
         ))
 }
 
-/// Gives belief `id` the pair `embedding`, in place of the one it has, if any, unless it is
-/// over at `now`, by what is recorded when the batch commits.
+/// Gives belief `id` the pair `embedding`, in place of the one it has, if any, if it
+/// should have one at `now`, by what is recorded when the batch commits.
 pub(crate) fn embed_op(id: &MemId, embedding: &Embedding, now: DateTime) -> GraphWrite {
     Params::default()
         .string("id", id.as_str())
@@ -95,12 +111,12 @@ pub(crate) fn embed_op(id: &MemId, embedding: &Embedding, now: DateTime) -> Grap
             "match
   $b isa belief, has concept-id $bc; $bc == $id;
   {STAMPED}{}update $b has belief-embedding == $embedding, has embedding-model == $model;",
-            not_over("$b", "b")
+            wanted()
         ))
 }
 
-/// Takes the pair of belief `id`, if it has one and is over at `now`, by what is recorded
-/// when the batch commits.
+/// Takes the pair of belief `id`, if it has one and should have none at `now`, by what is
+/// recorded when the batch commits.
 pub(crate) fn prune_op(id: &MemId, now: DateTime) -> GraphWrite {
     Params::default()
         .string("id", id.as_str())
@@ -111,6 +127,6 @@ pub(crate) fn prune_op(id: &MemId, now: DateTime) -> GraphWrite {
   $b isa belief, has concept-id $bc, has belief-embedding $v, has embedding-model $m; $bc == $id;
   {STAMPED}{}
 delete has $v of $b; has $m of $b;",
-            over()
+            unwanted()
         ))
 }

@@ -297,7 +297,8 @@ pub(crate) struct AssertInput {
     #[serde(default)]
     #[schemars(extend("enum" = ["private", "team", null]))]
     pub(crate) visibility: Option<String>,
-    /// Write it even though a belief that holds says nearly the same.
+    /// Write it although a belief that holds says nearly the same, or a person retracted one
+    /// that did.
     #[serde(default)]
     pub(crate) proceed: bool,
     /// A belief this one corrects: it is ended as never having held, with this one as its
@@ -760,7 +761,8 @@ impl GeckoMcp {
             text.push_str(
                 " `observe` records an episode. `assert` writes a belief; a reply of \
                  `near-duplicate` wrote nothing, so cite or correct what it lists, or send \
-                 `proceed`. `end` is how a belief is retracted or superseded: with a \
+                 `proceed`. An entry with `retracted` is a belief that a person rejected: say \
+                 it again only on new evidence, and prefer its `successor`. `end` is how a belief is retracted or superseded: with a \
                  `successor` it is replaced, with `effective_at` it held until then, without \
                  it never held, and `same_claim` says the successor only rewords it. \
                  `withdraw` undoes an ending, a rests-on or a contradiction; `contest` opens \
@@ -1201,7 +1203,8 @@ impl GeckoMcp {
     }
 
     /// Writes a belief. Citing an observation of a call that succeeded makes it
-    /// `tool-derived`. A reply of `near-duplicate` wrote nothing. `replaces`
+    /// `tool-derived`. A reply of `near-duplicate` wrote nothing; an entry with
+    /// `retracted` is a belief that a person rejected. `replaces`
     /// corrects a belief with the new one.
     #[tool(
         input_schema = schema_for_type::<AssertInput>(),

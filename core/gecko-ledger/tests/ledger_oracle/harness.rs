@@ -11,6 +11,7 @@ use gecko_extension_api::{
     RunContext, RunId, SharedScratch, WriteClock,
 };
 use gecko_ledger::Ledger;
+use gecko_semantic_index::StubEmbedder;
 
 use crate::batched;
 use crate::cases::Failure;
@@ -186,7 +187,9 @@ impl Live {
         clear(db).await;
         db.ledger().init().await.expect("write the head");
         let store = db.store_with_clock(clock.clone()).await;
-        let ledger = Ledger::new(store.clone(), None).with_belief_edges(registry(&[&PAIR]));
+        let embedder = Arc::new(StubEmbedder::new(1024));
+        let ledger =
+            Ledger::new(store.clone(), Some(embedder)).with_belief_edges(registry(&[&PAIR]));
         let ledger = Arc::new(ledger);
         let edges = ledger.edge_writer_for(PAIR.name);
         Self {
@@ -252,6 +255,20 @@ impl Live {
     /// The relations of the extension edges that belief `id` of the model has in the store.
     pub async fn relations(&self, id: &MemId) -> Result<BTreeSet<String>, Failure> {
         relations(&*self.store, &self.ids.store(id)).await
+    }
+
+    /// The beliefs with an embedding, in the model's ids.
+    pub async fn embedded(&self) -> Result<BTreeSet<MemId>, Failure> {
+        let query = "match $b isa belief, has concept-id $id, has belief-embedding $v,
+               has embedding-model $m;
+             fetch { \"id\": $id };";
+        let docs = self.store.read(query, &[], &[]).await;
+        let docs = docs.map_err(|e| unexpected("the read of the embedded beliefs", &e))?;
+        let ids: Vec<MemId> = docs
+            .iter()
+            .map(|doc| doc["id"].as_str().expect("an id").into())
+            .collect();
+        self.ids.models(&ids)
     }
 
     /// The assumptions that belief `resting` of the model has in force in the store, each

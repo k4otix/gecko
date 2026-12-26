@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use gecko_engine::db::graph_store::RouterGraphStore;
-use gecko_extension_api::ledger::{Audience, EndRequest};
+use gecko_extension_api::ledger::{ActorClass, Audience, EndRequest, Method};
 use gecko_extension_api::{
     DateTime, Embedder, EpistemicError, GraphReader, GraphSnapshots, GraphStore, GraphValue,
     GraphWrite,
@@ -17,7 +17,7 @@ use serde_json::Value;
 use crate::common::angle::{AngleEmbedder, MODEL};
 use crate::common::rival::{Moment, RivalStore, rival};
 use crate::common::seed::{Belief, Row, by, mem};
-use crate::common::{Db, RUN_TIME, at, human, with_ledger};
+use crate::common::{Db, RUN_TIME, agent, at, human, with_ledger};
 
 const FUTURE: &str = "2099-01-01T00:00:00Z";
 
@@ -48,6 +48,18 @@ fn ending<'a>(edge: &'a str, ended: &'a str, effective_at: Option<&str>) -> Row<
     }
 }
 
+/// An ending by an agent of a belief that then never held.
+fn dropped<'a>(edge: &'a str, ended: &'a str) -> Row<'a> {
+    Row::Ending {
+        edge,
+        by: by("seeder").class(ActorClass::Agent),
+        ended,
+        successor: None,
+        effective_at: None,
+        same_claim: false,
+    }
+}
+
 /// The beliefs with an embedding, each with its model.
 async fn embedded(db: &Db) -> BTreeSet<(String, String)> {
     db.read(
@@ -63,8 +75,8 @@ async fn embedded(db: &Db) -> BTreeSet<(String, String)> {
     .collect()
 }
 
-/// catches: a belief that holds or will hold left without an embedding or with another model's,
-/// one that is over keeping its own, a count that differs from what a rebuild does, a second
+/// catches: a belief that holds or will hold, or that a person retracted, left without an
+/// embedding or with another model's, any other that is over keeping its own, a count that differs from what a rebuild does, a second
 /// rebuild with anything left to do, and a rebuild that moves the head.
 #[tokio::test]
 async fn a_rebuild_leaves_an_embedding_exactly_where_one_belongs() {
@@ -78,6 +90,8 @@ async fn a_rebuild_leaves_an_embedding_exactly_where_one_belongs() {
             "current",
             "ends-later",
             "foreign",
+            "rejected",
+            "rejected-bare",
             "restored",
             "scheduled",
             "to-come",
@@ -111,7 +125,9 @@ async fn a_rebuild_leaves_an_embedding_exactly_where_one_belongs() {
         }
         rows.extend([
             Row::Belief(plain("ended")),
-            ending("e1", "ended", None),
+            dropped("e1", "ended"),
+            ending("e4", "rejected", None),
+            ending("e5", "rejected-bare", None),
             ending("e2", "scheduled", Some(FUTURE)),
             ending("e3", "restored", None),
             Row::Withdrawal {
@@ -120,8 +136,8 @@ async fn a_rebuild_leaves_an_embedding_exactly_where_one_belongs() {
             },
         ]);
         db.seed(&rows).await;
-        db.embed(MODEL, &[("current", 0.5), ("over", 0.5), ("ended", 0.5)])
-            .await;
+        let own = ["current", "over", "ended", "rejected"].map(|id| (id, 0.5));
+        db.embed(MODEL, &own).await;
         db.embed("another", &[("foreign", 0.5)]).await;
         let head = db.head().await;
 
@@ -129,15 +145,15 @@ async fn a_rebuild_leaves_an_embedding_exactly_where_one_belongs() {
         let now = at(RUN_TIME);
         let counted = async || ledger.embedding_status(MODEL, now).await.unwrap();
         let rebuild = async |force| ledger.rebuild_embeddings(force, now).await.unwrap();
-        assert_eq!(counted().await, status(6, 1, 2));
+        assert_eq!(counted().await, status(7, 1, 2));
         assert!(counted().await.needs_rebuild());
-        assert_eq!(rebuild(false).await, rebuilt(7, 2, 0));
+        assert_eq!(rebuild(false).await, rebuilt(8, 2, 0));
         let expected: BTreeSet<_> = current.map(|id| (id.into(), MODEL.into())).into();
         assert_eq!(embedded(db).await, expected);
         assert_eq!(counted().await, status(0, 0, 0));
         assert!(!counted().await.needs_rebuild());
         assert_eq!(rebuild(false).await, rebuilt(0, 0, 0));
-        assert_eq!(rebuild(true).await, rebuilt(8, 0, 0));
+        assert_eq!(rebuild(true).await, rebuilt(10, 0, 0));
         assert_eq!(embedded(db).await, expected);
         assert_eq!(db.head().await, head);
     })
@@ -371,8 +387,19 @@ async fn a_text_that_cannot_be_embedded_is_counted_unless_it_is_the_first() {
 #[tokio::test]
 async fn a_rebuild_overtaken_by_a_write_changes_nothing_of_that_belief() {
     with_ledger(async |db| {
-        db.seed_beliefs(&["ending", "returning"]).await;
-        db.seed(&[ending("e1", "returning", None)]).await;
+        let concluded = |id| {
+            Row::Belief(Belief {
+                id,
+                method: Method::LlmSynthesis,
+                ..Belief::default()
+            })
+        };
+        db.seed(&[
+            concluded("ending"),
+            concluded("returning"),
+            dropped("e1", "returning"),
+        ])
+        .await;
         db.embed("another", &[("returning", 0.5)]).await;
         let embedder = AngleEmbedder::new([("ending", 0.5), ("returning", 0.5)]);
         let other = Arc::new(Ledger::new(db.other_store(), Some(embedder.clone())));
@@ -393,7 +420,7 @@ async fn a_rebuild_overtaken_by_a_write_changes_nothing_of_that_belief() {
                     reason: None,
                     max_tier: None,
                 };
-                other.end(&human("rival"), retraction).await.unwrap();
+                other.end(&agent("rival"), retraction).await.unwrap();
             }
         });
         let done = ledger(ends).rebuild_embeddings(false, at(RUN_TIME)).await;

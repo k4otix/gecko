@@ -435,7 +435,7 @@
             "type": "object"
           },
           {
-            "description": "It wrote nothing, because beliefs that hold say nearly the same.",
+            "description": "It wrote nothing, because of beliefs that say nearly the same: those that hold and,\nwhen an agent asserts, those that a person retracted.",
             "properties": {
               "actor": {
                 "description": "The actor the call ran as.",
@@ -5232,6 +5232,17 @@
               "null"
             ]
           },
+          "retracted": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RetractionView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How a person ended it as never having held; `null` for a belief that holds."
+          },
           "similarity": {
             "description": "The cosine similarity of the two texts' embeddings.",
             "format": "double",
@@ -5273,7 +5284,8 @@
           "state",
           "holds_now",
           "contested",
-          "similarity"
+          "similarity",
+          "retracted"
         ],
         "type": "object"
       },
@@ -6915,6 +6927,44 @@
           "logic_id",
           "technique_concept_id",
           "retired_attack_id"
+        ],
+        "type": "object"
+      },
+      "RetractionView": {
+        "description": "How a person ended a belief that an agent is about to say again.",
+        "properties": {
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "edge_id": {
+            "description": "The ending.",
+            "type": "string"
+          },
+          "ender": {
+            "description": "The person who ended it.",
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "successor": {
+            "description": "The belief that replaced it, when there is one and the actor can see it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "edge_id",
+          "ender",
+          "at",
+          "reason",
+          "successor"
         ],
         "type": "object"
       },

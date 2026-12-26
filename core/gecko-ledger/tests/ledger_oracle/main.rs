@@ -179,5 +179,11 @@ fn the_ledger_does_what_the_model_does() {
             tally.dependents
         );
         assert_eq!(tally.views.unmet(), [""; 0], "never shown");
+        assert!(
+            tally.kept_retracted > 0 && tally.lost > 0,
+            "{} comparisons with a retracted belief's embedding, {} without one",
+            tally.kept_retracted,
+            tally.lost
+        );
     }
 }

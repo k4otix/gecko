@@ -15,7 +15,7 @@ use crate::{Ledger, Result, head, row, tql};
 const BATCH: usize = 64;
 
 /// The beliefs whose embedding a rebuild would change. A belief should have one while it holds
-/// or may hold later.
+/// or may hold later, and when a person retracted it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct EmbeddingStatus {
@@ -23,7 +23,7 @@ pub struct EmbeddingStatus {
     pub missing: u64,
     /// Beliefs whose embedding another model produced.
     pub mismatched: u64,
-    /// Beliefs that are over and still have an embedding.
+    /// Beliefs that should have no embedding and have one.
     pub stale: u64,
 }
 
@@ -41,7 +41,7 @@ impl EmbeddingStatus {
 pub struct EmbeddingRebuild {
     /// Beliefs given a fresh embedding.
     pub reembedded: u64,
-    /// Beliefs that are over, whose embedding was removed.
+    /// Beliefs that should have no embedding, whose embedding was removed.
     pub pruned: u64,
     /// Beliefs the embedder could not embed, left as they were.
     pub failures: u64,
@@ -74,7 +74,7 @@ impl Ledger {
 
     /// Embeds every belief that should have an embedding at `now` and has none by the ledger's
     /// embedder, or with `force` every one that should have any, and then removes those of
-    /// beliefs that are over. The embedder may download its model when it is configured to.
+    /// beliefs that should have none. The embedder may download its model when it is configured to.
     ///
     /// Each batch is one transaction, which skips a belief that has ended since it was read.
     /// When the very first text cannot be embedded, the model is unusable: its error is

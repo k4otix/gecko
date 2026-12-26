@@ -744,3 +744,51 @@ async fn a_database_without_a_ledger_takes_no_memory() {
         assert_eq!(left, 0, "{kind}");
     }
 }
+
+/// catches: a retraction by a person that an agent's session is not told of, or one told
+/// without who ended the belief and why.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_repeats_a_retracted_belief_is_told() {
+    let rt = runtime(Some("stub"));
+    assert!(rt.set_embedder(Arc::new(Meaning(StubEmbedder::new(1024)))));
+    let (db, _cleanup) = fresh(&rt, "gecko_mem_retracted").await;
+    let person = db.mem_session(Surface::Http);
+    let text = "port 4444 is open on host a";
+    let id = written(
+        person
+            .assert(assert_opts(draft(text, &[], Some(Method::HumanAssertion))))
+            .await
+            .unwrap(),
+    );
+    let retract = EndOpts {
+        reason: Some("a scan of the wrong host".into()),
+        ..end_opts(&id)
+    };
+    let ended = person.end(retract).await.unwrap();
+
+    let agent = db.mem_session(Surface::Mcp);
+    let repeated = agent.assert(assert_opts(draft(text, &[], None))).await;
+    let AssertOutcome::NearDuplicate {
+        near_duplicates, ..
+    } = repeated.unwrap()
+    else {
+        panic!("the agent was not told");
+    };
+    let [told] = near_duplicates.as_slice() else {
+        panic!("one belief: {near_duplicates:?}");
+    };
+    assert_eq!((&told.belief.id, told.belief.holds_now), (&id, false));
+    let retraction = told.retracted.as_ref().expect("a retraction");
+    assert_eq!(
+        (
+            &retraction.edge_id,
+            &retraction.ender,
+            retraction.reason.as_deref()
+        ),
+        (
+            &ended.edge_id,
+            &ended.actor,
+            Some("a scan of the wrong host")
+        )
+    );
+}

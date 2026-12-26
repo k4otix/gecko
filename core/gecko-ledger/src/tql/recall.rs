@@ -9,7 +9,7 @@ use gecko_extension_api::{
 };
 
 use super::reads::rows::contested;
-use super::reads::{by_method, held, holds, with_edge};
+use super::reads::{by_method, held, holds, retracted_by_person, with_edge};
 use super::{Params, Read, run, visible_to_actor};
 use crate::embed::Embedding;
 
@@ -54,6 +54,34 @@ pub(crate) fn every_read() -> Read {
         "match
   $b isa belief, has concept-id $id, has created-at $created, has valid-from $from;
 fetch { \"id\": $id, \"created\": $created, \"confidence\": $b.confidence, \"from\": $from };",
+    )
+}
+
+/// Reads those of the beliefs `ids` that a person retracted and `actor` can see, each with its
+/// text and its ending. A hidden successor is missing from the ending.
+pub(crate) fn retracted_read<'a>(
+    actor: &ActorId,
+    ids: impl IntoIterator<Item = &'a MemId>,
+) -> Read {
+    Params::default().string("aid", actor.as_str()).read_each(
+        "id",
+        ids.into_iter().map(|id| id.0.clone()),
+        &format!(
+            "match
+  $b isa belief, has concept-id $bc, has title $text; $bc == $id;
+  {}$e has edge-id $edge, has created-at $at; $run has run-actor $ender;
+  {}fetch {{
+  \"id\": $bc, \"text\": $text, \"edge\": $edge, \"at\": $at, \"ender\": $ender,
+  \"reason\": $e.reason,
+  \"successor\": [
+    match $e links (successor: $s); $s has concept-id $sc;
+    {}fetch {{ \"id\": $sc }};
+  ]
+}};",
+            retracted_by_person("$b"),
+            visible_to_actor("$b", "b"),
+            visible_to_actor("$s", "next")
+        ),
     )
 }
 

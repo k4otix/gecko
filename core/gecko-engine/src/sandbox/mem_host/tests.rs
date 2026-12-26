@@ -2,7 +2,7 @@ use std::sync::Mutex;
 
 use gecko_extension_api::ledger::{
     ActorClass, AssertRequest, Audience, CallOutcome, Contested, Draft, EndRequest, Ended, Method,
-    NearDuplicate, NearDuplicates, ObservationDraft, RecallRequest, Tier, Undermined,
+    NearDuplicate, NearDuplicates, ObservationDraft, RecallRequest, Retraction, Tier, Undermined,
     WithdrawnKind,
 };
 use gecko_extension_api::{
@@ -578,11 +578,26 @@ async fn bad_input_is_refused_on_its_field_before_the_ledger() {
 async fn a_reply_says_all_that_happened() {
     let duplicates = FakeLedger {
         asserted: Asserted::NearDuplicates(NearDuplicates {
-            beliefs: vec![NearDuplicate {
-                id: "mem/bel/1".into(),
-                text: "same".into(),
-                similarity: 0.5,
-            }],
+            beliefs: vec![
+                NearDuplicate {
+                    id: "mem/bel/1".into(),
+                    text: "same".into(),
+                    similarity: 0.5,
+                    retracted: None,
+                },
+                NearDuplicate {
+                    id: "mem/bel/2".into(),
+                    text: "was said".into(),
+                    similarity: 0.25,
+                    retracted: Some(Retraction {
+                        edge: "mem/edge/2".into(),
+                        ender: "alice".into(),
+                        at: "2026-01-01T00:00:00Z".parse().unwrap(),
+                        reason: Some("a guess".into()),
+                        successor: Some("mem/bel/1".into()),
+                    }),
+                },
+            ],
             more: false,
         }),
         ..FakeLedger::default()
@@ -635,7 +650,17 @@ async fn a_reply_says_all_that_happened() {
             MemHostFn::Assert,
             assert.clone(),
             json!({
-                "near_duplicates": [{ "id": "mem/bel/1", "text": "same", "similarity": 0.5 }],
+                "near_duplicates": [
+                    { "id": "mem/bel/1", "text": "same", "similarity": 0.5, "retracted": null },
+                    {
+                        "id": "mem/bel/2", "text": "was said", "similarity": 0.25,
+                        "retracted": {
+                            "edge_id": "mem/edge/2", "ender": "alice",
+                            "at": "2026-01-01T00:00:00Z", "reason": "a guess",
+                            "successor": "mem/bel/1",
+                        },
+                    },
+                ],
                 "near_duplicates_more": false,
             }),
         ),

@@ -549,8 +549,9 @@ impl Embedder for Renamed {
     }
 }
 
-/// catches: a belief brought back that recall cannot find, its successor still found, an
-/// embedding paid for that is already there, and a withdrawal lost for want of one.
+/// catches: a belief brought back that recall cannot find, a successor that an agent ended left
+/// for recall to compare, an embedding paid for that is already there, and a withdrawal lost
+/// for want of one.
 #[tokio::test]
 async fn a_belief_brought_back_gets_its_embedding_again() {
     with_ledger(async |db| {
@@ -559,7 +560,7 @@ async fn a_belief_brought_back_gets_its_embedding_again() {
         let renamed = |ready| Ledger::new(db.store.clone(), Some(Renamed::new(ready)));
         let model = Some(embedder.model_id().to_string());
         let other = Some("renamed".to_string());
-        let ctx = human("a");
+        let ctx = agent("a");
         let later = Some(at("2099-01-01T00:00:00Z"));
         // (case, the withdrawing ledger, effective time, embeddings by `embedder`, the pair)
         for (case, by, effective_at, embedded, pair) in [
@@ -598,6 +599,37 @@ async fn a_belief_brought_back_gets_its_embedding_again() {
             assert_eq!(db.embedding_model(&old).await, pair, "{case}");
             assert_eq!(db.embedding_model(&successor).await, None, "{case}");
         }
+    })
+    .await;
+}
+
+/// catches: a successor that a person gave up stripped of the embedding that warns who says it
+/// again, and an embedding paid for a retracted belief that still has its own.
+#[tokio::test]
+async fn a_person_who_brings_a_belief_back_retracts_its_successor() {
+    with_ledger(async |db| {
+        let embedder = CountingEmbedder::new();
+        let ledger = Ledger::new(db.store.clone(), Some(embedder.clone()));
+        let ctx = human("a");
+        let old = ledger.assert(&ctx, draft(&ctx, "old", &[])).await.unwrap();
+        let request = EndRequest {
+            id: old.clone(),
+            successor: Some(draft(&ctx, "new", &[])),
+            effective_at: None,
+            same_claim: false,
+            reason: None,
+            max_tier: None,
+        };
+        let ended = ledger.end(&ctx, request).await.unwrap();
+        let successor = ended.successor.unwrap();
+
+        let before = embedder.embedded();
+        let edge = ended.edge.as_str();
+        ledger.withdraw(&ctx, edge, None).await.unwrap();
+        assert_eq!(embedder.embedded(), before);
+        let model = Some(embedder.model_id().to_string());
+        assert_eq!(db.embedding_model(&old).await, model);
+        assert_eq!(db.embedding_model(&successor).await, model);
     })
     .await;
 }
