@@ -17,7 +17,7 @@ mod edges;
 mod embed;
 mod head;
 mod items;
-mod reads;
+pub mod reads;
 mod row;
 mod schema;
 mod stored;

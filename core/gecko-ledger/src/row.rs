@@ -13,6 +13,20 @@ pub(crate) fn string<'a>(doc: &'a Value, key: &str) -> Result<&'a str> {
     })
 }
 
+/// The number `key` of `doc`.
+pub(crate) fn double(doc: &Value, key: &str) -> Result<f64> {
+    doc.get(key).and_then(Value::as_f64).ok_or_else(|| {
+        EpistemicError::Storage(format!("a graph document lacks a number `{key}`: {doc}"))
+    })
+}
+
+/// The boolean `key` of `doc`.
+pub(crate) fn boolean(doc: &Value, key: &str) -> Result<bool> {
+    doc.get(key).and_then(Value::as_bool).ok_or_else(|| {
+        EpistemicError::Storage(format!("a graph document lacks a boolean `{key}`: {doc}"))
+    })
+}
+
 /// The string `key` of `doc` as `parse` reads it.
 pub(crate) fn parsed<T>(
     doc: &Value,

@@ -96,6 +96,17 @@ kebab_enum! {
     }
 }
 
+kebab_enum! {
+    /// What became of a direct support of a belief (SPEC 5.6), a source it derives from or an
+    /// assumption it rests on.
+    Undermined {
+        /// Its claim was ended as one that never held.
+        Refuted => "refuted",
+        /// Its claim held and holds no longer.
+        Expired => "expired",
+    }
+}
+
 /// A belief to write (SPEC 4.4), owned by the actor of the run that writes it.
 ///
 /// Only the text is required of an agent, the text and the method of a human.

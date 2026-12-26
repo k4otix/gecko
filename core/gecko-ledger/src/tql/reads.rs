@@ -1,8 +1,41 @@
-//! What holds, what held, and what depends on a belief (SPEC 5.1 to 5.4).
+//! What holds, what held, and what depends on a belief (SPEC 5.1 to 5.4), and below it the
+//! queries of the views.
 
 use gecko_extension_api::{ActorId, DateTime, MemId};
 
 use super::{Params, Read, visible_to_actor};
+
+pub(crate) mod card;
+pub(crate) mod domain_edges;
+pub(crate) mod linked;
+pub(crate) mod list;
+pub(crate) mod rows;
+
+/// The match clause requiring edge `var` to be in force, by all that is recorded now.
+pub(crate) fn in_force(var: &str) -> String {
+    format!("not {{ withdrawal (withdrawn: {var}); }};")
+}
+
+/// The match clause requiring edge `var` to be in force at the recorded time in parameter
+/// `$c`. Each use in one query needs its own `tag`.
+pub(crate) fn in_force_at(var: &str, tag: &str) -> String {
+    format!(
+        "{var} has created-at $fe{tag}; $fe{tag} <= $c;
+    not {{ $fw{tag} isa withdrawal, links (withdrawn: {var}), has created-at $fd{tag};
+          $fd{tag} <= $c; }};"
+    )
+}
+
+/// The match clause requiring every memory item that relation `var` links to be visible to
+/// the actor in parameter `$aid`. Each use in one query needs its own `tag`.
+pub(crate) fn shows_every_item(var: &str, tag: &str) -> String {
+    format!(
+        "not {{ {var} links ($si{tag}); $si{tag} isa memory-item;
+          not {{ {} }}; }};
+  ",
+        visible_to_actor(&format!("$si{tag}"), &format!("i{tag}"))
+    )
+}
 
 /// The match clause requiring belief `var` to hold at the world time in parameter `$t`, by
 /// all that is recorded now. Each use in one query needs its own `tag`.

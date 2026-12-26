@@ -1886,6 +1886,8 @@ dependencies = [
  "gecko-semantic-index",
  "mem-gecko",
  "proptest",
+ "schemars",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",

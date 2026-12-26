@@ -1,14 +1,63 @@
 //! The reads (SPEC 5), each answering from one snapshot.
+//!
+//! [`Ledger`] opens the snapshot of the reads that act for a run. The views are functions
+//! over a [`ReadScope`], whose snapshot the caller opens, so that a caller of several can
+//! have them agree. A view writes nothing and shows only what its reader can see.
 
 use async_trait::async_trait;
 use gecko_extension_api::ledger::LedgerReader;
-use gecko_extension_api::{DateTime, GraphReader, MemId, RunContext};
+use gecko_extension_api::{ActorId, DateTime, GraphReader, MemId, RunContext};
 
 use crate::tql::Read;
 use crate::{Ledger, Result, row};
 
 mod believed;
 mod blast;
+mod card;
+mod domain_edges;
+mod linked;
+mod list;
+mod rows;
+
+pub use card::{
+    AssumptionView, BeliefCardView, ContradictionView, EndingView, IntervalView, ReplacedView,
+    belief_card,
+};
+pub use domain_edges::{DomainEdge, DomainEdgePlayer, KeyHint};
+pub use linked::{LinkedBelief, LinkedBeliefs, linked_beliefs};
+pub use list::{BeliefPage, BeliefQuery, DEFAULT_PAGE, MAX_PAGE, belief_list};
+pub use rows::{BeliefListRow, BeliefRow};
+
+/// Who a view answers, at what world time, from which snapshot.
+#[derive(Clone, Copy)]
+pub struct ReadScope<'a> {
+    pub snapshot: &'a dyn GraphReader,
+    pub actor: &'a ActorId,
+    pub now: DateTime,
+    /// The declared key of each domain-edge player role the caller knows of.
+    pub key_hints: &'a [KeyHint],
+}
+
+impl<'a> ReadScope<'a> {
+    /// A scope answering `actor` at `now` from `snapshot`, which should be one read
+    /// transaction: a view makes several reads.
+    pub fn new(snapshot: &'a dyn GraphReader, actor: &'a ActorId, now: DateTime) -> Self {
+        Self {
+            snapshot,
+            actor,
+            now,
+            key_hints: &[],
+        }
+    }
+
+    /// This scope, showing the declared key of each player role in `hints`.
+    pub fn with_key_hints(self, hints: &'a [KeyHint]) -> Self {
+        Self {
+            key_hints: hints,
+            ..self
+        }
+    }
+}
 
 #[async_trait]
 impl LedgerReader for Ledger {
