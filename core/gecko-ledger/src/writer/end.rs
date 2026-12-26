@@ -1,0 +1,281 @@
+//! `end` (SPEC 4.6).
+
+use std::collections::BTreeSet;
+
+use async_trait::async_trait;
+use gecko_extension_api::ledger::{Audience, Draft, EndRequest, Ended, Tier};
+use gecko_extension_api::{
+    DateTime, EdgeId, EndedBelief, EndedState, EpistemicError, GraphReader, MemId, MissingIds,
+    PendingObservation, RunContext,
+};
+
+use crate::draft::{self, Checked, NewBelief, Support, Window, invalid};
+use crate::embed::{Embedding, embed};
+use crate::head::{self, Attempt, Batch};
+use crate::items::{self, Kind};
+use crate::stored::{self, EndingInForce, StoredBelief, denied, refused};
+use crate::tql::end::NewEnding;
+use crate::{Ledger, Result, mint, row, tql};
+
+impl Ledger {
+    /// Ends a belief, with or without a successor.
+    pub async fn end(&self, ctx: &RunContext, req: EndRequest) -> Result<Ended> {
+        draft::require_writer(ctx)?;
+        if req.same_claim && (req.successor.is_none() || req.effective_at.is_some()) {
+            return invalid("same_claim needs a successor and no effective_at");
+        }
+        let successor = req
+            .successor
+            .map(|draft| Successor::check(ctx, draft, req.effective_at))
+            .transpose()?;
+        let mut call = End {
+            ctx,
+            id: req.id,
+            edge: mint("mem/edge").0.into(),
+            successor,
+            effective_at: req.effective_at,
+            same_claim: req.same_claim,
+            reason: req.reason,
+            max_tier: req.max_tier,
+        };
+        if self.embedder.is_some() && call.successor.is_some() {
+            // A refused call must not pay for an embedding.
+            let snapshot = self.store.snapshot().await?;
+            call.prepare(&*snapshot).await?;
+        }
+        if let Some(successor) = &mut call.successor {
+            let text = &successor.checked.draft.text;
+            successor.embedding = embed(self.embedder.as_ref(), text).await;
+        }
+        let (ended, support) = head::commit(&*self.store, &call).await?;
+        if let Some(support) = support {
+            support.mark_persisted(ctx);
+        }
+        Ok(ended)
+    }
+}
+
+/// The belief that takes over.
+struct Successor {
+    id: MemId,
+    checked: Checked,
+    pending: Vec<PendingObservation>,
+    embedding: Option<Embedding>,
+}
+
+impl Successor {
+    /// Checks 3 and 4, which read nothing.
+    fn check(ctx: &RunContext, draft: Draft, effective_at: Option<DateTime>) -> Result<Self> {
+        if let (Some(from), Some(at)) = (draft.valid_from, effective_at)
+            && from != at
+        {
+            return invalid(format!(
+                "the successor starts at the effective time {}, not at valid_from {}",
+                at.to_rfc3339(),
+                from.to_rfc3339()
+            ));
+        }
+        Ok(Self {
+            id: mint("mem/bel"),
+            checked: draft::check(ctx, draft, effective_at.unwrap_or(ctx.occurred_at))?,
+            pending: ctx.observations(),
+            embedding: None,
+        })
+    }
+
+    /// Checks 10 to 13, for the successor of `old`.
+    async fn support(
+        &self,
+        snapshot: &dyn GraphReader,
+        ctx: &RunContext,
+        old: &StoredBelief,
+    ) -> Result<Support> {
+        let support = self.checked.support(snapshot, ctx, &self.pending).await?;
+        let (tier, old_tier) = (support.method.tier(), old.method.tier());
+        if tier < old_tier {
+            return denied(format!(
+                "`{}` is {}, and a successor that is {} cannot replace it",
+                old.id,
+                old_tier.as_str(),
+                tier.as_str()
+            ));
+        }
+        if self.visibility(old) == Audience::Private && old.visibility != Audience::Private {
+            return Err(refused(
+                "visibility",
+                format!(
+                    "`{}` is visible to the team, so its successor cannot be private",
+                    old.id
+                ),
+            ));
+        }
+        if old.extension_edge {
+            return Err(refused(
+                "id",
+                format!(
+                    "`{}` carries an extension's edge, which a successor would lose",
+                    old.id
+                ),
+            ));
+        }
+        Ok(support)
+    }
+
+    fn visibility(&self, old: &StoredBelief) -> Audience {
+        self.checked.draft.visibility.unwrap_or(old.visibility)
+    }
+
+    fn window(&self, old: &StoredBelief, effective_at: Option<DateTime>) -> Window {
+        self.checked.window.unwrap_or(match effective_at {
+            Some(from) => Window { from, to: None },
+            None => old.window,
+        })
+    }
+}
+
+/// One call of `end`.
+struct End<'a> {
+    ctx: &'a RunContext,
+    id: MemId,
+    edge: EdgeId,
+    successor: Option<Successor>,
+    effective_at: Option<DateTime>,
+    same_claim: bool,
+    reason: Option<String>,
+    max_tier: Option<Tier>,
+}
+
+impl End<'_> {
+    /// Checks 5 to 9, and returns the belief to end.
+    async fn target(&self, snapshot: &dyn GraphReader) -> Result<StoredBelief> {
+        let ids = std::slice::from_ref(&self.id);
+        let found = stored::read(snapshot, &self.ctx.actor, ids).await?.pop();
+        let belief = found.ok_or_else(|| {
+            items::not_found("id", Kind::BELIEF, MissingIds::one(self.id.clone()))
+        })?;
+        belief.require_within_cap(self.ctx)?;
+        let tier = belief.method.tier();
+        if let Some(max) = self.max_tier.filter(|max| tier > *max) {
+            return denied(format!(
+                "`{}` is {}, above the caller's limit of {}",
+                self.id,
+                tier.as_str(),
+                max.as_str()
+            ));
+        }
+        if let Some(ending) = &belief.ending {
+            return Err(already_ended(&self.id, ending));
+        }
+        if let Some(at) = self.effective_at.filter(|at| !belief.window.contains(*at)) {
+            return Err(refused(
+                "effective_at",
+                format!(
+                    "the window of `{}` does not contain the effective time {}",
+                    self.id,
+                    at.to_rfc3339()
+                ),
+            ));
+        }
+        Ok(belief)
+    }
+
+    /// The assumptions of the ended belief that pass to the successor.
+    async fn passed_on(&self, snapshot: &dyn GraphReader) -> Result<BTreeSet<String>> {
+        if !self.same_claim {
+            return Ok(BTreeSet::new());
+        }
+        tql::end::assumptions_read(&self.ctx.actor, &self.id)
+            .run(snapshot)
+            .await?
+            .iter()
+            .map(|doc| row::string(doc, "id").map(str::to_owned))
+            .collect()
+    }
+}
+
+#[async_trait]
+impl Attempt for End<'_> {
+    type Reply = (Ended, Option<Support>);
+
+    async fn prepare(&self, snapshot: &dyn GraphReader) -> Result<Batch<Self::Reply>> {
+        let ctx = self.ctx;
+        let old = self.target(snapshot).await?;
+        let mut ops = tql::run::ensure_ops(ctx);
+        let mut support = None;
+        if let Some(successor) = &self.successor {
+            let supported = successor.support(snapshot, ctx, &old).await?;
+            let belief = NewBelief {
+                id: &successor.id,
+                checked: &successor.checked,
+                window: successor.window(&old, self.effective_at),
+                visibility: successor.visibility(&old),
+                support: &supported,
+                embedding: successor.embedding.as_ref(),
+            };
+            ops.extend(draft::belief_ops(ctx, &belief));
+            for (i, assumption) in self.passed_on(snapshot).await?.into_iter().enumerate() {
+                // Derived from an id minted once, so that a retry mints nothing.
+                let edge = EdgeId(format!("{}/{i}", self.edge));
+                ops.push(tql::end::rests_on_op(
+                    ctx,
+                    &edge,
+                    &successor.id,
+                    &assumption.into(),
+                ));
+            }
+            support = Some(supported);
+        }
+        // An ending at the very start leaves nothing of the window: the belief never held.
+        let effective_at = self.effective_at.filter(|at| *at != old.window.from);
+        let successor = self.successor.as_ref().map(|successor| &successor.id);
+        ops.push(tql::end::ending_op(
+            ctx,
+            &NewEnding {
+                edge: &self.edge,
+                ended: &self.id,
+                successor,
+                effective_at,
+                same_claim: self.same_claim,
+                reason: self.reason.as_deref(),
+            },
+        ));
+        ops.push(tql::end::remove_embedding_op(&self.id, effective_at));
+        let ended = Ended {
+            id: self.id.clone(),
+            edge: self.edge.clone(),
+            successor: successor.cloned(),
+            effective_at,
+        };
+        Ok(Batch {
+            ops,
+            reply: (ended, support),
+        })
+    }
+}
+
+/// The refusal to end belief `id` a second time. A successor the caller cannot see is not
+/// mentioned.
+fn already_ended(id: &MemId, ending: &EndingInForce) -> EpistemicError {
+    let (state, how) = if ending.replaced {
+        let how = match &ending.successor {
+            Some(successor) => format!("superseded by `{successor}`"),
+            None => "superseded".to_string(),
+        };
+        let successor = ending.successor.clone();
+        (EndedState::Superseded { successor }, how)
+    } else {
+        (EndedState::Retracted, "retracted".to_string())
+    };
+    EpistemicError::Refused {
+        field: "id",
+        message: format!(
+            "`{id}` was {how}, by the ending `{}`; nothing was written",
+            ending.edge
+        ),
+        ended: Some(EndedBelief {
+            id: id.clone(),
+            state,
+            edge: Some(ending.edge.clone()),
+        }),
+    }
+}

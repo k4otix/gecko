@@ -12,21 +12,27 @@ const RESERVED_ROLES: [&str; 2] = ["ended", "withdrawn"];
 /// the role `withdrawn`. A second relation with such a role would be taken for one of them
 /// and change which beliefs hold, so an extension's schema must declare neither.
 pub fn reserved_role(schema: &str) -> Option<&'static str> {
-    declared_roles(schema).find_map(|role| {
+    declared(schema, "relates").find_map(|role| {
         RESERVED_ROLES
             .into_iter()
             .find(|reserved| *reserved == role)
     })
 }
 
-/// Every role that a `relates` of `schema` declares, in order. Words in comments and
+/// Whether the relation type `label` is one of the ledger's own. Any other relation that a
+/// belief plays a role in is an extension's.
+pub(crate) fn is_own_relation(label: &str) -> bool {
+    declared(SCHEMA, "relation").any(|own| own == label)
+}
+
+/// Every label that `schema` declares after `keyword`, in order. Words in comments and
 /// strings are not read, so documentation may use any of them.
-fn declared_roles(schema: &str) -> impl Iterator<Item = &str> {
-    let mut after_relates = false;
+fn declared<'a>(schema: &'a str, keyword: &'static str) -> impl Iterator<Item = &'a str> {
+    let mut after_keyword = false;
     words(schema).filter(move |word| {
-        let is_role = after_relates;
-        after_relates = !is_role && *word == "relates";
-        is_role
+        let is_label = after_keyword;
+        after_keyword = !is_label && *word == keyword;
+        is_label
     })
 }
 
@@ -77,7 +83,7 @@ mod tests {
     #[test]
     fn a_reserved_role_belongs_to_one_relation() {
         for role in RESERVED_ROLES {
-            let uses = declared_roles(SCHEMA).filter(|r| *r == role).count();
+            let uses = declared(SCHEMA, "relates").filter(|r| *r == role).count();
             assert_eq!(uses, 1, "`{role}`");
         }
     }
@@ -108,6 +114,7 @@ mod tests {
         use gecko_extension_api::relation_syntax::deprecated_relation_lines;
         for (file, text) in [
             ("schema/ledger_types.tql", SCHEMA),
+            ("src/tql/end.rs", include_str!("tql/end.rs")),
             ("src/tql/items.rs", include_str!("tql/items.rs")),
             ("src/tql/run.rs", include_str!("tql/run.rs")),
         ] {
