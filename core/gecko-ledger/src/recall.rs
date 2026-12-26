@@ -210,7 +210,7 @@ impl Ledger {
         if !self.embedder.as_ref().is_some_and(|e| e.is_semantic()) {
             return Ok(None);
         }
-        let mut candidates =
+        let (mut candidates, _) =
             similar(snapshot, embedding, self.thresholds.near_duplicate, None).await?;
         candidates.sort_by(|a, b| descending(a.similarity, b.similarity).then(a.id.cmp(&b.id)));
         let filter = Filter {
@@ -289,15 +289,19 @@ impl Candidate {
 }
 
 /// The beliefs of the model of `query` that are at least as similar to it as `threshold`: all
-/// of them, or the `nearest` most similar.
+/// of them, or those among the `nearest` most similar. With them, how many beliefs the search
+/// returned, the ones just short of `threshold` included.
 async fn similar(
     snapshot: &dyn GraphReader,
     query: &Embedding,
     threshold: f64,
     nearest: Option<usize>,
-) -> Result<Vec<Candidate>> {
+) -> Result<(Vec<Candidate>, usize)> {
     let read = tql::recall::similar_read(query, threshold, nearest);
-    Candidate::from_docs(&read.run(snapshot).await?)
+    let mut found = Candidate::from_docs(&read.run(snapshot).await?)?;
+    let returned = found.len();
+    found.retain(|candidate| candidate.similarity >= Some(threshold));
+    Ok((found, returned))
 }
 
 /// Compares two similarities, the greater first and none as 0.
@@ -364,11 +368,10 @@ async fn most_similar(
     filter: &Filter<'_>,
     wanted: usize,
 ) -> Result<Vec<Chunk>> {
-    let nearest = by_rank(
-        similar(snapshot, query, threshold, Some(NEAREST)).await?,
-        now,
-    );
-    if nearest.len() < NEAREST {
+    let (nearest, returned) = similar(snapshot, query, threshold, Some(NEAREST)).await?;
+    let nearest = by_rank(nearest, now);
+    // Fewer than asked for are all there are.
+    if returned < NEAREST {
         return first_chunks(snapshot, &nearest, filter, wanted).await;
     }
     let settled = &nearest[..settled(&nearest, now)];
@@ -376,7 +379,8 @@ async fn most_similar(
     if chunks.len() == wanted {
         return Ok(chunks);
     }
-    let every = by_rank(similar(snapshot, query, threshold, None).await?, now);
+    let (every, _) = similar(snapshot, query, threshold, None).await?;
+    let every = by_rank(every, now);
     first_chunks(snapshot, &every, filter, wanted).await
 }
 

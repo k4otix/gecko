@@ -68,6 +68,18 @@ impl Db {
 
     /// Gives each belief the embedding, by `model`, of a text that is so similar to [`QUERY`].
     pub async fn embed(&self, model: &str, similarities: &[(&str, f64)]) {
+        let vectors = similarities
+            .iter()
+            .map(|(id, similarity)| (*id, vector(*similarity)));
+        self.embed_vectors(model, vectors).await;
+    }
+
+    /// Gives each belief the embedding `vector` by `model`.
+    pub async fn embed_vectors<'a>(
+        &self,
+        model: &str,
+        vectors: impl IntoIterator<Item = (&'a str, Vec<f32>)>,
+    ) {
         let op = GraphWrite::single(
             "given $id: string, $model: string, $vector: vector(1024, \"float32\");
              match $b isa belief, has concept-id == $id;
@@ -75,13 +87,13 @@ impl Db {
             vec!["id".into(), "model".into(), "vector".into()],
             Vec::new(),
         );
-        let rows = similarities
-            .iter()
-            .map(|(id, similarity)| {
+        let rows = vectors
+            .into_iter()
+            .map(|(id, vector)| {
                 vec![
-                    GraphValue::from(*id),
+                    GraphValue::from(id),
                     GraphValue::from(model),
-                    GraphValue::Vector(vector(*similarity)),
+                    GraphValue::Vector(vector),
                 ]
             })
             .collect();

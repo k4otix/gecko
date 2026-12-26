@@ -13,9 +13,14 @@ use super::reads::{by_method, held, holds, with_edge};
 use super::{Params, Read, run, visible_to_actor};
 use crate::embed::Embedding;
 
+/// How far below its threshold a search looks, so that neither the four decimals of the
+/// query's text nor the rounding of a cosine loses a belief that the threshold admits.
+const SLACK: f64 = 0.001;
+
 /// Reads the `id`, `created`, `confidence`, `from` and cosine `similarity` to `query` of every
-/// belief embedded by the same model whose similarity is at least `threshold`, or of the
-/// `nearest` most similar of them, in no order.
+/// belief embedded by the same model whose similarity is at least a floor [`SLACK`] or a little
+/// more below `threshold`, or of the `nearest` most similar of them, in no order. Some can be
+/// short of `threshold`, which is for the caller to apply.
 ///
 /// A stage of its own binds each belief before the search, which then computes the similarity
 /// of that belief's vector. Searched for directly, the index answers with only some of the
@@ -23,6 +28,8 @@ use crate::embed::Embedding;
 /// embedded belief.
 pub(crate) fn similar_read(query: &Embedding, threshold: f64, nearest: Option<usize>) -> Read {
     let cut = nearest.map_or_else(String::new, |n| format!("sort $s desc; limit {n};\n"));
+    // Rounded down, to the decimals it is written with.
+    let floor = ((threshold - SLACK) * 1e4).floor() / 1e4;
     Params::default()
         .vector("query", query.vector.clone())
         .string("model", query.model.as_str())
@@ -31,7 +38,7 @@ pub(crate) fn similar_read(query: &Embedding, threshold: f64, nearest: Option<us
   $b isa belief, has embedding-model $m; $m == $model;
 match
   $b has belief-embedding $v;
-  let $v, $s in cosine_similarity_search(belief-embedding, $query, {threshold:.4});
+  let $v, $s in cosine_similarity_search(belief-embedding, $query, {floor:.4});
 {cut}match
   $b has concept-id $id, has created-at $created, has valid-from $from;
 fetch {{
