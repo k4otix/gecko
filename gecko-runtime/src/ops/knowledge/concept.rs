@@ -810,7 +810,7 @@ impl Database {
         // The surface is schema, not data, so it is read in its own transaction.
         let surface = async {
             let tx = handle.begin_read().await?;
-            belief_tier_surface(&tx, &gecko_ledger::TIER_ROOTS).await
+            belief_tier_surface(&tx, gecko_ledger::TIER_ROOTS).await
         }
         .await
         .map_err(|e| {

@@ -129,7 +129,7 @@ pub(crate) async fn sync_bundle_applied(
         manifest,
         extension_writes,
         hook,
-        &gecko_ledger::TIER_ROOTS,
+        gecko_ledger::TIER_ROOTS,
     )
     .await
     .map_err(|e| RuntimeError::from_db(e, &address, Some("Failed to sync bundle")))

@@ -15,7 +15,7 @@ pub const SCHEMA: &str = concat!(
 /// The entity types that, with their subtypes, hold the ledger's data. No other writer may
 /// add, change or remove an instance of one, nor of a relation only they play in. A bundle
 /// sync guards them.
-pub const TIER_ROOTS: [&str; 5] = [
+pub const TIER_ROOTS: &[&str] = &[
     "memory-item",
     "agent",
     "doc-run",
