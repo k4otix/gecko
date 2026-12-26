@@ -7,6 +7,10 @@ use super::reads::not_over;
 use super::{Params, Read};
 use crate::embed::Embedding;
 
+/// Binds the batch's write stamp, which the store asks of every batch beside the head. No
+/// rule of a rebuild goes by it.
+const STAMPED: &str = "let $written = $stamp;\n  ";
+
 /// The match clause requiring that belief `$b` neither holds at `$t` nor will.
 fn over() -> String {
     format!("not {{ $b isa belief; {} }};", not_over("$b", "b"))
@@ -79,30 +83,33 @@ fetch {{ \"id\": $id }};",
 }
 
 /// Gives belief `id` the pair `embedding`, in place of the one it has, if any, unless it is
-/// over at the batch's stamp.
-pub(crate) fn embed_op(id: &MemId, embedding: &Embedding) -> GraphWrite {
+/// over at `now`, by what is recorded when the batch commits.
+pub(crate) fn embed_op(id: &MemId, embedding: &Embedding, now: DateTime) -> GraphWrite {
     Params::default()
         .string("id", id.as_str())
         .vector("embedding", embedding.vector.clone())
         .string("model", embedding.model.as_str())
-        .stamp("t")
+        .datetime("t", now)
+        .stamp("stamp")
         .write(&format!(
             "match
   $b isa belief, has concept-id $bc; $bc == $id;
-  {}update $b has belief-embedding == $embedding, has embedding-model == $model;",
+  {STAMPED}{}update $b has belief-embedding == $embedding, has embedding-model == $model;",
             not_over("$b", "b")
         ))
 }
 
-/// Takes the pair of belief `id`, if it has one and is over at the batch's stamp.
-pub(crate) fn prune_op(id: &MemId) -> GraphWrite {
+/// Takes the pair of belief `id`, if it has one and is over at `now`, by what is recorded
+/// when the batch commits.
+pub(crate) fn prune_op(id: &MemId, now: DateTime) -> GraphWrite {
     Params::default()
         .string("id", id.as_str())
-        .stamp("t")
+        .datetime("t", now)
+        .stamp("stamp")
         .write(&format!(
             "match
   $b isa belief, has concept-id $bc, has belief-embedding $v, has embedding-model $m; $bc == $id;
-  {}
+  {STAMPED}{}
 delete has $v of $b; has $m of $b;",
             over()
         ))

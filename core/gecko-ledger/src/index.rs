@@ -128,7 +128,7 @@ impl Ledger {
             if !embedded.is_empty() {
                 let ops: Vec<GraphWrite> = embedded
                     .iter()
-                    .map(|(id, embedding)| tql::index::embed_op(id, embedding))
+                    .map(|(id, embedding)| tql::index::embed_op(id, embedding, now))
                     .collect();
                 head::commit_beside(&*self.store, &ops).await?;
                 done.reembedded += embedded.len() as u64;
@@ -151,7 +151,7 @@ impl Ledger {
             after = row::string(last, "id")?.to_owned();
             let ops: Vec<GraphWrite> = docs
                 .iter()
-                .map(|doc| Ok(tql::index::prune_op(&row::string(doc, "id")?.into())))
+                .map(|doc| Ok(tql::index::prune_op(&row::string(doc, "id")?.into(), now)))
                 .collect::<Result<_>>()?;
             head::commit_beside(&*self.store, &ops).await?;
             done.pruned += ops.len() as u64;

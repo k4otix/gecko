@@ -144,6 +144,54 @@ async fn a_rebuild_leaves_an_embedding_exactly_where_one_belongs() {
     .await;
 }
 
+/// catches: a rebuild that writes by the store's clock and not by the time it was asked about,
+/// so that a belief over by one and not the other is counted and then left as it was.
+#[tokio::test]
+async fn a_rebuild_writes_by_the_time_it_was_asked_about() {
+    with_ledger(async |db| {
+        // The store's clock is past the first end and short of the second.
+        let ending_at = |id, to| {
+            Row::Belief(Belief {
+                id,
+                to: Some(at(to)),
+                ..Belief::default()
+            })
+        };
+        db.seed(&[
+            ending_at("lapsed", "2026-03-20T00:00:00Z"),
+            ending_at("lapsing", FUTURE),
+        ])
+        .await;
+        db.embed(MODEL, &[("lapsing", 0.5)]).await;
+        let ledger = db.ledger_with(&[("lapsed", 0.5)]);
+
+        for (now, before, done, kept) in [
+            (
+                RUN_TIME,
+                status(1, 0, 0),
+                rebuilt(1, 0, 0),
+                &["lapsed", "lapsing"][..],
+            ),
+            (
+                "2099-06-01T00:00:00Z",
+                status(0, 0, 2),
+                rebuilt(0, 2, 0),
+                &[],
+            ),
+        ] {
+            let now = at(now);
+            let counted = async || ledger.embedding_status(MODEL, now).await.unwrap();
+            assert_eq!(counted().await, before, "{now}");
+            let rebuild = ledger.rebuild_embeddings(false, now).await.unwrap();
+            assert_eq!(rebuild, done, "{now}");
+            assert_eq!(counted().await, status(0, 0, 0), "{now}");
+            let kept = kept.iter().map(|id| (id.to_string(), MODEL.to_string()));
+            assert_eq!(embedded(db).await, kept.collect(), "{now}");
+        }
+    })
+    .await;
+}
+
 /// The engine's store, refusing one batch.
 struct FailingBatch {
     inner: Arc<RouterGraphStore>,
