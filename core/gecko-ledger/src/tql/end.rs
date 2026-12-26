@@ -199,7 +199,7 @@ delete has $v of $b; has $m of $b;"
     ))
 }
 
-/// Gives belief `id` the pair `embedding`, unless it has one of the same model.
+/// Gives belief `id` the pair `embedding`, in place of the one it has, if any.
 pub(crate) fn restore_embedding_op(id: &MemId, embedding: &Embedding) -> GraphWrite {
     Params::default()
         .string("id", id.as_str())
@@ -208,7 +208,7 @@ pub(crate) fn restore_embedding_op(id: &MemId, embedding: &Embedding) -> GraphWr
         .write(
             "match
   $b isa belief, has concept-id == $id;
-  not { $b has embedding-model == $model; };
 update $b has belief-embedding == $embedding, has embedding-model == $model;",
         )
+        .expecting(1)
 }

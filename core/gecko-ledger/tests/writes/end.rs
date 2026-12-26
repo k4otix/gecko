@@ -501,9 +501,11 @@ async fn an_ending_and_its_successor_are_written_in_one_batch() {
         assert_eq!(Some(datetime(&stored["at"])), db.head().await);
 
         for (old, visibility) in [("mine", "private"), ("ours", "team")] {
-            let ctx = fresh(ActorClass::Agent).with_class(ActorClass::Agent);
             // Only its owner sees a private belief.
-            let ctx = if old == "mine" { agent("a") } else { ctx };
+            let ctx = match visibility {
+                "private" => agent("a"),
+                _ => fresh(ActorClass::Agent),
+            };
             let ok = ctx.push_observation(call(CallOutcome::Ok));
             let request = replacement(old, draft(&ctx, "better", &[&ok, &mem(old)]));
             let reply = ledger.end(&ctx, request).await.unwrap();
@@ -546,7 +548,8 @@ async fn a_successors_window_follows_from_the_bounds_and_the_effective_time() {
         let run = at(RUN_TIME);
         // (id, valid_from, valid_to, effective_at) and the window and effective time stored.
         type Bound = Option<DateTime>;
-        let cases: [(&str, Bound, Bound, Bound, (DateTime, Bound), Bound); 9] = [
+        type Case = (&'static str, Bound, Bound, Bound, (DateTime, Bound), Bound);
+        let cases: [Case; 9] = [
             ("inherits", None, None, None, (start, Some(end)), None),
             (
                 "change",

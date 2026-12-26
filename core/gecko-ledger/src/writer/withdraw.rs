@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::embed::{Embedding, embed};
 use crate::head::{self, Attempt, Batch};
 use crate::items::{self, Kind};
-use crate::stored::{self, StoredBelief, denied, refused};
+use crate::stored::{self, StoredBelief, denied, refused, require_within_cap};
 use crate::tql::end::NewEnding;
 use crate::{Ledger, Result, draft, mint, row, tql};
 
@@ -287,7 +287,7 @@ impl Edge {
             ));
         }
         for belief in changed {
-            belief.require_within_cap(ctx)?;
+            require_within_cap(ctx, &belief.id, belief.method)?;
         }
         let wrote = match self.link {
             Link::Ending { .. } => return Ok(()),

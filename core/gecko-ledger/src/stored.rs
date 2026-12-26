@@ -71,20 +71,6 @@ impl StoredBelief {
             extension_edge,
         })
     }
-
-    /// Refuses a belief whose tier is above what the class of `ctx` may act on.
-    pub(crate) fn require_within_cap(&self, ctx: &RunContext) -> Result<()> {
-        let tier = self.method.tier();
-        match ctx.class.cap() {
-            Some(cap) if tier > cap => denied(format!(
-                "`{}` is {}, and an agent may act on {} at most",
-                self.id,
-                tier.as_str(),
-                cap.as_str()
-            )),
-            _ => Ok(()),
-        }
-    }
 }
 
 impl EndingInForce {
@@ -97,6 +83,20 @@ impl EndingInForce {
                 .map(|successor| row::string(successor, "id").map(MemId::from))
                 .transpose()?,
         })
+    }
+}
+
+/// Refuses belief `id`, which came about by `method`, when its tier is above what the class
+/// of `ctx` may act on.
+pub(crate) fn require_within_cap(ctx: &RunContext, id: &MemId, method: Method) -> Result<()> {
+    let tier = method.tier();
+    match ctx.class.cap() {
+        Some(cap) if tier > cap => denied(format!(
+            "`{id}` is {}, and an agent may act on {} at most",
+            tier.as_str(),
+            cap.as_str()
+        )),
+        _ => Ok(()),
     }
 }
 

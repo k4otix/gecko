@@ -13,7 +13,7 @@ use crate::draft::{self, Checked, NewBelief, Support, Window, invalid};
 use crate::embed::{Embedding, embed};
 use crate::head::{self, Attempt, Batch};
 use crate::items::{self, Kind};
-use crate::stored::{self, EndingInForce, StoredBelief, denied, refused};
+use crate::stored::{self, EndingInForce, StoredBelief, denied, refused, require_within_cap};
 use crate::tql::end::NewEnding;
 use crate::{Ledger, Result, mint, row, tql};
 
@@ -153,7 +153,7 @@ impl End<'_> {
         let belief = found.ok_or_else(|| {
             items::not_found("id", Kind::BELIEF, MissingIds::one(self.id.clone()))
         })?;
-        belief.require_within_cap(self.ctx)?;
+        require_within_cap(self.ctx, &belief.id, belief.method)?;
         let tier = belief.method.tier();
         if let Some(max) = self.max_tier.filter(|max| tier > *max) {
             return denied(format!(
