@@ -60,8 +60,8 @@ macro_rules! string_id {
 }
 
 string_id! {
-    /// Id of a stored memory node — an episode (`mem/ep/{ulid}`) or belief
-    /// (`mem/bel/{ulid}`).
+    /// Id of a memory node — an episode (`mem/ep/{ulid}`), an observation
+    /// (`mem/obs/{ulid}`) or a belief (`mem/bel/{ulid}`).
     MemId
 }
 
@@ -78,6 +78,12 @@ string_id! {
 string_id! {
     /// Id of a contradiction/anomaly node minted by `contest`.
     AnomalyId
+}
+
+string_id! {
+    /// Id of a ledger edge that can be withdrawn: an ending, a rests-on or a
+    /// contradiction. Opaque, and minted by the host.
+    EdgeId
 }
 
 /// A run identity — one per exec-doc run, sync, tool-call, or manual op.

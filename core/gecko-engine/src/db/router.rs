@@ -378,6 +378,15 @@ pub(crate) fn query_failed<W: fmt::Display>(what: W) -> impl Fn(typedb_driver::E
     }
 }
 
+/// TypeDB's code for a transaction refused because a concurrent one committed a write
+/// that conflicts with its own.
+const ISOLATION_CONFLICT: &str = "STC2";
+
+/// Whether `e` is a conflict with a concurrent transaction, by the driver's error code.
+pub(crate) fn is_isolation_conflict(e: &typedb_driver::Error) -> bool {
+    e.code() == ISOLATION_CONFLICT
+}
+
 /// Classifies an error from `TypeDBDriver::new`; anything unrecognised is
 /// [`DbError::Admin`].
 fn classify_connect_error(e: typedb_driver::Error) -> DbError {
@@ -1066,11 +1075,25 @@ impl WriteTransaction {
 
     /// Commits the batch, holding the writer gate until the commit resolves.
     pub async fn commit(self) -> Result<(), DbError> {
-        let WriteTransaction { tx, lease, _permit } = self;
-        tx.commit()
-            .await
-            .map_err(lease.failed(DbError::Transaction))
+        self.commit_or_conflict().await.map_err(|e| e.error)
     }
+
+    /// [`commit`](Self::commit), telling a conflict with a concurrent transaction apart
+    /// from any other failure.
+    pub(crate) async fn commit_or_conflict(self) -> Result<(), CommitError> {
+        let WriteTransaction { tx, lease, _permit } = self;
+        tx.commit().await.map_err(|e| CommitError {
+            conflict: is_isolation_conflict(&e),
+            error: lease.failed(DbError::Transaction)(e),
+        })
+    }
+}
+
+/// Why a commit failed.
+pub(crate) struct CommitError {
+    /// A concurrent transaction committed a conflicting write first.
+    pub(crate) conflict: bool,
+    pub(crate) error: DbError,
 }
 
 /// `err` with the stored callers of each changed signature appended, when `err` is a

@@ -3,6 +3,9 @@
 Probes of TypeDB behaviour. `schema` defines `schema/candidate.tql` in a fresh database;
 `reads` writes one history of 10,000 beliefs to the shipped memory schema and to the candidate
 one, checks that both answer alike, and times the reads they share; build it with `--release`.
+`stores` writes one
+history of 10,000 beliefs through the operations of `mem-gecko` and `gecko-ledger` (about five
+minutes) and times their public reads turn by turn; it needs `--release` too.
 `recursion` checks blast-radius functions that step only over edges in force against ids
 computed here, to depth 500 and round a cycle. `head` races two writers on the ledger head and
 counts which commits TypeDB refuses.

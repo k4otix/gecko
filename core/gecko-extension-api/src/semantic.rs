@@ -10,12 +10,12 @@ type Result<T> = std::result::Result<T, EpistemicError>;
 
 /// Kebab-cased, round-trippable enum mirroring a schema `@values(...)` set.
 macro_rules! kebab_enum {
-    ($(#[$meta:meta])* $name:ident { $( $variant:ident => $s:literal ),+ $(,)? }) => {
+    ($(#[$meta:meta])* $name:ident { $( $(#[$vmeta:meta])* $variant:ident => $s:literal ),+ $(,)? }) => {
         $(#[$meta])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
         #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
         pub enum $name {
-            $( #[doc = $s] $variant ),+
+            $( #[doc = $s] #[doc = ""] $(#[$vmeta])* $variant ),+
         }
 
         impl $name {
@@ -43,6 +43,7 @@ macro_rules! kebab_enum {
         }
     };
 }
+pub(crate) use kebab_enum;
 
 kebab_enum! {
     /// Visibility scope of a belief (mirrors the schema `visibility @values`).

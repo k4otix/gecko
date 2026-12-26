@@ -35,6 +35,7 @@ pub enum ErrorCode {
     ConceptIdCollision,
     BeliefTierWrite,
     EntrenchmentViolation,
+    LedgerContended,
     TypeChangeReferenced,
     TypeChangeShared,
     InvalidTimeout,
@@ -61,6 +62,7 @@ impl ErrorCode {
             | ErrorCode::ConceptIdCollision
             | ErrorCode::BeliefTierWrite
             | ErrorCode::EntrenchmentViolation
+            | ErrorCode::LedgerContended
             | ErrorCode::TypeChangeReferenced
             | ErrorCode::TypeChangeShared
             | ErrorCode::SchemaMissing => 409,
@@ -279,6 +281,11 @@ pub enum RuntimeError {
     /// entrenched one (invariant 7).
     #[error("{message}")]
     EntrenchmentViolation { message: String },
+
+    /// Another write reached the memory first on every attempt. Nothing was written, so
+    /// the caller may send the same request again.
+    #[error("{message}")]
+    LedgerContended { message: String },
 
     /// A read or write against the graph failed.
     #[error("{message}")]
@@ -565,6 +572,9 @@ impl RuntimeError {
             E::EntrenchmentViolation { message } => E::EntrenchmentViolation {
                 message: wrap(message),
             },
+            E::LedgerContended { message } => E::LedgerContended {
+                message: wrap(message),
+            },
             E::ReservedDatabase {
                 database,
                 context,
@@ -831,6 +841,7 @@ impl RuntimeError {
             RuntimeError::EntrenchmentViolation { .. } => {
                 (ErrorCode::EntrenchmentViolation, None, None)
             }
+            RuntimeError::LedgerContended { .. } => (ErrorCode::LedgerContended, None, None),
             RuntimeError::Storage { .. } => (ErrorCode::StorageError, None, None),
             RuntimeError::Io { .. } => (ErrorCode::IoError, None, None),
             RuntimeError::Internal { .. } => (ErrorCode::Internal, None, None),
@@ -900,6 +911,7 @@ mod tests {
             ended: Some(EndedBelief {
                 id: MemId::new("x"),
                 state,
+                edge: None,
             }),
         }
     }
@@ -1258,6 +1270,7 @@ mod tests {
             (ConceptIdCollision, 409),
             (BeliefTierWrite, 409),
             (EntrenchmentViolation, 409),
+            (LedgerContended, 409),
             (TypeChangeReferenced, 409),
             (TypeChangeShared, 409),
             (SchemaMissing, 409),

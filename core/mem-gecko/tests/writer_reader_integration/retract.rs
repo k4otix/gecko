@@ -379,7 +379,8 @@ async fn retracting_twice_is_refused() {
         ended,
         EndedBelief {
             id: b.clone(),
-            state: EndedState::Retracted
+            state: EndedState::Retracted,
+            edge: None,
         }
     );
     assert!(message.contains("it was retracted"), "{message}");

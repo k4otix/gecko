@@ -284,6 +284,27 @@ pub trait GraphStore: GraphReader {
     /// Returns the instant every [`GraphValue::WriteStamp`] in the batch resolved
     /// to, or `None` when the batch held none.
     async fn write(&self, ops: &[GraphWrite]) -> Result<Option<DateTime>, EpistemicError>;
+
+    /// Runs `ops` as [`write`](Self::write) does, with a stamp strictly above `floor`,
+    /// and returns that stamp.
+    ///
+    /// A batch the graph refuses because a concurrent transaction wrote what it
+    /// touches is [`EpistemicError::Contended`]: nothing was written, and the caller
+    /// may read again and retry. Every other failure is the error `write` gives. A
+    /// batch with no [`GraphValue::WriteStamp`] has nothing to stamp and is refused.
+    ///
+    /// The default refuses every batch: a store that cannot place its stamp above a
+    /// floor must not pretend to.
+    async fn write_above(
+        &self,
+        ops: &[GraphWrite],
+        floor: DateTime,
+    ) -> Result<DateTime, EpistemicError> {
+        let _ = (ops, floor);
+        Err(EpistemicError::Storage(
+            "this store does not support writes stamped above a floor".into(),
+        ))
+    }
 }
 
 /// More writes for a sync's own transaction, computed from what that transaction

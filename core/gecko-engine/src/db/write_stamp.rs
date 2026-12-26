@@ -30,10 +30,21 @@ impl WriteStamper {
     /// The later of the clock's instant and one microsecond past the previous
     /// stamp, which it records.
     pub fn stamp(&self) -> DateTime {
+        self.next(None)
+    }
+
+    /// The latest of the clock's instant, one microsecond past `floor`, and one
+    /// microsecond past the previous stamp, which it records.
+    pub fn stamp_above(&self, floor: DateTime) -> DateTime {
+        self.next(Some(floor))
+    }
+
+    fn next(&self, floor: Option<DateTime>) -> DateTime {
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         let now = self.clock.now();
-        let stamp = match *last {
-            Some(prev) => now.max(prev + Duration::microseconds(1)),
+        // `None` orders below every instant, so an absent bound never wins.
+        let stamp = match floor.max(*last) {
+            Some(bound) => now.max(bound + Duration::microseconds(1)),
             None => now,
         };
         *last = Some(stamp);
@@ -64,17 +75,23 @@ pub fn resolve_write_stamp<'a>(
     ops: &'a [GraphWrite],
     stamper: Option<&WriteStamper>,
 ) -> Result<(Cow<'a, [GraphWrite]>, Option<DateTime>), EpistemicError> {
-    let has_placeholder = ops
-        .iter()
-        .flat_map(|op| op.rows.iter().flatten())
-        .any(|v| matches!(v, GraphValue::WriteStamp));
-    if !has_placeholder {
+    if !has_write_stamp(ops) {
         return Ok((Cow::Borrowed(ops), None));
     }
-    let stamper = stamper.ok_or_else(unresolved_stamp)?;
-    let stamp = stamper.stamp();
-    let resolved = ops
-        .iter()
+    let stamp = stamper.ok_or_else(unresolved_stamp)?.stamp();
+    Ok((Cow::Owned(with_write_stamp(ops, stamp)), Some(stamp)))
+}
+
+/// Whether `ops` hold a [`GraphValue::WriteStamp`].
+pub(crate) fn has_write_stamp(ops: &[GraphWrite]) -> bool {
+    ops.iter()
+        .flat_map(|op| op.rows.iter().flatten())
+        .any(|v| matches!(v, GraphValue::WriteStamp))
+}
+
+/// `ops` with every [`GraphValue::WriteStamp`] replaced by `stamp`.
+pub(crate) fn with_write_stamp(ops: &[GraphWrite], stamp: DateTime) -> Vec<GraphWrite> {
+    ops.iter()
         .map(|op| GraphWrite {
             rows: op
                 .rows
@@ -90,8 +107,7 @@ pub fn resolve_write_stamp<'a>(
                 .collect(),
             ..op.clone()
         })
-        .collect();
-    Ok((Cow::Owned(resolved), Some(stamp)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -120,6 +136,32 @@ mod tests {
         let stamper = WriteStamper::new(Arc::new(StepClock::new(vec![t2, t1])));
         assert_eq!(stamper.stamp(), t2);
         assert_eq!(stamper.stamp(), t2 + Duration::microseconds(1));
+    }
+
+    /// catches: a stamp at or below the head after the clock steps back.
+    #[test]
+    fn stamp_above_exceeds_floor_clock_and_previous() {
+        let base = at("2026-03-08T07:30:00Z");
+        let us = |n| base + Duration::microseconds(n);
+        // (clock, previous stamp, floor, expected), in microseconds after `base`.
+        for (clock, previous, floor, expected) in [
+            (100, None, 50, 100),
+            (100, None, 100, 101),
+            (100, None, 200, 201),
+            (100, Some(150), 50, 151),
+            (100, Some(150), 150, 151),
+            (100, Some(150), 200, 201),
+            (300, Some(150), 200, 300),
+        ] {
+            let steps = previous.into_iter().chain([clock]).map(us).collect();
+            let stamper = WriteStamper::new(Arc::new(StepClock::new(steps)));
+            if previous.is_some() {
+                stamper.stamp();
+            }
+            let case = format!("clock {clock}, previous {previous:?}, floor {floor}");
+            assert_eq!(stamper.stamp_above(us(floor)), us(expected), "{case}");
+            assert_eq!(stamper.stamp(), us(expected + 1), "{case}: recorded");
+        }
     }
 
     #[test]

@@ -268,9 +268,9 @@ impl RuntimeInner {
     /// [`RuntimeError::TypeDbUnreachable`] with the run mode's hint; ids the caller
     /// cannot use are [`RuntimeError::InputNotFound`] and a belief that cannot be acted
     /// on is [`RuntimeError::InputRefused`], each on the writer's field; any other
-    /// refused input is [`RuntimeError::InvalidInput`] on the field `input`; a schema
-    /// mismatch is [`RuntimeError::SchemaMissing`]; and anything else is a storage
-    /// error.
+    /// refused input is [`RuntimeError::InvalidInput`] on the field `input`; a write that
+    /// kept losing to others is [`RuntimeError::LedgerContended`]; a schema mismatch is
+    /// [`RuntimeError::SchemaMissing`]; and anything else is a storage error.
     pub(crate) fn epistemic_error(
         &self,
         err: gecko_extension_api::EpistemicError,
@@ -312,6 +312,9 @@ impl RuntimeInner {
                 ended,
             },
             E::EntrenchmentViolation(message) => RuntimeError::EntrenchmentViolation {
+                message: worded(message),
+            },
+            E::Contended(message) => RuntimeError::LedgerContended {
                 message: worded(message),
             },
             other => match context {
@@ -1110,6 +1113,23 @@ pub(crate) mod tests {
         assert_eq!(err.to_string(), "superseding: too weak");
     }
 
+    /// catches: a write the caller may simply repeat reported as a broken store.
+    #[test]
+    fn a_contended_write_is_a_retryable_conflict() {
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        let env = rt
+            .inner
+            .epistemic_error(
+                gecko_extension_api::EpistemicError::Contended("try again".into()),
+                "d",
+                Some("deriving"),
+            )
+            .to_envelope();
+        assert_eq!(env.code, ErrorCode::LedgerContended);
+        assert_eq!(serde_json::to_value(env.code).unwrap(), "LEDGER_CONTENDED");
+        assert_eq!(env.message, "deriving: try again");
+    }
+
     /// A schema mismatch is `SCHEMA_MISSING` on the caller's path and the runtime's
     /// own reads alike, naming the database, the label and the remedy.
     #[test]
@@ -1178,6 +1198,7 @@ pub(crate) mod tests {
             ended: Some(EndedBelief {
                 id: MemId::new("x"),
                 state: EndedState::Retracted,
+                edge: None,
             }),
         };
         let env = rt

@@ -1,0 +1,202 @@
+define
+
+  # The run ledger's types, additive on core_schema.tql. Every item and edge is written
+  # once: no write changes or deletes one. The two exceptions are the head's stamp and a
+  # belief's embedding pair, which is derived data.
+
+  # ── Times ─────────────────────────────────────────────────────────
+  attribute created-at @doc("The write stamp of the batch that wrote an item or edge, in recorded time."), value datetime;
+  attribute event-time @doc("When something happened, in world time."), value datetime;
+  attribute valid-from @doc("The start of a belief's window, in world time."), value datetime;
+  attribute valid-to @doc("The end of a belief's window, in world time and exclusive; a belief without one is unbounded."), value datetime;
+  attribute effective-at @doc("The world time from which an ended belief stops holding; an ending without one says that it never held."), value datetime;
+  attribute last-stamp @doc("The write stamp of the last batch that moved the ledger head."), value datetime;
+
+  # ── Identity ──────────────────────────────────────────────────────
+  attribute head-key @doc("The constant that keeps the ledger head a single node."), value string;
+  attribute edge-id @doc("The opaque id by which an ending, a rests-on or a contradiction is withdrawn."), value string;
+  attribute agent-id @doc("The id of an actor."), value string;
+  attribute run-id @doc("The id of a run."), value string;
+
+  # ── Authority ─────────────────────────────────────────────────────
+  attribute method @doc("How a belief came about, which decides its tier: human-assertion is user-stated, external-tool is tool-derived, llm-synthesis is llm."), value string @values("human-assertion", "external-tool", "llm-synthesis");
+  attribute actor-class @doc("Whose authority a run carried, as the host set it."), value string @values("human", "agent", "host");
+  attribute visibility @doc("Who may see an item: its owner alone when private, every actor when team."), value string @values("private", "team");
+
+  # ── Runs ──────────────────────────────────────────────────────────
+  attribute origin-kind @doc("The kind of origin a memory item came from, as run-kind names it; an open set."), value string;
+  attribute run-actor @doc("The actor a run wrote memory as."), value string;
+  attribute run-kind @doc("The kind of run: executable-doc, sync, tool or manual; an open set."), value string;
+  attribute run-concept @doc("The id of the concept a playbook run executed, kept as text so it outlives the concept."), value string;
+  attribute run-tool @doc("A tool an MCP session called during the run."), value string;
+
+  # ── Beliefs and endings ───────────────────────────────────────────
+  attribute confidence @doc("How sure the writer of a belief is, from 0 to 1."), value double;
+  attribute same-claim @doc("True on an ending whose successor restates the ended belief's claim, and absent on every other."), value boolean;
+  attribute reason @doc("Why an edge was written, for the record."), value string;
+  attribute belief-embedding @doc("The unit-length embedding of a belief's text that semantic recall searches by cosine similarity."), value vector(1024, "float32") @index(hnsw:cosine);
+  attribute embedding-model @doc("The id of the embedding model that produced a belief's embedding."), value string;
+
+  # ── Observations ──────────────────────────────────────────────────
+  attribute call-extension @doc("The extension a recorded call named."), value string;
+  attribute call-function @doc("The function a recorded call named."), value string;
+  attribute call-outcome @doc("Whether a recorded call returned a result or an error."), value string @values("ok", "error");
+  attribute args-digest @doc("The digest of a recorded call's arguments."), value string;
+  attribute result-digest @doc("The digest of a recorded call's whole result."), value string;
+  attribute result-size @doc("The size of a recorded call's whole result, in bytes."), value integer;
+  attribute call-summary @doc("A few typed facts about a recorded call's result, as JSON text."), value string;
+
+  # ── Retrievals ────────────────────────────────────────────────────
+  attribute retrieval-method @doc("How a recall found its candidates."), value string @values("semantic", "typed", "hybrid");
+  attribute candidate-count @doc("How many candidates a recall considered."), value integer;
+  attribute similarity-score @doc("The cosine similarity of a surfaced belief to the recall's text."), value double;
+
+  # ══════════════════════════════════════════════════════════════════
+  # Items
+  #   id scheme: concept-id @key inherited from okf-concept, mem/{ep|obs|bel|…}/{ulid}
+  # ══════════════════════════════════════════════════════════════════
+  entity memory-item @abstract, sub okf-concept @doc("Abstract supertype of what the ledger records: episodes, observations, beliefs, anomalies and retrieval events."),
+      owns created-at @card(1),
+      plays source-link:memory @card(1..),
+      plays ownership:owned @card(1);
+
+  # Only an episode or a belief can be cited or assumed: an anomaly plays neither role.
+  entity episode sub memory-item @doc("Something reported as having happened, with its text as the title; always private to its owner."),
+      owns title @card(1),
+      owns event-time @card(1),
+      plays derivation:source,
+      plays rests-on:assumption;
+
+  entity observation sub episode @doc("A call the host executed, recorded by the host alone as evidence a belief can cite."),
+      owns call-extension @card(1),
+      owns call-function @card(1),
+      owns call-outcome @card(1),
+      owns args-digest @card(1),
+      owns result-digest @card(1),
+      owns result-size @card(1) @range(0..),
+      owns call-summary @card(1);
+
+  entity belief sub memory-item @doc("A claim, with its text as the title, that holds over one window of world time unless an ending in force says otherwise."),
+      owns title @card(1),
+      owns method @card(1),
+      owns confidence @card(0..1) @range(0.0..1.0),
+      owns valid-from @card(1),
+      owns valid-to @card(0..1),
+      owns belief-embedding @card(0..1),
+      owns embedding-model @card(0..1),
+      plays derivation:derived @card(0..1),
+      plays derivation:source,
+      plays ending:ended,
+      plays ending:successor,
+      plays rests-on:resting,
+      plays rests-on:assumption,
+      plays contradiction:claim,
+      plays surfaced:item,
+      plays informs-synthesis:synthesized;
+
+  entity anomaly sub memory-item @doc("The hub of one contradiction, seen by whoever sees at least two of its claims."),
+      plays contradiction:hub @card(1);
+
+  entity retrieval-event sub memory-item @doc("A record that a recall happened: when, how it searched and how many candidates it considered."),
+      owns event-time @card(1),
+      owns retrieval-method @card(0..1),
+      owns candidate-count @card(0..1) @range(0..),
+      plays surfaced:surfacer,
+      plays informs-synthesis:retrieval;
+
+  # ══════════════════════════════════════════════════════════════════
+  # Who writes
+  # ══════════════════════════════════════════════════════════════════
+  entity agent @doc("An actor that owns memory items."),
+      owns agent-id @key,
+      plays ownership:owner;
+
+  entity doc-run @doc("One run that wrote memory (a playbook execution, an MCP session or a manual write), with the actor and authority it ran as and the concept and tools it recorded."),
+      owns run-id @key,
+      owns event-time @card(0..1),
+      owns run-actor @card(1),
+      owns actor-class @card(1),
+      owns run-kind @card(1),
+      owns run-concept @card(0..1),
+      owns run-tool @card(0..),
+      plays source-link:origin,
+      plays ending:run,
+      plays rests-on:run,
+      plays contradiction:run,
+      plays withdrawal:run;
+
+  relation ownership @doc("The owner of a memory item and who else may see it."),
+      relates owned @card(1) @doc("The memory item."),
+      relates owner @card(1) @doc("The actor that owns it."),
+      owns visibility @card(1);
+
+  relation source-link @doc("Where a memory item came from: the run that wrote it, or a concept or external resource."),
+      relates memory @card(1) @doc("The memory item."),
+      relates origin @card(1..) @doc("What the item came from."),
+      owns origin-kind @card(0..1);
+
+  concept plays source-link:origin;
+  external-resource plays source-link:origin;
+
+  # ══════════════════════════════════════════════════════════════════
+  # The head
+  # ══════════════════════════════════════════════════════════════════
+  # The @card(1) of last-stamp makes the database refuse the second of two concurrent
+  # batches that move the head.
+  entity ledger-head @doc("The single node every batch that changes what is believed must move, so that such batches commit one after another."),
+      owns head-key @key,
+      owns last-stamp @card(1);
+
+  # ══════════════════════════════════════════════════════════════════
+  # Edges
+  #   The three that can be withdrawn carry an edge-id, their run and their stamp. The
+  #   others are written with an item, whose run and stamp are theirs.
+  #   `ended` and `withdrawn` must each stay a role of one relation: reads match them by
+  #   role alone.
+  # ══════════════════════════════════════════════════════════════════
+  relation derivation @doc("What a belief was concluded from, written with it."),
+      relates derived @card(1) @doc("The belief that was concluded."),
+      relates source @card(1..) @doc("A belief, episode or observation it cites.");
+
+  relation ending @doc("The end of a belief, which counts until it is withdrawn."),
+      relates ended @card(1) @doc("The belief that ends."),
+      relates successor @card(0..1) @doc("The belief that replaces it."),
+      relates run @card(1) @doc("The run that ended it."),
+      owns edge-id @key,
+      owns created-at @card(1),
+      owns effective-at @card(0..1),
+      owns same-claim @card(0..1),
+      owns reason @card(0..1),
+      plays withdrawal:withdrawn @card(0..1);
+
+  relation rests-on @doc("One belief's assumption of one item, which counts until it is withdrawn."),
+      relates resting @card(1) @doc("The belief that makes the assumption."),
+      relates assumption @card(1) @doc("The belief, episode or observation it assumes."),
+      relates run @card(1) @doc("The run that declared it."),
+      owns edge-id @key,
+      owns created-at @card(1),
+      plays withdrawal:withdrawn @card(0..1);
+
+  relation contradiction @doc("Claims that cannot all hold, which counts until it is withdrawn."),
+      relates hub @card(1) @doc("The anomaly that gathers the claims."),
+      relates claim @card(2..) @doc("A belief that conflicts with the others."),
+      relates run @card(1) @doc("The run that filed it."),
+      owns edge-id @key,
+      owns created-at @card(1),
+      plays withdrawal:withdrawn @card(0..1);
+
+  relation withdrawal @doc("The withdrawal of an ending, a rests-on or a contradiction, which stops counting from then on."),
+      relates withdrawn @card(1) @doc("The edge that stops counting."),
+      relates run @card(1) @doc("The run that withdrew it."),
+      owns created-at @card(1),
+      owns reason @card(0..1);
+
+  # The retrieval ledger: no read of what depends on what follows these two.
+  relation surfaced @doc("A belief that a recall returned."),
+      relates surfacer @card(1) @doc("The recall."),
+      relates item @card(1) @doc("The belief it returned."),
+      owns similarity-score @card(0..1) @range(-1.0..1.0);
+
+  relation informs-synthesis @doc("A recall that returned something a belief cites, written with the belief."),
+      relates retrieval @card(1) @doc("The recall."),
+      relates synthesized @card(1) @doc("The belief.");

@@ -6,7 +6,7 @@
 
 use thiserror::Error;
 
-use crate::ids::MemId;
+use crate::ids::{EdgeId, MemId};
 
 /// Errors surfaced by the epistemic write/read path and the embedder.
 #[derive(Debug, Error)]
@@ -58,6 +58,12 @@ pub enum EpistemicError {
     /// `axiom`/`user-stated` belief.
     #[error("entrenchment violation: {0}")]
     EntrenchmentViolation(String),
+
+    /// Another write reached the graph first and nothing of this one was written, so the
+    /// same request may be made again. From a store it reports one lost attempt; from a
+    /// ledger, that every attempt was lost.
+    #[error("contended: {0}")]
+    Contended(String),
 
     /// An id or enum string could not be parsed against the schema contract.
     #[error("parse error: {0}")]
@@ -114,13 +120,17 @@ impl MissingIds {
 pub struct EndedBelief {
     pub id: MemId,
     pub state: EndedState,
+    /// The ending by which it stopped, from a store whose endings can be withdrawn.
+    pub edge: Option<EdgeId>,
 }
 
 /// How a belief ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EndedState {
     Retracted,
-    /// Replaced; `successor` is its latest one the caller can see, if any.
+    /// Replaced. `successor` is a belief the caller can see: in the run ledger the one its
+    /// ending names, in mem-gecko the latest visible one of the chain. It is `None` when
+    /// there is none to show.
     Superseded {
         successor: Option<MemId>,
     },
