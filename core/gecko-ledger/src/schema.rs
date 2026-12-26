@@ -112,7 +112,12 @@ mod tests {
             ("src/tql/items.rs", include_str!("tql/items.rs")),
             ("src/tql/links.rs", include_str!("tql/links.rs")),
             ("src/tql/reads.rs", include_str!("tql/reads.rs")),
+            (
+                "src/tql/reads/anomalies.rs",
+                include_str!("tql/reads/anomalies.rs"),
+            ),
             ("src/tql/reads/card.rs", include_str!("tql/reads/card.rs")),
+            ("src/tql/reads/diff.rs", include_str!("tql/reads/diff.rs")),
             (
                 "src/tql/reads/domain_edges.rs",
                 include_str!("tql/reads/domain_edges.rs"),
@@ -137,6 +142,14 @@ mod tests {
             ),
             ("src/tql/reads/runs.rs", include_str!("tql/reads/runs.rs")),
             ("src/tql/recall.rs", include_str!("tql/recall.rs")),
+            (
+                "src/tql/reads/timeline.rs",
+                include_str!("tql/reads/timeline.rs"),
+            ),
+            (
+                "src/tql/reads/watermark.rs",
+                include_str!("tql/reads/watermark.rs"),
+            ),
             ("src/tql/run.rs", include_str!("tql/run.rs")),
             ("src/tql/undermined.rs", include_str!("tql/undermined.rs")),
         ] {

@@ -4,16 +4,22 @@
 //! over a [`ReadScope`], whose snapshot the caller opens, so that a caller of several can
 //! have them agree. A view writes nothing and shows only what its reader can see.
 
+use std::num::NonZeroUsize;
+
 use async_trait::async_trait;
 use gecko_extension_api::ledger::{LedgerReader, RecallRequest};
-use gecko_extension_api::{ActorId, Chunk, DateTime, GraphReader, MemId, RunContext};
+use gecko_extension_api::{
+    ActorId, Chunk, DateTime, EpistemicError, GraphReader, MemId, RunContext,
+};
 
 use crate::tql::Read;
 use crate::{Ledger, Result, row};
 
+mod anomalies;
 mod believed;
 mod blast;
 mod card;
+mod diff;
 mod domain_edges;
 mod linked;
 pub(crate) mod list;
@@ -23,10 +29,19 @@ mod recalls;
 pub(crate) mod rows;
 mod runs;
 pub(crate) mod scope_labels;
+mod timeline;
+mod watermark;
 
+pub use anomalies::{AnomalyPage, AnomalyQuery, AnomalyRow, AnomalyStatus, anomaly_list};
+pub use blast::{BlastDependent, BlastPreviewView, BlastTarget, PREVIEW_CAP, blast_radius_preview};
 pub use card::{
     AssumptionView, BeliefCardView, ContradictionView, EndingView, IntervalView, ReplacedView,
     belief_card,
+};
+pub(crate) use diff::DiffPoint;
+pub use diff::{
+    AddedBelief, AddedCause, BeliefDiff, DIFF_CAP, DiffQuery, RemovedBelief, RemovedCause,
+    belief_diff,
 };
 pub use domain_edges::{DomainEdge, DomainEdgePlayer, KeyHint};
 pub use linked::{LinkedBelief, LinkedBeliefs, linked_beliefs};
@@ -46,6 +61,8 @@ pub use runs::{
     RunCounts, RunEnding, RunEpisode, RunFacts, RunPage, RunQuery, RunRestsOn, RunRetrieval,
     RunRow, RunView, RunWithdrawal, ScanBounds, Section, run_list, run_list_within, run_page,
 };
+pub use timeline::{EventKind, TimelineEvent, TimelineKey, TimelinePage, TimelineQuery, timeline};
+pub use watermark::{KnowledgeWatermark, Measure, knowledge_watermark};
 
 /// Who a view answers, at what world time, from which snapshot.
 #[derive(Clone, Copy)]
@@ -109,4 +126,15 @@ pub(crate) async fn ids(reader: &(impl GraphReader + ?Sized), read: Read) -> Res
         .iter()
         .map(|doc| row::string(doc, "id").map(MemId::from))
         .collect()
+}
+
+/// The rows one page of `what` may hold, or the refusal of more than [`MAX_PAGE`].
+fn page_size(limit: NonZeroUsize, what: &str) -> Result<usize> {
+    let limit = limit.get();
+    if limit > MAX_PAGE {
+        return Err(EpistemicError::InvalidInput(format!(
+            "limit: a page has at most {MAX_PAGE} {what}, not {limit}"
+        )));
+    }
+    Ok(limit)
 }
