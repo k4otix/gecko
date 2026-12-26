@@ -17,7 +17,11 @@ mod card;
 mod domain_edges;
 mod linked;
 mod list;
+mod observations;
+mod provenance;
+mod recalls;
 mod rows;
+mod runs;
 
 pub use card::{
     AssumptionView, BeliefCardView, ContradictionView, EndingView, IntervalView, ReplacedView,
@@ -26,7 +30,21 @@ pub use card::{
 pub use domain_edges::{DomainEdge, DomainEdgePlayer, KeyHint};
 pub use linked::{LinkedBelief, LinkedBeliefs, linked_beliefs};
 pub use list::{BeliefPage, BeliefQuery, DEFAULT_PAGE, MAX_PAGE, belief_list};
+pub use observations::{
+    ObservationPage, ObservationQuery, ObservationSummary, ObservationView, observation,
+    observation_list,
+};
+pub use provenance::{
+    DerivationEdge, NodeKind, Origin, OriginLink, ProvNode, ProvenanceBounds, ProvenanceView,
+    RetrievalView, provenance,
+};
+pub use recalls::SurfacedView;
 pub use rows::{BeliefListRow, BeliefRow};
+pub use runs::{
+    ConceptStatus, DEFAULT_RUN_PAGE, RUN_SECTION_CAP, RunBelief, RunConcept, RunContradiction,
+    RunCounts, RunEnding, RunEpisode, RunFacts, RunPage, RunQuery, RunRestsOn, RunRetrieval,
+    RunRow, RunView, RunWithdrawal, ScanBounds, Section, run_list, run_list_within, run_page,
+};
 
 /// Who a view answers, at what world time, from which snapshot.
 #[derive(Clone, Copy)]

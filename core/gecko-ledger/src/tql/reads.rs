@@ -9,7 +9,11 @@ pub(crate) mod card;
 pub(crate) mod domain_edges;
 pub(crate) mod linked;
 pub(crate) mod list;
+pub(crate) mod observations;
+pub(crate) mod provenance;
+pub(crate) mod recalls;
 pub(crate) mod rows;
+pub(crate) mod runs;
 
 /// The match clause requiring edge `var` to be in force, by all that is recorded now.
 pub(crate) fn in_force(var: &str) -> String {

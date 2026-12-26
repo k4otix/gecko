@@ -35,6 +35,20 @@ impl Kind {
         noun: "belief",
     };
 
+    /// A recorded call.
+    pub(crate) const OBSERVATION: Kind = Kind {
+        types: &["observation"],
+        resource: "observation",
+        noun: "observation",
+    };
+
+    /// A run that wrote memory.
+    pub(crate) const RUN: Kind = Kind {
+        types: &["doc-run"],
+        resource: "run",
+        noun: "run",
+    };
+
     /// An edge that can be withdrawn, named by its own id or by that of its anomaly.
     pub(crate) const EDGE: Kind = Kind {
         types: &["ending", "rests-on", "contradiction"],

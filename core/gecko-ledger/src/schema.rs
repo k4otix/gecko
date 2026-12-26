@@ -122,6 +122,19 @@ mod tests {
             ),
             ("src/tql/reads/list.rs", include_str!("tql/reads/list.rs")),
             ("src/tql/reads/rows.rs", include_str!("tql/reads/rows.rs")),
+            (
+                "src/tql/reads/observations.rs",
+                include_str!("tql/reads/observations.rs"),
+            ),
+            (
+                "src/tql/reads/provenance.rs",
+                include_str!("tql/reads/provenance.rs"),
+            ),
+            (
+                "src/tql/reads/recalls.rs",
+                include_str!("tql/reads/recalls.rs"),
+            ),
+            ("src/tql/reads/runs.rs", include_str!("tql/reads/runs.rs")),
             ("src/tql/run.rs", include_str!("tql/run.rs")),
         ] {
             let lines = deprecated_relation_lines(text);
