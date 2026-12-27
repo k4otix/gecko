@@ -370,10 +370,11 @@ pub fn analytic_attack_id(i: usize) -> String {
     format!("AN{i:04}")
 }
 
-/// The platforms technique `i` lists, as indices: of every five, one lists a single
-/// platform, one lists none and the others list all three.
+/// The platforms technique `i` lists, as indices: of every five, two list all three, one
+/// all but the last, one a single platform and one none.
 pub fn technique_platforms(i: usize) -> Vec<usize> {
     match i % 5 {
+        2 => vec![0, 1],
         3 => vec![(i / 5) % PLATFORMS.len()],
         4 => vec![],
         _ => (0..PLATFORMS.len()).collect(),

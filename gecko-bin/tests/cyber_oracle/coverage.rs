@@ -77,10 +77,11 @@ pub enum Trigger {
     MapBlind,
     MapUndeclared,
     MapBlindUnlisted,
+    MapRefused,
 }
 
 impl Trigger {
-    pub const ALL: [Trigger; 65] = [
+    pub const ALL: [Trigger; 66] = [
         Trigger::StatusCovered,
         Trigger::StatusBlind,
         Trigger::StatusUnassessed,
@@ -146,6 +147,7 @@ impl Trigger {
         Trigger::MapBlind,
         Trigger::MapUndeclared,
         Trigger::MapBlindUnlisted,
+        Trigger::MapRefused,
     ];
 }
 
@@ -599,6 +601,10 @@ pub fn count(g: &GenGraph, cov: &Coverage) {
         if e.recommend_facts(actor) != later.recommend_facts(actor) {
             hit.insert(Trigger::ClockRecommend);
         }
+    }
+
+    if (0..PLATFORMS.len()).any(|p| !is_known_platform(g, p)) {
+        hit.insert(Trigger::MapRefused);
     }
 
     // The telemetry map now, on each platform of a live claimed technique.
