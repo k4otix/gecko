@@ -159,6 +159,7 @@ impl LedgerReader for FakeLedger {
             id: "mem/bel/1".into(),
             text: "seen".into(),
             score: 0.5,
+            matched_identifiers: Vec::new(),
         }])
     }
 
