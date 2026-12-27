@@ -3312,7 +3312,7 @@ mod revisions {
 }
 
 mod telemetry_map_reads {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use chrono::{DateTime, Duration, Utc};
     use gecko_runtime::{
@@ -3997,5 +3997,161 @@ mod telemetry_map_reads {
                 other => panic!("{opts:?}: expected InvalidInput, got {other:?}"),
             }
         }
+    }
+
+    /// The documents `tql` fetches, all of them.
+    async fn documents(db: &Database, tql: &str) -> Vec<Value> {
+        let every = QueryOpts {
+            limit: Some(1_000_000),
+        };
+        match db.query(tql, every).await.expect("query").payload {
+            QueryPayload::Documents { documents } => documents,
+            other => panic!("expected documents, got {other:?}"),
+        }
+    }
+
+    /// The live group that uses the most live Windows techniques, itself or through live
+    /// software.
+    async fn largest_group(db: &Database) -> String {
+        let live = |v: &str| {
+            format!("not {{ ${v} has revoked true; }}; not {{ ${v} has deprecated true; }};")
+        };
+        let technique = format!(
+            "$t isa attack-pattern, has platform \"Windows\", has concept-id $tc; {}",
+            live("t")
+        );
+        let group = format!(
+            "match $g isa intrusion-set, has concept-id $gc; {}",
+            live("g")
+        );
+        let fetch = "fetch { \"group\": $gc, \"technique\": $tc };";
+        let direct = format!("{group} uses (user: $g, used: $t); {technique} {fetch}");
+        let through = format!(
+            "{group} uses (user: $g, used: $s); {{ $s isa malware; }} or {{ $s isa tool; }}; {} \
+             uses (user: $s, used: $t); {technique} {fetch}",
+            live("s")
+        );
+        let mut used: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for tql in [direct, through] {
+            for row in documents(db, &tql).await {
+                let id = |k: &str| row[k].as_str().expect("an id").to_string();
+                used.entry(id("group")).or_default().insert(id("technique"));
+            }
+        }
+        used.into_iter()
+            .max_by_key(|(_, techniques)| techniques.len())
+            .expect("a group")
+            .0
+    }
+
+    /// The machine's load averages, as `uptime` prints them.
+    fn load() -> String {
+        let out = std::process::Command::new("uptime").output();
+        out.map_or_else(
+            |e| format!("unknown ({e})"),
+            |o| String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        )
+    }
+
+    /// Opt-in: times the map and its JSON over a full ATT&CK release
+    /// (`GECKO_ATTACK_BUNDLE`) in which every Windows technique is claimed, by 20 rules
+    /// with 500 verdicts. A release build answers within 0.5 s, by the median of five
+    /// calls after the first; a debug build only prints its times.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn telemetry_map_latency_on_a_full_bundle() {
+        let Ok(path) = std::env::var("GECKO_ATTACK_BUNDLE") else {
+            eprintln!("skipping: GECKO_ATTACK_BUNDLE is not set");
+            return;
+        };
+        let name = unique("gecko_cyber_map_full");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        db.schema_init(None).await.expect("schema with cyber");
+        db.sync_stix(Path::new(&path), None)
+            .await
+            .expect("sync ATT&CK");
+        db.sync_sensors(&repo("extensions/cyber-gecko/sample-sensors.yaml"), None)
+            .await
+            .expect("sync sensors");
+        let bundle = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            bundle.path().join("bundle.json"),
+            r#"{ "name": "many-rules", "description": "Twenty rules." }"#,
+        )
+        .expect("bundle.json");
+        std::fs::create_dir(bundle.path().join("rules")).expect("mkdir");
+        let rules: Vec<String> = (0..20).map(|i| format!("rules/r{i:02}")).collect();
+        for rule in &rules {
+            std::fs::write(
+                bundle.path().join(format!("{rule}.md")),
+                format!(
+                    "---\ntype: concept\ntitle: {rule}\ndescription: A rule.\n\
+                     tags: [detection]\n---\n\n# {rule}\n"
+                ),
+            )
+            .expect("rule");
+        }
+        db.sync_okf(bundle.path()).await.expect("sync the rules");
+
+        let techniques = documents(
+            &db,
+            "match $t isa attack-pattern, has platform \"Windows\", has attack-id $a; \
+             not { $t has revoked true; }; not { $t has deprecated true; }; \
+             fetch { \"a\": $a };",
+        )
+        .await;
+        for (row, rule) in techniques.iter().zip(rules.iter().cycle()) {
+            claim(&db, rule, row["a"].as_str().expect("an attack-id")).await;
+        }
+        for (i, rule) in (0..500).zip(rules.iter().cycle()) {
+            let (what, method) = match i % 3 {
+                0 => (DetectionVerdict::FalsePositive, Method::LlmSynthesis),
+                _ => (DetectionVerdict::TruePositive, Method::HumanAssertion),
+            };
+            verdict(&db, rule, what, method).await;
+        }
+        let group = largest_group(&db).await;
+
+        let on = |start: Option<&str>| TelemetryMapOpts {
+            platform: Some("Windows".into()),
+            start: start.map(String::from),
+            ..TelemetryMapOpts::default()
+        };
+        let now = Some(Utc::now());
+        let past = TelemetryMapOpts {
+            as_of: now,
+            known_at: now,
+            ..on(None)
+        };
+        eprintln!("load before: {}", load());
+        for (what, opts, judged) in [
+            ("no start", on(None), true),
+            ("the largest group", on(Some(&group)), true),
+            ("no start, as_of and known_at", past, false),
+        ] {
+            let mut times = Vec::new();
+            let (mut found, mut size) = (0, 0);
+            for _ in 0..6 {
+                let start = std::time::Instant::now();
+                let out = read(&db, opts.clone()).await;
+                size = serde_json::to_vec(&out).expect("JSON").len();
+                times.push(start.elapsed());
+                found = out.map.techniques.len();
+            }
+            let first = times.remove(0);
+            times.sort();
+            let median = times[2];
+            eprintln!(
+                "{what}: first {first:?}, median {median:?}, {found} techniques, {size} bytes"
+            );
+            if opts.start.is_none() {
+                assert_eq!(found, techniques.len(), "{what}: every technique, uncapped");
+            }
+            if judged && !cfg!(debug_assertions) {
+                let limit = std::time::Duration::from_millis(500);
+                assert!(median <= limit, "{what}: {median:?}");
+            }
+        }
+        eprintln!("load after: {}", load());
     }
 }
