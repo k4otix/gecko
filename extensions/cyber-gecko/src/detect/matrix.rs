@@ -7,17 +7,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::cmp::Ordering;
 
 use gecko_extension_api::ledger::Tier;
-use gecko_extension_api::visibility::visible_to_actor;
-use gecko_extension_api::{ActorId, BitemporalPoint, GraphReader, GraphValue};
+use gecko_extension_api::{ActorId, BitemporalPoint, GraphReader};
 use serde_json::Value;
 
+use super::claims::point_claims;
 use super::overlay;
-use super::point::holds;
 use super::telemetry::{self, PlatformStatus, strings};
 use super::{
     CellStatus, ClaimCell, DetectError, Matrix, MatrixBasis, MatrixCell, MatrixRow, MatrixTactic,
     MatrixTotals, Pair, PlatformCell, ReferenceBasis, RetiredClaim, StatusCounts, field,
-    is_human_verified, live, method, opt_str, read,
+    is_human_verified, live, opt_str, read,
 };
 
 /// What a matrix read asks for beyond the point.
@@ -284,79 +283,6 @@ fn count<'a>(cells: impl Iterator<Item = &'a MatrixCell>) -> StatusCounts {
         }
     }
     counts
-}
-
-/// `row`'s optional `name`: `None` when absent or null, the value when `get` reads
-/// it, and a malformed-row error for any other JSON type.
-fn typed<'a, T>(
-    row: &'a Value,
-    name: &str,
-    get: impl Fn(&'a Value) -> Option<T>,
-) -> Result<Option<T>, DetectError> {
-    match row.get(name) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => get(v).map(Some).ok_or_else(|| {
-            DetectError::Malformed(format!("a claim row has a wrongly typed `{name}`: {row}"))
-        }),
-    }
-}
-
-/// A visible claim holding at the point.
-struct PointClaim {
-    cell: ClaimCell,
-    technique: String,
-    live: bool,
-    retired_attack_id: Option<String>,
-}
-
-/// Every claim holding at `point` that `actor` may see, one per belief and row.
-async fn point_claims(
-    graph: &dyn GraphReader,
-    actor: &ActorId,
-    point: &BitemporalPoint,
-) -> Result<Vec<PointClaim>, DetectError> {
-    let (mut names, mut values) = point.params();
-    names.push("actor".into());
-    values.push(GraphValue::from(actor.0.as_str()));
-    let rows = graph
-        .read(
-            &format!(
-                "given {}, $actor: string; \
-                 match technique-detection (detecting-logic: $d, detected-technique: $t, \
-                                            detection-claim: $b); \
-                       {} \
-                       {} \
-                 fetch {{ \"belief_id\": $b.concept-id, \"logic_id\": $d.concept-id, \
-                         \"technique_concept_id\": $t.concept-id, \
-                         \"retired\": $t.retired-attack-id, \"revoked\": $t.revoked, \
-                         \"deprecated\": $t.deprecated, \"retired_at\": $t.retired-at, \
-                         \"method\": $b.method, \"confidence\": $b.confidence }};",
-                point.given_decls(),
-                holds(point, "$b", "h"),
-                visible_to_actor("$b", "c", "actor")
-            ),
-            &names,
-            &values,
-        )
-        .await?;
-    rows.iter()
-        .map(|row| {
-            let flag =
-                |name: &str| Ok::<_, DetectError>(typed(row, name, Value::as_bool)? == Some(true));
-            let retired_at = typed(row, "retired_at", Value::as_str)?.is_some();
-            Ok(PointClaim {
-                cell: ClaimCell {
-                    belief_id: field(row, "belief_id")?,
-                    logic_id: field(row, "logic_id")?,
-                    entrenchment: method(row)?.tier(),
-                    confidence: typed(row, "confidence", Value::as_f64)?,
-                },
-                technique: field(row, "technique_concept_id")?,
-                live: !flag("revoked")? && !flag("deprecated")? && !retired_at,
-                retired_attack_id: opt_str(row, "retired"),
-            })
-        })
-        .collect()
 }
 
 /// The matrix's structure before any claim is read: every cell undetected and every

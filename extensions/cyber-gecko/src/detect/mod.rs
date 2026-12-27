@@ -72,6 +72,7 @@
 //! [`GeckoExtension::call_import`]: gecko_extension_api::GeckoExtension::call_import
 
 mod catalog;
+mod claims;
 mod detections;
 mod error;
 mod matrix;
@@ -118,8 +119,8 @@ use gecko_extension_api::ledger::{
 };
 use gecko_extension_api::visibility::visible_to_actor;
 use gecko_extension_api::{
-    ActorId, BeliefEdge, ExtensionCallback, GraphReader, GraphSnapshots, GraphValue, MemId,
-    RunContext,
+    ActorId, BeliefEdge, BitemporalPoint, ExtensionCallback, GraphReader, GraphSnapshots,
+    GraphValue, MemId, RunContext,
 };
 use serde_json::Value;
 
@@ -769,11 +770,12 @@ pub async fn coverage_gaps(
         &[],
     )
     .await?;
-    let claimed: BTreeSet<String> = visible_claims(graph, actor, now)
-        .await?
-        .into_keys()
-        .map(|key| key.technique_concept_id)
-        .collect();
+    let claimed: BTreeSet<String> =
+        claims::point_claims(graph, actor, &BitemporalPoint::Present { now })
+            .await?
+            .into_iter()
+            .map(|c| c.technique)
+            .collect();
 
     // Gap technique concept id -> its ATT&CK id. A live sub-technique is claimed
     // exactly when it is not in the gap list, which applies the same liveness.
@@ -1008,46 +1010,6 @@ struct ClaimFacts {
 /// A (technique concept id, platform) pair.
 type Pair = (String, String);
 
-/// The claims holding at world time `now` that `actor` may see, by claim. A claim
-/// on a technique that is not live is kept, with `live` false.
-async fn visible_claims(
-    graph: &dyn GraphReader,
-    actor: &ActorId,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<BTreeMap<ClaimKey, ClaimFacts>, DetectError> {
-    let rows = graph
-        .read(
-            &format!(
-                "given $now: datetime, $actor: string; \
-                 match technique-detection (detecting-logic: $d, detected-technique: $t, \
-                                            detection-claim: $b); \
-                       {} \
-                       {} \
-                 fetch {{ \"concept_id\": $d.concept-id, \"technique_concept_id\": $t.concept-id, \
-                         \"technique\": $t.attack-id, \"retired\": $t.retired-attack-id, \
-                         \"revoked\": $t.revoked, \"deprecated\": $t.deprecated, \
-                         \"retired_at\": $t.retired-at }};",
-                holds("$b", "h", "now"),
-                visible_to_actor("$b", "c", "actor")
-            ),
-            &["now".into(), "actor".into()],
-            &[
-                GraphValue::Datetime(now),
-                GraphValue::from(actor.0.as_str()),
-            ],
-        )
-        .await?;
-    let mut claims: BTreeMap<ClaimKey, ClaimFacts> = BTreeMap::new();
-    for row in &rows {
-        let key = ClaimKey {
-            concept_id: field(row, "concept_id")?,
-            technique_concept_id: field(row, "technique_concept_id")?,
-        };
-        claims.insert(key, claim_facts(row));
-    }
-    Ok(claims)
-}
-
 /// A claim row's technique facts: its attack-id and retired attack-id, if any, and
 /// whether it is live (not revoked, deprecated or retired).
 fn claim_facts(row: &Value) -> ClaimFacts {
@@ -1185,7 +1147,23 @@ impl Assessment {
         actor: &ActorId,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Assessment, DetectError> {
-        let claims = visible_claims(graph, actor, now).await?;
+        let claims: BTreeMap<ClaimKey, ClaimFacts> =
+            claims::point_claims(graph, actor, &BitemporalPoint::Present { now })
+                .await?
+                .into_iter()
+                .map(|c| {
+                    let key = ClaimKey {
+                        concept_id: c.cell.logic_id,
+                        technique_concept_id: c.technique,
+                    };
+                    let facts = ClaimFacts {
+                        technique: c.attack_id,
+                        retired: c.retired_attack_id,
+                        live: c.live,
+                    };
+                    (key, facts)
+                })
+                .collect();
         let platforms = telemetry::declared_platforms(graph).await?;
         let pairs: BTreeSet<Pair> = claims
             .iter()
@@ -2201,47 +2179,6 @@ mod tests {
             DetectError::NotJudgeable { resource, .. } => resource,
             other => panic!("expected NotJudgeable, got {other:?}"),
         }
-    }
-
-    #[tokio::test]
-    async fn a_claimed_technique_is_live_unless_revoked_deprecated_or_retired() {
-        let claim = |technique: &str, extra: Value| {
-            let mut row = json!({
-                "concept_id": "detections/d", "technique_concept_id": technique,
-                "technique": "T1", "retired": null,
-            });
-            row.as_object_mut()
-                .expect("an object")
-                .extend(extra.as_object().expect("an object").clone());
-            row
-        };
-        let graph = ScriptedReader::new(vec![vec![
-            claim("t/absent", json!({})),
-            claim(
-                "t/false",
-                json!({ "revoked": false, "deprecated": false, "retired_at": null }),
-            ),
-            claim("t/revoked", json!({ "revoked": true })),
-            claim("t/deprecated", json!({ "deprecated": true })),
-            claim("t/retired", json!({ "retired_at": "2026-01-01T00:00:00Z" })),
-        ]]);
-        let claims = visible_claims(&graph, &ActorId::new("a"), chrono::Utc::now())
-            .await
-            .expect("claims");
-        let live: BTreeMap<&str, bool> = claims
-            .iter()
-            .map(|(key, facts)| (key.technique_concept_id.as_str(), facts.live))
-            .collect();
-        assert_eq!(
-            live,
-            BTreeMap::from([
-                ("t/absent", true),
-                ("t/deprecated", false),
-                ("t/false", true),
-                ("t/retired", false),
-                ("t/revoked", false),
-            ])
-        );
     }
 
     #[tokio::test]
