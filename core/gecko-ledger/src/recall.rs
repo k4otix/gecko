@@ -586,6 +586,7 @@ mod tests {
             confidence,
             from: at(created),
             similarity: Some(similarity),
+            matched: Matched::default(),
         }
     }
 
@@ -628,6 +629,7 @@ mod tests {
                 candidate("closest", 0.56, None, old),
                 candidate("boosted", 0.53, Some(1.0), NOW),
             ],
+            0.0,
             at(NOW),
         );
         let ids: Vec<&str> = ranked.iter().map(|c| c.id.as_str()).collect();
