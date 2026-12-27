@@ -180,23 +180,40 @@ fn has_inner_capital(piece: &str) -> bool {
 /// Whether `name` occurs in `text`, both in lowercase, and is not part of a longer name there:
 /// no ASCII letter, digit or `_` adjoins an end of `name` that is itself one.
 fn contains(text: &str, name: &str) -> bool {
-    let joins = |a: Option<char>, b: Option<char>| {
-        let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-        word(a) && word(b)
+    let Some(first) = text.find(name) else {
+        return false;
     };
-    let (first, last) = (name.chars().next(), name.chars().next_back());
-    let step = first.map_or(1, char::len_utf8);
-    let mut from = 0;
-    while let Some(at) = text[from..].find(name) {
-        let (start, end) = (from + at, from + at + name.len());
-        let before = text[..start].chars().next_back();
-        let after = text[end..].chars().next();
-        if !joins(before, first) && !joins(last, after) {
-            return true;
+    let (text, name) = (text.as_bytes(), name.as_bytes());
+    let word = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    let stands_alone = |at: usize| {
+        let before = at.checked_sub(1).and_then(|before| text.get(before));
+        !(word(before) && word(name.first()))
+            && !(word(name.last()) && word(text.get(at + name.len())))
+    };
+    stands_alone(first) || places(&text[first + 1..], name).any(|at| stands_alone(first + 1 + at))
+}
+
+/// Every place of `name`, which is not empty, in `text`, those that overlap included, in time
+/// linear in both (Knuth, Morris and Pratt).
+fn places(text: &[u8], name: &[u8]) -> impl Iterator<Item = usize> {
+    // For each start of `name`, the length of the longest shorter start that also ends it.
+    let mut borders = vec![0; name.len()];
+    let mut matched = 0;
+    for at in 1..name.len() {
+        while matched > 0 && name[at] != name[matched] {
+            matched = borders[matched - 1];
         }
-        from = start + step;
+        matched += usize::from(name[at] == name[matched]);
+        borders[at] = matched;
     }
-    false
+    let mut matched = 0;
+    text.iter().enumerate().filter_map(move |(at, byte)| {
+        while matched > 0 && (matched == name.len() || *byte != name[matched]) {
+            matched = borders[matched - 1];
+        }
+        matched += usize::from(*byte == name[matched]);
+        (matched == name.len()).then(|| at + 1 - matched)
+    })
 }
 
 #[cfg(test)]
@@ -295,6 +312,48 @@ mod tests {
         assert_eq!(Terms::of("word99").matched(&long).words, 1.0);
         let m = Terms::of(&long).matched("word63 word64");
         assert_eq!(m.words, 1.0 / 64.0);
+    }
+
+    /// catches: a search that compares the whole name again at every place its end rules out,
+    /// which takes minutes on a text that a caller can send.
+    #[test]
+    fn a_text_of_repeated_names_is_searched_in_linear_time() {
+        let period = "aa/";
+        for (text, name) in [
+            ("0".repeat(200_000), "0".repeat(100_000)),
+            (period.repeat(60_000), period.repeat(30_000) + "a"),
+        ] {
+            let began = std::time::Instant::now();
+            assert!(!contains(&text, &name));
+            let took = began.elapsed();
+            // Seconds more than a linear search takes, and seconds less than the other.
+            assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+        }
+    }
+
+    /// catches: a place skipped, or a wrong one taken, when a name repeats within itself.
+    #[test]
+    fn every_place_of_a_name_is_found() {
+        // Every text of 1 to `longest` of two letters.
+        let texts = |longest: u32| {
+            (1..=longest).flat_map(|length| {
+                (0..1_u32 << length).map(move |bits| -> Vec<u8> {
+                    (0..length)
+                        .map(|i| b"ab"[(bits >> i & 1) as usize])
+                        .collect()
+                })
+            })
+        };
+        let names: Vec<Vec<u8>> = texts(6).collect();
+        for text in texts(10) {
+            for name in &names {
+                let found: Vec<usize> = places(&text, name).collect();
+                let expected: Vec<usize> = (0..text.len())
+                    .filter(|at| text[*at..].starts_with(name))
+                    .collect();
+                assert_eq!(found, expected, "{name:?} in {text:?}");
+            }
+        }
     }
 
     proptest! {
