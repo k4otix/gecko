@@ -279,10 +279,13 @@ successor, the claim's logic and live ATT&CK id, the claim it replaced, and the 
 revision cannot be withdrawn, since its successor carries the claim's edge: revise the
 successor instead.
 
-- A belief that is absent, not visible to the caller, already ended, or not a detection claim
-  is refused as not found.
+- A belief that is absent, not visible to the caller, or not a detection claim is refused as
+  not found.
 - A claim whose technique is no longer live is refused, naming its live replacements when it
-  has any; claim a replacement and end this claim instead.
+  has any; claim a replacement and end this claim, unless it already has an ending.
+- A claim with an ending in force, also one still to come, is refused, naming the ending. If the
+  ending only retracts it, `mem.withdraw` with the ending's id brings it back. If a revision
+  replaced it, the refusal names the successor to revise.
 - A successor whose tier would be below the claim's is refused as an entrenchment violation,
   and so is an agent's revision of a `user-stated` claim.
 
@@ -332,8 +335,11 @@ Any other argument is refused, naming it.
 The reply is `{ "belief_id", "logic_id", "verdict", "replaced", "edge_id" }`: the successor,
 its logic, the new verdict, the verdict it replaced, and the ending.
 
-- A belief that is absent, not visible to the caller, already ended, or not a verdict is
-  refused as not found.
+- A belief that is absent, not visible to the caller, or not a verdict is refused as not
+  found.
+- A verdict with an ending in force, also one still to come, is refused, naming the ending. If the
+  ending only retracts it, `mem.withdraw` with the ending's id brings it back. If a revision
+  replaced it, the refusal names the successor to revise.
 - A successor whose tier would be below the verdict's is refused as an entrenchment
   violation, and so is an agent's revision of a `user-stated` verdict.
 

@@ -206,7 +206,8 @@ impl MemSession {
     /// Revises a current detection claim the session's actor may see: ends it as a
     /// correction, with a successor that has the claim's own logic and technique at the
     /// given method, confidence and visibility, and keeps the claim's visible assumptions.
-    /// A claim whose technique is retired is refused on `belief_id`.
+    /// A claim whose technique is retired, or that has an ending in force, also one still to
+    /// come, is refused on `belief_id`.
     pub async fn promote_claim(
         &self,
         opts: PromoteClaimOpts,
@@ -253,7 +254,8 @@ impl MemSession {
     /// Revises a current verdict the session's actor may see: ends it as a correction, with
     /// a successor that records `verdict` on the verdict's own logic. The successor
     /// keeps the original's validity, so it stays in the same precision window, and
-    /// rests on each of the original's assumptions that the actor may see.
+    /// rests on each of the original's assumptions that the actor may see. A verdict that has
+    /// an ending in force, also one still to come, is refused on `belief_id`.
     pub async fn revise_disposition(
         &self,
         opts: ReviseDispositionOpts,

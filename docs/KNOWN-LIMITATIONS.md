@@ -591,7 +591,8 @@ run's actor, MCP as the configured actor, and the server as the configured actor
   `POST /cyber/disposition/revise`; MCP `cyber_promote_claim` and `cyber_revise_disposition`)
   each replace the belief, re-supply the edge and record the lineage in one transaction.
   `reason` is required; an absent `visibility` inherits the old belief's. **The ending they
-  write can never be withdrawn,** since its successor carries an edge.
+  write can never be withdrawn,** since its successor carries an edge. A claim or verdict
+  with an ending in force, also one still to come, is refused, naming the ending.
 - **A revision keeps only the assumptions its reviser can see.** One it cannot see is left
   out without a notice.
 - **A promoted claim keeps its links, but its dependents still name the old claim.**

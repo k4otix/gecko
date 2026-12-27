@@ -3262,6 +3262,46 @@ async fn a_revision_finds_only_a_visible_target_and_is_refused_by_its_ending() {
     assert_eq!(revised.replaced, verdict.0);
 }
 
+/// catches: an ending reported before a retired technique, which sends the caller to a
+/// withdrawal that does not help; and advice to end a claim that has an ending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retired_technique_is_reported_before_the_claims_ending() {
+    let test_db = TestDb::new("gecko_test_detect_retired_and_ended");
+    let cb = structure_bridge(&test_db).await;
+    let claimed = call(
+        &cb,
+        "claim",
+        json!({ "logic_id": LOGIC_ID, "technique_id": structure::SUB2_ATTACK_ID,
+                "method": "external-tool", "confidence": 0.9 }),
+    )
+    .expect("claim");
+    let claim = MemId::new(claimed["belief_id"].as_str().unwrap());
+    let owner = run_ctx(LOGIC_ID);
+    let to_come = EndRequest {
+        effective_at: Some(owner.occurred_at + chrono::TimeDelta::hours(1)),
+        ..end_of(&claim, None)
+    };
+    ledger(&test_db).end(&owner, to_come).await.expect("end it");
+    let mut bundle: Value = serde_json::from_str(&structure::fixture_json()).expect("fixture json");
+    revoke_sub2_for_sub1(bundle["objects"].as_array_mut().expect("objects"));
+    resync_attack(&test_db, &bundle.to_string()).await;
+
+    let err = call(
+        &cb,
+        "promote_claim",
+        json!({ "belief_id": claim.0, "method": "human-assertion", "confidence": 1.0,
+                "reason": "tested" }),
+    )
+    .expect_err("its technique is retired");
+    assert!(err.contains(structure::SUB1_ATTACK_ID), "{err}");
+    assert!(
+        err.ends_with(
+            "claim a live replacement and end this claim, unless it already has an ending"
+        ),
+        "{err}"
+    );
+}
+
 /// catches: an agent's claim whose method is not decided by its evidence, or one that
 /// names a method and is written all the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
