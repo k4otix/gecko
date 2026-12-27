@@ -209,12 +209,10 @@ pub async fn detections(
         );
     }
     let attack = !graph.read(&attack_probe(), &[], &[]).await?.is_empty();
-    let declared: Vec<String> = telemetry::declared_platforms(graph)
-        .await?
-        .into_iter()
-        .collect();
+    let platforms = telemetry::declared_platforms(graph).await?;
+    let declared: Vec<String> = platforms.iter().cloned().collect();
     let pairs = live_pairs(claims.values().flat_map(|c| c.values()), &declared);
-    let evaluated = telemetry::telemetry(graph, &pairs).await?;
+    let evaluated = telemetry::telemetry(graph, &pairs, &platforms).await?;
 
     let rules = members
         .into_iter()
@@ -324,10 +322,8 @@ pub async fn detection(
     }
 
     let attack = !graph.read(&attack_probe(), &[], &[]).await?.is_empty();
-    let declared: Vec<String> = telemetry::declared_platforms(graph)
-        .await?
-        .into_iter()
-        .collect();
+    let platforms = telemetry::declared_platforms(graph).await?;
+    let declared: Vec<String> = platforms.iter().cloned().collect();
     let live_techniques: BTreeSet<String> = active
         .values()
         .filter(|c| c.technique.live)
@@ -337,7 +333,7 @@ pub async fn detection(
         .iter()
         .flat_map(|t| declared.iter().map(move |p| (t.clone(), p.clone())))
         .collect();
-    let (evaluated, titles) = telemetry::telemetry_with_titles(graph, &pairs).await?;
+    let (evaluated, titles) = telemetry::telemetry_with_titles(graph, &pairs, &platforms).await?;
     let checklists = live_techniques
         .iter()
         .map(|t| TechniqueTelemetry {

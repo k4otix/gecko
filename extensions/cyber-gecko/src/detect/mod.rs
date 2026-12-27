@@ -1196,7 +1196,7 @@ impl Assessment {
                     .map(|p| (key.technique_concept_id.clone(), p.clone()))
             })
             .collect();
-        let telemetry = telemetry::telemetry(graph, &pairs).await?;
+        let telemetry = telemetry::telemetry(graph, &pairs, &platforms).await?;
         Ok(Assessment {
             claims,
             platforms,

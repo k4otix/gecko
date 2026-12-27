@@ -128,8 +128,9 @@ pub(crate) async fn declared_platforms(
 pub(crate) async fn telemetry(
     graph: &dyn GraphReader,
     pairs: &BTreeSet<Pair>,
+    declared: &BTreeSet<String>,
 ) -> Result<BTreeMap<Pair, PairTelemetry>, DetectError> {
-    Ok(telemetry_with_titles(graph, pairs).await?.0)
+    Ok(telemetry_with_titles(graph, pairs, declared).await?.0)
 }
 
 /// [`telemetry`], with the title of every live sensor it read, by concept id (none
@@ -137,6 +138,7 @@ pub(crate) async fn telemetry(
 pub(crate) async fn telemetry_with_titles(
     graph: &dyn GraphReader,
     pairs: &BTreeSet<Pair>,
+    declared: &BTreeSet<String>,
 ) -> Result<SensorTelemetry, DetectError> {
     let pair_rows: Vec<Vec<&str>> = pairs
         .iter()
@@ -189,7 +191,7 @@ pub(crate) async fn telemetry_with_titles(
         .collect();
     if analytic_ids.is_empty() {
         return Ok((
-            evaluate(pairs, &analytics, &BTreeMap::new(), &[]),
+            evaluate(pairs, declared, &analytics, &BTreeMap::new(), &[]),
             BTreeMap::new(),
         ));
     }
@@ -242,7 +244,10 @@ pub(crate) async fn telemetry_with_titles(
         .iter()
         .map(|s| (s.concept_id.clone(), s.title.clone()))
         .collect();
-    Ok((evaluate(pairs, &analytics, &requirements, &sensors), titles))
+    Ok((
+        evaluate(pairs, declared, &analytics, &requirements, &sensors),
+        titles,
+    ))
 }
 
 /// Each pair's evaluation, and each live sensor's title by concept id.
@@ -293,6 +298,7 @@ pub(crate) fn strings(row: &Value, field: &str) -> Result<Vec<String>, String> {
 /// data components, by analytic concept id. Every requested pair is in the result.
 pub(crate) fn evaluate(
     pairs: &BTreeSet<Pair>,
+    _declared: &BTreeSet<String>,
     analytics: &BTreeMap<Pair, Vec<(Option<String>, String)>>,
     requirements: &BTreeMap<String, Vec<RequirementRow>>,
     sensors: &[LiveSensor],
@@ -472,7 +478,7 @@ mod tests {
             .iter()
             .map(|(a, r)| (a.to_string(), r.clone()))
             .collect();
-        evaluate(&pairs, &listed, &reqs, sensors)
+        evaluate(&pairs, &[pair().1].into(), &listed, &reqs, sensors)
             .remove(&pair())
             .expect("every requested pair is evaluated")
     }
@@ -503,7 +509,7 @@ mod tests {
     #[tokio::test]
     async fn no_pairs_reads_nothing() {
         let graph = ScriptedReader::new(vec![]);
-        let t = telemetry(&graph, &BTreeSet::new())
+        let t = telemetry(&graph, &BTreeSet::new(), &[pair().1].into())
             .await
             .expect("telemetry");
         assert!(t.is_empty());
@@ -512,7 +518,7 @@ mod tests {
     #[tokio::test]
     async fn pairs_without_live_analytics_are_unassessed_without_reading_sensors() {
         let graph = ScriptedReader::new(vec![vec![]]);
-        let t = telemetry(&graph, &[pair()].into())
+        let t = telemetry(&graph, &[pair()].into(), &[pair().1].into())
             .await
             .expect("telemetry");
         assert_eq!(t[&pair()].status, PlatformStatus::Unassessed);
@@ -525,7 +531,7 @@ mod tests {
             "technique": "attack-pattern/t", "platform": "linux",
             "analytic": "AN1", "analytic_concept_id": "a/x",
         })]]);
-        let err = telemetry(&graph, &[pair()].into())
+        let err = telemetry(&graph, &[pair()].into(), &[pair().1].into())
             .await
             .expect_err("a row for another pair");
         assert!(err.to_string().contains("no requested pair"), "{err}");

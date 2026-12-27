@@ -100,7 +100,7 @@ pub async fn matrix(
         .keys()
         .flat_map(|t| evaluation.iter().map(move |p| (t.clone(), p.clone())))
         .collect();
-    let verdicts = telemetry::telemetry(graph, &pairs).await?;
+    let verdicts = telemetry::telemetry(graph, &pairs, &declared).await?;
 
     for (technique, claims) in by_cell {
         let Some(cell) = skeleton.cells.get_mut(&technique) else {
