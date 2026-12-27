@@ -1133,7 +1133,7 @@ mod tests {
     fn enrichment(id: &str) -> Vec<Value> {
         vec![json!({
             "belief_id": id, "method": "llm-synthesis", "owners": [{ "a": "alice" }],
-            "vis": [{ "v": "private" }], "runs": [{ "r": "run-1" }], "rests_on": []
+            "vis": [{ "v": "private" }], "runs": [{ "r": "run-1" }], "rests_on": [], "endings": []
         })]
     }
 
