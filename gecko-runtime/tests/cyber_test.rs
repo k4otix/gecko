@@ -569,7 +569,7 @@ mod writes {
     async fn every_cyber_op_without_the_cyber_schema_answers_by_the_table() {
         use gecko_runtime::{
             DetectionOpts, MatrixOpts, NeighborhoodOpts, PromoteClaimOpts, ReviseDispositionOpts,
-            StixCatalogOpts,
+            StixCatalogOpts, TelemetryMapOpts,
         };
         let name = unique("gecko_cyber_noschema");
         let _cleanup = Cleanup(name.clone());
@@ -650,6 +650,16 @@ mod writes {
             "cyber_navigator",
             db.cyber_navigator(MatrixOpts::default()).await.map(drop),
         );
+        for start in [None, Some(MISSING.to_string())] {
+            let opts = TelemetryMapOpts {
+                start,
+                ..TelemetryMapOpts::default()
+            };
+            missing(
+                "cyber_telemetry_map",
+                db.cyber_telemetry_map(opts).await.map(drop),
+            );
+        }
         missing(
             "cyber_detections",
             db.cyber_detections(detection()).await.map(drop),
@@ -3298,5 +3308,861 @@ mod revisions {
         let outcome = run(&db, HUMAN, "probes/revise", json!({ "belief_id": old })).await;
         scope_denied(&outcome, "cyber-gecko:revise_disposition");
         assert_eq!(true_positives(&db).await, 1);
+    }
+}
+
+mod telemetry_map_reads {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use chrono::{DateTime, Duration, Utc};
+    use gecko_runtime::{
+        Audience, CellStatus, ClaimOpts, DetectionOpts, DetectionVerdict, DispositionOpts,
+        MapPlatform, MapTechnique, Method, OverlayMatch, PlatformCheckStatus, ProvenanceSource,
+        QueryOpts, QueryPayload, ReachCounts, RequirementMet, TelemetryMapOpts,
+        TelemetryMapOutcome,
+    };
+    use serde_json::{Value, json};
+
+    use super::detection_reads::sample_copy;
+    use super::*;
+
+    const POWERSHELL: &str = "detections/encoded_powershell";
+    const TASK: &str = "detections/scheduled_task_persistence";
+    const PLAYBOOK: &str = "playbooks/coverage_report";
+
+    /// `matrix_reads`' bundle, in which `G0016` and its tool `S0002` both also use
+    /// `T1070`, which has a Windows analytic that the sample sensor covers and a Linux
+    /// one; `T1059.099`, a sub-technique of `T1059` that `T1059.001` replaced;
+    /// `T1998`, which lists only Linux; and `T1999`, which lists no platform.
+    fn attack() -> Value {
+        let mut bundle: Value =
+            serde_json::from_str(&super::matrix_reads::with_matrix_extras()).unwrap();
+        let objects = bundle["objects"].as_array_mut().unwrap();
+        let id_of = |attack_id: &str| {
+            objects
+                .iter()
+                .find(|o| o["external_references"][0]["external_id"] == attack_id)
+                .unwrap_or_else(|| panic!("{attack_id}"))["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let (t1059, t1059_001, t1070) = (id_of("T1059"), id_of("T1059.001"), id_of("T1070"));
+        let (group, tool) = (id_of("G0016"), id_of("S0002"));
+        let object = |ty: &str, n: u32, attack_id: &str, more: Value| {
+            let mut o = json!({
+                "type": ty, "id": format!("{ty}--72000000-0000-4000-8000-{n:012}"),
+                "name": attack_id,
+                "external_references": [{ "source_name": "mitre-attack",
+                                          "external_id": attack_id }] });
+            o.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            o
+        };
+        let analytic = |n: u32, attack_id: &str, platform: &str, source: &str, channel: &str| {
+            object(
+                "x-mitre-analytic",
+                n,
+                attack_id,
+                json!({ "x_mitre_platforms": [platform],
+                        "x_mitre_log_source_references": [{
+                            "x_mitre_data_component_ref":
+                                "x-mitre-data-component--60000000-0000-4000-8000-000000000020",
+                            "name": source, "channel": channel }] }),
+            )
+        };
+        let windows = analytic(1, "AN9001", "Windows", "WinEventLog:Sysmon", "EventCode=1");
+        let linux = analytic(2, "AN9002", "Linux", "auditd:SYSCALL", "execve");
+        let strategy = object(
+            "x-mitre-detection-strategy",
+            3,
+            "DET9001",
+            json!({ "x_mitre_analytic_refs": [windows["id"], linux["id"]] }),
+        );
+        let revoked = object(
+            "attack-pattern",
+            4,
+            "T1059.099",
+            json!({ "x_mitre_platforms": ["Windows"], "x_mitre_is_subtechnique": true,
+                    "revoked": true }),
+        );
+        let nowhere = object("attack-pattern", 5, "T1999", json!({}));
+        let on_linux = object(
+            "attack-pattern",
+            6,
+            "T1998",
+            json!({ "x_mitre_platforms": ["Linux"] }),
+        );
+        let sro = |n: u32, kind: &str, source: &Value, target: &Value| {
+            json!({ "type": "relationship",
+                    "id": format!("relationship--72000000-0000-4000-8000-{n:012}"),
+                    "relationship_type": kind, "source_ref": source, "target_ref": target })
+        };
+        let links = [
+            sro(10, "uses", &json!(group), &json!(t1070)),
+            sro(11, "uses", &json!(tool), &json!(t1070)),
+            sro(12, "detects", &strategy["id"], &json!(t1070)),
+            sro(13, "subtechnique-of", &revoked["id"], &json!(t1059)),
+            sro(14, "revoked-by", &revoked["id"], &json!(t1059_001)),
+        ];
+        objects.extend([windows, linux, strategy, revoked, nowhere, on_linux]);
+        objects.extend(links);
+        bundle
+    }
+
+    async fn sync_attack(db: &Database, bundle: &Value) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let stix = tmp.path().join("attack.json");
+        std::fs::write(&stix, bundle.to_string()).expect("write the fixture");
+        db.sync_stix(&stix, None).await.expect("sync ATT&CK");
+    }
+
+    /// A database with the cyber schema, [`attack`], the sample sensors and `bundle`.
+    async fn seeded_with(prefix: &str, bundle: &Path) -> (Cleanup, Database) {
+        let name = unique(prefix);
+        let cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        db.schema_init(None).await.expect("schema with cyber");
+        sync_attack(&db, &attack()).await;
+        db.sync_sensors(&repo("extensions/cyber-gecko/sample-sensors.yaml"), None)
+            .await
+            .expect("sync sensors");
+        db.sync_okf(bundle).await.expect("sync the bundle");
+        (cleanup, db)
+    }
+
+    async fn seeded(prefix: &str) -> (Cleanup, Database) {
+        seeded_with(prefix, &repo("extensions/cyber-gecko/sample-bundle")).await
+    }
+
+    fn source() -> ProvenanceSource {
+        ProvenanceSource::Tool {
+            name: "telemetry_map_test".into(),
+        }
+    }
+
+    async fn claim_as(
+        db: &Database,
+        logic: &str,
+        technique: &str,
+        (method, confidence): (Method, f64),
+        visibility: Audience,
+    ) -> String {
+        session(db)
+            .claim(ClaimOpts {
+                logic_id: logic.into(),
+                technique_id: technique.into(),
+                method: Some(method),
+                confidence,
+                evidence: vec![],
+                visibility,
+                source: source(),
+            })
+            .await
+            .expect("claim")
+            .reply
+            .belief_id
+    }
+
+    async fn claim(db: &Database, logic: &str, technique: &str) -> String {
+        let how = (Method::LlmSynthesis, 0.8);
+        claim_as(db, logic, technique, how, Audience::Private).await
+    }
+
+    async fn verdict(db: &Database, logic: &str, verdict: DetectionVerdict, method: Method) {
+        session(db)
+            .disposition(DispositionOpts {
+                logic_id: logic.into(),
+                verdict,
+                method: Some(method),
+                evidence: vec![],
+                visibility: Audience::Private,
+                source: source(),
+            })
+            .await
+            .expect("disposition");
+    }
+
+    /// The concept whose ATT&CK id is, or was before it was revoked, `attack_id`.
+    async fn concept_of(db: &Database, attack_id: &str) -> String {
+        let out = db
+            .query(
+                &format!(
+                    "match $c isa cyber-object, has concept-id $id; \
+                     {{ $c has attack-id $a; $a == \"{attack_id}\"; }} or \
+                     {{ $c has retired-attack-id $r; $r == \"{attack_id}\"; }}; \
+                     fetch {{ \"id\": $id }};"
+                ),
+                QueryOpts::default(),
+            )
+            .await
+            .expect("the concept of an ATT&CK id");
+        match out.payload {
+            QueryPayload::Documents { documents } => documents
+                .first()
+                .unwrap_or_else(|| panic!("no concept {attack_id}"))["id"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+            other => panic!("expected documents, got {other:?}"),
+        }
+    }
+
+    fn from(start: &str) -> TelemetryMapOpts {
+        TelemetryMapOpts {
+            start: Some(start.into()),
+            ..TelemetryMapOpts::default()
+        }
+    }
+
+    async fn read(db: &Database, opts: TelemetryMapOpts) -> TelemetryMapOutcome {
+        db.cyber_telemetry_map(opts).await.expect("telemetry map")
+    }
+
+    fn attack_ids(out: &TelemetryMapOutcome) -> BTreeSet<&str> {
+        out.map
+            .techniques
+            .iter()
+            .filter_map(|t| t.attack_id.as_deref())
+            .collect()
+    }
+
+    fn tech<'a>(out: &'a TelemetryMapOutcome, attack_id: &str) -> &'a MapTechnique {
+        out.map
+            .techniques
+            .iter()
+            .find(|t| t.attack_id.as_deref() == Some(attack_id))
+            .unwrap_or_else(|| panic!("no {attack_id}: {out:?}"))
+    }
+
+    fn rule_ids(out: &TelemetryMapOutcome) -> Vec<&str> {
+        out.map
+            .rules
+            .iter()
+            .map(|r| r.concept_id.as_str())
+            .collect()
+    }
+
+    fn platform(name: &str, declared: bool, direct: u64, any: u64) -> MapPlatform {
+        MapPlatform {
+            platform: name.into(),
+            declared,
+            direct,
+            any,
+        }
+    }
+
+    /// catches: counts per `uses` link and not per technique; a technique that is used
+    /// both ways listed as one of them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_group_reaches_what_it_uses_itself_and_through_software() {
+        let (_cleanup, db) = seeded("gecko_cyber_map_group").await;
+        let group = concept_of(&db, "G0016").await;
+        let out = read(&db, from(&group)).await;
+
+        let overlay = |attack_id: &str| tech(&out, attack_id).overlay;
+        let used = |direct, via_software| {
+            Some(OverlayMatch {
+                direct,
+                via_software,
+            })
+        };
+        assert_eq!(overlay("T1059.001"), used(true, false));
+        assert_eq!(overlay("T1053.005"), used(false, true));
+        assert_eq!(overlay("T1070"), used(true, true));
+        assert_eq!(out.map.techniques.len(), 3);
+        assert_eq!(out.map.reached, ReachCounts { direct: 2, any: 3 });
+        assert_eq!(
+            out.map.platforms,
+            [
+                platform("Linux", false, 1, 1),
+                platform("Windows", true, 2, 3)
+            ]
+        );
+        assert_eq!(out.map.platform.as_deref(), Some("Windows"));
+        let start = out.map.start.as_ref().expect("a start");
+        assert_eq!(start.concept_id, group);
+        assert_eq!(start.entity_type, "intrusion-set");
+        assert_eq!(start.title.as_deref(), Some("APT32"));
+        assert_eq!(start.attack_id.as_deref(), Some("G0016"));
+        assert!(out.map.attack_techniques && out.map.detection_strategies);
+    }
+
+    /// catches: a revoked sub-technique reached; a parent dropped because it is not in
+    /// the map.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_technique_reaches_itself_and_its_live_sub_techniques() {
+        let (_cleanup, db) = seeded("gecko_cyber_map_technique").await;
+        let parent = concept_of(&db, "T1059").await;
+        let out = read(&db, from(&parent)).await;
+        assert_eq!(attack_ids(&out), ["T1059", "T1059.001"].into());
+        assert_eq!(out.map.reached, ReachCounts { direct: 2, any: 2 });
+        assert_eq!(tech(&out, "T1059").parent, None);
+        assert_eq!(tech(&out, "T1059.001").overlay, None);
+
+        let sub = read(&db, from(&concept_of(&db, "T1059.001").await)).await;
+        assert_eq!(attack_ids(&sub), ["T1059.001"].into());
+        assert_eq!(tech(&sub, "T1059.001").parent, Some(parent));
+    }
+
+    /// catches: rules or claims from outside the answer; claims in belief order; a rule
+    /// repeated for each of its claims.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_document_reaches_what_it_claims() {
+        let (_cleanup, db) = seeded("gecko_cyber_map_document").await;
+        let private = Audience::Private;
+        let weak = (Method::LlmSynthesis, 0.5);
+        let weak = claim_as(&db, POWERSHELL, "T1059.001", weak, private).await;
+        let other = claim(&db, PLAYBOOK, "T1059.001").await;
+        let human = (Method::HumanAssertion, 0.9);
+        let human = claim_as(&db, POWERSHELL, "T1059.001", human, private).await;
+        claim(&db, TASK, "T1053.005").await;
+
+        let out = read(&db, from(POWERSHELL)).await;
+        assert_eq!(attack_ids(&out), ["T1059.001"].into());
+        let claims: Vec<&str> = tech(&out, "T1059.001")
+            .claims
+            .iter()
+            .map(|c| c.belief_id.as_str())
+            .collect();
+        assert_eq!(claims, [human.as_str(), other.as_str(), weak.as_str()]);
+        assert_eq!(rule_ids(&out), [POWERSHELL, PLAYBOOK]);
+        let start = out.map.start.as_ref().expect("a start");
+        assert_eq!(start.entity_type, "concept");
+        assert_eq!(start.title, out.map.rules[0].title);
+        assert!(start.title.is_some());
+
+        let all = read(&db, TelemetryMapOpts::default()).await;
+        assert_eq!(attack_ids(&all), ["T1053.005", "T1059.001"].into());
+        assert_eq!(all.map.reached, ReachCounts { direct: 2, any: 2 });
+        assert_eq!(rule_ids(&all), [POWERSHELL, TASK, PLAYBOOK]);
+        assert_eq!(all.map.start, None);
+    }
+
+    /// catches: telemetry read for claimed techniques only, as the matrix does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unclaimed_technique_is_undetected_with_its_telemetry() {
+        let (_cleanup, db) = seeded("gecko_cyber_map_unclaimed").await;
+        let start = concept_of(&db, "T1070").await;
+        let out = read(&db, from(&start)).await;
+        let t = tech(&out, "T1070");
+        assert_eq!(t.status, CellStatus::Undetected);
+        assert_eq!(t.telemetry.status, PlatformCheckStatus::Covered);
+        assert!(t.claims.is_empty() && out.map.rules.is_empty());
+
+        claim(&db, POWERSHELL, "T1070").await;
+        let out = read(&db, from(&start)).await;
+        assert_eq!(tech(&out, "T1070").status, CellStatus::Covered);
+    }
+
+    /// catches: `blind` and `missing` where no sensor file says anything.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_undeclared_platform_is_unassessed_and_lists_what_it_reads() {
+        let (_cleanup, db) = seeded("gecko_cyber_map_undeclared").await;
+        claim(&db, POWERSHELL, "T1070").await;
+        let on = |name: &str| TelemetryMapOpts {
+            platform: Some(name.into()),
+            ..TelemetryMapOpts::default()
+        };
+
+        let linux = read(&db, on("Linux")).await;
+        let t = tech(&linux, "T1070");
+        assert_eq!(t.status, CellStatus::Unassessed);
+        assert_eq!(t.telemetry.platform, "Linux");
+        assert_eq!(t.telemetry.status, PlatformCheckStatus::Unassessed);
+        assert_eq!(t.telemetry.analytics.len(), 1);
+        let analytic = &t.telemetry.analytics[0];
+        assert_eq!(analytic.analytic.as_deref(), Some("AN9002"));
+        assert_eq!(analytic.status, PlatformCheckStatus::Unassessed);
+        assert_eq!(analytic.requirements.len(), 1);
+        assert_eq!(analytic.requirements[0].key, "auditd:syscall");
+        assert_eq!(analytic.requirements[0].met_by, RequirementMet::Unassessed);
+        assert_eq!(linux.map.notes.len(), 1);
+        assert!(linux.map.notes[0].contains("'Linux'"), "{linux:?}");
+        let chosen = read(&db, from(&concept_of(&db, "T1998").await)).await;
+        assert_eq!(chosen.map.platform.as_deref(), Some("Linux"));
+        assert_eq!(chosen.map.notes, linux.map.notes);
+
+        let windows = read(&db, on("Windows")).await;
+        let met = &tech(&windows, "T1070").telemetry.analytics[0].requirements[0].met_by;
+        match met {
+            RequirementMet::CollectedByLogSource { sensors } => {
+                assert_eq!(sensors.len(), 1);
+                assert_eq!(sensors[0].title.as_deref(), Some("windows-sysmon"));
+            }
+            other => panic!("expected a sensor, got {other:?}"),
+        }
+        assert!(windows.map.notes.is_empty());
+    }
+
+    /// catches: an error, or a platform with nothing on it, for a start with nothing to
+    /// show.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_start_lacks_is_an_answer_and_not_an_error() {
+        let (_cleanup, db) = seeded("gecko_cyber_map_nothing").await;
+        let empty = [
+            platform("Linux", false, 0, 0),
+            platform("Windows", true, 0, 0),
+        ];
+        let nowhere = read(&db, from(&concept_of(&db, "T1999").await)).await;
+        assert_eq!(nowhere.map.reached, ReachCounts { direct: 1, any: 1 });
+        assert_eq!(nowhere.map.platform, None);
+        assert_eq!(nowhere.map.platforms, empty);
+        assert!(nowhere.map.techniques.is_empty());
+
+        let unmapped = read(&db, from(TASK)).await;
+        assert_eq!(unmapped.map.reached, ReachCounts::default());
+        assert_eq!(unmapped.map.platforms, empty);
+
+        let elsewhere = TelemetryMapOpts {
+            platform: Some("Linux".into()),
+            ..from(&concept_of(&db, "T1059").await)
+        };
+        let elsewhere = read(&db, elsewhere).await;
+        assert_eq!(elsewhere.map.platform.as_deref(), Some("Linux"));
+        assert!(elsewhere.map.techniques.is_empty());
+        assert_eq!(elsewhere.map.platforms[1], platform("Windows", true, 2, 2));
+    }
+
+    /// catches: an error or a silent empty map while a database is only half filled.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_sensors_or_attack_the_map_says_so() {
+        let name = unique("gecko_cyber_map_no_sensors");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, false).await;
+        claim(&db, POWERSHELL, "T1059.001").await;
+        let out = read(&db, from(&concept_of(&db, "T1059").await)).await;
+        assert_eq!(tech(&out, "T1059.001").status, CellStatus::Unassessed);
+        assert_eq!(tech(&out, "T1059").status, CellStatus::Undetected);
+        assert_eq!(out.map.notes.len(), 1);
+        assert!(out.map.notes[0].starts_with("no sensor file is synced"));
+
+        let name = unique("gecko_cyber_map_no_attack");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        db.schema_init(None).await.expect("schema with cyber");
+        db.sync_okf(&repo("extensions/cyber-gecko/sample-bundle"))
+            .await
+            .expect("sync the sample detections");
+        let out = read(&db, TelemetryMapOpts::default()).await;
+        assert!(!out.map.attack_techniques && !out.map.detection_strategies);
+        assert_eq!(out.map.platform, None);
+        assert_eq!(
+            out.map.notes,
+            ["no ATT&CK techniques are synced; sync a STIX bundle to fill the map"]
+        );
+    }
+
+    /// catches: a retired rule that vanishes, or that is an error, while its claim holds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_retired_document_is_a_start_and_a_rule_without_a_title() {
+        let bundle = sample_copy();
+        let (_cleanup, db) = seeded_with("gecko_cyber_map_retired_doc", bundle.path()).await;
+        claim(&db, POWERSHELL, "T1059.001").await;
+        std::fs::remove_file(bundle.path().join("detections/encoded_powershell.md"))
+            .expect("delete the rule");
+        db.sync_okf(bundle.path()).await.expect("re-sync");
+
+        let out = read(&db, from(POWERSHELL)).await;
+        assert_eq!(attack_ids(&out), ["T1059.001"].into());
+        assert_eq!(out.map.start.as_ref().expect("a start").title, None);
+        assert_eq!(rule_ids(&out), [POWERSHELL]);
+        assert_eq!(out.map.rules[0].title, None);
+        assert!(out.map.rules[0].retired_at.is_some());
+    }
+
+    /// [`attack`] without `T1070` and its links.
+    fn attack_without_t1070() -> Value {
+        let mut bundle = attack();
+        let objects = bundle["objects"].as_array_mut().unwrap();
+        let gone = objects
+            .iter()
+            .find(|o| o["external_references"][0]["external_id"] == "T1070")
+            .expect("T1070")["id"]
+            .clone();
+        objects.retain(|o| o["id"] != gone && o["source_ref"] != gone && o["target_ref"] != gone);
+        bundle
+    }
+
+    /// catches: a claim on a dropped technique that disappears, or that turns up from a
+    /// start it has nothing to do with.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_claim_on_a_dropped_technique_is_a_retired_claim() {
+        let (_cleanup, db) = seeded("gecko_cyber_map_dropped").await;
+        let dropped = concept_of(&db, "T1070").await;
+        let belief = claim(&db, TASK, "T1070").await;
+        claim(&db, POWERSHELL, "T1059.001").await;
+        sync_attack(&db, &attack_without_t1070()).await;
+
+        let retired = |out: &TelemetryMapOutcome| -> Vec<(String, String)> {
+            let claims = out.map.retired_claims.iter();
+            claims
+                .map(|c| (c.belief_id.clone(), c.technique_concept_id.clone()))
+                .collect()
+        };
+        let it = vec![(belief, dropped)];
+        let all = read(&db, TelemetryMapOpts::default()).await;
+        assert_eq!(retired(&all), it);
+        assert_eq!(rule_ids(&all), [POWERSHELL, TASK]);
+        let own = read(&db, from(TASK)).await;
+        assert_eq!(retired(&own), it);
+        assert_eq!(rule_ids(&own), [TASK]);
+        assert_eq!(own.map.reached, ReachCounts::default());
+        let other = read(&db, from(POWERSHELL)).await;
+        assert_eq!(retired(&other), []);
+        assert_eq!(rule_ids(&other), [POWERSHELL]);
+        let group = read(&db, from(&concept_of(&db, "G0016").await)).await;
+        assert_eq!(retired(&group), []);
+    }
+
+    /// catches: another window, or another count, than the Detection Rules list has.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_rules_precision_is_the_workbenchs() {
+        let (_cleanup, db) = seeded("gecko_cyber_map_precision").await;
+        claim(&db, POWERSHELL, "T1059.001").await;
+        let (tp, fp) = (
+            DetectionVerdict::TruePositive,
+            DetectionVerdict::FalsePositive,
+        );
+        verdict(&db, POWERSHELL, tp, Method::HumanAssertion).await;
+        verdict(&db, POWERSHELL, fp, Method::LlmSynthesis).await;
+        let as_of = Some(Utc::now() + Duration::minutes(1));
+
+        let map = read(
+            &db,
+            TelemetryMapOpts {
+                as_of,
+                ..TelemetryMapOpts::default()
+            },
+        )
+        .await;
+        let list = db
+            .cyber_detections(DetectionOpts {
+                as_of,
+                ..DetectionOpts::default()
+            })
+            .await
+            .expect("detections");
+        let listed = list
+            .rules
+            .iter()
+            .find(|r| r.row.concept_id == POWERSHELL)
+            .expect("the rule");
+        let precision = &map.map.rules[0].precision;
+        assert_eq!(*precision, listed.summary.precision);
+        assert_eq!(precision.totals.true_positives, 1);
+        assert_eq!(precision.totals.false_positives, 1);
+        assert_eq!(precision.human_verified.false_positives, 0);
+    }
+
+    /// catches: any count, default, status, rule or precision that a claim or verdict
+    /// changes for a reader who may not see it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hidden_claim_or_verdict_changes_nothing_for_another_reader() {
+        let (_cleanup, db) = seeded("gecko_cyber_map_hidden").await;
+        let llm = (Method::LlmSynthesis, 0.8);
+        claim_as(&db, POWERSHELL, "T1059.001", llm, Audience::Team).await;
+        let other = db.with_actor(gecko_runtime::ActorName::try_from("map-b".to_string()).unwrap());
+        let as_of = Utc::now() + Duration::hours(1);
+
+        // The answers without a start and from the rule of the hidden claim.
+        async fn both(db: &Database, as_of: DateTime<Utc>) -> [Value; 2] {
+            let mut out = Vec::new();
+            for start in [None, Some(PLAYBOOK.to_string())] {
+                let opts = TelemetryMapOpts {
+                    start,
+                    as_of: Some(as_of),
+                    ..TelemetryMapOpts::default()
+                };
+                out.push(serde_json::to_value(read(db, opts).await).unwrap());
+            }
+            out.try_into().unwrap()
+        }
+
+        let theirs = both(&other, as_of).await;
+        assert_eq!(theirs[0]["reached"]["any"], 1, "the team claim: {theirs:?}");
+        let mine = both(&db, as_of).await;
+
+        // The only claim on `T1070`, on Linux, and of this rule.
+        claim(&db, PLAYBOOK, "T1070").await;
+        assert_eq!(both(&other, as_of).await, theirs);
+        let claimed = both(&db, as_of).await;
+        assert_ne!(claimed[0], mine[0]);
+        assert_ne!(claimed[1], mine[1]);
+
+        let tp = DetectionVerdict::TruePositive;
+        verdict(&db, POWERSHELL, tp, Method::HumanAssertion).await;
+        assert_eq!(both(&other, as_of).await, theirs);
+        assert_ne!(both(&db, as_of).await[0], claimed[0]);
+    }
+
+    /// catches: a claim or verdict read at now and not at the point.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_point_before_the_claims_has_none_of_them() {
+        let (_cleanup, db) = seeded("gecko_cyber_map_past").await;
+        claim(&db, POWERSHELL, "T1059.001").await;
+        let tp = DetectionVerdict::TruePositive;
+        verdict(&db, POWERSHELL, tp, Method::HumanAssertion).await;
+        let past = |start: Option<String>| TelemetryMapOpts {
+            start,
+            as_of: Some(Utc::now() - Duration::hours(1)),
+            ..TelemetryMapOpts::default()
+        };
+
+        let all = read(&db, past(None)).await;
+        assert_eq!(all.map.reached, ReachCounts::default());
+        assert!(all.map.techniques.is_empty() && all.map.rules.is_empty());
+        let one = read(&db, past(Some(concept_of(&db, "T1059.001").await))).await;
+        assert_eq!(tech(&one, "T1059.001").status, CellStatus::Undetected);
+        assert!(tech(&one, "T1059.001").claims.is_empty());
+        assert_eq!(
+            serde_json::to_value(one.map.basis).unwrap()["verdicts"],
+            "as-of"
+        );
+    }
+
+    /// catches: a refusal on the wrong field, a hidden belief's id told apart from an
+    /// unknown one, and a refusal out of the order in which the input is checked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_map_refuses_by_its_table() {
+        let (_cleanup, db) = seeded("gecko_cyber_map_refusals").await;
+        let belief = claim(&db, TASK, "T1070").await;
+        let [revoked, dropped, tactic] = [
+            concept_of(&db, "T1059.099").await,
+            concept_of(&db, "T1070").await,
+            concept_of(&db, "TA0002").await,
+        ];
+        sync_attack(&db, &attack_without_t1070()).await;
+        let other = db.with_actor(gecko_runtime::ActorName::try_from("map-b".to_string()).unwrap());
+
+        let refusal = async |platform: Option<&str>, start: Option<&str>| {
+            other
+                .cyber_telemetry_map(TelemetryMapOpts {
+                    platform: platform.map(String::from),
+                    start: start.map(String::from),
+                    ..TelemetryMapOpts::default()
+                })
+                .await
+                .expect_err("refused")
+        };
+        let missing = "stix/attack-pattern/missing";
+        for (platform, start, field, says) in [
+            (Some("windows"), None, "platform", "'Windows'"),
+            (Some("windows"), Some(missing), "platform", "'Windows'"),
+            (
+                None,
+                Some(revoked.as_str()),
+                "start",
+                "revoked, replaced by T1059.001",
+            ),
+            (None, Some(dropped.as_str()), "start", "(retired)"),
+            (None, Some(tactic.as_str()), "start", "is a tactic"),
+        ] {
+            match refusal(platform, start).await {
+                RuntimeError::InvalidInput {
+                    field: got,
+                    message,
+                } => {
+                    assert_eq!(got, field, "{platform:?} {start:?}: {message}");
+                    assert!(message.contains(says), "{platform:?} {start:?}: {message}");
+                }
+                other => panic!("{platform:?} {start:?}: {other:?}"),
+            }
+        }
+        for id in [missing, belief.as_str()] {
+            match refusal(None, Some(id)).await {
+                RuntimeError::NotFound { resource, .. } => assert_eq!(resource, "concept"),
+                other => panic!("{id}: {other:?}"),
+            }
+        }
+    }
+
+    /// catches: a caller's mistake answered as an unreachable server; a later input
+    /// refused before an earlier one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bad_map_request_is_refused_before_connecting() {
+        let db = runtime_at("127.0.0.1:1", config(&["cyber"])).database("gecko_cyber_bad_map");
+        let min = Some(DateTime::<Utc>::MIN_UTC);
+        let too_long = "a".repeat(1025);
+        for (platform, start, as_of, known_at, field) in [
+            (Some(" "), Some(" "), min, None, "platform"),
+            (Some("Windows "), None, None, None, "platform"),
+            (None, Some(""), min, None, "start"),
+            (None, Some(" a"), None, None, "start"),
+            (None, Some(too_long.as_str()), None, None, "start"),
+            (None, None, min, min, "as_of"),
+            (None, None, None, min, "known_at"),
+        ] {
+            let opts = TelemetryMapOpts {
+                platform: platform.map(String::from),
+                start: start.map(String::from),
+                as_of,
+                known_at,
+            };
+            match db.cyber_telemetry_map(opts.clone()).await {
+                Err(RuntimeError::InvalidInput { field: got, .. }) => {
+                    assert_eq!(got, field, "{opts:?}")
+                }
+                other => panic!("{opts:?}: expected InvalidInput, got {other:?}"),
+            }
+        }
+    }
+
+    /// The documents `tql` fetches, all of them.
+    async fn documents(db: &Database, tql: &str) -> Vec<Value> {
+        let every = QueryOpts {
+            limit: Some(1_000_000),
+        };
+        match db.query(tql, every).await.expect("query").payload {
+            QueryPayload::Documents { documents } => documents,
+            other => panic!("expected documents, got {other:?}"),
+        }
+    }
+
+    /// The live group that uses the most live Windows techniques, itself or through live
+    /// software.
+    async fn largest_group(db: &Database) -> String {
+        let live = |v: &str| {
+            format!("not {{ ${v} has revoked true; }}; not {{ ${v} has deprecated true; }};")
+        };
+        let technique = format!(
+            "$t isa attack-pattern, has platform \"Windows\", has concept-id $tc; {}",
+            live("t")
+        );
+        let group = format!(
+            "match $g isa intrusion-set, has concept-id $gc; {}",
+            live("g")
+        );
+        let fetch = "fetch { \"group\": $gc, \"technique\": $tc };";
+        let direct = format!("{group} uses (user: $g, used: $t); {technique} {fetch}");
+        let through = format!(
+            "{group} uses (user: $g, used: $s); {{ $s isa malware; }} or {{ $s isa tool; }}; {} \
+             uses (user: $s, used: $t); {technique} {fetch}",
+            live("s")
+        );
+        let mut used: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for tql in [direct, through] {
+            for row in documents(db, &tql).await {
+                let id = |k: &str| row[k].as_str().expect("an id").to_string();
+                used.entry(id("group")).or_default().insert(id("technique"));
+            }
+        }
+        used.into_iter()
+            .max_by_key(|(_, techniques)| techniques.len())
+            .expect("a group")
+            .0
+    }
+
+    /// The machine's load averages, as `uptime` prints them.
+    fn load() -> String {
+        let out = std::process::Command::new("uptime").output();
+        out.map_or_else(
+            |e| format!("unknown ({e})"),
+            |o| String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        )
+    }
+
+    /// Opt-in: times the map and its JSON over a full ATT&CK release
+    /// (`GECKO_ATTACK_BUNDLE`) in which every Windows technique is claimed, by 20 rules
+    /// with 500 verdicts. A release build answers within 0.5 s, by the median of five
+    /// calls after the first; a debug build only prints its times.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn telemetry_map_latency_on_a_full_bundle() {
+        let Ok(path) = std::env::var("GECKO_ATTACK_BUNDLE") else {
+            eprintln!("skipping: GECKO_ATTACK_BUNDLE is not set");
+            return;
+        };
+        let name = unique("gecko_cyber_map_full");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        db.schema_init(None).await.expect("schema with cyber");
+        db.sync_stix(Path::new(&path), None)
+            .await
+            .expect("sync ATT&CK");
+        db.sync_sensors(&repo("extensions/cyber-gecko/sample-sensors.yaml"), None)
+            .await
+            .expect("sync sensors");
+        let bundle = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            bundle.path().join("bundle.json"),
+            r#"{ "name": "many-rules", "description": "Twenty rules." }"#,
+        )
+        .expect("bundle.json");
+        std::fs::create_dir(bundle.path().join("rules")).expect("mkdir");
+        let rules: Vec<String> = (0..20).map(|i| format!("rules/r{i:02}")).collect();
+        for rule in &rules {
+            std::fs::write(
+                bundle.path().join(format!("{rule}.md")),
+                format!(
+                    "---\ntype: concept\ntitle: {rule}\ndescription: A rule.\n\
+                     tags: [detection]\n---\n\n# {rule}\n"
+                ),
+            )
+            .expect("rule");
+        }
+        db.sync_okf(bundle.path()).await.expect("sync the rules");
+
+        let techniques = documents(
+            &db,
+            "match $t isa attack-pattern, has platform \"Windows\", has attack-id $a; \
+             not { $t has revoked true; }; not { $t has deprecated true; }; \
+             fetch { \"a\": $a };",
+        )
+        .await;
+        for (row, rule) in techniques.iter().zip(rules.iter().cycle()) {
+            claim(&db, rule, row["a"].as_str().expect("an attack-id")).await;
+        }
+        for (i, rule) in (0..500).zip(rules.iter().cycle()) {
+            let (what, method) = match i % 3 {
+                0 => (DetectionVerdict::FalsePositive, Method::LlmSynthesis),
+                _ => (DetectionVerdict::TruePositive, Method::HumanAssertion),
+            };
+            verdict(&db, rule, what, method).await;
+        }
+        let group = largest_group(&db).await;
+
+        let on = |start: Option<&str>| TelemetryMapOpts {
+            platform: Some("Windows".into()),
+            start: start.map(String::from),
+            ..TelemetryMapOpts::default()
+        };
+        let now = Some(Utc::now());
+        let past = TelemetryMapOpts {
+            as_of: now,
+            known_at: now,
+            ..on(None)
+        };
+        eprintln!("load before: {}", load());
+        for (what, opts, judged) in [
+            ("no start", on(None), true),
+            ("the largest group", on(Some(&group)), true),
+            ("no start, as_of and known_at", past, false),
+        ] {
+            let mut times = Vec::new();
+            let (mut found, mut size) = (0, 0);
+            for _ in 0..6 {
+                let start = std::time::Instant::now();
+                let out = read(&db, opts.clone()).await;
+                size = serde_json::to_vec(&out).expect("JSON").len();
+                times.push(start.elapsed());
+                found = out.map.techniques.len();
+            }
+            let first = times.remove(0);
+            times.sort();
+            let median = times[2];
+            eprintln!(
+                "{what}: first {first:?}, median {median:?}, {found} techniques, {size} bytes"
+            );
+            if opts.start.is_none() {
+                assert_eq!(found, techniques.len(), "{what}: every technique, uncapped");
+            }
+            if judged && !cfg!(debug_assertions) {
+                let limit = std::time::Duration::from_millis(500);
+                assert!(median <= limit, "{what}: {median:?}");
+            }
+        }
+        eprintln!("load after: {}", load());
     }
 }

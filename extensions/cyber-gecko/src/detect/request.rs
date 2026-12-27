@@ -282,6 +282,20 @@ impl PrecisionRequest {
     }
 }
 
+/// Refuses a `value` that is blank or has surrounding whitespace, naming `field`.
+pub(crate) fn unpadded(field: &str, value: &str) -> Result<(), DetectError> {
+    if value.trim().is_empty() || value.trim() != value {
+        return Err(DetectError::invalid(
+            field,
+            format!(
+                "{field} '{}' is blank or has surrounding whitespace",
+                echo(value)
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn non_blank(field: &str, value: &str) -> Result<(), DetectError> {
     if value.trim().is_empty() {
         return Err(DetectError::invalid(
@@ -570,7 +584,7 @@ impl CatalogRequest {
     }
 }
 
-/// The longest neighborhood seed id, in bytes.
+/// The longest concept id a neighborhood or a telemetry map starts from, in bytes.
 pub const MAX_SEED_ID_LEN: usize = 1024;
 
 /// The neighborhood node cap when a caller names none, the seed included.
@@ -780,6 +794,46 @@ impl NeighborhoodRequest {
             max_nodes,
             max_edges,
         })
+    }
+}
+
+/// A telemetry map read: the platform read and the concept it starts from, each
+/// chosen by the read when absent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TelemetryMapRequest {
+    platform: Option<String>,
+    start: Option<String>,
+}
+
+impl TelemetryMapRequest {
+    /// A request, refused on a blank or padded `platform`, then on a `start` that is
+    /// blank, padded or over [`MAX_SEED_ID_LEN`] bytes.
+    pub fn new(
+        platform: Option<String>,
+        start: Option<String>,
+    ) -> Result<TelemetryMapRequest, DetectError> {
+        if let Some(p) = &platform {
+            unpadded("platform", p)?;
+        }
+        if let Some(id) = &start {
+            unpadded("start", id)?;
+            if id.len() > MAX_SEED_ID_LEN {
+                return Err(DetectError::invalid(
+                    "start",
+                    format!("'start' must be at most {MAX_SEED_ID_LEN} bytes"),
+                ));
+            }
+        }
+        Ok(TelemetryMapRequest { platform, start })
+    }
+
+    pub fn platform(&self) -> Option<&str> {
+        self.platform.as_deref()
+    }
+
+    /// The concept id the map starts from.
+    pub fn start(&self) -> Option<&str> {
+        self.start.as_deref()
     }
 }
 

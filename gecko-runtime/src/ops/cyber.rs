@@ -9,7 +9,8 @@ use cyber_gecko::detect::{
     DispositionRequest, GraphEdge, GraphNode, Matrix, MatrixRequest, NavigatorLayer,
     NeighborhoodBasis, NeighborhoodRequest, Precision, PrecisionRequest, PrecisionWindow,
     PromoteClaimReply, PromoteClaimRequest, ReviseDispositionReply, ReviseDispositionRequest,
-    RuleSummary, Sensors, SourceRecommendation, StixRow, Truncation,
+    RuleSummary, Sensors, SourceRecommendation, StixRow, TelemetryMap, TelemetryMapRequest,
+    Truncation,
 };
 use gecko_extension_api::ledger::{Audience, Method};
 use gecko_extension_api::{ActorId, BitemporalPoint, ProvenanceSource};
@@ -376,6 +377,34 @@ pub struct MatrixOpts {
     pub known_at: Option<DateTime<Utc>>,
 }
 
+/// The arguments of [`Database::cyber_telemetry_map`].
+#[derive(Debug, Clone, Default)]
+pub struct TelemetryMapOpts {
+    /// The platform read; chosen by the read when absent.
+    pub platform: Option<String>,
+    /// The concept the map starts from; every technique with a claim when absent.
+    pub start: Option<String>,
+    /// Reads the claims and verdicts holding at this world time.
+    pub as_of: Option<DateTime<Utc>>,
+    /// Reads them as recorded at this time; alone, also the world time.
+    pub known_at: Option<DateTime<Utc>>,
+}
+
+/// The telemetry map of one database, as the actor sees it at the point.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TelemetryMapOutcome {
+    pub database: String,
+    /// The actor the read ran as.
+    pub actor: String,
+    /// The world time asked for, if any.
+    pub as_of: Option<DateTime<Utc>>,
+    /// The recorded time asked for, if any.
+    pub known_at: Option<DateTime<Utc>>,
+    #[serde(flatten)]
+    pub map: TelemetryMap,
+}
+
 /// The arguments of [`Database::cyber_detections`] and [`Database::cyber_detection`].
 #[derive(Debug, Clone, Default)]
 pub struct DetectionOpts {
@@ -688,6 +717,45 @@ impl Database {
             out.known_at,
             &out.matrix,
         ))
+    }
+
+    /// The techniques a start reaches on one platform, with the rules that claim them
+    /// and the log sources and sensors their analytics need, at the requested point.
+    pub async fn cyber_telemetry_map(
+        &self,
+        opts: TelemetryMapOpts,
+    ) -> Result<TelemetryMapOutcome, RuntimeError> {
+        let doing = "reading the telemetry map";
+        require_cyber(&self.inner.extensions()?)?;
+        let req = TelemetryMapRequest::new(opts.platform, opts.start)
+            .map_err(|e| self.detect_error(e, doing))?;
+        let point = BitemporalPoint::resolve(opts.as_of, opts.known_at, Utc::now());
+        if PrecisionWindow::DEFAULT.cutoff(point.valid_at()).is_err() {
+            let param = if opts.as_of.is_some() {
+                "as_of"
+            } else {
+                "known_at"
+            };
+            return Err(RuntimeError::InvalidInput {
+                field: param.into(),
+                message: format!(
+                    "{param} is too early: the 7 days of verdicts before it reach past the \
+                     earliest representable time"
+                ),
+            });
+        }
+        let reader = self.snapshot(doing).await?;
+        let actor = ActorId::new(self.actor.as_str());
+        let map = detect::telemetry_map(&reader, &actor, &point, &req)
+            .await
+            .map_err(|e| self.detect_read_error(e, doing))?;
+        Ok(TelemetryMapOutcome {
+            database: self.name.clone(),
+            actor: self.actor.as_str().to_string(),
+            as_of: opts.as_of,
+            known_at: opts.known_at,
+            map,
+        })
     }
 
     /// Every detection rule at the requested point: the plain documents tagged

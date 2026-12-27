@@ -15,7 +15,7 @@ use gecko_runtime::{
     NeighborhoodOpts, NeighborhoodOutcome, PrecisionOpts, PrecisionOutcome, PrecisionWindow,
     PromoteClaimOpts, PromoteClaimOutcome, ProvenanceSource, ReviseDispositionOpts,
     ReviseDispositionOutcome, SensorsOutcome, SourceRecommendationOutcome, StixCatalogOpts,
-    StixCatalogOutcome, kebab,
+    StixCatalogOutcome, TelemetryMapOpts, TelemetryMapOutcome, kebab,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -44,7 +44,8 @@ const READ_ERRORS: [&str; 8] = [
 
 /// Errors a blindness or matrix read can answer with: a cyber read's, plus
 /// `NOT_FOUND` while the database holds no sensor file or no ATT&CK detection
-/// strategies (blindness), or when a matrix overlay names no ATT&CK object.
+/// strategies (blindness), or when a matrix overlay names no ATT&CK object or a
+/// telemetry map's start no concept.
 const JUDGED_READ_ERRORS: [&str; 9] = [
     "INVALID_INPUT",
     "DATABASE_NOT_FOUND",
@@ -103,6 +104,33 @@ impl From<MatrixQuery> for MatrixOpts {
         MatrixOpts {
             platform: q.platform,
             overlay: q.overlay,
+            as_of: q.as_of,
+            known_at: q.known_at,
+        }
+    }
+}
+
+/// What a telemetry map starts from, the platform it reads, and the point its claims and
+/// verdicts are read at.
+#[derive(Deserialize, JsonSchema)]
+pub struct TelemetryMapQuery {
+    /// The platform read, spelled as ATT&CK or the sensor file spells it; chosen by the
+    /// read when absent.
+    pub platform: Option<String>,
+    /// A concept id: an adversary, software, a campaign, a technique or a document.
+    /// Every technique with a claim when absent.
+    pub start: Option<String>,
+    /// Reads the claims and verdicts holding at this world time.
+    pub as_of: Option<DateTime<Utc>>,
+    /// Reads them as recorded at this time; alone, also the world time.
+    pub known_at: Option<DateTime<Utc>>,
+}
+
+impl From<TelemetryMapQuery> for TelemetryMapOpts {
+    fn from(q: TelemetryMapQuery) -> Self {
+        TelemetryMapOpts {
+            platform: q.platform,
+            start: q.start,
             as_of: q.as_of,
             known_at: q.known_at,
         }
@@ -372,6 +400,16 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         navigator,
     )
     .get(
+        "/api/v1/db/{db}/cyber/telemetry-map",
+        Op {
+            id: "cyberTelemetryMap",
+            summary: "Detection rules, the techniques they claim, and the log sources and sensors those need, on one platform: what a start reaches, from the claims and verdicts visible to the reader at a point",
+            tag: TAG,
+            errors: &JUDGED_READ_ERRORS,
+        },
+        telemetry_map,
+    )
+    .get(
         "/api/v1/db/{db}/cyber/detections",
         Op {
             id: "cyberDetections",
@@ -524,6 +562,14 @@ async fn matrix(
     ApiQuery(q): ApiQuery<MatrixQuery>,
 ) -> ApiResult<MatrixOutcome> {
     Ok(ApiJson(db.cyber_matrix(q.into()).await?))
+}
+
+async fn telemetry_map(
+    _: CyberEnabled,
+    ReadDb { db, .. }: ReadDb,
+    ApiQuery(q): ApiQuery<TelemetryMapQuery>,
+) -> ApiResult<TelemetryMapOutcome> {
+    Ok(ApiJson(db.cyber_telemetry_map(q.into()).await?))
 }
 
 async fn navigator(

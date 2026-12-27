@@ -6,15 +6,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Duration, Utc};
 use cyber_gecko::detect::{
-    self, DetectionDetail, DetectionVerdict, EndReason, MatrixRequest, PrecisionRequest,
-    PrecisionWindow,
+    self, CellStatus, DetectError, DetectionDetail, DetectionVerdict, EndReason, Matrix,
+    MatrixRequest, PrecisionRequest, PrecisionWindow, TelemetryMapRequest,
 };
 use gecko_extension_api::{ActorId, BitemporalPoint, GraphReader};
 
 use crate::check::{Digest, mismatch};
 use crate::graph::*;
 use crate::harness::{CaseError, Written};
-use crate::model::{BeliefModel, FollowUp, Point, present};
+use crate::model::{BeliefModel, Eval, FollowUp, Point, present};
 use crate::now;
 
 /// The precision window, which every verdict but an old one starts in.
@@ -224,8 +224,161 @@ fn points(g: &GenGraph) -> Vec<(Point, Vec<usize>)> {
     points
 }
 
-/// Compares the matrix, the rules list, the details of the rules [`points`] names and their
-/// precision, for each actor at each point.
+/// Each claimed technique of the telemetry map on platform `p`, by concept id: its status
+/// and the logics that claim it; `None` when the read refuses the platform.
+type MapCells = Option<BTreeMap<String, (CellStatus, BTreeSet<String>)>>;
+
+async fn map_cells(
+    store: &dyn GraphReader,
+    who: &ActorId,
+    point: &BitemporalPoint,
+    p: usize,
+) -> Result<MapCells, CaseError> {
+    let req = TelemetryMapRequest::new(Some(PLATFORMS[p].to_string()), None)?;
+    match detect::telemetry_map(store, who, point, &req).await {
+        Ok(map) => Ok(Some(
+            map.techniques
+                .into_iter()
+                .map(|t| {
+                    let logics = t.claims.into_iter().map(|c| c.logic_id).collect();
+                    (t.concept_id, (t.status, logics))
+                })
+                .collect(),
+        )),
+        Err(DetectError::InvalidInput { field, .. }) if field == "platform" => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn statuses(cells: &MapCells) -> Option<BTreeMap<String, CellStatus>> {
+    let cells = cells.as_ref()?;
+    Some(cells.iter().map(|(t, (s, _))| (t.clone(), *s)).collect())
+}
+
+/// The claimed cells of the matrix narrowed to platform `p`, each with its status; `None`
+/// when the read refuses the platform.
+async fn narrowed_matrix(
+    store: &dyn GraphReader,
+    who: &ActorId,
+    point: &BitemporalPoint,
+    p: usize,
+) -> Result<Option<BTreeMap<String, CellStatus>>, CaseError> {
+    let req = MatrixRequest {
+        platform: Some(PLATFORMS[p].to_string()),
+        overlay: None,
+    };
+    match detect::matrix(store, who, point, &req).await {
+        Ok(m) => Ok(Some(
+            m.techniques
+                .into_iter()
+                .filter(|c| c.status != CellStatus::Undetected)
+                .map(|c| (c.concept_id, c.status))
+                .collect(),
+        )),
+        Err(DetectError::InvalidInput { field, .. }) if field == "platform" => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The techniques that list platform `p`, by concept id.
+fn listing(g: &GenGraph, p: usize) -> BTreeSet<String> {
+    (0..g.techniques.len())
+        .filter(|&t| technique_platforms(t).contains(&p))
+        .map(|t| technique_concept_id(g, t))
+        .collect()
+}
+
+/// The claimed cells of `matrix` whose technique lists platform `p`, each with its status
+/// there, which is unassessed on a platform the matrix does not evaluate.
+fn matrix_on(g: &GenGraph, matrix: &Matrix, p: usize) -> BTreeMap<String, CellStatus> {
+    let listing = listing(g, p);
+    let cells = matrix.techniques.iter();
+    cells
+        .filter(|c| c.status != CellStatus::Undetected && listing.contains(&c.concept_id))
+        .map(|c| {
+            let there = c.platforms.iter().find(|x| x.platform == PLATFORMS[p]);
+            let status = there.map_or(CellStatus::Unassessed, |x| x.status);
+            (c.concept_id.clone(), status)
+        })
+        .collect()
+}
+
+/// The (logic, technique) pairs `blinded` has blind on platform `p` whose technique lists
+/// it; `None` when `blinded` cannot judge.
+fn blinded_on(g: &GenGraph, actor: &str, p: usize) -> Option<BTreeSet<(String, String)>> {
+    let e = Eval::new(g);
+    let blinded = e.blinded(actor).ok()?;
+    let listing = listing(g, p);
+    let pairs = blinded.blinded_detections.into_iter();
+    Some(
+        pairs
+            .filter(|d| d.blind_platforms.iter().any(|b| b.platform == PLATFORMS[p]))
+            .filter(|d| listing.contains(&d.technique_concept_id))
+            .map(|d| (d.concept_id, d.technique_concept_id))
+            .collect(),
+    )
+}
+
+/// Compares the telemetry map with `matrix`, on every platform now and on
+/// [`past_platform`] at a past point, and its blind pairs with `blinded`'s.
+async fn check_map(
+    store: &dyn GraphReader,
+    g: &GenGraph,
+    actor: &str,
+    point: &BitemporalPoint,
+    matrix: &Matrix,
+    digest: &mut Digest,
+) -> Result<(), CaseError> {
+    let who = ActorId::new(actor);
+    let now = matches!(point, BitemporalPoint::Present { .. });
+    let platforms = if now {
+        (0..PLATFORMS.len()).collect()
+    } else {
+        vec![past_platform(g)]
+    };
+    let declared = Eval::new(g).declared();
+    for p in platforms {
+        let at = format!("({actor}, {point:?}, {})", PLATFORMS[p]);
+        let cells = map_cells(store, &who, point, p).await?;
+        let got = statuses(&cells);
+        if now && is_known_platform(g, p) {
+            let want = Some(matrix_on(g, matrix, p));
+            if got != want {
+                return Err(mismatch(&format!("telemetry map{at}"), &got, &want, g));
+            }
+        } else {
+            let want = narrowed_matrix(store, &who, point, p).await?;
+            if got != want || (now && got.is_some()) {
+                return Err(mismatch(&format!("telemetry map{at}"), &got, &want, g));
+            }
+        }
+        if now
+            && declared.contains(PLATFORMS[p])
+            && let Some(want) = blinded_on(g, actor, p)
+        {
+            let blind = cells
+                .iter()
+                .flatten()
+                .filter(|(_, (s, _))| *s == CellStatus::Blind);
+            let got: BTreeSet<(String, String)> = blind
+                .flat_map(|(t, (_, logics))| logics.iter().map(|l| (l.clone(), t.clone())))
+                .collect();
+            if got != want {
+                return Err(mismatch(
+                    &format!("the map's blind pairs{at}"),
+                    &got,
+                    &want,
+                    g,
+                ));
+            }
+        }
+        digest.insert(format!("telemetry map{at}"), format!("{cells:?}"));
+    }
+    Ok(())
+}
+
+/// Compares the matrix, the telemetry map, the rules list, the details of the rules
+/// [`points`] names and their precision, for each actor at each point.
 pub async fn check(
     store: &dyn GraphReader,
     g: &GenGraph,
@@ -264,6 +417,7 @@ pub async fn check(
             if got != want {
                 return Err(mismatch(&format!("matrix{at}"), &got, &want, g));
             }
+            check_map(store, g, actor, &point, &matrix, digest).await?;
 
             let list = detect::detections(store, &who, &point, window).await?;
             let got: BTreeMap<_, _> = list

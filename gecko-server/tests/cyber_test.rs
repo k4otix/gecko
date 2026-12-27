@@ -592,10 +592,51 @@ async fn navigator_body_is_the_layer_without_an_envelope() {
     assert!(layer["legendItems"].is_array(), "{layer}");
 }
 
+/// catches: a query parameter that is not passed on.
+#[tokio::test(flavor = "multi_thread")]
+async fn telemetry_map_reads_as_the_viewer_at_a_point() {
+    let db = seeded().await;
+    let claim = json!({
+        "logic_id": "detections/encoded_powershell",
+        "technique_id": "T1059.001",
+        "confidence": 0.8,
+        "method": "llm-synthesis",
+        "visibility": "private",
+    });
+    let (status, body) = cyber(Method::POST, &db.0, "claim", Some(claim)).await;
+    assert_eq!(status, 200, "{body}");
+
+    let map =
+        async |query: &str| cyber(Method::GET, &db.0, &format!("telemetry-map{query}"), None).await;
+    let count = |m: &Value| m["techniques"].as_array().map(Vec::len);
+    let (status, mine) = map("").await;
+    assert_eq!(status, 200, "{mine}");
+    assert_eq!(mine["database"], db.0.as_str());
+    assert_eq!(mine["basis"]["claims"], "current", "{mine}");
+    assert_eq!(count(&mine), Some(1), "{mine}");
+    let (status, theirs) = map("?view_as=bob").await;
+    assert_eq!(status, 200, "{theirs}");
+    assert_eq!(theirs["actor"], "bob");
+    assert_eq!(count(&theirs), Some(0), "{theirs}");
+    let (status, past) = map("?as_of=2020-01-01T00:00:00Z").await;
+    assert_eq!(status, 200, "{past}");
+    assert_eq!(past["as_of"], "2020-01-01T00:00:00Z", "{past}");
+    assert_eq!(past["basis"]["claims"], "as-of", "{past}");
+    let (status, known) = map("?known_at=2020-01-01T00:00:00Z").await;
+    assert_eq!(status, 200, "{known}");
+    assert_eq!(known["basis"]["claims"], "as-recorded", "{known}");
+    let (status, body) = map("?platform=windows").await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["field"], "platform", "{body}");
+    let (status, body) = map("?start=nope").await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["error"]["code"], "NOT_FOUND", "{body}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn matrix_routes_without_cyber_are_feature_disabled() {
     let db = created().await;
-    for tail in ["matrix", "matrix/navigator"] {
+    for tail in ["matrix", "matrix/navigator", "telemetry-map"] {
         let (status, body) = send(
             state(ServerConfig::default()),
             Method::GET,

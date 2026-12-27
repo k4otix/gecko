@@ -9,9 +9,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use gecko_extension_api::visibility::visible_to_actor;
-use gecko_extension_api::{ActorId, BitemporalPoint, GraphReader, GraphValue};
+use gecko_extension_api::{ActorId, BitemporalPoint, DateTime, GraphReader, GraphValue};
 use serde_json::Value;
 
+use super::detections::parse_dt;
 use super::matrix::claim_order;
 use super::point::holds;
 use super::{
@@ -23,13 +24,13 @@ use crate::stix::{RelShape, relation_shape};
 
 /// The type of a plain document concept; matched as a supertype in a query and compared
 /// as an exact type when classifying a node.
-const PLAIN_CONCEPT: &str = "concept";
+pub(super) const PLAIN_CONCEPT: &str = "concept";
 
 /// The exact type of an ATT&CK technique, the only player of `detected-technique`.
-const TECHNIQUE: &str = "attack-pattern";
+pub(super) const TECHNIQUE: &str = "attack-pattern";
 
-/// The seed's exact type, or `None` when no concept has its id.
-const SEED_READ: &str = "given $id: string; \
+/// The exact type of the concept with an id; no row when no concept has it.
+const TYPE_READ: &str = "given $id: string; \
      match $c isa concept, has concept-id $cid; $cid == $id; \
            $c isa! $t; let $et = label($t); \
      fetch { \"entity_type\": $et };";
@@ -95,7 +96,7 @@ pub async fn neighborhood(
     point: &BitemporalPoint,
     req: &NeighborhoodRequest,
 ) -> Result<Neighborhood, DetectError> {
-    let seed_type = seed_type(graph, &req.seed).await?;
+    let seed_type = concept_type(graph, &req.seed).await?;
     let mut admitted: BTreeMap<String, Admitted> = BTreeMap::new();
     admitted.insert(
         req.seed.clone(),
@@ -181,17 +182,17 @@ pub async fn neighborhood(
     })
 }
 
-/// The seed's exact type, or not found when no concept has the id.
-async fn seed_type(graph: &dyn GraphReader, seed: &str) -> Result<String, DetectError> {
+/// The exact type of the concept `id`, or not found when no concept has it.
+pub(super) async fn concept_type(graph: &dyn GraphReader, id: &str) -> Result<String, DetectError> {
     let rows = graph
-        .read(SEED_READ, &["id".into()], &[GraphValue::from(seed)])
+        .read(TYPE_READ, &["id".into()], &[GraphValue::from(id)])
         .await?;
     match rows.first() {
         Some(row) => field(row, "entity_type"),
         None => Err(DetectError::NotFound {
             resource: "concept".into(),
-            id: seed.to_string(),
-            message: format!("no concept '{seed}' in the graph"),
+            id: id.to_string(),
+            message: format!("no concept '{id}' in the graph"),
         }),
     }
 }
@@ -419,22 +420,40 @@ fn graph_edge(
     })
 }
 
+/// A concept's title and when a sync retired it.
+#[derive(Debug, Clone)]
+pub(super) struct ConceptTitle {
+    pub(super) title: Option<String>,
+    pub(super) retired_at: Option<DateTime>,
+}
+
+/// The titles of the concepts `ids`, by concept id.
+pub(super) async fn titles(
+    graph: &dyn GraphReader,
+    ids: impl Iterator<Item = &String>,
+) -> Result<BTreeMap<String, ConceptTitle>, DetectError> {
+    let rows: Vec<Vec<GraphValue>> = ids.map(|id| vec![GraphValue::from(id.as_str())]).collect();
+    graph
+        .read_rows(TITLE_READ, &["id".into()], &rows)
+        .await?
+        .iter()
+        .map(|row| {
+            let concept = ConceptTitle {
+                title: opt_str(row, "title"),
+                retired_at: parse_dt(row, "retired_at")?,
+            };
+            Ok((field(row, "concept_id")?, concept))
+        })
+        .collect()
+}
+
 /// The admitted nodes with their display fields and liveness, by hop then concept
 /// id: every node's title and retirement, then the cyber nodes' ATT&CK ids and flags.
 async fn enrich(
     graph: &dyn GraphReader,
     admitted: BTreeMap<String, Admitted>,
 ) -> Result<Vec<GraphNode>, DetectError> {
-    let by_id = |docs: Vec<Value>| -> Result<BTreeMap<String, Value>, DetectError> {
-        docs.into_iter()
-            .map(|doc| Ok((field(&doc, "concept_id")?, doc)))
-            .collect()
-    };
-    let all: Vec<Vec<GraphValue>> = admitted
-        .keys()
-        .map(|id| vec![GraphValue::from(id.as_str())])
-        .collect();
-    let titles = by_id(graph.read_rows(TITLE_READ, &["id".into()], &all).await?)?;
+    let titles = titles(graph, admitted.keys()).await?;
     let cyber_ids: Vec<Vec<GraphValue>> = admitted
         .iter()
         .filter(|(_, a)| a.entity_type != PLAIN_CONCEPT)
@@ -443,11 +462,12 @@ async fn enrich(
     let cyber = if cyber_ids.is_empty() {
         BTreeMap::new()
     } else {
-        by_id(
-            graph
-                .read_rows(CYBER_READ, &["id".into()], &cyber_ids)
-                .await?,
-        )?
+        graph
+            .read_rows(CYBER_READ, &["id".into()], &cyber_ids)
+            .await?
+            .into_iter()
+            .map(|doc| Ok((field(&doc, "concept_id")?, doc)))
+            .collect::<Result<_, DetectError>>()?
     };
 
     let mut nodes = admitted
@@ -458,11 +478,11 @@ async fn enrich(
             })?;
             let obj = cyber.get(&id);
             let cyber_flag = |name: &str| obj.map_or(Ok(false), |o| flag(o, name));
-            let live = !present(concept, "retired_at")
+            let live = concept.retired_at.is_none()
                 && !cyber_flag("revoked")?
                 && !cyber_flag("deprecated")?;
             Ok(GraphNode {
-                title: opt_str(concept, "title"),
+                title: concept.title.clone(),
                 attack_id: obj.and_then(|o| opt_str(o, "attack_id")),
                 retired_attack_id: obj.and_then(|o| opt_str(o, "retired_attack_id")),
                 concept_id: id,

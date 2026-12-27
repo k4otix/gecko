@@ -12,7 +12,7 @@ use super::{
 };
 
 /// The STIX types that play `uses:user`, the only ones an overlay may name.
-const USER_TYPES: [&str; 5] = [
+pub(super) const USER_TYPES: [&str; 5] = [
     "intrusion-set",
     "campaign",
     "threat-actor",
@@ -35,7 +35,7 @@ pub(crate) struct OverlayTarget {
 
 /// The stored objects whose `attr` equals `$id`, with what decides whether an
 /// overlay may name them. `attr` is one of this module's fixed labels.
-fn lookup_query(attr: &str) -> String {
+pub(super) fn lookup_query(attr: &str) -> String {
     format!(
         "given $id: string; \
          match $o isa cyber-object, has {attr} $v; $v == $id; \
@@ -108,11 +108,21 @@ fn retired_description(row: &Value, why: &str) -> String {
     }
 }
 
+/// The refusal of the object `row`, named by the input `field` as `id`, when it is
+/// not live.
+pub(super) fn not_live(field: &str, id: &str, row: &Value) -> Option<DetectError> {
+    let why = retired_reason(row)?;
+    Some(DetectError::invalid(
+        field,
+        format!(
+            "{field} '{id}' is not live: {}",
+            retired_description(row, why)
+        ),
+    ))
+}
+
 fn invalid(message: String) -> DetectError {
-    DetectError::InvalidInput {
-        field: "overlay".into(),
-        message,
-    }
+    DetectError::invalid("overlay", message)
 }
 
 /// The adversary `id` names: a STIX id (holding `--`) by `stix-id`, anything else
@@ -154,11 +164,8 @@ pub(crate) async fn resolve_overlay(
         )));
     };
     let stix_type = field(row, "type")?;
-    if let Some(why) = retired_reason(row) {
-        return Err(invalid(format!(
-            "overlay '{id}' is not live: {}",
-            retired_description(row, why)
-        )));
+    if let Some(refusal) = not_live("overlay", id, row) {
+        return Err(refusal);
     }
     if !USER_TYPES.contains(&stix_type.as_str()) {
         return Err(invalid(format!(

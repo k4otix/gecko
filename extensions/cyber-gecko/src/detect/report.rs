@@ -896,6 +896,9 @@ pub enum RequirementMet {
         sensors: Vec<SensorRef>,
     },
     Missing,
+    /// No sensor file declares the platform, so nothing says whether the requirement
+    /// is met.
+    Unassessed,
 }
 
 /// One log source an analytic reads, and how it is met.
@@ -922,7 +925,7 @@ pub struct AnalyticReport {
     pub requirements: Vec<RequirementReport>,
 }
 
-/// A claimed technique on one declared platform.
+/// One technique's telemetry on one platform.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PlatformTelemetry {
@@ -1170,4 +1173,100 @@ pub struct Neighborhood {
     /// By kind priority, then source, then target.
     pub edges: Vec<GraphEdge>,
     pub truncated: Truncation,
+}
+
+/// Detection rules, the techniques they claim, and the log sources and sensors those
+/// need, on one platform: what a start reaches, with everything a graph of it draws.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TelemetryMap {
+    pub basis: DetectionBasis,
+    /// Whether any live ATT&CK technique is stored.
+    pub attack_techniques: bool,
+    /// Whether any detection strategy is stored; ATT&CK has them from v18 on.
+    pub detection_strategies: bool,
+    /// The concept the map starts from; null for every claimed technique.
+    pub start: Option<MapStart>,
+    /// The live techniques reached, on any platform or on none.
+    pub reached: ReachCounts,
+    /// Every platform that a sensor file declares or a live technique lists, by name.
+    pub platforms: Vec<MapPlatform>,
+    /// The platform read: the one asked for, or the first of `platforms` that is
+    /// declared and has a direct technique, has a direct technique, is declared and
+    /// has any technique, or has any technique; null when none has one.
+    pub platform: Option<String>,
+    /// The techniques reached that list `platform`, by concept id.
+    pub techniques: Vec<MapTechnique>,
+    /// Every rule with a claim in `techniques` or in `retired_claims`, by concept id.
+    pub rules: Vec<MapRule>,
+    /// The visible claims on techniques that are not live, by belief id: all of them
+    /// without a start, the document's own from a document, and none otherwise.
+    pub retired_claims: Vec<RetiredClaim>,
+    pub notes: Vec<String>,
+}
+
+/// The concept a telemetry map starts from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MapStart {
+    pub concept_id: String,
+    /// Its exact schema type, e.g. `intrusion-set`, or `concept` for a document.
+    pub entity_type: String,
+    /// Null for a retired document, since a sync deletes its title.
+    pub title: Option<String>,
+    pub attack_id: Option<String>,
+}
+
+/// How many live techniques a start reaches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ReachCounts {
+    /// Those an adversary or software uses itself; every one from any other start.
+    pub direct: u64,
+    /// Those, and the ones reached only through software the adversary uses.
+    pub any: u64,
+}
+
+/// One platform and the live techniques reached that list it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MapPlatform {
+    pub platform: String,
+    /// Whether a sensor file declares it.
+    pub declared: bool,
+    pub direct: u64,
+    pub any: u64,
+}
+
+/// One live technique a telemetry map reaches, on the platform read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MapTechnique {
+    pub concept_id: String,
+    pub attack_id: Option<String>,
+    pub name: Option<String>,
+    /// The live parent technique's concept id, whether or not the parent is in the map.
+    pub parent: Option<String>,
+    /// The matrix's status for it on this platform: `undetected` without a claim.
+    pub status: CellStatus,
+    /// How the adversary or software the map starts from uses it; null from any other
+    /// start.
+    pub overlay: Option<OverlayMatch>,
+    /// Every visible claim holding at the point, strongest first, whatever the start.
+    pub claims: Vec<ClaimCell>,
+    /// What its analytics read on this platform, claimed or not.
+    pub telemetry: PlatformTelemetry,
+}
+
+/// A rule of a telemetry map.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MapRule {
+    pub concept_id: String,
+    /// Null for a retired rule, since a sync deletes its title.
+    pub title: Option<String>,
+    /// When a sync retired it; null while its document is in the bundle.
+    pub retired_at: Option<DateTime>,
+    /// Over the 7 days ending at the point.
+    pub precision: RulePrecision,
 }

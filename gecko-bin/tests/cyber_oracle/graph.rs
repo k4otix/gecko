@@ -370,6 +370,31 @@ pub fn analytic_attack_id(i: usize) -> String {
     format!("AN{i:04}")
 }
 
+/// The platforms technique `i` lists, as indices: of every five, two list all three, one
+/// all but the last, one a single platform and one none.
+pub fn technique_platforms(i: usize) -> Vec<usize> {
+    match i % 5 {
+        2 => vec![0, 1],
+        3 => vec![(i / 5) % PLATFORMS.len()],
+        4 => vec![],
+        _ => (0..PLATFORMS.len()).collect(),
+    }
+}
+
+/// The platform, as an index, that the telemetry map of `g` is read on at a past point.
+pub fn past_platform(g: &GenGraph) -> usize {
+    (g.techniques.len() + g.claims.len()) % PLATFORMS.len()
+}
+
+/// Whether a read may be narrowed to platform `p`: a live environment declares it or a
+/// live technique lists it.
+pub fn is_known_platform(g: &GenGraph, p: usize) -> bool {
+    let mut environments = g.environments.iter().filter(|e| e.liveness.is_live());
+    environments.any(|e| e.platforms.contains(&p))
+        || (0..g.techniques.len())
+            .any(|t| g.techniques[t].lifecycle.is_live() && technique_platforms(t).contains(&p))
+}
+
 /// A technique's concept id: one without an attack-id sorts among the attack-ids.
 pub fn technique_concept_id(g: &GenGraph, i: usize) -> String {
     match g.techniques[i].lifecycle {

@@ -183,38 +183,12 @@ pub async fn detections(
     for row in &existing_verdicts {
         members.insert(field(row, "logic_id")?);
     }
-    let mut windowed = Params::new(point, actor);
-    windowed.push("cut", "datetime", GraphValue::Datetime(cut));
-    let in_window = windowed
-        .read(
-            graph,
-            &format!(
-                "match $dl isa alert-disposition, \
-                         links (dispositioned-logic: $d, disposition-belief: $b), \
-                         has detection-verdict $v; \
-                       $b has valid-from $since; $since >= $cut; {} {} \
-                 fetch {{ \"logic_id\": $d.concept-id, \"belief_id\": $b.concept-id, \
-                         \"verdict\": $v, \"method\": $b.method }};",
-                holds(point, "$b", "h"),
-                visible_to_actor("$b", "c", "actor")
-            ),
-        )
-        .await?;
-    let mut verdicts: BTreeMap<String, BTreeMap<String, (DetectionVerdict, Tier)>> =
-        BTreeMap::new();
-    for row in &in_window {
-        verdicts.entry(field(row, "logic_id")?).or_default().insert(
-            field(row, "belief_id")?,
-            (parse_verdict(row)?, method(row)?.tier()),
-        );
-    }
+    let verdicts = window_verdicts(graph, actor, point, cut).await?;
     let attack = !graph.read(&attack_probe(), &[], &[]).await?.is_empty();
-    let declared: Vec<String> = telemetry::declared_platforms(graph)
-        .await?
-        .into_iter()
-        .collect();
+    let platforms = telemetry::declared_platforms(graph).await?;
+    let declared: Vec<String> = platforms.iter().cloned().collect();
     let pairs = live_pairs(claims.values().flat_map(|c| c.values()), &declared);
-    let evaluated = telemetry::telemetry(graph, &pairs).await?;
+    let evaluated = telemetry::telemetry(graph, &pairs, &platforms).await?;
 
     let rules = members
         .into_iter()
@@ -239,6 +213,44 @@ pub async fn detections(
         rules,
         notes: notes(attack, &declared),
     })
+}
+
+/// A rule's verdicts, each with its tier, by belief id.
+pub(super) type RuleVerdicts = BTreeMap<String, (DetectionVerdict, Tier)>;
+
+/// The verdicts holding at `point` that `actor` may see and that started at `cut` or
+/// later, by the rule they are on.
+pub(super) async fn window_verdicts(
+    graph: &dyn GraphReader,
+    actor: &ActorId,
+    point: &BitemporalPoint,
+    cut: DateTime,
+) -> Result<BTreeMap<String, RuleVerdicts>, DetectError> {
+    let mut windowed = Params::new(point, actor);
+    windowed.push("cut", "datetime", GraphValue::Datetime(cut));
+    let in_window = windowed
+        .read(
+            graph,
+            &format!(
+                "match $dl isa alert-disposition, \
+                         links (dispositioned-logic: $d, disposition-belief: $b), \
+                         has detection-verdict $v; \
+                       $b has valid-from $since; $since >= $cut; {} {} \
+                 fetch {{ \"logic_id\": $d.concept-id, \"belief_id\": $b.concept-id, \
+                         \"verdict\": $v, \"method\": $b.method }};",
+                holds(point, "$b", "h"),
+                visible_to_actor("$b", "c", "actor")
+            ),
+        )
+        .await?;
+    let mut verdicts: BTreeMap<String, RuleVerdicts> = BTreeMap::new();
+    for row in &in_window {
+        verdicts.entry(field(row, "logic_id")?).or_default().insert(
+            field(row, "belief_id")?,
+            (parse_verdict(row)?, method(row)?.tier()),
+        );
+    }
+    Ok(verdicts)
 }
 
 /// The rule `logic_id` in full at `point` as `actor` sees it: its holding and ended
@@ -324,10 +336,8 @@ pub async fn detection(
     }
 
     let attack = !graph.read(&attack_probe(), &[], &[]).await?.is_empty();
-    let declared: Vec<String> = telemetry::declared_platforms(graph)
-        .await?
-        .into_iter()
-        .collect();
+    let platforms = telemetry::declared_platforms(graph).await?;
+    let declared: Vec<String> = platforms.iter().cloned().collect();
     let live_techniques: BTreeSet<String> = active
         .values()
         .filter(|c| c.technique.live)
@@ -337,7 +347,7 @@ pub async fn detection(
         .iter()
         .flat_map(|t| declared.iter().map(move |p| (t.clone(), p.clone())))
         .collect();
-    let (evaluated, titles) = telemetry::telemetry_with_titles(graph, &pairs).await?;
+    let (evaluated, titles) = telemetry::telemetry_with_titles(graph, &pairs, &platforms).await?;
     let checklists = live_techniques
         .iter()
         .map(|t| TechniqueTelemetry {
@@ -633,7 +643,7 @@ fn desc_none_last(a: Option<DateTime>, b: Option<DateTime>) -> Ordering {
     }
 }
 
-fn basis(point: &BitemporalPoint) -> DetectionBasis {
+pub(super) fn basis(point: &BitemporalPoint) -> DetectionBasis {
     DetectionBasis {
         claims: point.basis(),
         verdicts: point.basis(),
@@ -662,7 +672,7 @@ fn check_status(status: PlatformStatus) -> PlatformCheckStatus {
 }
 
 /// One platform's checklist from its evaluation (none is unassessed).
-fn platform_telemetry(
+pub(super) fn platform_telemetry(
     platform: &str,
     evaluated: Option<&PairTelemetry>,
     titles: &BTreeMap<String, Option<String>>,
@@ -675,10 +685,13 @@ fn platform_telemetry(
             })
             .collect()
     };
+    let status = check_status(evaluated.map_or(PlatformStatus::Unassessed, |e| e.status));
     let analytic = |a: &AnalyticCheck| AnalyticReport {
         analytic: a.analytic.clone(),
         concept_id: a.concept_id.clone(),
-        status: if a.covered() {
+        status: if status == PlatformCheckStatus::Unassessed {
+            PlatformCheckStatus::Unassessed
+        } else if a.covered() {
             PlatformCheckStatus::Covered
         } else {
             PlatformCheckStatus::Blind
@@ -704,13 +717,14 @@ fn platform_telemetry(
                         }
                     }
                     RequirementStatus::Missing => RequirementMet::Missing,
+                    RequirementStatus::Unassessed => RequirementMet::Unassessed,
                 },
             })
             .collect(),
     };
     PlatformTelemetry {
         platform: platform.to_string(),
-        status: check_status(evaluated.map_or(PlatformStatus::Unassessed, |e| e.status)),
+        status,
         analytics: evaluated
             .map(|e| e.analytics.iter().map(analytic).collect())
             .unwrap_or_default(),
@@ -854,7 +868,7 @@ fn visibility(row: &Value) -> Result<Audience, DetectError> {
 
 /// The datetime `name` of `row` in the driver's naive-UTC form; absent or null is
 /// `None`.
-fn parse_dt(row: &Value, name: &str) -> Result<Option<DateTime>, DetectError> {
+pub(super) fn parse_dt(row: &Value, name: &str) -> Result<Option<DateTime>, DetectError> {
     match row.get(name) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
@@ -1482,5 +1496,40 @@ mod tests {
             Err(DetectError::InvalidInput { field, .. }) => assert_eq!(field, "window"),
             other => panic!("expected an invalid window, got {other:?}"),
         }
+    }
+
+    /// catches: a checklist that calls an analytic blind where its platform is
+    /// unassessed.
+    #[test]
+    fn the_checklist_of_an_unassessed_pair_is_unassessed_throughout() {
+        let requirement = crate::detect::telemetry::RequirementCheck {
+            name: "auditd:SYSCALL".into(),
+            key: "auditd:syscall".into(),
+            channels: vec![],
+            component_concept_id: "data-component/c".into(),
+            component: None,
+            component_key: None,
+            status: RequirementStatus::Unassessed,
+        };
+        let analytic = |id: &str, requirements| AnalyticCheck {
+            analytic: None,
+            concept_id: id.into(),
+            requirements,
+        };
+        let pair = PairTelemetry {
+            status: PlatformStatus::Unassessed,
+            analytics: vec![
+                analytic("analytic/none", vec![]),
+                analytic("analytic/one", vec![requirement]),
+            ],
+        };
+        let checklist = platform_telemetry("Linux", Some(&pair), &BTreeMap::new());
+        assert_eq!(checklist.status, PlatformCheckStatus::Unassessed);
+        let statuses: Vec<_> = checklist.analytics.iter().map(|a| a.status).collect();
+        assert_eq!(statuses, [PlatformCheckStatus::Unassessed; 2]);
+        assert_eq!(
+            serde_json::to_value(&checklist.analytics[1].requirements[0].met_by).unwrap(),
+            json!({ "how": "unassessed" })
+        );
     }
 }

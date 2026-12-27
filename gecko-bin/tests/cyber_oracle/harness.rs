@@ -406,6 +406,12 @@ impl Db {
                     ins.has("attack-id", GraphValue::from(technique_attack_id(i)));
                 }
             }
+            ins.has_all(
+                "platform",
+                technique_platforms(i)
+                    .into_iter()
+                    .map(|p| PLATFORMS[p].to_string()),
+            );
             w.push(ins.write(g.explicit_false));
         }
         for (k, t) in g.tactics.iter().enumerate() {

@@ -59,6 +59,9 @@ use gecko_runtime::{
     EdgeClaim, GraphEdge, GraphNode, NeighborhoodBasis, NeighborhoodOutcome, StixCatalogOutcome,
     StixKind, StixRow, Truncation,
 };
+use gecko_runtime::{
+    MapPlatform, MapRule, MapStart, MapTechnique, ReachCounts, TelemetryMap, TelemetryMapOutcome,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -1336,6 +1339,7 @@ fn detections_fixtures(add: &mut impl FnMut(&'static str, Value)) {
             sensors: vec![sensor],
         },
         RequirementMet::Missing,
+        RequirementMet::Unassessed,
     ];
     for met in &mets {
         add("RequirementMet", v(met.clone()));
@@ -1635,6 +1639,139 @@ fn stix_fixtures(add: &mut impl FnMut(&'static str, Value)) {
             nodes: vec![],
             edges: vec![],
             truncated: Truncation::default(),
+        }),
+    );
+}
+
+/// The telemetry map components: both sides of each optional field.
+fn telemetry_map_fixtures(add: &mut impl FnMut(&'static str, Value)) {
+    let start = MapStart {
+        concept_id: "stix/intrusion-set/g0016".into(),
+        entity_type: "intrusion-set".into(),
+        title: Some("APT32".into()),
+        attack_id: Some("G0016".into()),
+    };
+    add("MapStart", v(start.clone()));
+    let retired_document = MapStart {
+        concept_id: "detections/old".into(),
+        entity_type: "concept".into(),
+        title: None,
+        attack_id: None,
+    };
+    add("MapStart", v(retired_document.clone()));
+    let reached = ReachCounts { direct: 1, any: 2 };
+    add("ReachCounts", v(reached));
+    let platform = MapPlatform {
+        platform: "Windows".into(),
+        declared: true,
+        direct: 1,
+        any: 2,
+    };
+    add("MapPlatform", v(platform.clone()));
+    let claimed = MapTechnique {
+        concept_id: "stix/attack-pattern/t1059-001".into(),
+        attack_id: Some("T1059.001".into()),
+        name: Some("PowerShell".into()),
+        parent: Some("stix/attack-pattern/t1059".into()),
+        status: CellStatus::Blind,
+        overlay: Some(OverlayMatch {
+            direct: true,
+            via_software: false,
+        }),
+        claims: vec![ClaimCell {
+            belief_id: "mem/bel/1".into(),
+            logic_id: "detections/encoded_powershell".into(),
+            entrenchment: Tier::UserStated,
+            confidence: Some(0.9),
+        }],
+        telemetry: PlatformTelemetry {
+            platform: "Windows".into(),
+            status: PlatformCheckStatus::Blind,
+            analytics: vec![AnalyticReport {
+                analytic: Some("AN0001".into()),
+                concept_id: "stix/x-mitre-analytic/an0001".into(),
+                status: PlatformCheckStatus::Blind,
+                requirements: vec![],
+            }],
+        },
+    };
+    add("MapTechnique", v(claimed.clone()));
+    let unclaimed = MapTechnique {
+        concept_id: "stix/attack-pattern/t9998".into(),
+        attack_id: None,
+        name: None,
+        parent: None,
+        status: CellStatus::Undetected,
+        overlay: None,
+        claims: vec![],
+        telemetry: PlatformTelemetry {
+            platform: "Windows".into(),
+            status: PlatformCheckStatus::Unassessed,
+            analytics: vec![],
+        },
+    };
+    add("MapTechnique", v(unclaimed.clone()));
+    let rule = MapRule {
+        concept_id: "detections/encoded_powershell".into(),
+        title: Some("Encoded PowerShell".into()),
+        retired_at: None,
+        precision: RulePrecision::default(),
+    };
+    add("MapRule", v(rule.clone()));
+    let retired_rule = MapRule {
+        concept_id: "detections/old".into(),
+        title: None,
+        retired_at: Some(at("2026-12-01T00:00:00Z")),
+        precision: RulePrecision::default(),
+    };
+    add("MapRule", v(retired_rule.clone()));
+    let map = TelemetryMap {
+        basis: DetectionBasis {
+            claims: ClaimsBasis::AsOf,
+            verdicts: ClaimsBasis::AsOf,
+            documents: ReferenceBasis::Current,
+            attack: ReferenceBasis::Current,
+            sensors: ReferenceBasis::Current,
+        },
+        attack_techniques: true,
+        detection_strategies: true,
+        start: Some(start),
+        reached,
+        platforms: vec![platform],
+        platform: Some("Windows".into()),
+        techniques: vec![claimed, unclaimed],
+        rules: vec![rule],
+        retired_claims: vec![],
+        notes: strings(&["no sensor file declares platform 'Linux'"]),
+    };
+    let outcome = TelemetryMapOutcome {
+        database: "gecko_example".into(),
+        actor: "alice".into(),
+        as_of: Some(at("2026-12-01T00:00:00Z")),
+        known_at: Some(at("2026-12-01T00:00:00Z")),
+        map,
+    };
+    add("TelemetryMapOutcome", v(outcome.clone()));
+    add(
+        "TelemetryMapOutcome",
+        v(TelemetryMapOutcome {
+            as_of: None,
+            known_at: None,
+            map: TelemetryMap {
+                start: None,
+                platforms: vec![],
+                platform: None,
+                techniques: vec![],
+                rules: vec![retired_rule],
+                retired_claims: vec![RetiredClaim {
+                    belief_id: "mem/bel/2".into(),
+                    logic_id: "detections/old".into(),
+                    technique_concept_id: "stix/attack-pattern/t9999".into(),
+                    retired_attack_id: None,
+                }],
+                ..outcome.map
+            },
+            ..outcome
         }),
     );
 }
@@ -2638,6 +2775,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
     );
     add("StaleComponent", v(stale_component()));
     matrix_fixtures(&mut add);
+    telemetry_map_fixtures(&mut add);
     stix_fixtures(&mut add);
     detections_fixtures(&mut add);
     let sensor = SensorRow {
