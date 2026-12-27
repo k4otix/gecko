@@ -377,8 +377,8 @@ async fn check_map(
     Ok(())
 }
 
-/// Compares the matrix, the telemetry map, the rules list, the details of the rules [`points`] names and their
-/// precision, for each actor at each point.
+/// Compares the matrix, the telemetry map, the rules list, the details of the rules
+/// [`points`] names and their precision, for each actor at each point.
 pub async fn check(
     store: &dyn GraphReader,
     g: &GenGraph,
