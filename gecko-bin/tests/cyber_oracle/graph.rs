@@ -370,6 +370,16 @@ pub fn analytic_attack_id(i: usize) -> String {
     format!("AN{i:04}")
 }
 
+/// The platforms technique `i` lists, as indices: of every five, one lists a single
+/// platform, one lists none and the others list all three.
+pub fn technique_platforms(i: usize) -> Vec<usize> {
+    match i % 5 {
+        3 => vec![(i / 5) % PLATFORMS.len()],
+        4 => vec![],
+        _ => (0..PLATFORMS.len()).collect(),
+    }
+}
+
 /// A technique's concept id: one without an attack-id sorts among the attack-ids.
 pub fn technique_concept_id(g: &GenGraph, i: usize) -> String {
     match g.techniques[i].lifecycle {
