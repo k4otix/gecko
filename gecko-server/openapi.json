@@ -14,6 +14,17 @@
               "null"
             ]
           },
+          "ending": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScheduledEnding"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its ending in force at the point, which takes effect later; `None` when it has none."
+          },
           "entrenchment": {
             "enum": [
               "llm",
@@ -69,7 +80,8 @@
           "owners",
           "method",
           "run_id",
-          "valid_from"
+          "valid_from",
+          "ending"
         ],
         "type": "object"
       },
@@ -2947,6 +2959,17 @@
           "belief_id": {
             "type": "string"
           },
+          "ending": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScheduledEnding"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its ending in force at the point, which takes effect later; `None` when it has none."
+          },
           "entrenchment": {
             "enum": [
               "llm",
@@ -2994,7 +3017,8 @@
           "visibility",
           "owners",
           "run_id",
-          "rests_on"
+          "rests_on",
+          "ending"
         ],
         "type": "object"
       },
@@ -8499,6 +8523,25 @@
             "type": "object"
           }
         ]
+      },
+      "ScheduledEnding": {
+        "description": "The ending of a belief that still holds: it takes effect later than the point read.",
+        "properties": {
+          "edge_id": {
+            "description": "The ending in force, which a withdrawal would name to undo it.",
+            "type": "string"
+          },
+          "effective_at": {
+            "description": "Until when the belief holds.",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "edge_id",
+          "effective_at"
+        ],
+        "type": "object"
       },
       "SchemaInitOutcome": {
         "description": "The result of `schema-init`.",

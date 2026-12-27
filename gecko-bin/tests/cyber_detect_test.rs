@@ -27,8 +27,8 @@ use gecko_extension_api::ledger::{
     ObservationDraft,
 };
 use gecko_extension_api::{
-    ActorId, BeliefEdge, BitemporalPoint, ConceptId, EpistemicError, GraphReader, GraphSnapshots,
-    GraphValue, MemId, ProvenanceSource, RunContext,
+    ActorId, BeliefEdge, BitemporalPoint, ConceptId, EndedBelief, EndedState, EpistemicError,
+    GraphReader, GraphSnapshots, GraphValue, MemId, ProvenanceSource, RunContext,
 };
 use gecko_ledger::Ledger;
 use serde_json::{Value, json};
@@ -2032,6 +2032,18 @@ async fn blinded_after_retiring_sub2(name: &str, edit: impl FnOnce(&mut Vec<Valu
     call(&cb, "blinded", json!({})).expect("blinded")
 }
 
+/// Revokes SUB2 in the structure fixture's `objects`, with SUB1 as its replacement.
+fn revoke_sub2_for_sub1(objects: &mut Vec<Value>) {
+    object_mut(objects, structure::SUB2_STIX_ID)["revoked"] = json!(true);
+    objects.push(json!({
+        "type": "relationship",
+        "id": "relationship--5e000000-0000-4000-8000-000000000100",
+        "relationship_type": "revoked-by",
+        "source_ref": structure::SUB2_STIX_ID,
+        "target_ref": structure::SUB1_STIX_ID,
+    }));
+}
+
 /// The `blinded` report of the one claim on the retired SUB2.
 fn retired_sub2_report(replaced_by: Value) -> Value {
     json!({
@@ -2050,17 +2062,8 @@ fn retired_sub2_report(replaced_by: Value) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blinded_names_the_replacement_of_a_revoked_claimed_technique() {
-    let report = blinded_after_retiring_sub2("gecko_test_blinded_revoked_claim", |objects| {
-        object_mut(objects, structure::SUB2_STIX_ID)["revoked"] = json!(true);
-        objects.push(json!({
-            "type": "relationship",
-            "id": "relationship--5e000000-0000-4000-8000-000000000100",
-            "relationship_type": "revoked-by",
-            "source_ref": structure::SUB2_STIX_ID,
-            "target_ref": structure::SUB1_STIX_ID,
-        }));
-    })
-    .await;
+    let report =
+        blinded_after_retiring_sub2("gecko_test_blinded_revoked_claim", revoke_sub2_for_sub1).await;
     assert_eq!(
         report,
         retired_sub2_report(json!(structure::SUB1_ATTACK_ID))
@@ -3160,11 +3163,11 @@ async fn a_promotion_and_a_revision_name_the_ending_and_keep_the_assumptions() {
     );
 }
 
-/// catches: a revision that reads a claim or verdict its actor may not see, or one already
-/// ended, before refusing it, so that its refusal says more than "no current claim"; or
-/// one that still refuses it once the ending is withdrawn.
+/// catches: a revision that says more than "no claim" of a belief its actor may not see,
+/// ended or not; one that calls a belief with an ending absent, whether the ending has taken
+/// effect or not, or that writes anyway; and one still refused once the ending is withdrawn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_revision_finds_only_a_visible_target_with_no_ending_in_force() {
+async fn a_revision_finds_only_a_visible_target_and_is_refused_by_its_ending() {
     let rig = Rig::new("gecko_test_detect_revise_target", &[LOGIC_ID]).await;
     let (store, edges) = detect_store(&rig.test_db);
     let ledger = ledger(&rig.test_db);
@@ -3215,23 +3218,88 @@ async fn a_revision_finds_only_a_visible_target_with_no_ending_in_force() {
     assert_absent(&other, "another actor's").await;
 
     let owner = run_ctx(LOGIC_ID);
-    let mut endings = vec![];
-    for id in [&claim, &verdict] {
-        let ended = ledger.end(&owner, end_of(id, None)).await;
-        endings.push(ended.expect("retract it").edge);
-    }
-    assert_absent(&owner, "already ended").await;
+    let to_come = owner.occurred_at + chrono::TimeDelta::hours(1);
+    for effective_at in [None, Some(to_come)] {
+        let mut endings = vec![];
+        for id in [&claim, &verdict] {
+            let end = EndRequest {
+                effective_at,
+                ..end_of(id, None)
+            };
+            endings.push(ledger.end(&owner, end).await.expect("end it").edge);
+        }
+        let beliefs = belief_count(&*store).await;
+        let refusals = [
+            promote(&owner).await.expect_err("the claim has an ending"),
+            revise(&owner).await.expect_err("the verdict has an ending"),
+        ];
+        for ((refused, id), edge) in refusals.iter().zip([&claim, &verdict]).zip(&endings) {
+            let by_its_ending = EndedBelief {
+                id: id.clone(),
+                state: EndedState::Retracted,
+                edge: Some(edge.clone()),
+            };
+            assert!(
+                matches!(refused, DetectError::Epistemic(EpistemicError::Refused {
+                    field: "id", ended: Some(ended), ..
+                }) if *ended == by_its_ending),
+                "{effective_at:?}: {refused:?}"
+            );
+        }
+        assert_absent(&other, "another actor's, with an ending").await;
+        assert_eq!(belief_count(&*store).await, beliefs, "{effective_at:?}");
 
-    for ending in endings {
-        ledger
-            .withdraw(&owner, &ending.0, Some("it was right"))
-            .await
-            .expect("withdraw the ending");
+        for ending in endings {
+            ledger
+                .withdraw(&owner, &ending.0, Some("it was right"))
+                .await
+                .expect("withdraw the ending");
+        }
     }
     let promoted = promote(&owner).await.expect("promote the restored claim");
     assert_eq!(promoted.replaced, claim.0);
     let revised = revise(&owner).await.expect("revise the restored verdict");
     assert_eq!(revised.replaced, verdict.0);
+}
+
+/// catches: an ending reported before a retired technique, which sends the caller to a
+/// withdrawal that does not help; and advice to end a claim that has an ending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retired_technique_is_reported_before_the_claims_ending() {
+    let test_db = TestDb::new("gecko_test_detect_retired_and_ended");
+    let cb = structure_bridge(&test_db).await;
+    let claimed = call(
+        &cb,
+        "claim",
+        json!({ "logic_id": LOGIC_ID, "technique_id": structure::SUB2_ATTACK_ID,
+                "method": "external-tool", "confidence": 0.9 }),
+    )
+    .expect("claim");
+    let claim = MemId::new(claimed["belief_id"].as_str().unwrap());
+    let owner = run_ctx(LOGIC_ID);
+    let to_come = EndRequest {
+        effective_at: Some(owner.occurred_at + chrono::TimeDelta::hours(1)),
+        ..end_of(&claim, None)
+    };
+    ledger(&test_db).end(&owner, to_come).await.expect("end it");
+    let mut bundle: Value = serde_json::from_str(&structure::fixture_json()).expect("fixture json");
+    revoke_sub2_for_sub1(bundle["objects"].as_array_mut().expect("objects"));
+    resync_attack(&test_db, &bundle.to_string()).await;
+
+    let err = call(
+        &cb,
+        "promote_claim",
+        json!({ "belief_id": claim.0, "method": "human-assertion", "confidence": 1.0,
+                "reason": "tested" }),
+    )
+    .expect_err("its technique is retired");
+    assert!(err.contains(structure::SUB1_ATTACK_ID), "{err}");
+    assert!(
+        err.ends_with(
+            "claim a live replacement and end this claim, unless it already has an ending"
+        ),
+        "{err}"
+    );
 }
 
 /// catches: an agent's claim whose method is not decided by its evidence, or one that

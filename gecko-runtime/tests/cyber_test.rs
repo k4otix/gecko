@@ -1663,10 +1663,11 @@ mod detection_reads {
     use chrono::{DateTime, Utc};
     use gecko_runtime::{
         Audience, ClaimOpts, DetectionOpts, DetectionOutcome, DetectionVerdict, DetectionsOutcome,
-        DispositionOpts, EndReason, Method, PrecisionWindow, PromoteClaimOpts, ProvenanceSource,
-        RuleStatus,
+        DispositionOpts, EndOpts, EndReason, Method, PrecisionWindow, PromoteClaimOpts,
+        ProvenanceSource, RuleStatus, ScheduledEnding,
     };
 
+    use super::common::withdraw_opts;
     use super::*;
 
     const POWERSHELL: &str = "detections/encoded_powershell";
@@ -2013,6 +2014,94 @@ mod detection_reads {
         let d = detail(&db, POWERSHELL, at(None, Some(before))).await;
         assert_eq!(d.detail.claims.len(), 1);
         assert!(d.detail.ended_claims.is_empty());
+    }
+
+    /// Ends `id` at `effective_at`, and returns the ending as the reads show it to come.
+    async fn end_at(db: &Database, id: &str, effective_at: DateTime<Utc>) -> ScheduledEnding {
+        let opts = EndOpts {
+            effective_at: Some(effective_at),
+            ..end_opts(id)
+        };
+        let ended = session(db).end(opts).await.expect("end");
+        ScheduledEnding {
+            edge_id: ended.edge_id,
+            effective_at: ended.effective_at.expect("it held until then"),
+        }
+    }
+
+    /// The endings of the one claim and the one verdict of [`POWERSHELL`] that hold at `opts`.
+    async fn endings(db: &Database, opts: DetectionOpts) -> [Option<ScheduledEnding>; 2] {
+        let d = detail(db, POWERSHELL, opts).await.detail;
+        assert_eq!((d.claims.len(), d.dispositions.len()), (1, 1), "{d:?}");
+        [d.claims[0].ending.clone(), d.dispositions[0].ending.clone()]
+    }
+
+    /// catches: an ending read by what is known now under `known_at`, or shown after its
+    /// withdrawal, now or by `known_at`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_claim_and_a_verdict_show_an_ending_to_come() {
+        let name = unique("gecko_cyber_det_to_come");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, false).await;
+        let claimed = claim(&db, POWERSHELL).await;
+        let verdict = verdict(&db, POWERSHELL, DetectionVerdict::TruePositive).await;
+        pause().await;
+        let before = Utc::now();
+        pause().await;
+        let later = Utc::now() + chrono::TimeDelta::hours(1);
+        let ends = [
+            end_at(&db, &claimed, later).await,
+            end_at(&db, &verdict, later).await,
+        ];
+        pause().await;
+        let between = Utc::now();
+        pause().await;
+        let both = ends.clone().map(Some);
+        assert_eq!(endings(&db, DetectionOpts::default()).await, both);
+
+        for end in &ends {
+            let undo = session(&db).withdraw(withdraw_opts(&end.edge_id)).await;
+            undo.expect("withdraw the ending");
+        }
+        pause().await;
+        let after = Utc::now();
+        let none = [None, None];
+        assert_eq!(endings(&db, DetectionOpts::default()).await, none);
+        assert_eq!(endings(&db, at(None, Some(before))).await, none, "before");
+        assert_eq!(endings(&db, at(None, Some(between))).await, both, "between");
+        assert_eq!(endings(&db, at(None, Some(after))).await, none, "after");
+    }
+
+    /// catches: endings filtered by the clock instead of the point.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn as_of_before_an_ending_took_effect_shows_it() {
+        let name = unique("gecko_cyber_det_took_effect");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, false).await;
+        let claimed = claim(&db, POWERSHELL).await;
+        let verdict = verdict(&db, POWERSHELL, DetectionVerdict::TruePositive).await;
+        pause().await;
+        let held = Utc::now();
+        pause().await;
+        let passed = Utc::now();
+        pause().await;
+        let ends = [
+            end_at(&db, &claimed, passed).await,
+            end_at(&db, &verdict, passed).await,
+        ];
+
+        assert_eq!(
+            endings(&db, at(Some(held), None)).await,
+            ends.map(Some),
+            "by what is known now"
+        );
+        assert_eq!(
+            endings(&db, at(Some(held), Some(held))).await,
+            [None, None],
+            "by what was known then"
+        );
     }
 
     /// Closes the open world-time window of `belief` at `at`, as a claim with a

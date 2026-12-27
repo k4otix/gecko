@@ -978,6 +978,84 @@ async fn revise_disposition_route_round_trip() {
     assert_ne!(body["belief_id"], old, "{body}");
 }
 
+/// catches: a refusal on the ledger's `id`, which the body does not have; a `404` for a claim
+/// or verdict that has an ending; details without the ending's edge; and a stale promotion
+/// that does not say what replaced the claim.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_revision_names_the_ending_over_http() {
+    let db = seeded().await;
+    let claim = claim_by(&db.0, "external-tool").await;
+    let replaced = claim_by(&db.0, "external-tool").await;
+    let (status, verdict) = cyber(
+        Method::POST,
+        &db.0,
+        "disposition",
+        Some(json!({
+            "logic_id": PROMOTE_LOGIC,
+            "verdict": "false-positive",
+            "method": "external-tool",
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{verdict}");
+    let verdict = verdict["belief_id"].as_str().expect("belief id");
+    let to_come = chrono::Utc::now() + chrono::TimeDelta::hours(1);
+    let end = async |id: &str| {
+        let (status, ended) = send(
+            state_with(cyber_runtime(), ServerConfig::default()),
+            Method::POST,
+            &format!("/api/v1/db/{}/memory/end?id={id}", db.0),
+            Some(json!({ "effective_at": to_come, "reason": "the rule is being replaced" })),
+        )
+        .await;
+        assert_eq!(status, 200, "{ended}");
+        ended["edge_id"].clone()
+    };
+    let claim_edge = end(&claim).await;
+    let verdict_edge = end(verdict).await;
+    let promote = |id: &str| promote_body(id, "external-tool");
+    let (status, promoted) = cyber(
+        Method::POST,
+        &db.0,
+        "claim/promote",
+        Some(promote(&replaced)),
+    )
+    .await;
+    assert_eq!(status, 200, "{promoted}");
+
+    let revise = json!({
+        "belief_id": verdict,
+        "verdict": "true-positive",
+        "method": "external-tool",
+        "reason": "the analyst reopened the alert",
+    });
+    let cases = [
+        (
+            "claim/promote",
+            promote(&claim),
+            json!({ "id": claim, "state": "retracted", "edge_id": claim_edge }),
+        ),
+        (
+            "disposition/revise",
+            revise,
+            json!({ "id": verdict, "state": "retracted", "edge_id": verdict_edge }),
+        ),
+        (
+            "claim/promote",
+            promote(&replaced),
+            json!({ "id": replaced, "state": "superseded", "successor": promoted["belief_id"],
+                    "edge_id": promoted["edge_id"] }),
+        ),
+    ];
+    for (route, body, details) in cases {
+        let (status, body) = cyber(Method::POST, &db.0, route, Some(body)).await;
+        assert_eq!(status, 400, "{route}: {body}");
+        assert_eq!(body["error"]["code"], "INVALID_INPUT", "{route}: {body}");
+        assert_eq!(body["error"]["field"], "belief_id", "{route}: {body}");
+        assert_eq!(body["error"]["details"], details, "{route}: {body}");
+    }
+}
+
 /// Each revision of a verdict that rests on a mapping rests on it too, so ending
 /// the mapping still flags the verdict that holds.
 #[tokio::test(flavor = "multi_thread")]

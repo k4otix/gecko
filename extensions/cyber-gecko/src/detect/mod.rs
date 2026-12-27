@@ -112,7 +112,7 @@ use telemetry::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use gecko_extension_api::ledger::clauses::{holds, in_force};
+use gecko_extension_api::ledger::clauses::holds;
 use gecko_extension_api::ledger::{
     ActorClass, Audience, Draft, EdgedEnd, EndRequest, Ended, LedgerEdgeWriter, Method, Tier,
 };
@@ -583,12 +583,13 @@ pub async fn claim(
     })
 }
 
-/// Revises the current detection claim `belief_id` that the caller may see: ends it with
+/// Revises the detection claim `belief_id` that the caller may see: ends it with
 /// a successor on the claim's own logic and technique, at the request's method,
 /// confidence and visibility. The successor keeps the claim's visible assumptions and
 /// restates the same claim, so ending it reports what depends on the claim. Refuses when
-/// the belief is absent, hidden from the caller, or not a claim, and when its technique
-/// is no longer live; a retired technique is never swapped for another with its id.
+/// the belief is absent, hidden from the caller, or not a claim; when its technique is no
+/// longer live, since a retired one is never swapped for another with its id; and then, by
+/// the ledger, when it has an ending in force, also one still to come.
 pub async fn promote_claim(
     graph: &dyn GraphReader,
     edges: &dyn LedgerEdgeWriter,
@@ -622,7 +623,7 @@ pub async fn promote_claim(
                 retired_technique_message(
                     &shown,
                     &replacements,
-                    "claim a live replacement and end this claim instead",
+                    "claim a live replacement and end this claim, unless it already has an ending",
                 )
             };
             return Err(DetectError::RetiredTechnique {
@@ -712,10 +713,11 @@ pub async fn disposition(
     })
 }
 
-/// Revises the current verdict `belief_id` that the caller may see: ends it with a
+/// Revises the verdict `belief_id` that the caller may see: ends it with a
 /// successor on the verdict's own logic, which also rests on each assumption of the old
 /// verdict that the caller may see. Refuses when the belief is absent, hidden from the
-/// caller, or not a verdict. A revision to the same verdict is allowed.
+/// caller, or not a verdict, and, by the ledger, when it has an ending in force, also one
+/// still to come. A revision to the same verdict is allowed.
 pub async fn revise_disposition(
     graph: &dyn GraphReader,
     edges: &dyn LedgerEdgeWriter,
@@ -1058,8 +1060,8 @@ fn claim_facts(row: &Value) -> ClaimFacts {
     }
 }
 
-/// The `technique-detection` edge of the claim `belief_id` that no ending in force ends
-/// and `actor` may see: its logic and technique, and the technique's facts. No edge is
+/// The `technique-detection` edge of the claim `belief_id` that `actor` may see, whether or
+/// not it has an ending, which is the ledger's to refuse: its logic and technique, and the technique's facts. No edge is
 /// `NotFound`; more than one is `Malformed`, since `claim` writes exactly one.
 async fn claim_edge(
     graph: &dyn GraphReader,
@@ -1071,7 +1073,6 @@ async fn claim_edge(
             &format!(
                 "given $bid: string, $actor: string; \
                  match $b isa belief, has concept-id $bc; $bc == $bid; \
-                       not {{ $be isa ending, links (ended: $b); {} }}; \
                        technique-detection (detecting-logic: $d, detected-technique: $t, \
                                             detection-claim: $b); \
                        {} \
@@ -1079,7 +1080,6 @@ async fn claim_edge(
                          \"technique\": $t.attack-id, \"retired\": $t.retired-attack-id, \
                          \"revoked\": $t.revoked, \"deprecated\": $t.deprecated, \
                          \"retired_at\": $t.retired-at }};",
-                in_force("$be"),
                 visible_to_actor("$b", "c", "actor")
             ),
             &["bid".into(), "actor".into()],
@@ -1094,7 +1094,7 @@ async fn claim_edge(
         "claim",
         belief_id,
         "technique-detection",
-        "no current detection claim '{belief_id}': the belief is absent, not visible to \
+        "no detection claim '{belief_id}': the belief is absent, not visible to \
          this actor, or not a detection claim",
     )?;
     let key = ClaimKey {
@@ -1128,8 +1128,8 @@ fn one_edge_row<'a>(
     }
 }
 
-/// The detecting logic of the verdict `belief_id` that no ending in force ends and
-/// `actor` may see, from its `alert-disposition` edge. The edge's verdict must be a known one.
+/// The detecting logic of the verdict `belief_id` that `actor` may see, whether or not it
+/// has an ending, which is the ledger's to refuse, from its `alert-disposition` edge. The edge's verdict must be a known one.
 async fn disposition_logic(
     graph: &dyn GraphReader,
     actor: &ActorId,
@@ -1140,13 +1140,11 @@ async fn disposition_logic(
             &format!(
                 "given $bid: string, $actor: string; \
                  match $b isa belief, has concept-id $bc; $bc == $bid; \
-                       not {{ $be isa ending, links (ended: $b); {} }}; \
                        $d isa alert-disposition, \
                          links (dispositioned-logic: $l, disposition-belief: $b), \
                          has detection-verdict $v; \
                        {} \
                  fetch {{ \"concept_id\": $l.concept-id, \"verdict\": $v }};",
-                in_force("$be"),
                 visible_to_actor("$b", "c", "actor")
             ),
             &["bid".into(), "actor".into()],
@@ -1161,7 +1159,7 @@ async fn disposition_logic(
         "disposition",
         belief_id,
         "alert-disposition",
-        "no current disposition '{belief_id}': the belief is absent, not visible to this \
+        "no disposition '{belief_id}': the belief is absent, not visible to this \
          actor, or not a disposition",
     )?;
     let verdict = field(row, "verdict")?;
