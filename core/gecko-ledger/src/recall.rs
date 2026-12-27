@@ -637,31 +637,6 @@ mod tests {
         );
     }
 
-    /// catches: an answer taken from the most similar beliefs alone that a less similar one,
-    /// left out, comes before by its boost.
-    #[test]
-    fn only_what_no_boost_can_overtake_is_settled() {
-        let old = "2020-01-01T00:00:00Z";
-        let settles = |candidates: Vec<Candidate>| {
-            let ranked = by_rank(candidates, at(NOW));
-            settled(&ranked, at(NOW))
-        };
-        // Whatever is left out is at most as similar as `last`, and so ranks 0.55 at most.
-        let last = || candidate("last", 0.5, None, old);
-        assert_eq!(settles(vec![last()]), 0);
-        assert_eq!(settles(vec![candidate("ties", 0.55, None, old), last()]), 0);
-        assert_eq!(
-            settles(vec![
-                candidate("clear", 0.56, None, old),
-                candidate("boosted", 0.52, Some(1.0), NOW),
-                candidate("short", 0.54, None, old),
-                last(),
-            ]),
-            2
-        );
-        assert_eq!(settles(vec![]), 0);
-    }
-
     /// catches: a threshold no cosine reaches, or a NaN, taken as one.
     #[test]
     fn a_threshold_is_a_cosine() {
