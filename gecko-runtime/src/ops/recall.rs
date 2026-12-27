@@ -1,5 +1,5 @@
 //! `Database::recall`: a direct, host-stamped recall over the database's memory,
-//! by text through TypeDB's vector search or as of a past time against the graph.
+//! by text (similarity, words and identifiers) or as of a past time against the graph.
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;

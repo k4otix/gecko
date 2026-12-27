@@ -47,7 +47,7 @@ granted by a scope of its host name:
 | `mem.withdraw(id, reason)` | `mem:withdraw` | `{ edge_id, kind, restored, ended_successor, undermined, undermined_more }` |
 | `mem.contest(claims)` | `mem:contest` | `{ anomaly, edge_id }` |
 | `mem.restsOn(resting, assumptions)` | `mem:rests_on` | `{ resting, edges: [{ edge_id, assumption }] }` |
-| `mem.recall(query, { maxChunks, asOf, knownAt, minTier, edgeKind, excludeContested })` | `mem:recall` | `[{ id, text, score }]` |
+| `mem.recall(query, { maxChunks, asOf, knownAt, minTier, edgeKind, excludeContested })` | `mem:recall` | `[{ id, text, score, matched_identifiers }]` |
 | `mem.observations()` | `mem:observations` | `[{ id, extension, function, outcome }]` |
 
 - **Arguments.** Only the first one is needed, and `restsOn` needs both. `successor` is a new

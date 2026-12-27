@@ -18,7 +18,8 @@ was explicitly granted.
 The `mem.*` namespace is ergonomic sugar over the host memory bridge:
 
 - `mem.recall(query, { maxChunks })` returns an array of prior beliefs
-  (`{ id, text, score }`) most relevant to `query`, seeded by the semantic index.
+  (`{ id, text, score, matched_identifiers }`) most relevant to `query`: by similarity
+  when semantic recall is enabled, and by the words and identifiers they share with it.
 - `mem.assert(text, evidenceIds)` records a new **belief** derived from that
   evidence and returns its `{ id }`. Because the recall and the assert run in the
   **same** doc-run, GECKO links the new belief to the recall it was built from — you

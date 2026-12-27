@@ -327,7 +327,7 @@ A repeated declaration therefore records no second affirmation. An edge an agent
 
 ### 4.10 `recall`
 
-Reads as in 5.10. It then records, for the returned beliefs only, one retrieval event with a `surfaced` edge to each, and remembers them in the run's scratch. It does not move the head. A recall as of a past time that is asked outside a session, as over HTTP, belongs to no run: it is a read, which records nothing and takes no lock. One in a session or a playbook is recorded like any other.
+Reads as in 5.10. It then records, for the returned beliefs only, one retrieval event with a `surfaced` edge to each, and remembers them in the run's scratch. The event's method is `hybrid` for a present-time recall with an embedder and `typed` for any other. An edge carries the similarity, and none for a belief that has none. It does not move the head. A recall as of a past time that is asked outside a session, as over HTTP, belongs to no run: it is a read, which records nothing and takes no lock. One in a session or a playbook is recorded like any other.
 
 ## 5 Reads
 
@@ -428,13 +428,19 @@ A row's recorded window is the stretch between its boundaries, the last one unbo
 
 ### 5.10 Recall rank
 
-Present-time recall considers the beliefs that hold at the run's time, are visible to the actor, and have an embedding by the configured model.
+Present-time recall considers the beliefs that hold at the run's time and are visible to the actor. With an embedder, one is a candidate if its similarity to the text, by the configured model, is at least the floor, or if its text contains an identifier of the recall's text; the second needs no embedding. Without an embedder every one is a candidate.
 
-    age    =  hours from created(b) to the run's time, or 0 if negative
-    boost  =  0.05 · clamp( (1 + (confidence or 0.5)) · 0.5^(age / 168) / 2,  0, 1 )
-    rank   =  similarity + boost
+    age     =  hours from created(b) to the run's time, or 0 if negative
+    boost   =  0.05 · clamp( (1 + (confidence or 0.5)) · 0.5^(age / 168) / 2,  0, 1 )
+    words   =  the share of the recall's distinct words that the belief's text contains, 0 if it has none
+    ids     =  the share of the recall's distinct identifiers that the belief's text contains, 0 if it has none
+    rank    =  similarity + boost + 0.1 · words + 0.1 · ids
 
-Order: rank, then similarity, both descending, then id ascending. The reported score is the similarity. Without a vector index the order is by boost, then id, over all beliefs that hold and are visible, and the reported score is 0. Recall as of a past time uses `believed-at` or `believed-as-of`, orders by `valid_from` descending, then id, and never searches by similarity. The rank is computed outside the database.
+A candidate without an embedding by the configured model takes max(floor, 0) in place of a similarity, and 0 without an embedder. Order: rank, then similarity, none counting as 0, both descending, then id ascending. The reported score is the similarity, or 0 without one. Recall as of a past time uses `believed-at` or `believed-as-of`, orders by `valid_from` descending, then id, and never looks at the text.
+
+An identifier is a name with a digit, with one of `_ / # : . @ \` between word characters, or with a lowercase letter directly before a capital; or a number of three digits or more that is not a year from 1900 to 2099. A text contains it where neither end adjoins a further ASCII letter, digit or `_`. Case does not matter, and the first 64 words and the first 64 identifiers of the recall's text count. The code that finds both is `lexical.rs` in the ledger.
+
+The rank is computed outside the database.
 
 ### 5.11 Watermark
 
@@ -474,7 +480,7 @@ The run's facts, its actor class among them, and what it wrote that the reader m
 | N6 | A withdrawal changes no read as of a time before it. | the case of P3 for withdrawals | model check N6 |
 | N7 | An agent's withdrawal changes neither whether a belief above its cap holds nor what it rests on. | 4.7 rules 3 to 5 | model check N7 |
 | N8 | An agent's `external-tool` belief directly cites an `ok` observation. | 3.2 | model check N8 |
-| N9 | A belief whose ending is withdrawn holds, at every `t`, exactly as before that ending; in vector recall once it is embedded. | `holds` is computed from edges in force | model check N9; crate test for vector recall |
+| N9 | A belief whose ending is withdrawn holds, at every `t`, exactly as before that ending; in recall by similarity once it is embedded, and by an identifier at once. | `holds` is computed from edges in force | model check N9; crate test for vector recall |
 | N10 | An agent never withdraws an edge a human wrote. | 4.7 rule 3 | model check N10 |
 
 N3 is section 7.
