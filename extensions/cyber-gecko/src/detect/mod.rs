@@ -1316,15 +1316,7 @@ async fn require_judgeable(graph: &dyn GraphReader) -> Result<(), DetectError> {
                 .into(),
         });
     }
-    let strategies = read(
-        graph,
-        "match strategy-detects (strategy: $s, technique: $t); limit 1; \
-         fetch { \"id\": $s.concept-id };",
-        &[],
-        &[],
-    )
-    .await?;
-    if strategies.is_empty() {
+    if !has_detection_strategies(graph).await? {
         return Err(DetectError::NotJudgeable {
             resource: "attack-detection-strategies".into(),
             message: "no current ATT&CK detection data: the graph holds no detection strategies \
@@ -1334,6 +1326,19 @@ async fn require_judgeable(graph: &dyn GraphReader) -> Result<(), DetectError> {
         });
     }
     Ok(())
+}
+
+/// Whether any detection strategy is stored: ATT&CK has them from v18 on.
+async fn has_detection_strategies(graph: &dyn GraphReader) -> Result<bool, DetectError> {
+    let strategies = read(
+        graph,
+        "match strategy-detects (strategy: $s, technique: $t); limit 1; \
+         fetch { \"id\": $s.concept-id };",
+        &[],
+        &[],
+    )
+    .await?;
+    Ok(!strategies.is_empty())
 }
 
 /// The `blind_platforms` entries for the blind `platform`: one per listed analytic

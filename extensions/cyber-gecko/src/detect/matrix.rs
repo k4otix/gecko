@@ -10,7 +10,7 @@ use gecko_extension_api::ledger::Tier;
 use gecko_extension_api::{ActorId, BitemporalPoint, GraphReader};
 use serde_json::Value;
 
-use super::claims::point_claims;
+use super::claims::{PointClaim, point_claims};
 use super::overlay;
 use super::telemetry::{self, PlatformStatus, strings};
 use super::{
@@ -53,14 +53,8 @@ pub async fn matrix(
     }
     let mut skeleton = skeleton(graph, platform).await?;
     let declared = telemetry::declared_platforms(graph).await?;
-    let mut notes = Vec::new();
     if let Some(p) = platform {
         check_platform(p, &declared, &skeleton.attack_platforms)?;
-        if !declared.is_empty() && !declared.contains(p) {
-            notes.push(format!(
-                "no sensor file declares platform '{p}', so claimed techniques on it are unassessed"
-            ));
-        }
     }
     let target = match req.overlay.as_deref() {
         Some(id) => Some(overlay::resolve_overlay(graph, id).await?),
@@ -73,27 +67,8 @@ pub async fn matrix(
         .cloned()
         .collect();
 
-    // Claims on live cells, by cell; claims on techniques that are not live.
-    let mut by_cell: BTreeMap<String, BTreeMap<String, ClaimCell>> = BTreeMap::new();
-    let mut retired_claims = BTreeMap::new();
-    for c in claims {
-        if !c.live {
-            retired_claims.insert(
-                c.cell.belief_id.clone(),
-                RetiredClaim {
-                    belief_id: c.cell.belief_id,
-                    logic_id: c.cell.logic_id,
-                    technique_concept_id: c.technique,
-                    retired_attack_id: c.retired_attack_id,
-                },
-            );
-        } else if skeleton.cells.contains_key(&c.technique) {
-            by_cell
-                .entry(c.technique)
-                .or_default()
-                .insert(c.cell.belief_id.clone(), c.cell);
-        }
-    }
+    let (mut by_cell, retired_claims) = by_technique(claims);
+    by_cell.retain(|technique, _| skeleton.cells.contains_key(technique));
 
     let pairs: BTreeSet<Pair> = by_cell
         .keys()
@@ -105,8 +80,6 @@ pub async fn matrix(
         let Some(cell) = skeleton.cells.get_mut(&technique) else {
             continue;
         };
-        let mut claims: Vec<ClaimCell> = claims.into_values().collect();
-        claims.sort_by(claim_order);
         let statuses: Vec<PlatformStatus> = evaluation
             .iter()
             .map(|p| {
@@ -155,17 +128,13 @@ pub async fn matrix(
             .flat_map(|r| std::iter::once(&r.technique).chain(&r.sub_techniques));
         tactic.counts = count(column.filter_map(|id| skeleton.cells.get(id)));
     }
-    let retired_claims: Vec<RetiredClaim> = retired_claims.into_values().collect();
     let totals = MatrixTotals {
         counts: count(skeleton.cells.values()),
         claims_on_retired_techniques: retired_claims.len() as u64,
     };
 
-    if skeleton.cells.is_empty() && skeleton.attack_platforms.is_empty() {
-        notes.insert(0, NO_ATTACK.to_string());
-    } else if declared.is_empty() {
-        notes.insert(0, NO_SENSOR_FILE.to_string());
-    }
+    let no_attack = skeleton.cells.is_empty() && skeleton.attack_platforms.is_empty();
+    let notes = coverage_notes(no_attack.then_some(NO_ATTACK), &declared, platform);
 
     Ok(Matrix {
         basis: MatrixBasis {
@@ -186,9 +155,70 @@ pub async fn matrix(
     })
 }
 
+/// `claims` by live technique, strongest first, and the claims on techniques that are
+/// not live, by belief id; each belief once.
+pub(super) fn by_technique(
+    claims: Vec<PointClaim>,
+) -> (BTreeMap<String, Vec<ClaimCell>>, Vec<RetiredClaim>) {
+    let mut live: BTreeMap<String, BTreeMap<String, ClaimCell>> = BTreeMap::new();
+    let mut retired: BTreeMap<String, RetiredClaim> = BTreeMap::new();
+    for c in claims {
+        let belief_id = c.cell.belief_id.clone();
+        if c.live {
+            live.entry(c.technique)
+                .or_default()
+                .insert(belief_id, c.cell);
+        } else {
+            retired.insert(
+                belief_id,
+                RetiredClaim {
+                    belief_id: c.cell.belief_id,
+                    logic_id: c.cell.logic_id,
+                    technique_concept_id: c.technique,
+                    retired_attack_id: c.retired_attack_id,
+                },
+            );
+        }
+    }
+    let live = live
+        .into_iter()
+        .map(|(technique, claims)| {
+            let mut claims: Vec<ClaimCell> = claims.into_values().collect();
+            claims.sort_by(claim_order);
+            (technique, claims)
+        })
+        .collect();
+    (live, retired.into_values().collect())
+}
+
+/// What limits a coverage read: `no_attack`, the caller's sentence when no ATT&CK
+/// technique is stored, or else that no sensor file is; and that no sensor file
+/// declares the `platform` read, when one declares any.
+pub(super) fn coverage_notes(
+    no_attack: Option<&str>,
+    declared: &BTreeSet<String>,
+    platform: Option<&str>,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(note) = no_attack {
+        notes.push(note.to_string());
+    } else if declared.is_empty() {
+        notes.push(NO_SENSOR_FILE.to_string());
+    }
+    if let Some(p) = platform
+        && !declared.is_empty()
+        && !declared.contains(p)
+    {
+        notes.push(format!(
+            "no sensor file declares platform '{p}', so claimed techniques on it are unassessed"
+        ));
+    }
+    notes
+}
+
 /// Accepts a platform a monitored environment declares or a live technique runs
 /// on; otherwise refuses it, naming the spelling that matches ignoring case.
-fn check_platform(
+pub(super) fn check_platform(
     p: &str,
     declared: &BTreeSet<String>,
     attack: &BTreeSet<String>,
@@ -341,6 +371,66 @@ async fn stored_objects(
     read(graph, &stored_objects_query(), &["st"], &[stix_type]).await
 }
 
+/// A live technique or sub-technique as stored.
+#[derive(Debug, Clone)]
+pub(super) struct LiveTechnique {
+    pub(super) concept_id: String,
+    pub(super) attack_id: Option<String>,
+    pub(super) name: Option<String>,
+    /// The platforms ATT&CK lists for it.
+    pub(super) platforms: BTreeSet<String>,
+}
+
+/// Every live technique, once each.
+pub(super) async fn live_techniques(
+    graph: &dyn GraphReader,
+) -> Result<Vec<LiveTechnique>, DetectError> {
+    read_all(
+        graph,
+        format!(
+            "match $t isa attack-pattern, has concept-id $c; {} \
+             fetch {{ \"concept_id\": $c, \"attack_id\": $t.attack-id, \"name\": $t.title, \
+                     \"platforms\": [ $t.platform ] }};",
+            live("t")
+        ),
+    )
+    .await?
+    .iter()
+    .map(|row| {
+        Ok(LiveTechnique {
+            concept_id: field(row, "concept_id")?,
+            attack_id: opt_str(row, "attack_id"),
+            name: opt_str(row, "name"),
+            platforms: strings(row, "platforms")
+                .map_err(DetectError::Malformed)?
+                .into_iter()
+                .collect(),
+        })
+    })
+    .collect()
+}
+
+/// The live `subtechnique-of` pairs, as (sub-technique, parent) concept ids.
+pub(super) async fn live_sub_techniques(
+    graph: &dyn GraphReader,
+) -> Result<Vec<(String, String)>, DetectError> {
+    read_all(
+        graph,
+        format!(
+            "match $s isa attack-pattern, has concept-id $sc; {} \
+                   $p isa attack-pattern, has concept-id $pc; {} \
+                   subtechnique-of (subtechnique: $s, parent: $p); \
+             fetch {{ \"sub\": $sc, \"parent\": $pc }};",
+            live("s"),
+            live("p")
+        ),
+    )
+    .await?
+    .iter()
+    .map(|row| Ok((field(row, "sub")?, field(row, "parent")?)))
+    .collect()
+}
+
 struct TacticRow {
     concept_id: String,
     stix_id: Option<String>,
@@ -368,16 +458,7 @@ pub(crate) async fn skeleton(
         ),
     )
     .await?;
-    let technique_rows = read_all(
-        graph,
-        format!(
-            "match $t isa attack-pattern, has concept-id $c; {} \
-             fetch {{ \"concept_id\": $c, \"attack_id\": $t.attack-id, \"name\": $t.title, \
-                     \"platforms\": [ $t.platform ] }};",
-            live("t")
-        ),
-    )
-    .await?;
+    let techniques = live_techniques(graph).await?;
     let technique_tactic_rows = read_all(
         graph,
         format!(
@@ -390,18 +471,7 @@ pub(crate) async fn skeleton(
         ),
     )
     .await?;
-    let sub_rows = read_all(
-        graph,
-        format!(
-            "match $s isa attack-pattern, has concept-id $sc; {} \
-                   $p isa attack-pattern, has concept-id $pc; {} \
-                   subtechnique-of (subtechnique: $s, parent: $p); \
-             fetch {{ \"sub\": $sc, \"parent\": $pc }};",
-            live("s"),
-            live("p")
-        ),
-    )
-    .await?;
+    let sub_techniques = live_sub_techniques(graph).await?;
 
     // Matrices by external id, then concept id.
     let mut matrices = Vec::new();
@@ -482,19 +552,17 @@ pub(crate) async fn skeleton(
     // Cells: every live technique on the platform.
     let mut attack_platforms = BTreeSet::new();
     let mut cells = BTreeMap::new();
-    for row in &technique_rows {
-        let platforms = strings(row, "platforms").map_err(DetectError::Malformed)?;
-        attack_platforms.extend(platforms.iter().cloned());
-        if platform.is_some_and(|p| !platforms.iter().any(|q| q == p)) {
+    for t in techniques {
+        attack_platforms.extend(t.platforms.iter().cloned());
+        if platform.is_some_and(|p| !t.platforms.contains(p)) {
             continue;
         }
-        let concept_id = field(row, "concept_id")?;
         cells.insert(
-            concept_id.clone(),
+            t.concept_id.clone(),
             MatrixCell {
-                concept_id,
-                attack_id: opt_str(row, "attack_id"),
-                name: opt_str(row, "name"),
+                concept_id: t.concept_id,
+                attack_id: t.attack_id,
+                name: t.name,
                 parent: None,
                 sub_techniques: Vec::new(),
                 tactics: Vec::new(),
@@ -508,8 +576,7 @@ pub(crate) async fn skeleton(
             },
         );
     }
-    for row in &sub_rows {
-        let (sub, parent) = (field(row, "sub")?, field(row, "parent")?);
+    for (sub, parent) in sub_techniques {
         if cells.contains_key(&parent)
             && let Some(cell) = cells.get_mut(&sub)
         {
