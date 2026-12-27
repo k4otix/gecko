@@ -10,8 +10,8 @@ use gecko_runtime::{
     ActiveClaim, AnalyticReport, ConceptDoc, DetectionBasis, DetectionDetail, DetectionOutcome,
     DetectionRow, DetectionsOutcome, Disposition, EndReason, EndedClaim, PlatformCheckStatus,
     PlatformTelemetry, RequirementMet, RequirementReport, RuleClaimCell, RulePrecision, RuleStatus,
-    RuleSummary, SensorRef, TechniqueBrief, TechniqueRef, TechniqueTelemetry, TierCounts,
-    VerdictCounts,
+    RuleSummary, ScheduledEnding, SensorRef, TechniqueBrief, TechniqueRef, TechniqueTelemetry,
+    TierCounts, VerdictCounts,
 };
 use gecko_runtime::{
     ActorClass, AssertOutcome, AssumptionView, Audience, BeliefCard, BeliefCardView,
@@ -1264,6 +1264,11 @@ fn detections_fixtures(add: &mut impl FnMut(&'static str, Value)) {
         replaced_by: Some("T1059.001".into()),
     };
     add("TechniqueRef", v(dead.clone()));
+    let ending = ScheduledEnding {
+        edge_id: "mem/edge/2".into(),
+        effective_at: at("2027-01-01T00:00:00Z"),
+    };
+    add("ScheduledEnding", v(ending.clone()));
     let active = ActiveClaim {
         belief_id: "mem/bel/1".into(),
         technique: technique.clone(),
@@ -1274,9 +1279,11 @@ fn detections_fixtures(add: &mut impl FnMut(&'static str, Value)) {
         method: Method::HumanAssertion,
         run_id: Some("run-1".into()),
         valid_from: at("2026-12-01T00:00:00Z"),
+        ending: Some(ending.clone()),
     };
     add("ActiveClaim", v(active.clone()));
     let bare_active = ActiveClaim {
+        ending: None,
         confidence: None,
         visibility: Audience::Private,
         run_id: None,
@@ -1387,11 +1394,13 @@ fn detections_fixtures(add: &mut impl FnMut(&'static str, Value)) {
         owners: strings(&["alice"]),
         run_id: Some("run-3".into()),
         rests_on: strings(&["mem/bel/1"]),
+        ending: Some(ending),
     };
     add("Disposition", v(disposition.clone()));
     add(
         "Disposition",
         v(Disposition {
+            ending: None,
             run_id: None,
             rests_on: vec![],
             ..disposition.clone()

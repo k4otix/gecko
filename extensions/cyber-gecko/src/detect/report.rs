@@ -755,6 +755,16 @@ pub struct TechniqueRef {
     pub replaced_by: Option<String>,
 }
 
+/// The ending of a belief that still holds: it takes effect later than the point read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ScheduledEnding {
+    /// The ending in force, which a withdrawal would name to undo it.
+    pub edge_id: String,
+    /// Until when the belief holds.
+    pub effective_at: DateTime,
+}
+
 /// A claim holding at the point.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -786,6 +796,8 @@ pub struct ActiveClaim {
     pub run_id: Option<String>,
     /// The start of its window.
     pub valid_from: DateTime,
+    /// Its ending in force at the point, which takes effect later; `None` when it has none.
+    pub ending: Option<ScheduledEnding>,
 }
 
 /// A claim that existed at the point and does not hold there.
@@ -848,6 +860,8 @@ pub struct Disposition {
     pub run_id: Option<String>,
     /// The ids of the visible memory items it rests on, sorted.
     pub rests_on: Vec<String>,
+    /// Its ending in force at the point, which takes effect later; `None` when it has none.
+    pub ending: Option<ScheduledEnding>,
 }
 
 /// A (technique, platform) or analytic verdict in a telemetry checklist.

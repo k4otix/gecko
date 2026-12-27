@@ -18,9 +18,9 @@ use super::{
     ActiveClaim, AnalyticReport, CellStatus, DetectError, DetectionBasis, DetectionDetail,
     DetectionVerdict, Detections, Disposition, EndReason, EndedClaim, Pair, PlatformCheckStatus,
     PlatformTelemetry, PrecisionWindow, ReferenceBasis, RequirementMet, RequirementReport,
-    RuleClaimCell, RuleStatus, RuleSummary, SensorRef, TechniqueBrief, TechniqueRef,
-    TechniqueTelemetry, field, is_human_verified, live, live_replacements, method, opt_str,
-    parse_verdict, rule_precision,
+    RuleClaimCell, RuleStatus, RuleSummary, ScheduledEnding, SensorRef, TechniqueBrief,
+    TechniqueRef, TechniqueTelemetry, field, is_human_verified, live, live_replacements, method,
+    opt_str, parse_verdict, rule_precision,
 };
 
 /// The most verdicts a rule's detail lists.
@@ -60,6 +60,18 @@ const BELIEF_FETCH: &str = "\"method\": $b.method, \
                 fetch { \"v\": $ovv }; ], \
      \"runs\": [ match source-link (memory: $b, origin: $sr); $sr isa doc-run, \
                  has run-id $srid; fetch { \"r\": $srid }; ]";
+
+/// The fetch entry of belief `$b`'s endings in force at `point`.
+fn endings_fetch(point: &BitemporalPoint) -> String {
+    format!(
+        "\"endings\": [ match $e isa ending, links (ended: $b); {} \
+                       fetch {{ \"edge_id\": $e.edge-id, \"at\": $e.created-at, \
+                               \"effective_at\": $e.effective-at, \
+                               \"successors\": [ match $e links (successor: $s); \
+                                                 fetch {{ \"id\": $s.concept-id }}; ] }}; ]",
+        in_force(point, "$e", "e")
+    )
+}
 
 /// A read's `given` declarations and values: the point's, the actor's, then extras.
 struct Params {
@@ -253,11 +265,12 @@ pub async fn detection(
             &format!(
                 "{on_logic} {} {} \
                  fetch {{ \"belief_id\": $b.concept-id, \"valid_from\": $b.valid-from, {}, \
-                         \"confidence\": $b.confidence, {} }};",
+                         \"confidence\": $b.confidence, {}, {} }};",
                 holds(point, "$b", "h"),
                 visible_to_actor("$b", "c", "actor"),
                 TECHNIQUE_FETCH,
-                BELIEF_FETCH
+                BELIEF_FETCH,
+                endings_fetch(point)
             ),
         )
         .await?;
@@ -268,19 +281,13 @@ pub async fn detection(
                 "{on_logic} {} not {{ {} }}; {} \
                  fetch {{ \"belief_id\": $b.concept-id, {}, \
                          \"confidence\": $b.confidence, {}, \
-                         \"valid_from\": $b.valid-from, \"valid_to\": $b.valid-to, \
-                         \"endings\": [ match $e isa ending, links (ended: $b); {} \
-                                        fetch {{ \"edge_id\": $e.edge-id, \"at\": $e.created-at, \
-                                                \"effective_at\": $e.effective-at, \
-                                                \"successors\": [ \
-                                                  match $e links (successor: $s); \
-                                                  fetch {{ \"id\": $s.concept-id }}; ] }}; ] }};",
+                         \"valid_from\": $b.valid-from, \"valid_to\": $b.valid-to, {} }};",
                 exists(point, "$b", "e"),
                 holds(point, "$b", "h"),
                 visible_to_actor("$b", "c", "actor"),
                 TECHNIQUE_FETCH,
                 BELIEF_FETCH,
-                in_force(point, "$e", "e")
+                endings_fetch(point)
             ),
         )
         .await?;
@@ -429,7 +436,7 @@ pub async fn detection(
 }
 
 /// The second step of the verdict read: each kept verdict's tier, owners,
-/// visibility, run and visible assumptions, read for the kept ids only.
+/// visibility, run, visible assumptions and ending, read for the kept ids only.
 async fn enrich(
     graph: &dyn GraphReader,
     actor: &ActorId,
@@ -466,9 +473,10 @@ async fn enrich(
                          \"rests_on\": [ match $ro isa rests-on, \
                                            links (resting: $b, assumption: $as); {} {} \
                                          $as has concept-id $asid; \
-                                         fetch {{ \"id\": $asid }}; ] }};",
+                                         fetch {{ \"id\": $asid }}; ], {} }};",
                 in_force(point, "$ro", "r"),
-                visible_to_actor("$as", "r", "actor")
+                visible_to_actor("$as", "r", "actor"),
+                endings_fetch(point)
             ),
             &names,
             &rows,
@@ -495,6 +503,7 @@ async fn enrich(
                 owners: owners(doc)?,
                 run_id: run_id(doc)?,
                 rests_on,
+                ending: scheduled_ending(doc)?,
             })
         })
         .collect()
@@ -720,20 +729,36 @@ fn active_claim(row: &Value) -> Result<ActiveClaim, DetectError> {
         method,
         run_id: run_id(row)?,
         valid_from: required_dt(row, "valid_from")?,
+        ending: scheduled_ending(row)?,
     })
 }
 
+/// The one ending in force of the belief in `row`, if it has any.
+fn ending_in_force(row: &Value) -> Result<Option<&Value>, DetectError> {
+    match list(row, "endings")? {
+        [] => Ok(None),
+        [ending] => Ok(Some(ending)),
+        several => Err(DetectError::Malformed(format!(
+            "a belief has {} endings in force, not one: {row}",
+            several.len()
+        ))),
+    }
+}
+
+/// The ending of a belief that holds, which must have an effective time.
+fn scheduled_ending(row: &Value) -> Result<Option<ScheduledEnding>, DetectError> {
+    ending_in_force(row)?
+        .map(|ending| {
+            Ok(ScheduledEnding {
+                edge_id: field(ending, "edge_id")?,
+                effective_at: required_dt(ending, "effective_at")?,
+            })
+        })
+        .transpose()
+}
+
 fn ended_claim(row: &Value) -> Result<EndedClaim, DetectError> {
-    let ending = match list(row, "endings")? {
-        [] => None,
-        [ending] => Some(ending),
-        several => {
-            return Err(DetectError::Malformed(format!(
-                "a claim has {} endings in force, not one: {row}",
-                several.len()
-            )));
-        }
-    };
+    let ending = ending_in_force(row)?;
     let (reason, effective_at) = match ending {
         None => (EndReason::Expired, None),
         Some(ending) => (
@@ -1401,6 +1426,31 @@ mod tests {
         }
         let two = ended("b1", None, vec![ending(3, None, &[]), ending(4, None, &[])]);
         assert!(matches!(ended_claim(&two), Err(DetectError::Malformed(_))));
+    }
+
+    /// catches: an ending hidden because its row is bad, and an ending with a successor taken
+    /// for a bad one.
+    #[test]
+    fn a_holding_beliefs_ending_needs_an_effective_time() {
+        let read = |endings| scheduled_ending(&ended("b1", None, endings));
+        assert_eq!(read(vec![]).expect("no ending"), None);
+        for successors in [&[][..], &["b2"]] {
+            let found = read(vec![ending(50, Some(90), successors)]).expect("an ending");
+            let to_come = ScheduledEnding {
+                edge_id: "mem/edge/50".into(),
+                effective_at: dt(&ts(90)),
+            };
+            assert_eq!(found, Some(to_come), "{successors:?}");
+        }
+        let never_held = vec![ending(50, None, &[])];
+        let two = vec![ending(50, Some(90), &[]), ending(60, Some(90), &[])];
+        for bad in [never_held, two] {
+            let refused = read(bad.clone());
+            assert!(
+                matches!(refused, Err(DetectError::Malformed(_))),
+                "{bad:?}: {refused:?}"
+            );
+        }
     }
 
     #[test]

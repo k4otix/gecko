@@ -956,6 +956,9 @@ settings parses `gecko.toml`, or its own file, itself.
   so (`{ claims, verdicts, documents: current, attack: current, sensors: current }`). Under
   `?known_at=` nothing recorded later shows: not a claim, a verdict, an ending or a
   `rests-on` link.
+- **A claim or verdict that holds may already have an ending.** `ending` gives the ending's
+  edge and when it takes effect, at a past point too, as recorded by `known_at`. The belief
+  card says what replaces it, if anything.
 - **A verdict's time is when it was recorded,** the `valid-from` the host stamps; there is
   no alert timestamp. The trailing window ends at the point's world time.
 - **The verdict list holds only verdicts holding in the window,** newest first, at most 100
