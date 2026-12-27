@@ -2032,6 +2032,18 @@ async fn blinded_after_retiring_sub2(name: &str, edit: impl FnOnce(&mut Vec<Valu
     call(&cb, "blinded", json!({})).expect("blinded")
 }
 
+/// Revokes SUB2 in the structure fixture's `objects`, with SUB1 as its replacement.
+fn revoke_sub2_for_sub1(objects: &mut Vec<Value>) {
+    object_mut(objects, structure::SUB2_STIX_ID)["revoked"] = json!(true);
+    objects.push(json!({
+        "type": "relationship",
+        "id": "relationship--5e000000-0000-4000-8000-000000000100",
+        "relationship_type": "revoked-by",
+        "source_ref": structure::SUB2_STIX_ID,
+        "target_ref": structure::SUB1_STIX_ID,
+    }));
+}
+
 /// The `blinded` report of the one claim on the retired SUB2.
 fn retired_sub2_report(replaced_by: Value) -> Value {
     json!({
@@ -2050,17 +2062,8 @@ fn retired_sub2_report(replaced_by: Value) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blinded_names_the_replacement_of_a_revoked_claimed_technique() {
-    let report = blinded_after_retiring_sub2("gecko_test_blinded_revoked_claim", |objects| {
-        object_mut(objects, structure::SUB2_STIX_ID)["revoked"] = json!(true);
-        objects.push(json!({
-            "type": "relationship",
-            "id": "relationship--5e000000-0000-4000-8000-000000000100",
-            "relationship_type": "revoked-by",
-            "source_ref": structure::SUB2_STIX_ID,
-            "target_ref": structure::SUB1_STIX_ID,
-        }));
-    })
-    .await;
+    let report =
+        blinded_after_retiring_sub2("gecko_test_blinded_revoked_claim", revoke_sub2_for_sub1).await;
     assert_eq!(
         report,
         retired_sub2_report(json!(structure::SUB1_ATTACK_ID))
