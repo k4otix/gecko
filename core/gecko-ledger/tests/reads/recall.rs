@@ -178,21 +178,26 @@ impl Embedder for Constant {
     }
 }
 
+/// A vector whose cosine with its opposite rounds to just under -1.
+fn rounds_past_its_opposite() -> Vec<f32> {
+    let mut vector = vec![0.0; 1024];
+    vector[..6].copy_from_slice(&[
+        0.605_384_65,
+        0.589_200_9,
+        0.572_583_26,
+        -0.061_768_107,
+        0.443_555_33,
+        -0.275_404_07,
+    ]);
+    vector
+}
+
 /// catches: the belief least like the text left out at the lowest threshold, because the
 /// database's cosine of two opposite vectors can round to just under -1.
 #[tokio::test]
 async fn the_lowest_threshold_admits_an_opposite_vector() {
     with_ledger(async |db| {
-        // A vector whose cosine with its opposite rounds that way.
-        let mut query = vec![0.0; 1024];
-        query[..6].copy_from_slice(&[
-            0.605_384_65,
-            0.589_200_9,
-            0.572_583_26,
-            -0.061_768_107,
-            0.443_555_33,
-            -0.275_404_07,
-        ]);
+        let query = rounds_past_its_opposite();
         db.seed(&[Row::Belief(written("opposite", LONG_AGO, None))])
             .await;
         db.embed_vectors(MODEL, [("opposite", query.iter().map(|x| -x).collect())])
