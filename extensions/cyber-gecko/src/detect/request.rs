@@ -783,6 +783,46 @@ impl NeighborhoodRequest {
     }
 }
 
+/// A telemetry map read: the platform read and the concept it starts from, each
+/// chosen by the read when absent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TelemetryMapRequest {
+    platform: Option<String>,
+    start: Option<String>,
+}
+
+impl TelemetryMapRequest {
+    /// A request, refused on a `platform` and then a `start` that is blank or padded.
+    pub fn new(
+        platform: Option<String>,
+        start: Option<String>,
+    ) -> Result<TelemetryMapRequest, DetectError> {
+        for (field, value) in [("platform", &platform), ("start", &start)] {
+            if let Some(v) = value
+                && (v.trim().is_empty() || v.trim() != v)
+            {
+                return Err(DetectError::invalid(
+                    field,
+                    format!(
+                        "{field} '{}' is blank or has surrounding whitespace",
+                        echo(v)
+                    ),
+                ));
+            }
+        }
+        Ok(TelemetryMapRequest { platform, start })
+    }
+
+    pub fn platform(&self) -> Option<&str> {
+        self.platform.as_deref()
+    }
+
+    /// The concept id the map starts from.
+    pub fn start(&self) -> Option<&str> {
+        self.start.as_deref()
+    }
+}
+
 #[cfg(test)]
 mod tests {
 

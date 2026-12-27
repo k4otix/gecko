@@ -85,6 +85,7 @@ mod report;
 mod request;
 mod sensors_read;
 mod telemetry;
+mod telemetry_map;
 #[cfg(test)]
 pub(crate) mod testing;
 
@@ -103,12 +104,13 @@ pub use request::{
     DEFAULT_STIX_PAGE, DEFAULT_WINDOW_SECONDS, DetectionVerdict, DispositionRequest, EdgeKind,
     Hops, MAX_MAX_EDGES, MAX_MAX_NODES, MAX_SEED_ID_LEN, MAX_STIX_PAGE, MAX_STIX_TEXT,
     MAX_WINDOW_SECONDS, MIN_MAX_NODES, NeighborhoodRequest, PrecisionRequest, PrecisionWindow,
-    PromoteClaimRequest, ReviseDispositionRequest, StixKind,
+    PromoteClaimRequest, ReviseDispositionRequest, StixKind, TelemetryMapRequest,
 };
 pub use sensors_read::sensors;
 use telemetry::{
     AnalyticCheck, PairTelemetry, PlatformStatus, RequirementCheck, RequirementStatus,
 };
+pub use telemetry_map::telemetry_map;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
