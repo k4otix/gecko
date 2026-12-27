@@ -145,7 +145,8 @@ pub struct SemanticIndexConfig {
     /// `"candle"` (bge-large-en-v1.5, compiled only with the `real-embedder` feature).
     #[serde(default = "default_embedder")]
     pub embedder: String,
-    /// The lowest similarity recall returns, in `-1.0..=1.0`. Unset, it is
+    /// The lowest similarity recall returns, in `-1.0..=1.0`, but for a belief that contains
+    /// an identifier of the text, which it always returns. Unset, it is
     /// 0.55 for `"candle"` and -1.0, which is no floor, for `"stub"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recall_floor: Option<f64>,
@@ -428,14 +429,16 @@ enabled = []
 # Precedence: GECKO_CACHE_DIR env > this key > XDG_CACHE_HOME/gecko > ~/.cache/gecko.
 # cache_dir = "/path/to/cache"
 
-# Semantic recall through TypeDB's native vector search. Each belief carries its
+# Semantic recall by similarity computed in TypeDB. Each belief carries its
 # embedding in the graph, rebuildable from its text (invariant 8). When
-# `enabled = false` (or this table is absent) nothing is embedded: recall falls
-# back to the non-vector path, drag-free.
+# `enabled = false` (or this table is absent) nothing is embedded: recall ranks by
+# shared words and identifiers, confidence and recency, drag-free.
 [semantic_index]
 enabled  = false
 embedder = "stub"          # deterministic hash stub; "candle" is bge-large-en-v1.5
-# recall_floor = 0.55      # the lowest similarity returned; default 0.55 for candle, -1.0 for stub
+# The lowest similarity returned, but for a belief that contains an identifier of the
+# text; default 0.55 for candle, -1.0 for stub.
+# recall_floor = 0.55
 # The SINGLE SOURCE OF TRUTH for the model. The model directory is DERIVED as
 # cache_dir/models/<model_id>/ (content-addressed) — never hand-configured.
 model_id = "BAAI/bge-large-en-v1.5@d4aa6901d3a41ba39fb536a557fa166f842b0e09"

@@ -400,8 +400,9 @@ pub trait LedgerEdgeWriter: Send + Sync {
 /// What to recall (SPEC 5.10). The filters combine with AND.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RecallRequest {
-    /// What the beliefs should be similar to. A recall at a past time, and one without a
-    /// vector index, does not look at it.
+    /// What the beliefs should be similar to, and the words and identifiers they should
+    /// contain. Without an embedder only the latter count, and a recall at a past time does not
+    /// look at it.
     pub text: String,
     /// World time: recall what held then. Without a `known_at`, by all that is recorded now.
     pub as_of: Option<DateTime>,

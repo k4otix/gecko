@@ -291,24 +291,43 @@ write is searchable in every process the moment it commits. The pair is derived 
 `dir`, `backend`, `path`, `recall_mode` or `record_retrieval_provenance` fails every
 command, `databases`, `drop` and `status` included, with guidance to remove the key.
 
-- **A recall compares its text with every embedded belief** that holds and that the reader
-  can see; its cost grows with the number of beliefs (see [The run ledger](#the-run-ledger)).
-- **The floor is per embedder.** Recall returns only beliefs at or above `recall_floor`,
-  which defaults to `0.55` for `candle` and `-1.0` for `stub`; the stub's similarities for a
+- **A recall compares its text with every embedded belief,** and reads the text of every
+  belief that holds into memory; its cost grows with the number of beliefs (see
+  [The run ledger](#the-run-ledger)).
+- **The floor is per embedder.** Recall returns only beliefs at or above `recall_floor`, and
+  those that contain an identifier of its text. The floor defaults to `0.55` for `candle` and `-1.0` for `stub`; the stub's similarities for a
   matching short query sit near 0.3, so a higher stub floor drops real matches. A recall with
   fewer beliefs above the floor than it asks for returns fewer.
-- **Confidence and age decide between close matches.** Recall orders by the similarity plus
-  a boost of at most 0.05, from the belief's confidence (0.5 when it has none) halving every
-  week of age, then by similarity, then by id. `score` is the raw similarity, so scores can
-  run out of order, by less than 0.05.
+- **Shared words and identifiers lift a match, and confidence and age decide between close
+  ones.** Recall orders by the similarity plus up to 0.1 for the share of the text's words
+  that the belief contains, up to 0.1 for the share of its identifiers, and a boost of at most
+  0.05, from the belief's confidence (0.5 when it has none) halving every week of age; then by
+  similarity, then by id. `score` is the raw similarity, so scores can run out of order, by up
+  to 0.25, and by more beside a belief without an embedding, whose score is 0. The two weights
+  were chosen on `bge-large-en-v1.5`; another embedder may need others, and they cannot be
+  configured.
+- **An identifier is recognised by its form:** a digit in it, one of `_ / # : . @ \` inside
+  it, or a capital after a lowercase letter, such as `CVE-2031-1234`, `10.0.0.1`,
+  `src/main.rs` or `adoptNext`. A plain word (`mimikatz`), a hyphenated one without a digit
+  (`cobalt-strike`), a number of one or two digits and a year from 1900 to 2099 count as
+  words only, and a word alone does not bring back a belief below the floor. A comma ends a
+  name, so `10,000` is read as `10` and the identifier `000`, which finds every belief with a
+  number in round thousands; write `10000` or leave the number out.
+- **An identifier matches as it is spelled,** in any case. `CVE_2031_1234` does not
+  find `CVE-2031-1234`, nor `hxxp://bad.test` `http://bad.test`. It does match at the start or
+  the end of a longer name that goes on with punctuation: `T1059` finds `T1059.001`, and
+  `10.0.0[.]1`, which is read as `10.0.0` and `1`, finds every address in `10.0.0.0/24`.
+- **An identifier that many beliefs contain brings all of them in,** up to `max_chunks`, those
+  below the floor included.
 - **After an embedder or revision change recall returns fewer or no results** until
-  `gecko index rebuild`. Recall skips a belief whose `embedding-model` differs from the
-  configured one, and a pinned-revision bump changes the model id. `doctor` warns with the
+  `gecko index rebuild`. Recall has no similarity for a belief whose `embedding-model` differs
+  from the configured one, and returns it only for an identifier, and a pinned-revision bump changes the model id. `doctor` warns with the
   missing and other-model counts per database (stale embeddings, on beliefs that have ended,
   are noted, not warned), and `gecko index rebuild --dry-run` prints them. `doctor` warns,
   never fails, when a database's status cannot be read.
 - **A belief written while the model is not staged has no embedding** until a rebuild: the
-  write commits without the pair and logs a warning, and recall does not return it. A write
+  write commits without the pair and logs a warning, and recall returns it only for an
+  identifier in the recall's text, with a score of 0. A write
   never downloads the model, and `auto_fetch` applies only to recall, `gecko model fetch`
   and rebuild.
 - **The first write in a process pays the one-time load of a staged model** from disk, on
@@ -976,8 +995,8 @@ moves it back.
 - **A recall over embeddings compares its text with every embedded belief.** The vector index
   leaves out matches when there are many and does not say so, so the ledger does not ask it to
   choose. The cost grows with the number of beliefs; `spikes/ledger-probe/README.md` has the
-  times. A recall reads every match, and not only the most similar ones, when those cannot
-  settle the answer, for example because most of them are hidden from the reader.
+  times. A recall by text also reads every belief that holds, hidden ones included, to look
+  for its words and identifiers; none of what it reads of a hidden one is returned.
 - **The watermark counts writes the reader cannot see.** Who polls it learns that something
   changed, not what.
 - **A reader can tell that something hidden exists.** Provenance shows a derivation with no

@@ -80,7 +80,10 @@ pub struct ProvenanceQuery {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RecallBody {
-    /// What to recall; required for a present-state recall.
+    /// What to recall; required for a present-state recall. Beliefs rank by similarity to it
+    /// when semantic recall is enabled, and by the words and identifiers of it they contain. One
+    /// that contains an identifier, such as a CVE id, an IP address, a hash, a path or a
+    /// function name, is recalled whatever its similarity.
     pub text: Option<String>,
     /// World time, RFC 3339: recall what held then.
     pub as_of: Option<DateTime<Utc>>,

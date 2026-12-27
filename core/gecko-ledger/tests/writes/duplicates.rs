@@ -134,6 +134,21 @@ async fn near_duplicates_are_returned_and_nothing_is_written() {
     .await;
 }
 
+/// catches: a belief just short of the threshold taken for a near duplicate, by the slack of the
+/// search that finds it.
+#[tokio::test]
+async fn a_near_duplicate_is_held_to_every_decimal() {
+    with_ledger(async |db| {
+        seed(db, &[("near", 0.9205), ("short", 0.9195)]).await;
+        let ctx = agent("a");
+        let new = request(draft(&ctx, QUERY, &[]));
+        let found = duplicates(db.ledger_with(&[]).assert_request(&ctx, new).await.unwrap());
+        let ids: Vec<&str> = found.beliefs.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, ["near"]);
+    })
+    .await;
+}
+
 /// catches: a caller learning of a belief hidden from them, by a duplicate, by the flag for
 /// more, or by a draft that is not written.
 #[tokio::test]

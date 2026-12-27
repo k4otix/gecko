@@ -74,8 +74,8 @@ embedder = "candle"   # the bge-large-en-v1.5 model
 ```
 
 Beliefs written before the model is staged, or under another embedder, carry no
-usable embedding and are not recalled. `gecko doctor` warns with a count, and
-`gecko index rebuild` (`--dry-run` to preview) embeds them.
+usable embedding and are recalled only by an identifier they contain. `gecko doctor`
+warns with a count, and `gecko index rebuild` (`--dry-run` to preview) embeds them.
 
 Both the model and the TypeDB server live under the GECKO cache root
 (`~/.cache/gecko` by default; override with `GECKO_CACHE_DIR` or

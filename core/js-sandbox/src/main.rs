@@ -281,8 +281,8 @@ fn mem_rests_on(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
     call_mem("rests_on", payload, context)
 }
 
-/// `mem.recall(query, budget?)` → `[{ id, text, score }]`, unwrapped from the host's
-/// `{ chunks }`.
+/// `mem.recall(query, budget?)` → `[{ id, text, score, matched_identifiers }]`,
+/// unwrapped from the host's `{ chunks }`.
 fn mem_recall(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let mut payload = payload_with(args, 0, "query", "text")?;
     let allowed = [

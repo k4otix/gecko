@@ -235,8 +235,9 @@ pub(crate) struct SyncInput {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RecallInput {
-    /// What to recall. Required unless as_of or known_at is given; it ranks the
-    /// result only when the semantic index is enabled, never a temporal recall.
+    /// What to recall. Required unless as_of or known_at is given, and never ranks a temporal
+    /// recall. Write an identifier (a CVE id, IP, hash, path or function name) exactly: a belief
+    /// that contains one is recalled whatever its similarity.
     #[serde(default)]
     pub(crate) text: Option<String>,
     /// RFC 3339 world time: recall what held then.
@@ -744,8 +745,8 @@ impl GeckoMcp {
              bundles; `playbooks` lists the playbooks `run` accepts and `playbook` shows one, \
              with the arguments it reads from `gecko.args`; `run` executes a playbook by \
              its id (e.g. `playbooks/hello_js`) in the WebAssembly sandbox; `recall` retrieves \
-             beliefs, by similarity to its text only when the semantic index is enabled (its \
-             `ranking` says how), or as of a past time. `beliefs` lists the beliefs you can \
+             beliefs, by the words and identifiers of its text and, when the semantic index is \
+             enabled, by similarity to it (its `ranking` says how), or as of a past time. `beliefs` lists the beliefs you can \
              see, `belief` opens one, `provenance` shows why it is believed, and \
              `blast_radius` previews what rests on it. Every belief written here, by a tool \
              or by a playbook `run` starts, is an agent's, and no call names its method: it \
@@ -927,11 +928,13 @@ impl GeckoMcp {
         )
     }
 
-    /// Recalls beliefs. With the semantic index enabled, beliefs similar to `text`,
-    /// closest first, each with its similarity as `score`. Salience and recency decide
-    /// only between close matches, so a `score` can be up to 0.05 above one listed
-    /// before it. Without the index, the most recent and salient beliefs, whatever
-    /// `text` says.
+    /// Recalls beliefs. With the semantic index enabled, beliefs similar to `text`, each with
+    /// its similarity as `score`, and every belief that contains an identifier of `text`. The
+    /// words and identifiers a belief shares with `text` lift it, so a `score` can be up to 0.25
+    /// above one listed before it; a `score` of 0 is a belief without an embedding. Without the
+    /// index, all beliefs, those that share the most words and identifiers first, then the
+    /// recent and salient ones. `identifiers` lists what was looked for, and a chunk's
+    /// `matched_identifiers` which of them it contains.
     /// With `as_of`/`known_at`, the beliefs held at that time, which `text` does not
     /// rank. The result's `ranking` (`similarity`, `salience` or `time`) says which.
     /// A recall with at least one result is recorded in the graph.

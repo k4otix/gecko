@@ -178,21 +178,26 @@ impl Embedder for Constant {
     }
 }
 
+/// A vector whose cosine with its opposite rounds to just under -1.
+fn rounds_past_its_opposite() -> Vec<f32> {
+    let mut vector = vec![0.0; 1024];
+    vector[..6].copy_from_slice(&[
+        0.605_384_65,
+        0.589_200_9,
+        0.572_583_26,
+        -0.061_768_107,
+        0.443_555_33,
+        -0.275_404_07,
+    ]);
+    vector
+}
+
 /// catches: the belief least like the text left out at the lowest threshold, because the
 /// database's cosine of two opposite vectors can round to just under -1.
 #[tokio::test]
 async fn the_lowest_threshold_admits_an_opposite_vector() {
     with_ledger(async |db| {
-        // A vector whose cosine with its opposite rounds that way.
-        let mut query = vec![0.0; 1024];
-        query[..6].copy_from_slice(&[
-            0.605_384_65,
-            0.589_200_9,
-            0.572_583_26,
-            -0.061_768_107,
-            0.443_555_33,
-            -0.275_404_07,
-        ]);
+        let query = rounds_past_its_opposite();
         db.seed(&[Row::Belief(written("opposite", LONG_AGO, None))])
             .await;
         db.embed_vectors(MODEL, [("opposite", query.iter().map(|x| -x).collect())])
@@ -275,12 +280,12 @@ async fn a_match_behind_many_that_do_not_answer_is_found() {
     .await;
 }
 
-/// catches: an answer the most similar matches settle that comes back empty or out of order,
-/// or that is taken from the least similar matches.
+/// catches: an answer out of order, or taken from the least similar matches, when there are more
+/// than one step down the order looks at.
 #[tokio::test]
-async fn the_most_similar_of_many_settle_a_recall() {
+async fn the_most_similar_of_many_come_first() {
     with_ledger(async |db| {
-        // With the four below them, more than the 512 a recall reads first.
+        // More than the index search returns when it is asked for all that match.
         let others: Vec<String> = (0..600).map(|i| format!("other-{i:03}")).collect();
         let mut rows: Vec<Row<'_>> = others
             .iter()
@@ -469,6 +474,230 @@ async fn without_an_embedder_the_boost_alone_ranks() {
     .await;
 }
 
+/// A request for the most beliefs whose text is `text`.
+fn asking(text: &str) -> RecallRequest {
+    RecallRequest {
+        text: text.into(),
+        ..request(MAX_CHUNKS)
+    }
+}
+
+/// catches: the floor applied to a belief that contains an identifier, one of them without an
+/// embedding or of another model lost, a word alone admitting a belief, a stand-in reported as
+/// a score, and a rank without the share of the words or of the identifiers.
+#[tokio::test]
+async fn an_identifier_is_recalled_whatever_its_similarity() {
+    with_ledger(async |db| {
+        let ids_seeded = [
+            "closer",
+            "REP44 foreign",
+            "REP44 none",
+            "close",
+            "loader near",
+            "REP44 low",
+            "loader far",
+        ];
+        let rows = ids_seeded.map(|id| Row::Belief(written(id, LONG_AGO, None)));
+        db.seed(&rows).await;
+        db.embed(
+            MODEL,
+            &[
+                ("closer", 0.71),
+                ("close", 0.69),
+                ("loader near", 0.6),
+                ("REP44 low", 0.2),
+                ("loader far", 0.5),
+            ],
+        )
+        .await;
+        db.embed("another", &[("REP44 foreign", 1.0)]).await;
+        // Its words are rep44 and loader.
+        let text = "what is the REP44 loader";
+        let ledger = db
+            .ledger_with(&[(text, 1.0)])
+            .with_thresholds(Thresholds::new(0.55, 1.0).unwrap());
+
+        let chunks = recall(&ledger, asking(text)).await;
+        let named: &[&str] = &["REP44"];
+        // By hand: 0.71, 0.55 + 0.05 + 0.1 twice, 0.69, 0.6 + 0.05, 0.2 + 0.05 + 0.1.
+        let expected = [
+            ("closer", 0.71, &[][..]),
+            ("REP44 foreign", 0.0, named),
+            ("REP44 none", 0.0, named),
+            ("close", 0.69, &[]),
+            ("loader near", 0.6, &[]),
+            ("REP44 low", 0.2, named),
+        ];
+        assert_eq!(ids(&chunks), expected.map(|(id, _, _)| id));
+        for (chunk, (_, score, matched)) in chunks.iter().zip(expected) {
+            assert!((chunk.score - score).abs() < 1e-5, "{chunk:?}");
+            assert_eq!(chunk.matched_identifiers, matched, "{chunk:?}");
+        }
+
+        let past = RecallRequest {
+            as_of: Some(at(RUN_TIME)),
+            ..asking(text)
+        };
+        let chunks = recall(&ledger, past).await;
+        assert_eq!(chunks.len(), ids_seeded.len());
+        assert!(
+            chunks.iter().all(|c| c.matched_identifiers.is_empty()),
+            "{chunks:?}"
+        );
+    })
+    .await;
+}
+
+/// catches: a belief that contains an identifier returned although it is hidden, does not hold,
+/// or is left out by a filter or by the default scope, or recorded although it was not returned.
+#[tokio::test]
+async fn a_match_by_identifier_passes_every_filter() {
+    with_ledger(async |db| {
+        db.define(PROBE.schema).await;
+        let scoped = db.ledger().with_belief_edges(registry(&[&PROBE]));
+        scoped.init().await.unwrap();
+        let plain = |id| written(id, LONG_AGO, None);
+        db.seed(&[
+            Row::Belief(plain("REP44 seen")),
+            Row::Belief(Belief {
+                visibility: Audience::Private,
+                ..plain("REP44 hidden")
+            }),
+            Row::Belief(plain("REP44 ended")),
+            Row::Ending {
+                edge: "e1",
+                by: by("seeder"),
+                ended: "REP44 ended",
+                successor: None,
+                effective_at: None,
+                same_claim: false,
+            },
+            Row::Belief(Belief {
+                to: Some(at(RUN_TIME)),
+                ..plain("REP44 over")
+            }),
+            Row::Belief(Belief {
+                from: at(FUTURE),
+                ..plain("REP44 to-come")
+            }),
+            Row::Belief(Belief {
+                method: Method::LlmSynthesis,
+                ..plain("REP44 llm")
+            }),
+            Row::Belief(plain("REP44 contested")),
+            Row::Belief(plain("REP44 contesting")),
+            Row::Contradiction {
+                edge: "k1",
+                by: by("seeder"),
+                anomaly: "an1",
+                claims: &["REP44 contested", "REP44 contesting"],
+            },
+            Row::Belief(plain("REP44 gauged")),
+        ])
+        .await;
+        let op = gecko_extension_api::GraphWrite::plain(
+            "match $b isa belief, has concept-id \"REP44 gauged\"; insert gauge (claim: $b);"
+                .to_string(),
+        );
+        gecko_extension_api::GraphStore::write(&*db.store, &[op.expecting(1)])
+            .await
+            .expect("write an edge");
+
+        let req = RecallRequest {
+            min_tier: Some(Tier::UserStated),
+            exclude_contested: true,
+            ..asking("REP44")
+        };
+        for (actor, ledger, method) in [
+            ("one", db.ledger_with(&[("REP44", 1.0)]), "hybrid"),
+            ("two", db.ledger(), "typed"),
+        ] {
+            let chunks = ledger.recall(&agent(actor), req.clone()).await.unwrap();
+            assert_eq!(ids(&chunks), ["REP44 seen"], "{method}");
+            let surfaced = vec![("REP44 seen".into(), None)];
+            assert_eq!(
+                retrievals(db, actor).await,
+                [(method.into(), 1, "private".into(), surfaced)]
+            );
+        }
+    })
+    .await;
+}
+
+/// catches: a text that counts for nothing without an embedder, and a boost lost beside the
+/// shares.
+#[tokio::test]
+async fn without_an_embedder_words_and_identifiers_rank() {
+    with_ledger(async |db| {
+        db.seed(&[
+            Row::Belief(written("loader old", LONG_AGO, None)),
+            Row::Belief(written("loader recent", RUN_TIME, Some(1.0))),
+            Row::Belief(written("REP44 alone", LONG_AGO, None)),
+            Row::Belief(written("REP44 loader", LONG_AGO, None)),
+        ])
+        .await;
+        let chunks = recall(&db.ledger(), asking("REP44 loader")).await;
+        // By hand: 0.1 + 0.1, 0.05 + 0.1, 0.05 + a boost of 0.05, 0.05.
+        assert_eq!(
+            ids(&chunks),
+            ["REP44 loader", "REP44 alone", "loader recent", "loader old"]
+        );
+        assert!(chunks.iter().all(|chunk| chunk.score == 0.0), "{chunks:?}");
+    })
+    .await;
+}
+
+/// catches: a similarity of 0 recorded for a belief without an embedding, none for one whose
+/// cosine is 0, and a floor below 0 standing in for a similarity as it is.
+#[tokio::test]
+async fn a_record_tells_no_similarity_from_a_similarity_of_zero() {
+    with_ledger(async |db| {
+        db.seed(&[
+            Row::Belief(written("REP44 zero", LONG_AGO, None)),
+            Row::Belief(written("REP44 none", LONG_AGO, None)),
+        ])
+        .await;
+        db.embed(MODEL, &[("REP44 zero", 0.0)]).await;
+        let ledger = db.ledger_with(&[("REP44", 1.0)]);
+        let chunks = recall(&ledger, asking("REP44")).await;
+        assert_eq!(ids(&chunks), ["REP44 none", "REP44 zero"], "a tie, by id");
+        assert_eq!(
+            retrievals(db, "reader").await,
+            [(
+                "hybrid".into(),
+                2,
+                "private".into(),
+                vec![
+                    ("REP44 none".into(), None),
+                    ("REP44 zero".into(), Some(0.0))
+                ]
+            )]
+        );
+    })
+    .await;
+}
+
+/// catches: a similarity below the floor taken for none, because the database's cosine of two
+/// opposite vectors can round to just under -1.
+#[tokio::test]
+async fn an_opposite_vector_below_the_floor_keeps_its_similarity() {
+    with_ledger(async |db| {
+        let query = rounds_past_its_opposite();
+        db.seed(&[Row::Belief(written("REP44 opposite", LONG_AGO, None))])
+            .await;
+        let opposite = query.iter().map(|x| -x).collect();
+        db.embed_vectors(MODEL, [("REP44 opposite", opposite)])
+            .await;
+        let ledger = Ledger::new(db.store.clone(), Some(Arc::new(Constant(query))))
+            .with_thresholds(Thresholds::new(0.0, 1.0).unwrap());
+        let chunks = recall(&ledger, asking("REP44")).await;
+        assert_eq!(ids(&chunks), ["REP44 opposite"]);
+        let score = chunks[0].score;
+        assert!((-1.0..-1.0 + 1e-5).contains(&score), "{score}");
+    })
+    .await;
+}
+
 /// catches: a past recall ranked by similarity, answered by what holds now, or that takes the
 /// world time for the recorded one.
 #[tokio::test]
@@ -631,7 +860,7 @@ async fn a_recall_is_recorded_for_what_it_returned() {
         assert_eq!(
             retrievals(db, "one").await,
             [(
-                "semantic".into(),
+                "hybrid".into(),
                 2,
                 "private".into(),
                 vec![("near".into(), Some(0.75)), ("next".into(), Some(0.5))]

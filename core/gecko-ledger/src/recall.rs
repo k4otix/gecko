@@ -2,7 +2,8 @@
 //!
 //! Both order every belief that could answer first, and then look down that order for those
 //! that do: the ones the reader can see, that hold and that pass the filters. So neither
-//! misses a belief for how many others rank above it.
+//! misses a belief for how many others rank above it, and nothing about a hidden belief shows
+//! in the order of the others.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -20,6 +21,7 @@ use tracing::info;
 
 use crate::draft::{invalid, require_writer};
 use crate::embed::{DIM, Embedding};
+use crate::lexical::{Matched, Terms};
 use crate::reads::list::check_edge_kind;
 use crate::reads::scope_labels;
 use crate::tql::recall::Filter;
@@ -35,6 +37,11 @@ const MAX_DUPLICATES: usize = 10;
 /// matches.
 const MAX_BOOST: f64 = 0.05;
 
+/// What a belief that contains every word, and every identifier, of the recall's text gains for
+/// each. They suit a model whose similarities for related texts span about 0.25.
+const WORDS_WEIGHT: f64 = 0.1;
+const IDENTIFIERS_WEIGHT: f64 = 0.1;
+
 /// The age at which recency counts half, in hours: one week.
 const HALF_LIFE: f64 = 168.0;
 
@@ -42,10 +49,6 @@ const HALF_LIFE: f64 = 168.0;
 /// [`STEP_GROWTH`] times as many, so a search that finds little takes few steps.
 const FIRST_STEP: usize = 128;
 const STEP_GROWTH: usize = 4;
-
-/// How many of the most similar beliefs a recall reads before it reads them all. They settle
-/// the answer unless many of them cannot be returned or are about as similar as each other.
-const NEAREST: usize = 512;
 
 /// The most characters of a recall's text that go to the log.
 const MAX_LOGGED: usize = 256;
@@ -59,9 +62,9 @@ pub struct Thresholds {
 }
 
 impl Thresholds {
-    /// Recalls only beliefs at least as similar as `recall`, and takes a belief at least as
-    /// similar as `near_duplicate` for a near duplicate. `None` unless both are within
-    /// `-1.0..=1.0`.
+    /// Recalls beliefs at least as similar as `recall`, and those that contain an identifier of
+    /// the text, and takes a belief at least as similar as `near_duplicate` for a near
+    /// duplicate. `None` unless both are within `-1.0..=1.0`.
     pub fn new(recall: f64, near_duplicate: f64) -> Option<Self> {
         let cosines = -1.0..=1.0;
         (cosines.contains(&recall) && cosines.contains(&near_duplicate)).then_some(Self {
@@ -70,8 +73,8 @@ impl Thresholds {
         })
     }
 
-    /// These with `recall` for the least similarity a recall returns. `None` unless it is
-    /// within `-1.0..=1.0`.
+    /// These with `recall` for the least similarity that [`Self::new`] describes. `None` unless
+    /// it is within `-1.0..=1.0`.
     pub fn with_recall(self, recall: f64) -> Option<Self> {
         Self::new(recall, self.near_duplicate)
     }
@@ -93,20 +96,22 @@ impl Ledger {
     /// The beliefs that answer `req` best for the actor of `ctx`, the best first, and at most
     /// [`MAX_CHUNKS`].
     ///
-    /// They hold at the run's own time, or did at the past time asked for. Now, similarity to
-    /// the text ranks them, with a small boost for confidence and recency; without an embedder
-    /// that boost alone does, and at a past time the latest start does. An extension can keep
-    /// the beliefs that carry one of its edges out of a recall that does not name that edge.
+    /// They hold at the run's own time, or did at the past time asked for. Now, they are ranked
+    /// by their similarity to the text, by how many of its words and identifiers they contain,
+    /// and by a small boost for confidence and recency; without an embedder, by all but the
+    /// similarity. One that contains an identifier is recalled whatever its similarity. At a
+    /// past time the latest start comes first. An extension can keep the beliefs that carry one
+    /// of its edges out of a recall that does not name that edge.
     ///
     /// What is returned is recorded beside the ledger's head, so a recall never makes another
     /// write start again.
     pub async fn recall(&self, ctx: &RunContext, req: RecallRequest) -> Result<Vec<Chunk>> {
         require_writer(ctx)?;
-        let (chunks, by_similarity) = self.answer(ctx, &req).await?;
-        if !chunks.is_empty() {
-            self.record_retrieval(ctx, &chunks, by_similarity).await?;
+        let answer = self.answer(ctx, &req).await?;
+        if !answer.chunks.is_empty() {
+            self.record_retrieval(ctx, &answer).await?;
         }
-        Ok(chunks)
+        Ok(answer.chunks)
     }
 
     /// What [`recall`](Self::recall) answers as of a past time, written down nowhere: for a
@@ -123,13 +128,11 @@ impl Ledger {
                  look at the past without a record",
             );
         }
-        let (chunks, _) = self.answer(ctx, &req).await?;
-        Ok(chunks)
+        Ok(self.answer(ctx, &req).await?.chunks)
     }
 
-    /// The beliefs that answer `req`, and whether similarity to its text chose them. It
-    /// writes nothing.
-    async fn answer(&self, ctx: &RunContext, req: &RecallRequest) -> Result<(Vec<Chunk>, bool)> {
+    /// The beliefs that answer `req`. It writes nothing.
+    async fn answer(&self, ctx: &RunContext, req: &RecallRequest) -> Result<Answer> {
         if req.max_chunks > MAX_CHUNKS {
             return invalid(format!(
                 "max_chunks: a recall returns at most {MAX_CHUNKS} beliefs, not {}",
@@ -141,7 +144,7 @@ impl Ledger {
             check_edge_kind(&*snapshot, req.edge_kind.as_deref()).await?;
         }
         if req.max_chunks == 0 {
-            return Ok((Vec::new(), false));
+            return Ok(Answer::default());
         }
 
         let started = Instant::now();
@@ -172,22 +175,34 @@ impl Ledger {
             outside: &outside,
             uncontested: req.exclude_contested,
         };
-        let wanted = req.max_chunks;
-        let chunks = match &query {
-            Some(query) => {
-                let floor = self.thresholds.recall;
-                most_similar(&*snapshot, query, floor, ctx.occurred_at, &filter, wanted).await?
+        let order = match past {
+            Some(_) => {
+                let docs = tql::recall::every_read().run(&*snapshot).await?;
+                by_start(Candidate::from_docs(&docs)?)
             }
             None => {
-                let read = tql::recall::every_read();
-                let every = Candidate::from_docs(&read.run(&*snapshot).await?)?;
-                let order = match past {
-                    Some(_) => by_start(every),
-                    None => by_rank(every, ctx.occurred_at),
-                };
-                first_chunks(&*snapshot, &order, &filter, wanted).await?
+                let similar_to = query.as_ref().map(|query| (query, self.thresholds.recall));
+                present(&*snapshot, &req.text, similar_to, ctx.occurred_at).await?
             }
         };
+        let ids: Vec<MemId> = order.iter().map(|candidate| candidate.id.clone()).collect();
+        let found = first_passing(&*snapshot, &ids, &filter, req.max_chunks).await?;
+        let similarities: Vec<Option<f64>> = found
+            .iter()
+            .map(|(place, _)| order[*place].similarity)
+            .collect();
+        let chunks: Vec<Chunk> = found
+            .into_iter()
+            .map(|(place, text)| {
+                let candidate = &order[place];
+                Chunk {
+                    id: candidate.id.clone(),
+                    text,
+                    score: candidate.similarity.unwrap_or(0.0) as f32,
+                    matched_identifiers: candidate.matched.identifiers.clone(),
+                }
+            })
+            .collect();
         let (logged, truncated) = first_chars(&req.text, MAX_LOGGED);
         info!(
             run_id = %ctx.run_id,
@@ -206,27 +221,33 @@ impl Ledger {
             query_truncated = truncated,
             "mem.recall"
         );
-        Ok((chunks, query.is_some()))
+        Ok(Answer {
+            chunks,
+            similarities,
+            method: if query.is_some() { "hybrid" } else { "typed" },
+        })
     }
 
-    /// Writes down that a recall of the run returned `returned`, and has the run remember it,
-    /// so that a belief that cites one of them is linked to the recall.
-    async fn record_retrieval(
-        &self,
-        ctx: &RunContext,
-        returned: &[Chunk],
-        by_similarity: bool,
-    ) -> Result<()> {
+    /// Writes down that a recall of the run returned `answer`, and has the run remember it, so
+    /// that a belief that cites one of its beliefs is linked to the recall.
+    async fn record_retrieval(&self, ctx: &RunContext, answer: &Answer) -> Result<()> {
         let event = mint("mem/ep");
+        let returned: Vec<(&MemId, Option<f64>)> = answer
+            .chunks
+            .iter()
+            .map(|chunk| &chunk.id)
+            .zip(answer.similarities.iter().copied())
+            .collect();
         let mut ops = tql::run::ensure_ops(ctx);
         ops.extend(tql::recall::retrieval_ops(
             ctx,
             &event,
-            returned,
-            by_similarity,
+            answer.method,
+            &returned,
         ));
         head::commit_beside(&*self.store, &ops).await?;
-        let surfaced: HashSet<ConceptId> = returned
+        let surfaced: HashSet<ConceptId> = answer
+            .chunks
             .iter()
             .map(|chunk| ConceptId(chunk.id.0.clone()))
             .collect();
@@ -247,9 +268,11 @@ impl Ledger {
         if !self.embedder.as_ref().is_some_and(|e| e.is_semantic()) {
             return Ok(None);
         }
-        let (mut candidates, _) =
-            similar(snapshot, embedding, self.thresholds.near_duplicate, None).await?;
-        candidates.sort_by(|a, b| descending(a.similarity, b.similarity).then(a.id.cmp(&b.id)));
+        let mut similar = similar(snapshot, embedding, self.thresholds.near_duplicate).await?;
+        similar.sort_by(|(a, a_similarity), (b, b_similarity)| {
+            b_similarity.total_cmp(a_similarity).then_with(|| a.cmp(b))
+        });
+        let ids: Vec<MemId> = similar.iter().map(|(id, _)| id.clone()).collect();
         let filter = Filter {
             actor: &ctx.actor,
             at: BitemporalPoint::AsOf {
@@ -261,18 +284,18 @@ impl Ledger {
             uncontested: false,
         };
         // One past the list says whether there are more.
-        let holding = first_passing(snapshot, &candidates, &filter, MAX_DUPLICATES + 1).await?;
+        let holding = first_passing(snapshot, &ids, &filter, MAX_DUPLICATES + 1).await?;
         let mut beliefs: Vec<NearDuplicate> = holding
             .into_iter()
-            .map(|(candidate, text)| NearDuplicate {
-                id: candidate.id.clone(),
+            .map(|(place, text)| NearDuplicate {
+                id: similar[place].0.clone(),
                 text,
-                similarity: candidate.similarity.unwrap_or(0.0),
+                similarity: similar[place].1,
                 retracted: None,
             })
             .collect();
         if ctx.class == ActorClass::Agent {
-            beliefs.extend(retracted(snapshot, &ctx.actor, &candidates).await?);
+            beliefs.extend(retracted(snapshot, &ctx.actor, &similar).await?);
             beliefs.sort_by(|a, b| {
                 (b.similarity.total_cmp(&a.similarity)).then_with(|| a.id.cmp(&b.id))
             });
@@ -281,6 +304,17 @@ impl Ledger {
         beliefs.truncate(MAX_DUPLICATES);
         Ok((!beliefs.is_empty()).then_some(NearDuplicates { beliefs, more }))
     }
+}
+
+/// What a recall found, before it is written down.
+#[derive(Default)]
+struct Answer {
+    chunks: Vec<Chunk>,
+    /// The similarity of each chunk, if it has one. A chunk's score is 0 without one, which is
+    /// also a similarity.
+    similarities: Vec<Option<f64>>,
+    /// The `retrieval-method` it is recorded with.
+    method: &'static str,
 }
 
 /// Embeds the text of a recall on the blocking pool. The embedder may download its model when
@@ -304,7 +338,7 @@ async fn embed_query(embedder: &Arc<dyn Embedder>, text: &str) -> Result<Embeddi
     })
 }
 
-/// A belief before anything is known of who may see it or whether it holds.
+/// A belief before anything is known of who may see it.
 #[derive(Debug, Clone)]
 struct Candidate {
     id: MemId,
@@ -312,40 +346,109 @@ struct Candidate {
     confidence: Option<f64>,
     from: DateTime,
     similarity: Option<f64>,
+    matched: Matched,
 }
 
 impl Candidate {
+    /// The candidate of a row, compared with nothing.
+    fn from_doc(doc: &Value) -> Result<Self> {
+        Ok(Self {
+            id: row::string(doc, "id")?.into(),
+            created: row::datetime(doc, "created")?,
+            confidence: row::optional(doc, "confidence", row::double)?,
+            from: row::datetime(doc, "from")?,
+            similarity: None,
+            matched: Matched::default(),
+        })
+    }
+
     fn from_docs(docs: &[Value]) -> Result<Vec<Self>> {
-        docs.iter()
-            .map(|doc| {
-                Ok(Self {
-                    id: row::string(doc, "id")?.into(),
-                    created: row::datetime(doc, "created")?,
-                    confidence: row::optional(doc, "confidence", row::double)?,
-                    from: row::datetime(doc, "from")?,
-                    // Rounding can take a cosine just past its range.
-                    similarity: row::optional(doc, "similarity", row::double)?
-                        .map(|similarity| similarity.clamp(-1.0, 1.0)),
-                })
-            })
-            .collect()
+        docs.iter().map(Self::from_doc).collect()
     }
 }
 
-/// The beliefs of the model of `query` that are at least as similar to it as `threshold`: all
-/// of them, or those among the `nearest` most similar. With them, how many beliefs the search
-/// returned, the ones just short of `threshold` included.
+/// The similarity of each row of `docs`.
+fn similarities(docs: &[Value]) -> Result<Vec<(MemId, f64)>> {
+    docs.iter()
+        .map(|doc| {
+            // Rounding can take a cosine just past its range.
+            let similarity = row::double(doc, "similarity")?.clamp(-1.0, 1.0);
+            Ok((row::string(doc, "id")?.into(), similarity))
+        })
+        .collect()
+}
+
+/// The beliefs of the model of `query` that are at least as similar to it as `threshold`, each
+/// with its similarity, in no order.
 async fn similar(
     snapshot: &dyn GraphReader,
     query: &Embedding,
     threshold: f64,
-    nearest: Option<usize>,
-) -> Result<(Vec<Candidate>, usize)> {
-    let read = tql::recall::similar_read(query, threshold, nearest);
-    let mut found = Candidate::from_docs(&read.run(snapshot).await?)?;
-    let returned = found.len();
-    found.retain(|candidate| candidate.similarity >= Some(threshold));
-    Ok((found, returned))
+) -> Result<Vec<(MemId, f64)>> {
+    let read = tql::recall::similar_read(query, threshold);
+    let mut found = similarities(&read.run(snapshot).await?)?;
+    found.retain(|(_, similarity)| *similarity >= threshold);
+    Ok(found)
+}
+
+/// The beliefs that hold at `now` and could answer a recall of `text`, the best first.
+///
+/// With `similar_to`, the embedded text and the least similarity that answers, they are those as
+/// similar as that and those that contain an identifier of `text`; without it, all of them.
+async fn present(
+    snapshot: &dyn GraphReader,
+    text: &str,
+    similar_to: Option<(&Embedding, f64)>,
+    now: DateTime,
+) -> Result<Vec<Candidate>> {
+    let holding = tql::recall::holding_read(now);
+    let Some((query, floor)) = similar_to else {
+        let candidates = matched(text, holding.run(snapshot).await?).await?;
+        return Ok(by_rank(candidates, 0.0, now));
+    };
+    let (mut candidates, similar) = tokio::try_join!(
+        async { matched(text, holding.run(snapshot).await?).await },
+        similar(snapshot, query, floor),
+    )?;
+    let mut similarity: HashMap<MemId, f64> = similar.into_iter().collect();
+    candidates.retain(|c| similarity.contains_key(&c.id) || !c.matched.identifiers.is_empty());
+
+    let unknown: Vec<&MemId> = candidates
+        .iter()
+        .map(|candidate| &candidate.id)
+        .filter(|id| !similarity.contains_key(*id))
+        .collect();
+    if !unknown.is_empty() {
+        let read = tql::recall::similar_among_read(query, unknown);
+        similarity.extend(similarities(&read.run(snapshot).await?)?);
+    }
+    for candidate in &mut candidates {
+        candidate.similarity = similarity.get(&candidate.id).copied();
+    }
+    Ok(by_rank(candidates, floor.max(0.0), now))
+}
+
+/// The candidates of `docs`, rows with a text, each matched with the terms of the recall's
+/// `text`, on the blocking pool.
+async fn matched(text: &str, docs: Vec<Value>) -> Result<Vec<Candidate>> {
+    let text = text.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let terms = Terms::of(&text);
+        docs.iter()
+            .map(|doc| {
+                Ok(Candidate {
+                    matched: terms.matched(row::string(doc, "text")?),
+                    ..Candidate::from_doc(doc)?
+                })
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_else(|panic| {
+        Err(EpistemicError::Index(format!(
+            "matching the recall's text failed: {panic}"
+        )))
+    })
 }
 
 /// Compares two similarities, the greater first and none as 0.
@@ -361,16 +464,21 @@ fn boost(confidence: Option<f64>, created: DateTime, now: DateTime) -> f64 {
     MAX_BOOST * weight.clamp(0.0, 1.0)
 }
 
-/// What orders `candidate` in a recall at `now`.
-fn rank(candidate: &Candidate, now: DateTime) -> f64 {
-    candidate.similarity.unwrap_or(0.0) + boost(candidate.confidence, candidate.created, now)
+/// What orders `candidate` in a recall at `now`, `stand_in` being the similarity of one that has
+/// none.
+fn rank(candidate: &Candidate, stand_in: f64, now: DateTime) -> f64 {
+    candidate.similarity.unwrap_or(stand_in)
+        + boost(candidate.confidence, candidate.created, now)
+        + WORDS_WEIGHT * candidate.matched.words
+        + IDENTIFIERS_WEIGHT * candidate.matched.identifier_share
 }
 
-/// `candidates` by similarity and boost at `now`, then by similarity, both descending, then by
-/// id.
-fn by_rank(candidates: Vec<Candidate>, now: DateTime) -> Vec<Candidate> {
-    let mut ranked: Vec<(f64, Candidate)> =
-        candidates.into_iter().map(|c| (rank(&c, now), c)).collect();
+/// `candidates` by [`rank`], then by similarity, both descending, then by id.
+fn by_rank(candidates: Vec<Candidate>, stand_in: f64, now: DateTime) -> Vec<Candidate> {
+    let mut ranked: Vec<(f64, Candidate)> = candidates
+        .into_iter()
+        .map(|c| (rank(&c, stand_in, now), c))
+        .collect();
     ranked.sort_by(|(a_rank, a), (b_rank, b)| {
         b_rank
             .total_cmp(a_rank)
@@ -380,114 +488,55 @@ fn by_rank(candidates: Vec<Candidate>, now: DateTime) -> Vec<Candidate> {
     ranked.into_iter().map(|(_, candidate)| candidate).collect()
 }
 
-/// How many of `ranked`, the most similar candidates in the order of [`by_rank`] at `now`, no
-/// candidate left out can come before.
-fn settled(ranked: &[Candidate], now: DateTime) -> usize {
-    let Some(least) = ranked
-        .iter()
-        .filter_map(|c| c.similarity)
-        .min_by(f64::total_cmp)
-    else {
-        return 0;
-    };
-    ranked.partition_point(|c| rank(c, now) > least + MAX_BOOST)
-}
-
 /// `candidates` by the start of their window, the latest first, then by id.
 fn by_start(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
     candidates.sort_by(|a, b| b.from.cmp(&a.from).then_with(|| a.id.cmp(&b.id)));
     candidates
 }
 
-/// The first `wanted` beliefs in the order of [`by_rank`] at `now` that are at least as similar
-/// to `query` as `threshold` and that `filter` lets through.
-///
-/// The [`NEAREST`] most similar answer when what they settle is enough, which spares reading
-/// every other match. The answer is the same either way.
-async fn most_similar(
+/// The first `wanted` of `order` that `filter` lets through, in that order: the place of each in
+/// `order`, and its text.
+async fn first_passing(
     snapshot: &dyn GraphReader,
-    query: &Embedding,
-    threshold: f64,
-    now: DateTime,
+    order: &[MemId],
     filter: &Filter<'_>,
     wanted: usize,
-) -> Result<Vec<Chunk>> {
-    let (nearest, returned) = similar(snapshot, query, threshold, Some(NEAREST)).await?;
-    let nearest = by_rank(nearest, now);
-    // Fewer than asked for are all there are.
-    if returned < NEAREST {
-        return first_chunks(snapshot, &nearest, filter, wanted).await;
-    }
-    let settled = &nearest[..settled(&nearest, now)];
-    let chunks = first_chunks(snapshot, settled, filter, wanted).await?;
-    if chunks.len() == wanted {
-        return Ok(chunks);
-    }
-    let (every, _) = similar(snapshot, query, threshold, None).await?;
-    let every = by_rank(every, now);
-    first_chunks(snapshot, &every, filter, wanted).await
-}
-
-/// What [`first_passing`] finds, as a recall returns it.
-async fn first_chunks(
-    snapshot: &dyn GraphReader,
-    order: &[Candidate],
-    filter: &Filter<'_>,
-    wanted: usize,
-) -> Result<Vec<Chunk>> {
-    let found = first_passing(snapshot, order, filter, wanted).await?;
-    Ok(found
-        .into_iter()
-        .map(|(candidate, text)| Chunk {
-            id: candidate.id.clone(),
-            text,
-            score: candidate.similarity.unwrap_or(0.0) as f32,
-        })
-        .collect())
-}
-
-/// The first `wanted` of `order` that `filter` lets through, in that order, each with its text.
-async fn first_passing<'a>(
-    snapshot: &dyn GraphReader,
-    order: &'a [Candidate],
-    filter: &Filter<'_>,
-    wanted: usize,
-) -> Result<Vec<(&'a Candidate, String)>> {
+) -> Result<Vec<(usize, String)>> {
     let mut found = Vec::new();
-    let mut rest = order;
+    let mut looked_at = 0;
     let mut step = FIRST_STEP;
-    while !rest.is_empty() && found.len() < wanted {
-        let (next, behind) = rest.split_at(step.min(rest.len()));
-        let ids: Vec<MemId> = next.iter().map(|candidate| candidate.id.clone()).collect();
-        let docs = tql::recall::passing_read(filter, &ids)
+    while looked_at < order.len() && found.len() < wanted {
+        let end = order.len().min(looked_at + step);
+        let next = &order[looked_at..end];
+        let docs = tql::recall::passing_read(filter, next)
             .run(snapshot)
             .await?;
         let mut texts: HashMap<&str, &str> = HashMap::new();
         for doc in &docs {
             texts.insert(row::string(doc, "id")?, row::string(doc, "text")?);
         }
-        let passing = next.iter().filter_map(|candidate| {
-            let text = texts.get(candidate.id.as_str())?;
-            Some((candidate, (*text).to_owned()))
+        let passing = next.iter().enumerate().filter_map(|(i, id)| {
+            let text = texts.get(id.as_str())?;
+            Some((looked_at + i, (*text).to_owned()))
         });
         found.extend(passing.take(wanted - found.len()));
-        rest = behind;
+        looked_at = end;
         step *= STEP_GROWTH;
     }
     Ok(found)
 }
 
-/// Those of `candidates` that a person retracted and `actor` can see, in no order.
+/// Those of the beliefs `similar` that a person retracted and `actor` can see, in no order.
 async fn retracted(
     snapshot: &dyn GraphReader,
     actor: &ActorId,
-    candidates: &[Candidate],
+    similar: &[(MemId, f64)],
 ) -> Result<Vec<NearDuplicate>> {
-    let similarities: HashMap<&str, f64> = candidates
+    let similarities: HashMap<&str, f64> = similar
         .iter()
-        .map(|c| (c.id.as_str(), c.similarity.unwrap_or(0.0)))
+        .map(|(id, similarity)| (id.as_str(), *similarity))
         .collect();
-    let ids = candidates.iter().map(|candidate| &candidate.id);
+    let ids = similar.iter().map(|(id, _)| id);
     tql::recall::retracted_read(actor, ids)
         .run(snapshot)
         .await?
@@ -539,6 +588,7 @@ mod tests {
             confidence,
             from: at(created),
             similarity: Some(similarity),
+            matched: Matched::default(),
         }
     }
 
@@ -581,6 +631,7 @@ mod tests {
                 candidate("closest", 0.56, None, old),
                 candidate("boosted", 0.53, Some(1.0), NOW),
             ],
+            0.0,
             at(NOW),
         );
         let ids: Vec<&str> = ranked.iter().map(|c| c.id.as_str()).collect();
@@ -588,31 +639,6 @@ mod tests {
             ids,
             ["boosted", "closest", "closer", "tied-a", "tied-b", "far"]
         );
-    }
-
-    /// catches: an answer taken from the most similar beliefs alone that a less similar one,
-    /// left out, comes before by its boost.
-    #[test]
-    fn only_what_no_boost_can_overtake_is_settled() {
-        let old = "2020-01-01T00:00:00Z";
-        let settles = |candidates: Vec<Candidate>| {
-            let ranked = by_rank(candidates, at(NOW));
-            settled(&ranked, at(NOW))
-        };
-        // Whatever is left out is at most as similar as `last`, and so ranks 0.55 at most.
-        let last = || candidate("last", 0.5, None, old);
-        assert_eq!(settles(vec![last()]), 0);
-        assert_eq!(settles(vec![candidate("ties", 0.55, None, old), last()]), 0);
-        assert_eq!(
-            settles(vec![
-                candidate("clear", 0.56, None, old),
-                candidate("boosted", 0.52, Some(1.0), NOW),
-                candidate("short", 0.54, None, old),
-                last(),
-            ]),
-            2
-        );
-        assert_eq!(settles(vec![]), 0);
     }
 
     /// catches: a threshold no cosine reaches, or a NaN, taken as one.

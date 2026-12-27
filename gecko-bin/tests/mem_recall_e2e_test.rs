@@ -88,7 +88,7 @@ impl Fixture {
             "given $v: string; \
              match $re isa retrieval-event, has retrieval-method $m; $m == $v; \
              fetch { \"m\": $m };",
-            "semantic",
+            "hybrid",
         )
         .await
         .len()

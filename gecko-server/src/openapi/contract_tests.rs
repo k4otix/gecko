@@ -1003,6 +1003,7 @@ fn chunk() -> RecallChunk {
         id: "e-1".into(),
         text: "An episode".into(),
         score: 0.5,
+        matched_identifiers: vec!["REP44".into()],
     }
 }
 
@@ -2463,6 +2464,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
                 actor: actor(),
                 run_id,
                 ranking,
+                identifiers: vec!["REP44".into()],
                 chunks: vec![chunk()],
             }),
         );

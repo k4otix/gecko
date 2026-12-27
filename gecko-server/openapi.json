@@ -6434,7 +6434,7 @@
             ]
           },
           "text": {
-            "description": "What to recall; required for a present-state recall.",
+            "description": "What to recall; required for a present-state recall. Beliefs rank by similarity to it\nwhen semantic recall is enabled, and by the words and identifiers of it they contain. One\nthat contains an identifier, such as a CVE id, an IP address, a hash, a path or a\nfunction name, is recalled whatever its similarity.",
             "type": [
               "string",
               "null"
@@ -6450,8 +6450,15 @@
             "description": "The memory item's id.",
             "type": "string"
           },
+          "matched_identifiers": {
+            "description": "The [`RecallOutcome::identifiers`] that the text contains, in their order.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "score": {
-            "description": "The cosine similarity of a present-state recall's vector search; 0 otherwise.",
+            "description": "The cosine similarity to the text of a present-state recall when semantic recall is\nenabled. 0 otherwise, and for a memory with no embedding by the configured model.",
             "format": "float",
             "type": "number"
           },
@@ -6463,7 +6470,8 @@
         "required": [
           "id",
           "text",
-          "score"
+          "score",
+          "matched_identifiers"
         ],
         "type": "object"
       },
@@ -6485,9 +6493,16 @@
             "description": "The database recalled from.",
             "type": "string"
           },
+          "identifiers": {
+            "description": "The identifiers a present-state recall looked for: the names in its text that have a\ndigit, inner punctuation or an inner capital, such as `CVE-2031-1234`, `10.0.0.1`,\n`src/main.rs` or `adoptNext`. At most 64, as the text writes them; empty for a temporal\nrecall. One that no chunk matched is contained in none of the beliefs returned.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "ranking": {
             "$ref": "#/components/schemas/RecallRanking",
-            "description": "How the chunks were chosen: [`RecallRanking::Time`] for a temporal recall,\nand only [`RecallRanking::Similarity`] reads the text."
+            "description": "How the chunks were chosen: [`RecallRanking::Time`] for a temporal recall, which\nalone does not read the text."
           },
           "run_id": {
             "description": "The run that recorded the recall. `None` when nothing was recorded: for a temporal\nrecall over HTTP, and for any recall that returns nothing.",
@@ -6502,6 +6517,7 @@
           "actor",
           "run_id",
           "ranking",
+          "identifiers",
           "chunks"
         ],
         "type": "object"
@@ -6511,12 +6527,12 @@
         "oneOf": [
           {
             "const": "similarity",
-            "description": "By similarity to the recall's text, through TypeDB's vector search; confidence\nand recency decide only between close matches.",
+            "description": "By similarity to the recall's text, and by how many of its words and identifiers each\ncontains; confidence and recency decide only between close matches. A chunk's `score`\ncan be up to 0.25 above that of one listed before it, and further above one of 0.",
             "type": "string"
           },
           {
             "const": "salience",
-            "description": "By confidence and recency, without reading the text: semantic recall is\ndisabled.",
+            "description": "By how many of the text's words and identifiers each contains, and by confidence and\nrecency: semantic recall is disabled.",
             "type": "string"
           },
           {
