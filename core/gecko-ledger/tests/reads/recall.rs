@@ -631,7 +631,7 @@ async fn a_recall_is_recorded_for_what_it_returned() {
         assert_eq!(
             retrievals(db, "one").await,
             [(
-                "semantic".into(),
+                "hybrid".into(),
                 2,
                 "private".into(),
                 vec![("near".into(), Some(0.75)), ("next".into(), Some(0.5))]
