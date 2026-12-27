@@ -57,7 +57,8 @@ pub struct RecallChunk {
     pub id: String,
     /// Its text.
     pub text: String,
-    /// The cosine similarity of a present-state recall's vector search; 0 otherwise.
+    /// The cosine similarity to the text of a present-state recall when semantic recall is
+    /// enabled. 0 otherwise, and for a memory with no embedding by the configured model.
     pub score: f32,
     /// The [`RecallOutcome::identifiers`] that the text contains, in their order.
     pub matched_identifiers: Vec<String>,
@@ -68,11 +69,12 @@ pub struct RecallChunk {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RecallRanking {
-    /// By similarity to the recall's text, through TypeDB's vector search; confidence
-    /// and recency decide only between close matches.
+    /// By similarity to the recall's text, and by how many of its words and identifiers each
+    /// contains; confidence and recency decide only between close matches. A chunk's `score`
+    /// can be up to 0.25 above that of one listed before it, and further above one of 0.
     Similarity,
-    /// By confidence and recency, without reading the text: semantic recall is
-    /// disabled.
+    /// By how many of the text's words and identifiers each contains, and by confidence and
+    /// recency: semantic recall is disabled.
     Salience,
     /// The beliefs held at the recall's time, the latest start first; the text is
     /// not read.
@@ -90,8 +92,8 @@ pub struct RecallOutcome {
     /// The run that recorded the recall. `None` when nothing was recorded: for a temporal
     /// recall over HTTP, and for any recall that returns nothing.
     pub run_id: Option<String>,
-    /// How the chunks were chosen: [`RecallRanking::Time`] for a temporal recall,
-    /// and only [`RecallRanking::Similarity`] reads the text.
+    /// How the chunks were chosen: [`RecallRanking::Time`] for a temporal recall, which
+    /// alone does not read the text.
     pub ranking: RecallRanking,
     /// The identifiers a present-state recall looked for: the names in its text that have a
     /// digit, inner punctuation or an inner capital, such as `CVE-2031-1234`, `10.0.0.1`,
@@ -103,12 +105,12 @@ pub struct RecallOutcome {
 }
 
 impl Database {
-    /// Recalls beliefs visible to this handle's actor, for `surface`. A
-    /// present-state recall asks TypeDB's vector search for the beliefs most similar to
-    /// `text` when semantic recall is enabled, or returns recent, confident beliefs whatever
-    /// the text when it is not. A temporal recall reads the believed set at
-    /// `as_of`/`known_at` from the graph and runs no vector search. The outcome's
-    /// `ranking` says which.
+    /// Recalls beliefs visible to this handle's actor, for `surface`. A present-state recall
+    /// ranks them by the words and identifiers of `text` they contain, by confidence and
+    /// recency, and, when semantic recall is enabled, first of all by similarity to `text`:
+    /// then it returns those similar enough and those that contain an identifier. A temporal
+    /// recall reads the believed set at `as_of`/`known_at` from the graph and does not look at
+    /// `text`. The outcome's `ranking` says which.
     ///
     /// A present-state recall is recorded in a run of its own. A temporal recall is a read:
     /// it writes nothing, so it needs no hold on the database and may act as any actor.
@@ -150,8 +152,14 @@ impl MemSession {
             .map_or(DEFAULT_RECALL_MAX_CHUNKS, NonZeroUsize::get);
         at_most("max_chunks", max_chunks, MAX_RECALL_CHUNKS)?;
         let temporal = opts.is_temporal();
+        let text = opts.text.unwrap_or_default();
+        let identifiers = if temporal {
+            Vec::new()
+        } else {
+            gecko_ledger::identifiers(&text)
+        };
         let req = Recall::new(RecallRequest {
-            text: opts.text.unwrap_or_default(),
+            text,
             as_of: opts.as_of,
             known_at: opts.known_at,
             max_chunks,
@@ -189,14 +197,14 @@ impl MemSession {
             actor,
             run_id: (record && !chunks.is_empty()).then_some(run_id),
             ranking,
-            identifiers: Vec::new(),
+            identifiers,
             chunks: chunks
                 .into_iter()
                 .map(|c| RecallChunk {
                     id: c.id.0,
                     text: c.text,
                     score: c.score,
-                    matched_identifiers: Vec::new(),
+                    matched_identifiers: c.matched_identifiers,
                 })
                 .collect(),
         })

@@ -115,6 +115,34 @@ async fn a_recall_without_semantic_recall_says_it_ranked_by_salience() {
     assert_eq!(texts(&outcome), vec!["the sky is blue".to_string()]);
 }
 
+/// catches: identifiers read from another text than the ledger matches, lost on the way out, or
+/// claimed for a temporal recall, which looks for none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recall_says_which_identifiers_it_looked_for_and_found() {
+    for embedder in [Some("stub"), None] {
+        let (db, _cleanup) = fresh(&runtime(embedder), "gecko_recall_names").await;
+        let s = db.mem_session(Surface::Http);
+        assert(&s, "REP44 is blocked", &[]).await;
+        let text = "is REP44 or CVE-2031-1234 known";
+        let outcome = db
+            .recall(Surface::Http, present(text))
+            .await
+            .expect("recall");
+        assert_eq!(outcome.identifiers, ["REP44", "CVE-2031-1234"]);
+        assert_eq!(outcome.chunks.len(), 1, "{outcome:?}");
+        assert_eq!(outcome.chunks[0].matched_identifiers, ["REP44"]);
+
+        let past = RecallOpts {
+            as_of: Some(chrono::Utc::now()),
+            ..present(text)
+        };
+        let outcome = db.recall(Surface::Http, past).await.expect("recall");
+        assert_eq!(outcome.chunks.len(), 1, "{outcome:?}");
+        assert!(outcome.identifiers.is_empty(), "{outcome:?}");
+        assert!(outcome.chunks[0].matched_identifiers.is_empty());
+    }
+}
+
 /// A recall with only `known_at` is temporal: what was believed then about then.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_known_at_recall_is_temporal() {

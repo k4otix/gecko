@@ -162,7 +162,14 @@ pub async fn dispatch(
                 .run(reader, ctx)
                 .await?
                 .into_iter()
-                .map(|chunk| json!({ "id": chunk.id, "text": chunk.text, "score": chunk.score }))
+                .map(|chunk| {
+                    json!({
+                        "id": chunk.id,
+                        "text": chunk.text,
+                        "score": chunk.score,
+                        "matched_identifiers": chunk.matched_identifiers,
+                    })
+                })
                 .collect();
             json!({ "chunks": chunks })
         }
