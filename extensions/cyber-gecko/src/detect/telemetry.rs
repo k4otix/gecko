@@ -132,10 +132,10 @@ pub(crate) async fn declared_platforms(
 }
 
 /// Every pair in `pairs` (technique concept id, platform) evaluated against the
-/// live sensors on the `declared` platforms, from three reads: the pairs' live analytics, their requirements on
-/// live data components, and the live sensors. A technique that is not live has no
-/// live analytics, so its pairs are unassessed; when no pair has a live analytic,
-/// only the first read runs.
+/// live sensors on the `declared` platforms, from three reads: the pairs' live
+/// analytics, their requirements on live data components, and the live sensors. A
+/// technique that is not live has no live analytics, so its pairs are unassessed; when
+/// no pair has a live analytic, only the first read runs.
 pub(crate) async fn telemetry(
     graph: &dyn GraphReader,
     pairs: &BTreeSet<Pair>,
@@ -304,9 +304,10 @@ pub(crate) fn strings(row: &Value, field: &str) -> Result<Vec<String>, String> {
         .collect()
 }
 
-/// Evaluates every pair in `pairs`, given the `declared` platforms. `analytics` holds each pair's live analytics as
-/// (attack-id, concept id); `requirements` each analytic's requirements on live
-/// data components, by analytic concept id. Every requested pair is in the result.
+/// Evaluates every pair in `pairs`, given the `declared` platforms. `analytics` holds
+/// each pair's live analytics as (attack-id, concept id); `requirements` each analytic's
+/// requirements on live data components, by analytic concept id. Every requested pair is
+/// in the result.
 pub(crate) fn evaluate(
     pairs: &BTreeSet<Pair>,
     declared: &BTreeSet<String>,
