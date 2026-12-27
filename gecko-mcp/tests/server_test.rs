@@ -432,7 +432,7 @@ async fn recall_does_not_wait_for_a_run_permit() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn recall_says_text_ranks_only_with_the_semantic_index() {
+async fn recall_says_how_text_ranks() {
     let client = serve(policy()).await;
     let recall = tools(&client)
         .await

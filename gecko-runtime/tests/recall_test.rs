@@ -96,8 +96,8 @@ async fn a_present_recall_ignores_a_bad_extension_selection() {
     assert_eq!(texts(&outcome), vec!["the sky is blue".to_string()]);
 }
 
-/// Without semantic recall a present-state recall returns recent, salient
-/// beliefs whatever its text, and says so.
+/// Without semantic recall a present-state recall returns beliefs that share nothing
+/// with its text too, and says that it did not rank by similarity.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recall_without_semantic_recall_says_it_ranked_by_salience() {
     let tmp = tempfile::tempdir().unwrap();
