@@ -4635,6 +4635,165 @@
         ],
         "type": "object"
       },
+      "MapPlatform": {
+        "description": "One platform and the live techniques reached that list it.",
+        "properties": {
+          "any": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "declared": {
+            "description": "Whether a sensor file declares it.",
+            "type": "boolean"
+          },
+          "direct": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "platform": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "platform",
+          "declared",
+          "direct",
+          "any"
+        ],
+        "type": "object"
+      },
+      "MapRule": {
+        "description": "A rule of a telemetry map.",
+        "properties": {
+          "concept_id": {
+            "type": "string"
+          },
+          "precision": {
+            "$ref": "#/components/schemas/RulePrecision",
+            "description": "Over the 7 days ending at the point."
+          },
+          "retired_at": {
+            "description": "When a sync retired it; null while its document is in the bundle.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "description": "Null for a retired rule, since a sync deletes its title.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "concept_id",
+          "title",
+          "retired_at",
+          "precision"
+        ],
+        "type": "object"
+      },
+      "MapStart": {
+        "description": "The concept a telemetry map starts from.",
+        "properties": {
+          "attack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "entity_type": {
+            "description": "Its exact schema type, e.g. `intrusion-set`, or `concept` for a document.",
+            "type": "string"
+          },
+          "title": {
+            "description": "Null for a retired document, since a sync deletes its title.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "concept_id",
+          "entity_type",
+          "title",
+          "attack_id"
+        ],
+        "type": "object"
+      },
+      "MapTechnique": {
+        "description": "One live technique a telemetry map reaches, on the platform read.",
+        "properties": {
+          "attack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "claims": {
+            "description": "Every visible claim holding at the point, strongest first, whatever the start.",
+            "items": {
+              "$ref": "#/components/schemas/ClaimCell"
+            },
+            "type": "array"
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "overlay": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OverlayMatch"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How the adversary or software the map starts from uses it; null from any other\nstart."
+          },
+          "parent": {
+            "description": "The live parent technique's concept id, whether or not the parent is in the map.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/CellStatus",
+            "description": "The matrix's status for it on this platform: `undetected` without a claim."
+          },
+          "telemetry": {
+            "$ref": "#/components/schemas/PlatformTelemetry",
+            "description": "What its analytics read on this platform, claimed or not."
+          }
+        },
+        "required": [
+          "concept_id",
+          "attack_id",
+          "name",
+          "parent",
+          "status",
+          "overlay",
+          "claims",
+          "telemetry"
+        ],
+        "type": "object"
+      },
       "MatrixBasis": {
         "description": "What each part of a matrix was read at: the claims move in time, while ATT&CK\nand the sensors are always as currently synced.",
         "properties": {
@@ -6401,6 +6560,28 @@
         "required": [
           "database",
           "truncated"
+        ],
+        "type": "object"
+      },
+      "ReachCounts": {
+        "description": "How many live techniques a start reaches.",
+        "properties": {
+          "any": {
+            "description": "Those, and the ones reached only through software the adversary uses.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "direct": {
+            "description": "Those an adversary or software uses itself; every one from any other start.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "direct",
+          "any"
         ],
         "type": "object"
       },
@@ -9452,6 +9633,119 @@
         "required": [
           "technique",
           "platforms"
+        ],
+        "type": "object"
+      },
+      "TelemetryMapOutcome": {
+        "description": "The telemetry map of one database, as the actor sees it at the point.",
+        "properties": {
+          "actor": {
+            "description": "The actor the read ran as.",
+            "type": "string"
+          },
+          "as_of": {
+            "description": "The world time asked for, if any.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "attack_techniques": {
+            "description": "Whether any live ATT&CK technique is stored.",
+            "type": "boolean"
+          },
+          "basis": {
+            "$ref": "#/components/schemas/DetectionBasis"
+          },
+          "database": {
+            "type": "string"
+          },
+          "detection_strategies": {
+            "description": "Whether any detection strategy is stored; ATT&CK has them from v18 on.",
+            "type": "boolean"
+          },
+          "known_at": {
+            "description": "The recorded time asked for, if any.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "platform": {
+            "description": "The platform read: the one asked for, or the first of `platforms` that is\ndeclared and has a direct technique, has a direct technique, is declared and\nhas any technique, or has any technique; null when none has one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "platforms": {
+            "description": "Every platform that a sensor file declares or a live technique lists, by name.",
+            "items": {
+              "$ref": "#/components/schemas/MapPlatform"
+            },
+            "type": "array"
+          },
+          "reached": {
+            "$ref": "#/components/schemas/ReachCounts",
+            "description": "The live techniques reached, on any platform or on none."
+          },
+          "retired_claims": {
+            "description": "The visible claims on techniques that are not live, by belief id: all of them\nwithout a start, the document's own from a document, and none otherwise.",
+            "items": {
+              "$ref": "#/components/schemas/RetiredClaim"
+            },
+            "type": "array"
+          },
+          "rules": {
+            "description": "Every rule with a claim in `techniques` or in `retired_claims`, by concept id.",
+            "items": {
+              "$ref": "#/components/schemas/MapRule"
+            },
+            "type": "array"
+          },
+          "start": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MapStart"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The concept the map starts from; null for every claimed technique."
+          },
+          "techniques": {
+            "description": "The techniques reached that list `platform`, by concept id.",
+            "items": {
+              "$ref": "#/components/schemas/MapTechnique"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "as_of",
+          "known_at",
+          "basis",
+          "attack_techniques",
+          "detection_strategies",
+          "start",
+          "reached",
+          "platforms",
+          "platform",
+          "techniques",
+          "rules",
+          "retired_claims",
+          "notes"
         ],
         "type": "object"
       },
@@ -13480,6 +13774,174 @@
         "summary": "Sync a STIX 2.1 bundle file into the database, creating it if absent, as a job",
         "tags": [
           "sync"
+        ]
+      }
+    },
+    "/api/v1/db/{db}/cyber/telemetry-map": {
+      "get": {
+        "operationId": "cyberTelemetryMap",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Reads the claims and verdicts holding at this world time.",
+            "in": "query",
+            "name": "as_of",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Reads them as recorded at this time; alone, also the world time.",
+            "in": "query",
+            "name": "known_at",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The platform read, spelled as ATT&CK or the sensor file spells it; chosen by the\nread when absent.",
+            "in": "query",
+            "name": "platform",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "A concept id: an adversary, software, a campaign, a technique or a document.\nEvery technique with a claim when absent.",
+            "in": "query",
+            "name": "start",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TelemetryMapOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Detection rules, the techniques they claim, and the log sources and sensors those need, on one platform: what a start reaches, from the claims and verdicts visible to the reader at a point",
+        "tags": [
+          "cyber"
         ]
       }
     },

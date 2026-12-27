@@ -927,6 +927,37 @@ settings parses `gecko.toml`, or its own file, itself.
   (19 matches) in 46 ms. A 2-hop neighborhood (`neighborhood_latency_on_a_full_bundle`)
   around G0016 reads in 122 ms and around T1059 in 62 ms, each cut at the 150-node cap.
 
+## cyber-gecko telemetry map
+
+`GET /cyber/telemetry-map` (`Database::cyber_telemetry_map`): the techniques a start
+reaches on one platform, with the rules that claim them and the log sources and sensors
+their analytics need.
+
+- **Only claims and verdicts move in time.** As for the matrix, `?as_of=` and
+  `?known_at=` read past beliefs against the current ATT&CK, documents and sensors, and
+  `basis` says so. A rule's `precision` is over the 7 days ending at the point; there is no
+  window to choose.
+- **A technique is on a platform when its own ATT&CK platforms list it.** An analytic can
+  name a platform that its technique does not list. Such a pair is judged by
+  `/cyber/blinded`, and is not in this map.
+- **An undeclared platform is `unassessed` throughout.** Its analytics and requirements are
+  listed, each `unassessed`, never `blind` or `missing`, since no sensor file says what is
+  collected there.
+- **`parent` may name a technique that is not in the answer,** when the parent is not
+  reached or does not list the platform.
+- **`retired_claims` follow the start.** Without a start they are every visible claim on a
+  technique that is no longer live; from a document, that document's own; from an
+  adversary, software or a technique, none.
+- **A start shows whether a removed concept is still referenced.** A sync keeps a removed
+  document or technique only while a claim or verdict references it, so a start on one that
+  is not `404` shows that some belief does, whoever may see it. `GET /concepts?retired=true`
+  shows the same.
+- **There is no cap on techniques.** Measured on Enterprise ATT&CK 20.2 (local TypeDB,
+  release build, load average about 3.5, opt-in `telemetry_map_latency_on_a_full_bundle`),
+  on Windows, the platform with the most techniques, with every technique claimed by one of
+  20 rules and 500 verdicts: all 479 techniques read in 185 ms (644 KB of JSON), and the 205
+  that the largest group reaches in 172 ms (283 KB); each the median of five calls.
+
 ## cyber-gecko STIX catalog and neighborhood
 
 `GET /cyber/stix` and `GET /cyber/stix/neighborhood` (`Database::cyber_stix`,
