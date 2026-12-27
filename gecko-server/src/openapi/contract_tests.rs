@@ -1336,6 +1336,7 @@ fn detections_fixtures(add: &mut impl FnMut(&'static str, Value)) {
             sensors: vec![sensor],
         },
         RequirementMet::Missing,
+        RequirementMet::Unassessed,
     ];
     for met in &mets {
         add("RequirementMet", v(met.clone()));

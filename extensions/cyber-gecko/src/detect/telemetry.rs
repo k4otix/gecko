@@ -1,5 +1,5 @@
 //! Whether the live sensors give a technique's live analytics the telemetry they
-//! read, per declared platform, evaluated host-side from batched graph reads.
+//! read, per platform, evaluated host-side from batched graph reads.
 //!
 //! The rules are those of the persisted `requirement-covered`, `analytic-gaps`,
 //! `live-analytic` and `has-live-requirement` functions. A requirement is satisfied
@@ -8,7 +8,9 @@
 //! requirement and every one is satisfied, and blind otherwise. A (technique,
 //! platform) pair is covered when any of its live analytics is covered, blind when
 //! it has live analytics and none is covered, and unassessed when it has none,
-//! which includes every pair of a technique that is not live.
+//! which includes every pair of a technique that is not live. On a platform that no
+//! sensor file declares, a pair and every requirement of its analytics are
+//! unassessed, whatever a sensor claims to collect there.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,9 +32,15 @@ pub(crate) enum PlatformStatus {
 /// only covers the component.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RequirementStatus {
-    CollectedByLogSource { sensors: Vec<String> },
-    CoveredByFallback { sensors: Vec<String> },
+    CollectedByLogSource {
+        sensors: Vec<String>,
+    },
+    CoveredByFallback {
+        sensors: Vec<String>,
+    },
     Missing,
+    /// No sensor file declares the platform.
+    Unassessed,
 }
 
 /// One log source an analytic reads, as a sensor-file author would look for it.
@@ -70,13 +78,16 @@ pub(crate) struct AnalyticCheck {
 }
 
 impl AnalyticCheck {
-    /// Whether the analytic can run: it has a live requirement and none is missing.
+    /// Whether the analytic can run: it has a live requirement, and sensors meet each.
     pub(crate) fn covered(&self) -> bool {
         !self.requirements.is_empty()
-            && self
-                .requirements
-                .iter()
-                .all(|r| r.status != RequirementStatus::Missing)
+            && self.requirements.iter().all(|r| {
+                matches!(
+                    r.status,
+                    RequirementStatus::CollectedByLogSource { .. }
+                        | RequirementStatus::CoveredByFallback { .. }
+                )
+            })
     }
 }
 
@@ -121,7 +132,7 @@ pub(crate) async fn declared_platforms(
 }
 
 /// Every pair in `pairs` (technique concept id, platform) evaluated against the
-/// live sensors, from three reads: the pairs' live analytics, their requirements on
+/// live sensors on the `declared` platforms, from three reads: the pairs' live analytics, their requirements on
 /// live data components, and the live sensors. A technique that is not live has no
 /// live analytics, so its pairs are unassessed; when no pair has a live analytic,
 /// only the first read runs.
@@ -293,12 +304,12 @@ pub(crate) fn strings(row: &Value, field: &str) -> Result<Vec<String>, String> {
         .collect()
 }
 
-/// Evaluates every pair in `pairs`. `analytics` holds each pair's live analytics as
+/// Evaluates every pair in `pairs`, given the `declared` platforms. `analytics` holds each pair's live analytics as
 /// (attack-id, concept id); `requirements` each analytic's requirements on live
 /// data components, by analytic concept id. Every requested pair is in the result.
 pub(crate) fn evaluate(
     pairs: &BTreeSet<Pair>,
-    _declared: &BTreeSet<String>,
+    declared: &BTreeSet<String>,
     analytics: &BTreeMap<Pair, Vec<(Option<String>, String)>>,
     requirements: &BTreeMap<String, Vec<RequirementRow>>,
     sensors: &[LiveSensor],
@@ -307,6 +318,7 @@ pub(crate) fn evaluate(
         .iter()
         .map(|pair| {
             let platform = &pair.1;
+            let is_declared = declared.contains(platform);
             let checks: Vec<AnalyticCheck> = analytics
                 .get(pair)
                 .into_iter()
@@ -316,14 +328,14 @@ pub(crate) fn evaluate(
                     concept_id: concept_id.clone(),
                     requirements: check_requirements(
                         requirements.get(concept_id).map_or(&[][..], Vec::as_slice),
-                        platform,
+                        is_declared.then_some(platform),
                         sensors,
                     ),
                 })
                 .collect();
             let status = if checks.iter().any(AnalyticCheck::covered) {
                 PlatformStatus::Covered
-            } else if checks.is_empty() {
+            } else if checks.is_empty() || !is_declared {
                 PlatformStatus::Unassessed
             } else {
                 PlatformStatus::Blind
@@ -337,15 +349,16 @@ pub(crate) fn evaluate(
         .collect()
 }
 
-/// `rows` checked against the live sensors on `platform`, sorted.
+/// `rows` checked against the live sensors on `platform`, sorted; unassessed without
+/// one, for a platform that is not declared.
 fn check_requirements(
     rows: &[RequirementRow],
-    platform: &str,
+    platform: Option<&String>,
     sensors: &[LiveSensor],
 ) -> Vec<RequirementCheck> {
     let on_platform: Vec<&LiveSensor> = sensors
         .iter()
-        .filter(|s| s.platforms.contains(platform))
+        .filter(|s| platform.is_some_and(|p| s.platforms.contains(p)))
         .collect();
     let mut checks: Vec<RequirementCheck> = rows
         .iter()
@@ -355,7 +368,9 @@ fn check_requirements(
                 Some(ck) => sensor_ids(&on_platform, |s| s.component_keys.contains(ck)),
                 None => vec![],
             };
-            let status = if !collected.is_empty() {
+            let status = if platform.is_none() {
+                RequirementStatus::Unassessed
+            } else if !collected.is_empty() {
                 RequirementStatus::CollectedByLogSource { sensors: collected }
             } else {
                 match fallback() {
@@ -458,9 +473,19 @@ mod tests {
         }
     }
 
-    /// Evaluates the one pair with `analytics` (attack-id, concept id) whose
-    /// requirements are `reqs`, by analytic concept id.
+    /// [`eval_on`] with the pair's own platform declared.
     fn eval(
+        analytics: &[(Option<&str>, &str)],
+        reqs: &[(&str, Vec<RequirementRow>)],
+        sensors: &[LiveSensor],
+    ) -> PairTelemetry {
+        eval_on(WIN, analytics, reqs, sensors)
+    }
+
+    /// Evaluates the one pair with `analytics` (attack-id, concept id) whose
+    /// requirements are `reqs`, by analytic concept id, when only `declared` is.
+    fn eval_on(
+        declared: &str,
         analytics: &[(Option<&str>, &str)],
         reqs: &[(&str, Vec<RequirementRow>)],
         sensors: &[LiveSensor],
@@ -478,9 +503,15 @@ mod tests {
             .iter()
             .map(|(a, r)| (a.to_string(), r.clone()))
             .collect();
-        evaluate(&pairs, &[pair().1].into(), &listed, &reqs, sensors)
-            .remove(&pair())
-            .expect("every requested pair is evaluated")
+        evaluate(
+            &pairs,
+            &[declared.to_string()].into(),
+            &listed,
+            &reqs,
+            sensors,
+        )
+        .remove(&pair())
+        .expect("every requested pair is evaluated")
     }
 
     #[test]
@@ -625,6 +656,32 @@ mod tests {
         assert_eq!(t.status, PlatformStatus::Blind);
         assert!(t.analytics[0].requirements.is_empty());
         assert!(!t.analytics[0].covered());
+    }
+
+    /// catches: a verdict on a platform nobody describes, from a sensor that says it
+    /// collects there.
+    #[test]
+    fn an_undeclared_platform_is_unassessed_with_its_requirements_listed() {
+        let t = eval_on(
+            "linux",
+            &[(Some("AN1"), "analytic/1")],
+            &[("analytic/1", vec![req("sysmon:1", None)])],
+            &[sensor("sensor/a", WIN, &["sysmon:1"], &[])],
+        );
+        assert_eq!(t.status, PlatformStatus::Unassessed);
+        assert_eq!(
+            t.analytics[0].requirements[0].status,
+            RequirementStatus::Unassessed
+        );
+        assert!(!t.analytics[0].covered());
+    }
+
+    /// catches: `blind` from "it has analytics and none is covered".
+    #[test]
+    fn an_analytic_without_requirements_on_an_undeclared_platform_is_unassessed() {
+        let t = eval_on("linux", &[(Some("AN1"), "analytic/1")], &[], &[]);
+        assert_eq!(t.status, PlatformStatus::Unassessed);
+        assert_eq!(t.analytics.len(), 1);
     }
 
     #[test]

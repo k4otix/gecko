@@ -671,10 +671,13 @@ fn platform_telemetry(
             })
             .collect()
     };
+    let status = check_status(evaluated.map_or(PlatformStatus::Unassessed, |e| e.status));
     let analytic = |a: &AnalyticCheck| AnalyticReport {
         analytic: a.analytic.clone(),
         concept_id: a.concept_id.clone(),
-        status: if a.covered() {
+        status: if status == PlatformCheckStatus::Unassessed {
+            PlatformCheckStatus::Unassessed
+        } else if a.covered() {
             PlatformCheckStatus::Covered
         } else {
             PlatformCheckStatus::Blind
@@ -700,13 +703,14 @@ fn platform_telemetry(
                         }
                     }
                     RequirementStatus::Missing => RequirementMet::Missing,
+                    RequirementStatus::Unassessed => RequirementMet::Unassessed,
                 },
             })
             .collect(),
     };
     PlatformTelemetry {
         platform: platform.to_string(),
-        status: check_status(evaluated.map_or(PlatformStatus::Unassessed, |e| e.status)),
+        status,
         analytics: evaluated
             .map(|e| e.analytics.iter().map(analytic).collect())
             .unwrap_or_default(),
@@ -1478,5 +1482,40 @@ mod tests {
             Err(DetectError::InvalidInput { field, .. }) => assert_eq!(field, "window"),
             other => panic!("expected an invalid window, got {other:?}"),
         }
+    }
+
+    /// catches: a checklist that calls an analytic blind where its platform is
+    /// unassessed.
+    #[test]
+    fn the_checklist_of_an_unassessed_pair_is_unassessed_throughout() {
+        let requirement = crate::detect::telemetry::RequirementCheck {
+            name: "auditd:SYSCALL".into(),
+            key: "auditd:syscall".into(),
+            channels: vec![],
+            component_concept_id: "data-component/c".into(),
+            component: None,
+            component_key: None,
+            status: RequirementStatus::Unassessed,
+        };
+        let analytic = |id: &str, requirements| AnalyticCheck {
+            analytic: None,
+            concept_id: id.into(),
+            requirements,
+        };
+        let pair = PairTelemetry {
+            status: PlatformStatus::Unassessed,
+            analytics: vec![
+                analytic("analytic/none", vec![]),
+                analytic("analytic/one", vec![requirement]),
+            ],
+        };
+        let checklist = platform_telemetry("Linux", Some(&pair), &BTreeMap::new());
+        assert_eq!(checklist.status, PlatformCheckStatus::Unassessed);
+        let statuses: Vec<_> = checklist.analytics.iter().map(|a| a.status).collect();
+        assert_eq!(statuses, [PlatformCheckStatus::Unassessed; 2]);
+        assert_eq!(
+            serde_json::to_value(&checklist.analytics[1].requirements[0].met_by).unwrap(),
+            json!({ "how": "unassessed" })
+        );
     }
 }

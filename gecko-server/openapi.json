@@ -5819,7 +5819,7 @@
         "type": "string"
       },
       "PlatformTelemetry": {
-        "description": "A claimed technique on one declared platform.",
+        "description": "One technique's telemetry on one platform.",
         "properties": {
           "analytics": {
             "items": {
@@ -6816,6 +6816,19 @@
             "properties": {
               "how": {
                 "const": "missing",
+                "type": "string"
+              }
+            },
+            "required": [
+              "how"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "No sensor file declares the platform, so nothing says whether the requirement\nis met.",
+            "properties": {
+              "how": {
+                "const": "unassessed",
                 "type": "string"
               }
             },

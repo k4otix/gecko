@@ -896,6 +896,9 @@ pub enum RequirementMet {
         sensors: Vec<SensorRef>,
     },
     Missing,
+    /// No sensor file declares the platform, so nothing says whether the requirement
+    /// is met.
+    Unassessed,
 }
 
 /// One log source an analytic reads, and how it is met.
@@ -922,7 +925,7 @@ pub struct AnalyticReport {
     pub requirements: Vec<RequirementReport>,
 }
 
-/// A claimed technique on one declared platform.
+/// One technique's telemetry on one platform.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PlatformTelemetry {
