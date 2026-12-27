@@ -438,7 +438,7 @@ Present-time recall considers the beliefs that hold at the run's time and are vi
 
 A candidate without an embedding by the configured model takes max(floor, 0) in place of a similarity, and 0 without an embedder. Order: rank, then similarity, none counting as 0, both descending, then id ascending. The reported score is the similarity, or 0 without one. Recall as of a past time uses `believed-at` or `believed-as-of`, orders by `valid_from` descending, then id, and never looks at the text.
 
-An identifier is a name with a digit, with one of `_ / # : . @ \` between word characters, or with a lowercase letter directly before a capital; or a number of three digits or more that is not a year from 1900 to 2099. A text contains it where neither end adjoins a further ASCII letter, digit or `_`. Case does not matter, and the first 64 words and the first 64 identifiers of the recall's text count. The code that finds both is `lexical.rs` in the ledger.
+An identifier is a name with a digit, with one of `_ / # : . @ \` between word characters, or with a lowercase letter directly before a capital; or a number of three digits or more that is not a year from 1900 to 2099. A text contains it where no ASCII letter, digit or `_` adjoins an end of it that is itself one. Case does not matter, and the first 64 words and the first 64 identifiers of the recall's text count. The code that finds both is `lexical.rs` in the ledger.
 
 The rank is computed outside the database.
 

@@ -62,9 +62,9 @@ pub struct Thresholds {
 }
 
 impl Thresholds {
-    /// Recalls only beliefs at least as similar as `recall`, and takes a belief at least as
-    /// similar as `near_duplicate` for a near duplicate. `None` unless both are within
-    /// `-1.0..=1.0`.
+    /// Recalls beliefs at least as similar as `recall`, and those that contain an identifier of
+    /// the text, and takes a belief at least as similar as `near_duplicate` for a near
+    /// duplicate. `None` unless both are within `-1.0..=1.0`.
     pub fn new(recall: f64, near_duplicate: f64) -> Option<Self> {
         let cosines = -1.0..=1.0;
         (cosines.contains(&recall) && cosines.contains(&near_duplicate)).then_some(Self {
@@ -73,8 +73,8 @@ impl Thresholds {
         })
     }
 
-    /// These with `recall` for the least similarity a recall returns. `None` unless it is
-    /// within `-1.0..=1.0`.
+    /// These with `recall` for the least similarity that [`Self::new`] describes. `None` unless
+    /// it is within `-1.0..=1.0`.
     pub fn with_recall(self, recall: f64) -> Option<Self> {
         Self::new(recall, self.near_duplicate)
     }

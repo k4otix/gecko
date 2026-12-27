@@ -310,13 +310,15 @@ command, `databases`, `drop` and `status` included, with guidance to remove the 
   it, or a capital after a lowercase letter, such as `CVE-2031-1234`, `10.0.0.1`,
   `src/main.rs` or `adoptNext`. A plain word (`mimikatz`), a hyphenated one without a digit
   (`cobalt-strike`), a number of one or two digits and a year from 1900 to 2099 count as
-  words only, and a word alone does not bring back a belief below the floor.
+  words only, and a word alone does not bring back a belief below the floor. A comma ends a
+  name, so `10,000` is read as `10` and the identifier `000`, which finds every belief with a
+  number in round thousands; write `10000` or leave the number out.
 - **An identifier matches as it is spelled,** in any case. `CVE_2031_1234` does not
   find `CVE-2031-1234`, nor `hxxp://bad.test` `http://bad.test`. It does match at the start or
   the end of a longer name that goes on with punctuation: `T1059` finds `T1059.001`, and
   `10.0.0[.]1`, which is read as `10.0.0` and `1`, finds every address in `10.0.0.0/24`.
 - **An identifier that many beliefs contain brings all of them in,** up to `max_chunks`, those
-  below the floor included. The more similar ones still come first.
+  below the floor included.
 - **After an embedder or revision change recall returns fewer or no results** until
   `gecko index rebuild`. Recall has no similarity for a belief whose `embedding-model` differs
   from the configured one, and returns it only for an identifier, and a pinned-revision bump changes the model id. `doctor` warns with the
