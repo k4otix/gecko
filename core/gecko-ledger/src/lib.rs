@@ -18,6 +18,7 @@ mod embed;
 mod head;
 mod index;
 mod items;
+mod lexical;
 pub mod reads;
 mod recall;
 #[cfg(test)]
@@ -31,6 +32,7 @@ mod writer;
 pub use edges::{BeliefEdgeRegistry, ExtensionFragment, RegistryError};
 pub use head::require_head;
 pub use index::{EmbeddingRebuild, EmbeddingStatus};
+pub use lexical::identifiers;
 pub use recall::{MAX_CHUNKS, Thresholds};
 pub use schema::{SCHEMA, TIER_ROOTS, reserved_role};
 
