@@ -1690,12 +1690,14 @@ mod tests {
             id: "mem/bel/x".into(),
             text: "x".repeat(20_000),
             score: 0.5,
+            matched_identifiers: Vec::new(),
         };
         let outcome = gecko_runtime::RecallOutcome {
             database: "d".into(),
             actor: "a".into(),
             run_id: Some("r".into()),
             ranking: gecko_runtime::RecallRanking::Similarity,
+            identifiers: Vec::new(),
             chunks: vec![chunk; 100],
         };
         let size = serde_json::to_string(&outcome).unwrap().len();
@@ -1715,6 +1717,7 @@ mod tests {
             actor: "a".into(),
             run_id: Some("r".into()),
             ranking: gecko_runtime::RecallRanking::Time,
+            identifiers: Vec::new(),
             chunks: Vec::new(),
         };
         let result = recall_result(&outcome);
