@@ -59,6 +59,8 @@ pub struct RecallChunk {
     pub text: String,
     /// The cosine similarity of a present-state recall's vector search; 0 otherwise.
     pub score: f32,
+    /// The [`RecallOutcome::identifiers`] that the text contains, in their order.
+    pub matched_identifiers: Vec<String>,
 }
 
 /// How a recall's chunks were chosen and ordered.
@@ -91,6 +93,11 @@ pub struct RecallOutcome {
     /// How the chunks were chosen: [`RecallRanking::Time`] for a temporal recall,
     /// and only [`RecallRanking::Similarity`] reads the text.
     pub ranking: RecallRanking,
+    /// The identifiers a present-state recall looked for: the names in its text that have a
+    /// digit, inner punctuation or an inner capital, such as `CVE-2031-1234`, `10.0.0.1`,
+    /// `src/main.rs` or `adoptNext`. At most 64, as the text writes them; empty for a temporal
+    /// recall. One that no chunk matched is contained in none of the beliefs returned.
+    pub identifiers: Vec<String>,
     /// The recalled memories, best first.
     pub chunks: Vec<RecallChunk>,
 }
@@ -182,12 +189,14 @@ impl MemSession {
             actor,
             run_id: (record && !chunks.is_empty()).then_some(run_id),
             ranking,
+            identifiers: Vec::new(),
             chunks: chunks
                 .into_iter()
                 .map(|c| RecallChunk {
                     id: c.id.0,
                     text: c.text,
                     score: c.score,
+                    matched_identifiers: Vec::new(),
                 })
                 .collect(),
         })
