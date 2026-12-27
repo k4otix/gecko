@@ -73,7 +73,8 @@ impl Terms {
     pub(crate) fn matched(&self, text: &str) -> Matched {
         let text = lowercase(text);
         let mut present = vec![false; self.words.len()];
-        for word in words(&text) {
+        // What is not a word is none of these either.
+        for word in tokens(&text) {
             if let Some(&place) = self.words.get(word) {
                 present[place] = true;
             }
@@ -124,15 +125,17 @@ fn pieces(text: &str) -> impl Iterator<Item = &str> {
         .filter(|piece| piece.contains(char::is_alphanumeric))
 }
 
-/// The words of `lower`, a text in lowercase: each piece, then the parts of that piece.
-fn words(lower: &str) -> impl Iterator<Item = &str> {
-    pieces(lower)
+/// Each piece of `text`, then the parts of that piece between characters no word has.
+fn tokens(text: &str) -> impl Iterator<Item = &str> {
+    pieces(text)
         .flat_map(|piece| std::iter::once(piece).chain(piece.split(|c| !is_word_character(c))))
-        .filter(|word| {
-            word.chars().nth(1).is_some()
-                && word.contains(char::is_alphanumeric)
-                && !is_stop_word(word)
-        })
+}
+
+/// The words of `lower`, a text in lowercase.
+fn words(lower: &str) -> impl Iterator<Item = &str> {
+    tokens(lower).filter(|word| {
+        word.chars().nth(1).is_some() && word.contains(char::is_alphanumeric) && !is_stop_word(word)
+    })
 }
 
 fn is_stop_word(lower: &str) -> bool {

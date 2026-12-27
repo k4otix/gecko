@@ -406,8 +406,10 @@ async fn present(
         let candidates = matched(text, holding.run(snapshot).await?).await?;
         return Ok(by_rank(candidates, 0.0, now));
     };
-    let (docs, similar) = tokio::try_join!(holding.run(snapshot), similar(snapshot, query, floor))?;
-    let mut candidates = matched(text, docs).await?;
+    let (mut candidates, similar) = tokio::try_join!(
+        async { matched(text, holding.run(snapshot).await?).await },
+        similar(snapshot, query, floor),
+    )?;
     let mut similarity: HashMap<MemId, f64> = similar.into_iter().collect();
     candidates.retain(|c| similarity.contains_key(&c.id) || !c.matched.identifiers.is_empty());
 
