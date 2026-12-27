@@ -27,8 +27,8 @@ use gecko_extension_api::ledger::{
     ObservationDraft,
 };
 use gecko_extension_api::{
-    ActorId, BeliefEdge, BitemporalPoint, ConceptId, EpistemicError, GraphReader, GraphSnapshots,
-    GraphValue, MemId, ProvenanceSource, RunContext,
+    ActorId, BeliefEdge, BitemporalPoint, ConceptId, EndedBelief, EndedState, EpistemicError,
+    GraphReader, GraphSnapshots, GraphValue, MemId, ProvenanceSource, RunContext,
 };
 use gecko_ledger::Ledger;
 use serde_json::{Value, json};
@@ -3160,11 +3160,11 @@ async fn a_promotion_and_a_revision_name_the_ending_and_keep_the_assumptions() {
     );
 }
 
-/// catches: a revision that reads a claim or verdict its actor may not see, or one already
-/// ended, before refusing it, so that its refusal says more than "no current claim"; or
-/// one that still refuses it once the ending is withdrawn.
+/// catches: a revision that says more than "no claim" of a belief its actor may not see,
+/// ended or not; one that calls a belief with an ending absent, whether the ending has taken
+/// effect or not, or that writes anyway; and one still refused once the ending is withdrawn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_revision_finds_only_a_visible_target_with_no_ending_in_force() {
+async fn a_revision_finds_only_a_visible_target_and_is_refused_by_its_ending() {
     let rig = Rig::new("gecko_test_detect_revise_target", &[LOGIC_ID]).await;
     let (store, edges) = detect_store(&rig.test_db);
     let ledger = ledger(&rig.test_db);
@@ -3215,18 +3215,43 @@ async fn a_revision_finds_only_a_visible_target_with_no_ending_in_force() {
     assert_absent(&other, "another actor's").await;
 
     let owner = run_ctx(LOGIC_ID);
-    let mut endings = vec![];
-    for id in [&claim, &verdict] {
-        let ended = ledger.end(&owner, end_of(id, None)).await;
-        endings.push(ended.expect("retract it").edge);
-    }
-    assert_absent(&owner, "already ended").await;
+    let to_come = owner.occurred_at + chrono::TimeDelta::hours(1);
+    for effective_at in [None, Some(to_come)] {
+        let mut endings = vec![];
+        for id in [&claim, &verdict] {
+            let end = EndRequest {
+                effective_at,
+                ..end_of(id, None)
+            };
+            endings.push(ledger.end(&owner, end).await.expect("end it").edge);
+        }
+        let beliefs = belief_count(&*store).await;
+        let refusals = [
+            promote(&owner).await.expect_err("the claim has an ending"),
+            revise(&owner).await.expect_err("the verdict has an ending"),
+        ];
+        for ((refused, id), edge) in refusals.iter().zip([&claim, &verdict]).zip(&endings) {
+            let by_its_ending = EndedBelief {
+                id: id.clone(),
+                state: EndedState::Retracted,
+                edge: Some(edge.clone()),
+            };
+            assert!(
+                matches!(refused, DetectError::Epistemic(EpistemicError::Refused {
+                    field: "id", ended: Some(ended), ..
+                }) if *ended == by_its_ending),
+                "{effective_at:?}: {refused:?}"
+            );
+        }
+        assert_absent(&other, "another actor's, with an ending").await;
+        assert_eq!(belief_count(&*store).await, beliefs, "{effective_at:?}");
 
-    for ending in endings {
-        ledger
-            .withdraw(&owner, &ending.0, Some("it was right"))
-            .await
-            .expect("withdraw the ending");
+        for ending in endings {
+            ledger
+                .withdraw(&owner, &ending.0, Some("it was right"))
+                .await
+                .expect("withdraw the ending");
+        }
     }
     let promoted = promote(&owner).await.expect("promote the restored claim");
     assert_eq!(promoted.replaced, claim.0);
