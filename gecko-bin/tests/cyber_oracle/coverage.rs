@@ -73,10 +73,14 @@ pub enum Trigger {
     RestsOnInForce,
     RestsOnWithdrawn,
     RestsOnHidden,
+    MapCovered,
+    MapBlind,
+    MapUndeclared,
+    MapBlindUnlisted,
 }
 
 impl Trigger {
-    pub const ALL: [Trigger; 61] = [
+    pub const ALL: [Trigger; 65] = [
         Trigger::StatusCovered,
         Trigger::StatusBlind,
         Trigger::StatusUnassessed,
@@ -138,6 +142,10 @@ impl Trigger {
         Trigger::RestsOnInForce,
         Trigger::RestsOnWithdrawn,
         Trigger::RestsOnHidden,
+        Trigger::MapCovered,
+        Trigger::MapBlind,
+        Trigger::MapUndeclared,
+        Trigger::MapBlindUnlisted,
     ];
 }
 
@@ -590,6 +598,36 @@ pub fn count(g: &GenGraph, cov: &Coverage) {
         }
         if e.recommend_facts(actor) != later.recommend_facts(actor) {
             hit.insert(Trigger::ClockRecommend);
+        }
+    }
+
+    // The telemetry map now, on each platform of a live claimed technique.
+    for actor in WRITERS.iter().copied().chain([FRESH]) {
+        for t in e.claims(Some(actor)).into_values() {
+            if !g.techniques[t].lifecycle.is_live() {
+                continue;
+            }
+            for p in 0..PLATFORMS.len() {
+                let listed = technique_platforms(t).contains(&p);
+                let status = e.status(t, p);
+                if !declared.contains(&p) {
+                    // Judged as if `p` were declared, it would be blind or covered.
+                    let judged = e.live_analytics(t, p).into_iter();
+                    if listed
+                        && judged
+                            .into_iter()
+                            .any(|a| !e.live_requirements(a).is_empty())
+                    {
+                        hit.insert(Trigger::MapUndeclared);
+                    }
+                } else if status == "covered" && listed {
+                    hit.insert(Trigger::MapCovered);
+                } else if status == "blind" && listed {
+                    hit.insert(Trigger::MapBlind);
+                } else if status == "blind" {
+                    hit.insert(Trigger::MapBlindUnlisted);
+                }
+            }
         }
     }
 
