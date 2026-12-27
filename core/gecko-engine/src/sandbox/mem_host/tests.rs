@@ -159,7 +159,7 @@ impl LedgerReader for FakeLedger {
             id: "mem/bel/1".into(),
             text: "seen".into(),
             score: 0.5,
-            matched_identifiers: Vec::new(),
+            matched_identifiers: vec!["q1".into()],
         }])
     }
 
@@ -739,7 +739,9 @@ async fn a_reply_says_all_that_happened() {
             FakeLedger::default(),
             MemHostFn::Recall,
             json!({ "text": "q" }),
-            json!({ "chunks": [{ "id": "mem/bel/1", "text": "seen", "score": 0.5 }] }),
+            json!({ "chunks": [{
+                "id": "mem/bel/1", "text": "seen", "score": 0.5, "matched_identifiers": ["q1"],
+            }] }),
         ),
     ];
     for (ledger, func, payload, reply) in cases {

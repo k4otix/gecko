@@ -237,10 +237,12 @@ mod tests {
                 actor: "a".into(),
                 run_id: Some("r1".into()),
                 ranking: RecallRanking::Salience,
+                identifiers: vec!["REP44".into(), "STC2".into()],
                 chunks: vec![RecallChunk {
                     id: "mem/bel/1".into(),
-                    text: "the sky is blue".into(),
+                    text: "REP44 is blue".into(),
                     score: 0.0,
+                    matched_identifiers: vec!["REP44".into()],
                 }],
             },
             serde_json::json!({
@@ -248,7 +250,11 @@ mod tests {
                 "actor": "a",
                 "run_id": "r1",
                 "ranking": "salience",
-                "chunks": [{ "id": "mem/bel/1", "text": "the sky is blue", "score": 0.0 }],
+                "identifiers": ["REP44", "STC2"],
+                "chunks": [{
+                    "id": "mem/bel/1", "text": "REP44 is blue", "score": 0.0,
+                    "matched_identifiers": ["REP44"],
+                }],
             }),
         );
         for (ranking, wire) in [
