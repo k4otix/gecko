@@ -280,12 +280,12 @@ async fn a_match_behind_many_that_do_not_answer_is_found() {
     .await;
 }
 
-/// catches: an answer the most similar matches settle that comes back empty or out of order,
-/// or that is taken from the least similar matches.
+/// catches: an answer out of order, or taken from the least similar matches, when there are more
+/// than one step down the order looks at.
 #[tokio::test]
-async fn the_most_similar_of_many_settle_a_recall() {
+async fn the_most_similar_of_many_come_first() {
     with_ledger(async |db| {
-        // With the four below them, more than the 512 a recall reads first.
+        // More than the index search returns when it is asked for all that match.
         let others: Vec<String> = (0..600).map(|i| format!("other-{i:03}")).collect();
         let mut rows: Vec<Row<'_>> = others
             .iter()
