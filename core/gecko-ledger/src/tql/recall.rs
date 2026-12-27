@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use gecko_extension_api::ledger::{Audience, Method};
 use gecko_extension_api::{
-    ActorId, BitemporalPoint, Chunk, GraphValue, GraphWrite, MemId, RunContext,
+    ActorId, BitemporalPoint, DateTime, GraphValue, GraphWrite, MemId, RunContext,
 };
 
 use super::reads::rows::contested;
@@ -17,19 +17,21 @@ use crate::embed::Embedding;
 /// query's text nor the rounding of a cosine loses a belief that the threshold admits.
 const SLACK: f64 = 0.001;
 
-/// Reads the `id`, `created`, `confidence`, `from` and cosine `similarity` to `query` of every
-/// belief embedded by the same model whose similarity is at least a floor [`SLACK`] or a little
-/// more below `threshold`, or of the `nearest` most similar of them, in no order. Some can be
-/// short of `threshold`, which is for the caller to apply.
+/// `threshold` less [`SLACK`], rounded down to the decimals a query writes it with.
+fn slack_below(threshold: f64) -> String {
+    format!("{:.4}", ((threshold - SLACK) * 1e4).floor() / 1e4)
+}
+
+/// Reads the `id` and cosine `similarity` to `query` of every belief embedded by the same model
+/// whose similarity is at least a floor [`SLACK`] or a little more below `threshold`, in no
+/// order. Some can be short of `threshold`, which is for the caller to apply.
 ///
 /// A stage of its own binds each belief before the search, which then computes the similarity
 /// of that belief's vector. Searched for directly, the index answers with only some of the
 /// matches when there are many, and does not say so. The cost is one comparison for each
 /// embedded belief.
-pub(crate) fn similar_read(query: &Embedding, threshold: f64, nearest: Option<usize>) -> Read {
-    let cut = nearest.map_or_else(String::new, |n| format!("sort $s desc; limit {n};\n"));
-    // Rounded down, to the decimals it is written with.
-    let floor = ((threshold - SLACK) * 1e4).floor() / 1e4;
+pub(crate) fn similar_read(query: &Embedding, threshold: f64) -> Read {
+    let floor = slack_below(threshold);
     Params::default()
         .vector("query", query.vector.clone())
         .string("model", query.model.as_str())
@@ -38,17 +40,53 @@ pub(crate) fn similar_read(query: &Embedding, threshold: f64, nearest: Option<us
   $b isa belief, has embedding-model $m; $m == $model;
 match
   $b has belief-embedding $v;
-  let $v, $s in cosine_similarity_search(belief-embedding, $query, {floor:.4});
-{cut}match
-  $b has concept-id $id, has created-at $created, has valid-from $from;
-fetch {{
-  \"id\": $id, \"created\": $created, \"confidence\": $b.confidence, \"from\": $from,
-  \"similarity\": $s
-}};"
+  let $v, $s in cosine_similarity_search(belief-embedding, $query, {floor});
+match
+  $b has concept-id $id;
+fetch {{ \"id\": $id, \"similarity\": $s }};"
         ))
 }
 
-/// Reads what [`similar_read`] does of every belief, without a similarity.
+/// Reads what [`similar_read`] does of those of the beliefs `ids` that the model of `query`
+/// embedded, however dissimilar.
+pub(crate) fn similar_among_read<'a>(
+    query: &Embedding,
+    ids: impl IntoIterator<Item = &'a MemId>,
+) -> Read {
+    let floor = slack_below(-1.0);
+    Params::default()
+        .vector("query", query.vector.clone())
+        .string("model", query.model.as_str())
+        .read_each(
+            "id",
+            ids.into_iter().map(|id| id.0.clone()),
+            &format!(
+                "match
+  $b isa belief, has concept-id $bc; $bc == $id;
+match
+  $b has embedding-model $m, has belief-embedding $v; $m == $model;
+  let $v, $s in cosine_similarity_search(belief-embedding, $query, {floor});
+fetch {{ \"id\": $bc, \"similarity\": $s }};"
+            ),
+        )
+}
+
+/// Reads the `id`, `text`, `created`, `confidence` and `from` of every belief that holds at
+/// `at`, by all that is recorded now, whoever can see it.
+pub(crate) fn holding_read(at: DateTime) -> Read {
+    Params::default().datetime("t", at).read(&format!(
+        "match
+  $b isa belief, has concept-id $id, has title $text, has created-at $created,
+     has valid-from $from;
+  {}fetch {{
+  \"id\": $id, \"text\": $text, \"created\": $created, \"confidence\": $b.confidence,
+  \"from\": $from
+}};",
+        holds("$b", "b")
+    ))
+}
+
+/// Reads the `id`, `created`, `confidence` and `from` of every belief.
 pub(crate) fn every_read() -> Read {
     Params::default().read(
         "match
@@ -152,15 +190,14 @@ match
     )
 }
 
-/// Records `event`, a recall by the run of `ctx` that returned `returned`, at least one belief.
-/// Their scores are kept only when `by_similarity`.
+/// Records `event`, a recall by the run of `ctx` that came about by `method` and returned
+/// `returned`, at least one belief, each with its similarity if it has one.
 pub(crate) fn retrieval_ops(
     ctx: &RunContext,
     event: &MemId,
-    returned: &[Chunk],
-    by_similarity: bool,
-) -> [GraphWrite; 2] {
-    let method = if by_similarity { "semantic" } else { "typed" };
+    method: &str,
+    returned: &[(&MemId, Option<f64>)],
+) -> Vec<GraphWrite> {
     let recorded = run::params(ctx)
         .string("vis", Audience::Private.as_str())
         .string("id", event.as_str())
@@ -179,30 +216,35 @@ pub(crate) fn retrieval_ops(
         ))
         .expecting(1);
 
-    let score = if by_similarity {
-        ", has similarity-score == $score"
-    } else {
-        ""
-    };
-    let surfaced = Params::default()
-        .string("event", event.as_str())
-        .string("id", "")
-        .double("score", 0.0)
-        .write(&format!(
+    let (mut scored, mut unscored) = (Vec::new(), Vec::new());
+    for (id, similarity) in returned {
+        let row = vec![
+            GraphValue::from(event.as_str()),
+            GraphValue::from(id.as_str()),
+        ];
+        match similarity {
+            Some(similarity) => {
+                scored.push([row, vec![GraphValue::Double(*similarity)]].concat());
+            }
+            None => unscored.push(row),
+        }
+    }
+    let surfaced = |params: Params, score: &str, rows: Vec<Vec<GraphValue>>| {
+        let op = params.write(&format!(
             "match
   $r isa retrieval-event, has concept-id == $event;
   $b isa belief, has concept-id $bc; $bc == $id;
 insert surfaced (surfacer: $r, item: $b){score};"
         ));
-    let rows = returned
-        .iter()
-        .map(|chunk| {
-            vec![
-                GraphValue::from(event.as_str()),
-                GraphValue::from(chunk.id.as_str()),
-                GraphValue::Double(f64::from(chunk.score)),
-            ]
-        })
-        .collect();
-    [recorded, GraphWrite { rows, ..surfaced }.expecting(1)]
+        (!rows.is_empty()).then(|| GraphWrite { rows, ..op }.expecting(1))
+    };
+    let ids = || Params::default().string("event", "").string("id", "");
+    let mut ops = vec![recorded];
+    ops.extend(surfaced(
+        ids().double("score", 0.0),
+        ", has similarity-score == $score",
+        scored,
+    ));
+    ops.extend(surfaced(ids(), "", unscored));
+    ops
 }
