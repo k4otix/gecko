@@ -74,8 +74,10 @@ pub struct Chunk {
     pub id: MemId,
     /// The recalled text.
     pub text: String,
-    /// Retrieval similarity score (episodic provenance, never a derivation).
+    /// Retrieval similarity score (episodic provenance, never a derivation); 0 without one.
     pub score: f32,
+    /// The identifiers of the recall's text that this text contains, as the recall wrote them.
+    pub matched_identifiers: Vec<String>,
 }
 
 #[cfg(test)]

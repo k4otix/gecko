@@ -442,6 +442,7 @@ async fn first_chunks(
             id: candidate.id.clone(),
             text,
             score: candidate.similarity.unwrap_or(0.0) as f32,
+            matched_identifiers: Vec::new(),
         })
         .collect())
 }
