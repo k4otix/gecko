@@ -24,12 +24,12 @@ use crate::stix::{RelShape, relation_shape};
 
 /// The type of a plain document concept; matched as a supertype in a query and compared
 /// as an exact type when classifying a node.
-const PLAIN_CONCEPT: &str = "concept";
+pub(super) const PLAIN_CONCEPT: &str = "concept";
 
 /// The exact type of an ATT&CK technique, the only player of `detected-technique`.
-const TECHNIQUE: &str = "attack-pattern";
+pub(super) const TECHNIQUE: &str = "attack-pattern";
 
-/// The seed's exact type, or `None` when no concept has its id.
+/// The exact type of the concept with an id; no row when no concept has it.
 const TYPE_READ: &str = "given $id: string; \
      match $c isa concept, has concept-id $cid; $cid == $id; \
            $c isa! $t; let $et = label($t); \

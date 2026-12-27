@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use super::claims::{PointClaim, point_claims};
 use super::overlay;
+use super::request::unpadded;
 use super::telemetry::{self, PlatformStatus, strings};
 use super::{
     CellStatus, ClaimCell, DetectError, Matrix, MatrixBasis, MatrixCell, MatrixRow, MatrixTactic,
@@ -43,13 +44,8 @@ pub async fn matrix(
     req: &MatrixRequest,
 ) -> Result<Matrix, DetectError> {
     let platform = req.platform.as_deref();
-    if let Some(p) = platform
-        && (p.trim().is_empty() || p.trim() != p)
-    {
-        return Err(DetectError::InvalidInput {
-            field: "platform".into(),
-            message: format!("platform '{p}' is blank or has surrounding whitespace"),
-        });
+    if let Some(p) = platform {
+        unpadded("platform", p)?;
     }
     let mut skeleton = skeleton(graph, platform).await?;
     let declared = telemetry::declared_platforms(graph).await?;

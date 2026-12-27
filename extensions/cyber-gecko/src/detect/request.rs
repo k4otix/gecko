@@ -282,6 +282,20 @@ impl PrecisionRequest {
     }
 }
 
+/// Refuses a `value` that is blank or has surrounding whitespace, naming `field`.
+pub(crate) fn unpadded(field: &str, value: &str) -> Result<(), DetectError> {
+    if value.trim().is_empty() || value.trim() != value {
+        return Err(DetectError::invalid(
+            field,
+            format!(
+                "{field} '{}' is blank or has surrounding whitespace",
+                echo(value)
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn non_blank(field: &str, value: &str) -> Result<(), DetectError> {
     if value.trim().is_empty() {
         return Err(DetectError::invalid(
@@ -570,7 +584,7 @@ impl CatalogRequest {
     }
 }
 
-/// The longest neighborhood seed id, in bytes.
+/// The longest concept id a neighborhood or a telemetry map starts from, in bytes.
 pub const MAX_SEED_ID_LEN: usize = 1024;
 
 /// The neighborhood node cap when a caller names none, the seed included.
@@ -792,21 +806,21 @@ pub struct TelemetryMapRequest {
 }
 
 impl TelemetryMapRequest {
-    /// A request, refused on a `platform` and then a `start` that is blank or padded.
+    /// A request, refused on a blank or padded `platform`, then on a `start` that is
+    /// blank, padded or over [`MAX_SEED_ID_LEN`] bytes.
     pub fn new(
         platform: Option<String>,
         start: Option<String>,
     ) -> Result<TelemetryMapRequest, DetectError> {
-        for (field, value) in [("platform", &platform), ("start", &start)] {
-            if let Some(v) = value
-                && (v.trim().is_empty() || v.trim() != v)
-            {
+        if let Some(p) = &platform {
+            unpadded("platform", p)?;
+        }
+        if let Some(id) = &start {
+            unpadded("start", id)?;
+            if id.len() > MAX_SEED_ID_LEN {
                 return Err(DetectError::invalid(
-                    field,
-                    format!(
-                        "{field} '{}' is blank or has surrounding whitespace",
-                        echo(v)
-                    ),
+                    "start",
+                    format!("'start' must be at most {MAX_SEED_ID_LEN} bytes"),
                 ));
             }
         }

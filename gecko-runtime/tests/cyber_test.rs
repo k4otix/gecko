@@ -3332,8 +3332,8 @@ mod telemetry_map_reads {
 
     /// `matrix_reads`' bundle, in which `G0016` and its tool `S0002` both also use
     /// `T1070`, which has a Windows analytic that the sample sensor covers and a Linux
-    /// one; `T1059.099`, a sub-technique of `T1059` that `T1059.001` replaced; and
-    /// `T1999`, which lists no platform.
+    /// one; `T1059.099`, a sub-technique of `T1059` that `T1059.001` replaced;
+    /// `T1998`, which lists only Linux; and `T1999`, which lists no platform.
     fn attack() -> Value {
         let mut bundle: Value =
             serde_json::from_str(&super::matrix_reads::with_matrix_extras()).unwrap();
@@ -3388,6 +3388,12 @@ mod telemetry_map_reads {
                     "revoked": true }),
         );
         let nowhere = object("attack-pattern", 5, "T1999", json!({}));
+        let on_linux = object(
+            "attack-pattern",
+            6,
+            "T1998",
+            json!({ "x_mitre_platforms": ["Linux"] }),
+        );
         let sro = |n: u32, kind: &str, source: &Value, target: &Value| {
             json!({ "type": "relationship",
                     "id": format!("relationship--72000000-0000-4000-8000-{n:012}"),
@@ -3400,7 +3406,7 @@ mod telemetry_map_reads {
             sro(13, "subtechnique-of", &revoked["id"], &json!(t1059)),
             sro(14, "revoked-by", &revoked["id"], &json!(t1059_001)),
         ];
-        objects.extend([windows, linux, strategy, revoked, nowhere]);
+        objects.extend([windows, linux, strategy, revoked, nowhere, on_linux]);
         objects.extend(links);
         bundle
     }
@@ -3674,6 +3680,9 @@ mod telemetry_map_reads {
         assert_eq!(analytic.requirements[0].met_by, RequirementMet::Unassessed);
         assert_eq!(linux.map.notes.len(), 1);
         assert!(linux.map.notes[0].contains("'Linux'"), "{linux:?}");
+        let chosen = read(&db, from(&concept_of(&db, "T1998").await)).await;
+        assert_eq!(chosen.map.platform.as_deref(), Some("Linux"));
+        assert_eq!(chosen.map.notes, linux.map.notes);
 
         let windows = read(&db, on("Windows")).await;
         let met = &tech(&windows, "T1070").telemetry.analytics[0].requirements[0].met_by;
@@ -3976,11 +3985,13 @@ mod telemetry_map_reads {
     async fn a_bad_map_request_is_refused_before_connecting() {
         let db = runtime_at("127.0.0.1:1", config(&["cyber"])).database("gecko_cyber_bad_map");
         let min = Some(DateTime::<Utc>::MIN_UTC);
+        let too_long = "a".repeat(1025);
         for (platform, start, as_of, known_at, field) in [
             (Some(" "), Some(" "), min, None, "platform"),
             (Some("Windows "), None, None, None, "platform"),
             (None, Some(""), min, None, "start"),
             (None, Some(" a"), None, None, "start"),
+            (None, Some(too_long.as_str()), None, None, "start"),
             (None, None, min, min, "as_of"),
             (None, None, None, min, "known_at"),
         ] {

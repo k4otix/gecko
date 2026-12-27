@@ -15,7 +15,7 @@ use super::matrix::{
     LiveTechnique, by_technique, check_platform, coverage_notes, live_sub_techniques,
     live_techniques, roll_up,
 };
-use super::neighborhood::{concept_type, titles};
+use super::neighborhood::{PLAIN_CONCEPT, TECHNIQUE, concept_type, titles};
 use super::overlay::{OverlayTarget, USER_TYPES, lookup_query, not_live, overlay_matches};
 use super::telemetry::{PlatformStatus, declared_platforms, telemetry_with_titles};
 use super::{
@@ -26,10 +26,6 @@ use super::{
 
 /// The note when no live technique is stored.
 const NO_ATTACK: &str = "no ATT&CK techniques are synced; sync a STIX bundle to fill the map";
-/// The exact type of a document.
-const DOCUMENT: &str = "concept";
-/// The exact type of a technique or sub-technique.
-const TECHNIQUE: &str = "attack-pattern";
 
 /// The techniques reached, by concept id, each with how the start uses it when the
 /// start is an adversary or software.
@@ -38,6 +34,8 @@ type Reached = BTreeMap<String, Option<OverlayMatch>>;
 /// The map `req` asks for at `point`, from the claims and verdicts `actor` may see.
 /// A database without the cyber schema fails on the first read, before the start is
 /// looked up.
+/// A `point` whose 7 days of verdicts start before the earliest representable time is
+/// refused on `window` before any read.
 pub async fn telemetry_map(
     graph: &dyn GraphReader,
     actor: &ActorId,
@@ -225,7 +223,7 @@ async fn read_start(graph: &dyn GraphReader, id: &str) -> Result<Start, DetectEr
         title,
         attack_id,
     };
-    if entity_type == DOCUMENT {
+    if entity_type == PLAIN_CONCEPT {
         let ids = [id.to_string()];
         let title = titles(graph, ids.iter()).await?.remove(id);
         return Ok(Start::Document(shown(title.and_then(|t| t.title), None)));
