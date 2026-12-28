@@ -225,7 +225,7 @@ impl Model {
     /// Whether `reader` sees item `id` once it is stored (SPEC 3.3).
     pub fn sees_stored(&self, reader: &str, id: &MemId) -> bool {
         self.sees_belief(reader, id)
-            || self.episodes.get(id).is_some_and(|owner| *owner == reader)
+            || self.episodes.get(id).is_some_and(|e| e.seen_by(reader))
             || self.observations.get(id).is_some_and(|o| o.owner == reader)
     }
 }

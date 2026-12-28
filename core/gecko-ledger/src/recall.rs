@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gecko_extension_api::ledger::{
-    ActorClass, Method, NearDuplicate, NearDuplicates, RecallRequest, Retraction,
+    ActorClass, Method, NearDuplicate, NearDuplicates, RecallRequest, Related, Retraction,
 };
 use gecko_extension_api::{
     ActorId, BitemporalPoint, Chunk, ConceptId, DateTime, Embedder, EpistemicError, GraphReader,
@@ -32,6 +32,12 @@ pub const MAX_CHUNKS: usize = 100;
 
 /// The most near duplicates one reply names.
 const MAX_DUPLICATES: usize = 10;
+
+/// The most related beliefs one reply names.
+const MAX_RELATED: usize = 5;
+
+/// The least cosine similarity there is.
+const NO_FLOOR: f64 = -1.0;
 
 /// The most that confidence and recency add to a similarity, so that they settle only close
 /// matches.
@@ -265,45 +271,119 @@ impl Ledger {
         ctx: &RunContext,
         embedding: &Embedding,
     ) -> Result<Option<NearDuplicates>> {
-        if !self.embedder.as_ref().is_some_and(|e| e.is_semantic()) {
+        if !self.compares() {
             return Ok(None);
         }
-        let mut similar = similar(snapshot, embedding, self.thresholds.near_duplicate).await?;
-        similar.sort_by(|(a, a_similarity), (b, b_similarity)| {
-            b_similarity.total_cmp(a_similarity).then_with(|| a.cmp(b))
-        });
-        let ids: Vec<MemId> = similar.iter().map(|(id, _)| id.clone()).collect();
-        let filter = Filter {
-            actor: &ctx.actor,
-            at: BitemporalPoint::AsOf {
-                valid_at: ctx.occurred_at,
-            },
-            methods: &Method::ALL,
-            edge_kind: None,
-            outside: &BTreeSet::new(),
-            uncontested: false,
-        };
-        // One past the list says whether there are more.
-        let holding = first_passing(snapshot, &ids, &filter, MAX_DUPLICATES + 1).await?;
-        let mut beliefs: Vec<NearDuplicate> = holding
-            .into_iter()
-            .map(|(place, text)| NearDuplicate {
-                id: similar[place].0.clone(),
-                text,
-                similarity: similar[place].1,
-                retracted: None,
-            })
-            .collect();
-        if ctx.class == ActorClass::Agent {
-            beliefs.extend(retracted(snapshot, &ctx.actor, &similar).await?);
-            beliefs.sort_by(|a, b| {
-                (b.similarity.total_cmp(&a.similarity)).then_with(|| a.id.cmp(&b.id))
-            });
-        }
-        let more = beliefs.len() > MAX_DUPLICATES;
-        beliefs.truncate(MAX_DUPLICATES);
-        Ok((!beliefs.is_empty()).then_some(NearDuplicates { beliefs, more }))
+        let similar = closest(snapshot, embedding, self.thresholds.near_duplicate).await?;
+        duplicates_among(snapshot, ctx, &similar).await
     }
+
+    /// Whether the embedder's similarities say anything about meaning.
+    fn compares(&self) -> bool {
+        self.embedder.as_ref().is_some_and(|e| e.is_semantic())
+    }
+
+    /// Compares the text `embedding` was computed from with the beliefs the actor of `ctx` can
+    /// see, in one scan. `None` when the embedder's similarities say nothing about meaning.
+    pub(crate) async fn compare(
+        &self,
+        snapshot: &dyn GraphReader,
+        ctx: &RunContext,
+        embedding: &Embedding,
+    ) -> Result<Option<Comparison>> {
+        if !self.compares() {
+            return Ok(None);
+        }
+        let closest = closest(snapshot, embedding, NO_FLOOR).await?;
+        let near = closest.partition_point(|(_, s)| *s >= self.thresholds.near_duplicate);
+        if let Some(near) = duplicates_among(snapshot, ctx, &closest[..near]).await? {
+            return Ok(Some(Comparison::Near(near)));
+        }
+        let related = first_holding(snapshot, ctx, &closest, MAX_RELATED).await?;
+        let related = related.into_iter().map(|(id, text, similarity)| Related {
+            id,
+            text,
+            similarity,
+        });
+        Ok(Some(Comparison::Related(related.collect())))
+    }
+}
+
+/// What a new text is like.
+pub(crate) enum Comparison {
+    /// It is nearly the same as these beliefs.
+    Near(NearDuplicates),
+    /// It is nearly the same as none. These beliefs that hold are the closest, the most similar
+    /// first.
+    Related(Vec<Related>),
+}
+
+/// [`similar`], the most similar first, then by id.
+async fn closest(
+    snapshot: &dyn GraphReader,
+    query: &Embedding,
+    threshold: f64,
+) -> Result<Vec<(MemId, f64)>> {
+    let mut closest = similar(snapshot, query, threshold).await?;
+    closest.sort_by(|(a, a_similarity), (b, b_similarity)| {
+        b_similarity.total_cmp(a_similarity).then_with(|| a.cmp(b))
+    });
+    Ok(closest)
+}
+
+/// The first `wanted` beliefs of `closest` that hold and the actor of `ctx` can see, each with
+/// its text and its similarity.
+async fn first_holding(
+    snapshot: &dyn GraphReader,
+    ctx: &RunContext,
+    closest: &[(MemId, f64)],
+    wanted: usize,
+) -> Result<Vec<(MemId, String, f64)>> {
+    let ids: Vec<MemId> = closest.iter().map(|(id, _)| id.clone()).collect();
+    let filter = Filter {
+        actor: &ctx.actor,
+        at: BitemporalPoint::AsOf {
+            valid_at: ctx.occurred_at,
+        },
+        methods: &Method::ALL,
+        edge_kind: None,
+        outside: &BTreeSet::new(),
+        uncontested: false,
+    };
+    let holding = first_passing(snapshot, &ids, &filter, wanted).await?;
+    let described = holding.into_iter().map(|(place, text)| {
+        let (id, similarity) = &closest[place];
+        (id.clone(), text, *similarity)
+    });
+    Ok(described.collect())
+}
+
+/// Those of the beliefs `closest` that make a text like them all a near duplicate for the actor
+/// of `ctx`; `None` when there are none.
+async fn duplicates_among(
+    snapshot: &dyn GraphReader,
+    ctx: &RunContext,
+    closest: &[(MemId, f64)],
+) -> Result<Option<NearDuplicates>> {
+    // One past the list says whether there are more.
+    let holding = first_holding(snapshot, ctx, closest, MAX_DUPLICATES + 1).await?;
+    let mut beliefs: Vec<NearDuplicate> = holding
+        .into_iter()
+        .map(|(id, text, similarity)| NearDuplicate {
+            id,
+            text,
+            similarity,
+            retracted: None,
+        })
+        .collect();
+    if ctx.class == ActorClass::Agent {
+        beliefs.extend(retracted(snapshot, &ctx.actor, closest).await?);
+        beliefs
+            .sort_by(|a, b| (b.similarity.total_cmp(&a.similarity)).then_with(|| a.id.cmp(&b.id)));
+    }
+    let more = beliefs.len() > MAX_DUPLICATES;
+    beliefs.truncate(MAX_DUPLICATES);
+    Ok((!beliefs.is_empty()).then_some(NearDuplicates { beliefs, more }))
 }
 
 /// What a recall found, before it is written down.

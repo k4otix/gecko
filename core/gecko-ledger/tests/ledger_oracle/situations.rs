@@ -17,6 +17,8 @@ pub enum Situation {
     CitesPendingError,
     CitesStoredObservation,
     CitesEpisode,
+    /// A belief cites a message another actor shared.
+    CitesAnothersEpisode,
     CitesAnomaly,
     /// An agent's new belief became `external-tool`.
     AgentsReceipt,
@@ -88,11 +90,12 @@ pub enum Situation {
 }
 
 impl Situation {
-    pub const ALL: [Self; 46] = [
+    pub const ALL: [Self; 47] = [
         Self::CitesPendingOk,
         Self::CitesPendingError,
         Self::CitesStoredObservation,
         Self::CitesEpisode,
+        Self::CitesAnothersEpisode,
         Self::CitesAnomaly,
         Self::AgentsReceipt,
         Self::DatedEnd,
@@ -283,8 +286,12 @@ fn evidence(
         return;
     }
     for id in &draft.evidence {
-        if before.episodes.contains_key(id) {
-            met.insert(Situation::CitesEpisode);
+        if let Some(episode) = before.episodes.get(id) {
+            met.insert(if episode.owner == step.run.actor {
+                Situation::CitesEpisode
+            } else {
+                Situation::CitesAnothersEpisode
+            });
         }
         let Some(observation) = before.observations.get(id) else {
             continue;

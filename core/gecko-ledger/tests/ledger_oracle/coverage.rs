@@ -15,6 +15,7 @@ use crate::situations::Situation;
 pub enum OpKind {
     HostCall,
     Observe,
+    Ingest,
     Assert,
     End,
     Withdraw,
@@ -23,9 +24,10 @@ pub enum OpKind {
 }
 
 impl OpKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::HostCall,
         Self::Observe,
+        Self::Ingest,
         Self::Assert,
         Self::End,
         Self::Withdraw,
@@ -37,6 +39,7 @@ impl OpKind {
         match op {
             Op::HostCall(_) => Self::HostCall,
             Op::Observe => Self::Observe,
+            Op::Ingest(_) => Self::Ingest,
             Op::Assert(_) | Op::AssertWithEdges(..) => Self::Assert,
             Op::End(_) | Op::EndWithEdges(_) => Self::End,
             Op::Withdraw(_) => Self::Withdraw,
@@ -160,7 +163,7 @@ fn expected() -> Vec<Event> {
                 LlmConfidenceBelowOne,
             ];
             let (both, agents): (Vec<Rule>, &[Rule]) = match op {
-                OpKind::HostCall | OpKind::Observe => (vec![], &[]),
+                OpKind::HostCall | OpKind::Observe | OpKind::Ingest => (vec![], &[]),
                 OpKind::Assert => {
                     let mut rules = draft.to_vec();
                     rules.extend([UnfitEdges, PlayersNotFound]);

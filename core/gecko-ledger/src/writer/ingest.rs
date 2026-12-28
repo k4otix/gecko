@@ -1,0 +1,155 @@
+//! `ingest` (SPEC 4.11).
+
+use async_trait::async_trait;
+use gecko_extension_api::ledger::{
+    Candidate, CandidateOutcome, Draft, IngestRequest, Ingested, Method,
+};
+use gecko_extension_api::{GraphReader, MemId, RunContext};
+
+use crate::draft::{self, Checked, NewBelief, Support, Window};
+use crate::embed::{Embedding, embed};
+use crate::head::{self, Attempt, Batch};
+use crate::recall::Comparison;
+use crate::{Ledger, Result, mint, tql};
+
+impl Ledger {
+    /// Writes each candidate that is not nearly the same as a belief there is, in a batch of its
+    /// own with the messages it cites that are not stored yet. A failure is an error only while
+    /// no candidate has been written; after that it is the outcome of the one that failed.
+    pub async fn ingest(&self, ctx: &RunContext, req: IngestRequest) -> Result<Ingested> {
+        draft::require_writer(ctx)?;
+        let mut episodes: Vec<Episode> = req
+            .messages()
+            .iter()
+            .map(|_| Episode {
+                id: mint("mem/ep"),
+                stored: false,
+            })
+            .collect();
+        let mut results = Vec::with_capacity(req.candidates().len());
+        for candidate in req.candidates() {
+            let drawn = Drawn {
+                ledger: self,
+                ctx,
+                req: &req,
+                candidate,
+                episodes: &episodes,
+                id: mint("mem/bel"),
+                embedding: embed(self.embedder.as_ref(), &candidate.text).await,
+            };
+            match head::commit(&*self.store, &drawn).await {
+                Ok(outcome) => {
+                    if matches!(outcome, CandidateOutcome::Written { .. }) {
+                        for &place in &candidate.from {
+                            episodes[place].stored = true;
+                        }
+                    }
+                    results.push(outcome);
+                }
+                Err(e) if !episodes.iter().any(|episode| episode.stored) => return Err(e),
+                Err(e) => {
+                    results.push(CandidateOutcome::Failed(e));
+                    results.resize_with(req.candidates().len(), || CandidateOutcome::NotTried);
+                    break;
+                }
+            }
+        }
+        Ok(Ingested {
+            results,
+            uncited_messages: episodes.iter().filter(|episode| !episode.stored).count(),
+        })
+    }
+}
+
+/// The episode of one message.
+struct Episode {
+    id: MemId,
+    /// A candidate that cites it has been written.
+    stored: bool,
+}
+
+/// One candidate, and what the candidates before it left stored.
+struct Drawn<'a> {
+    ledger: &'a Ledger,
+    ctx: &'a RunContext,
+    req: &'a IngestRequest,
+    candidate: &'a Candidate,
+    /// One for each message.
+    episodes: &'a [Episode],
+    id: MemId,
+    embedding: Option<Embedding>,
+}
+
+#[async_trait]
+impl Attempt for Drawn<'_> {
+    type Reply = CandidateOutcome;
+
+    async fn prepare(&self, snapshot: &dyn GraphReader) -> Result<Batch<CandidateOutcome>> {
+        let comparison = match &self.embedding {
+            Some(embedding) => self.ledger.compare(snapshot, self.ctx, embedding).await?,
+            None => None,
+        };
+        let related = match comparison {
+            Some(Comparison::Near(duplicates)) => {
+                return Ok(Batch {
+                    ops: Vec::new(),
+                    reply: CandidateOutcome::Similar(duplicates),
+                });
+            }
+            Some(Comparison::Related(related)) => Some(related),
+            None => None,
+        };
+        let from = &self.candidate.from;
+        let sources: Vec<MemId> = from.iter().map(|&i| self.episodes[i].id.clone()).collect();
+
+        let mut ops = tql::run::ensure_ops(self.ctx);
+        for &place in from {
+            let episode = &self.episodes[place];
+            if !episode.stored {
+                let message = &self.req.messages()[place];
+                ops.push(tql::items::episode_op(
+                    self.ctx,
+                    &episode.id,
+                    &message.episode_text(),
+                    message.at.unwrap_or(self.ctx.occurred_at),
+                    self.req.visibility(),
+                ));
+            }
+        }
+        let checked = Checked {
+            draft: Draft {
+                text: self.candidate.text.clone(),
+                confidence: self.candidate.confidence,
+                evidence: sources.clone(),
+                ..Draft::default()
+            },
+            window: None,
+        };
+        ops.extend(draft::belief_ops(
+            self.ctx,
+            &NewBelief {
+                id: &self.id,
+                checked: &checked,
+                window: Window {
+                    from: self.ctx.occurred_at,
+                    to: None,
+                },
+                visibility: self.req.visibility(),
+                // Whoever sends it, a model drew it from what others said.
+                support: &Support {
+                    method: Method::LlmSynthesis,
+                    unwritten: Vec::new(),
+                },
+                embedding: self.embedding.as_ref(),
+            },
+        ));
+        Ok(Batch {
+            ops,
+            reply: CandidateOutcome::Written {
+                id: self.id.clone(),
+                sources,
+                related,
+            },
+        })
+    }
+}

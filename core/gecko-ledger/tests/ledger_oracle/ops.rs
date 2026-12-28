@@ -16,7 +16,9 @@ use gecko_extension_api::ledger::{
 use gecko_extension_api::{BeliefEdge, MemId};
 use proptest::prelude::*;
 
-use crate::model::{CONCEPT, Link, Model, Op, RELATIONS, Refusal, Reply, Rule, Run, Step, T, UNIT};
+use crate::model::{
+    CONCEPT, Ingest, Link, Model, Op, RELATIONS, Refusal, Reply, Rule, Run, Step, T, UNIT,
+};
 
 const fn run(id: &'static str, actor: &'static str, class: ActorClass) -> Run {
     Run { id, actor, class }
@@ -51,6 +53,8 @@ pub fn at(s: i64) -> T {
 /// An id to name, by index among the candidates in the model.
 #[derive(Debug, Clone, Copy)]
 pub enum Pick {
+    /// One with an extension edge, which the run could otherwise end.
+    Edged(usize),
     /// A belief that fits the operation.
     Fit(usize),
     /// Any belief, hidden and ended ones included.
@@ -147,6 +151,11 @@ pub struct EndPlan {
 pub enum OpPlan {
     HostCall(CallOutcome),
     Observe,
+    Ingest {
+        messages: usize,
+        confidence: Option<f64>,
+        visibility: Option<Audience>,
+    },
     Assert(DraftPlan),
     AssertWithEdges(DraftPlan, EdgePlan),
     End(EndPlan),
@@ -223,6 +232,16 @@ impl Resolver<'_> {
         Some(match plan {
             OpPlan::HostCall(outcome) => Op::HostCall(*outcome),
             OpPlan::Observe => Op::Observe,
+            OpPlan::Ingest {
+                messages,
+                confidence,
+                visibility,
+            } => Op::Ingest(Ingest {
+                text: format!("claim {}", self.model.beliefs.len()),
+                messages: *messages,
+                confidence: *confidence,
+                visibility: *visibility,
+            }),
             OpPlan::Assert(draft) => Op::Assert(self.draft(draft, self.time, None)),
             OpPlan::AssertWithEdges(draft, edges) => {
                 let mut written = self.edges(edges);
@@ -431,6 +450,18 @@ impl Resolver<'_> {
                 let seen = |b: &&MemId| self.model.sees_belief(self.run.actor, b) && fits(b);
                 (self.model.beliefs.keys().filter(seen).cloned().collect(), i)
             }
+            Pick::Edged(i) => {
+                let edged = |b: &&MemId| {
+                    self.model.sees_belief(self.run.actor, b)
+                        && !self.model.beliefs[*b].relations.is_empty()
+                        && self.within_cap(b)
+                        && self.unended(b)
+                };
+                (
+                    self.model.beliefs.keys().filter(edged).cloned().collect(),
+                    i,
+                )
+            }
             Pick::Belief(i) => (self.model.beliefs.keys().cloned().collect(), i),
             Pick::Citable(i) => (self.citable(), i),
             Pick::Observation(i) => (self.model.observations.keys().cloned().collect(), i),
@@ -614,7 +645,7 @@ fn when() -> impl Strategy<Value = When> {
 /// An end that has a successor with probability `replacing`.
 fn end(replacing: f64) -> impl Strategy<Value = EndPlan> {
     (
-        target(),
+        prop_oneof![2 => index().prop_map(Pick::Edged), 28 => target()],
         prop::option::weighted(replacing, draft()),
         prop::option::weighted(0.4, when()),
         prop::bool::weighted(0.5),
@@ -694,6 +725,20 @@ fn rests_on() -> impl Strategy<Value = OpPlan> {
         )
 }
 
+fn ingest() -> impl Strategy<Value = OpPlan> {
+    let visibility = vec![None, Some(Audience::Private), Some(Audience::Team)];
+    (
+        1usize..=2,
+        proptest::sample::select(vec![None, Some(0.0), Some(0.5)]),
+        proptest::sample::select(visibility),
+    )
+        .prop_map(|(messages, confidence, visibility)| OpPlan::Ingest {
+            messages,
+            confidence,
+            visibility,
+        })
+}
+
 fn plan(op: impl Strategy<Value = OpPlan>) -> impl Strategy<Value = Plan> {
     (
         prop_oneof![40 => (0..RUNS.len()).prop_map(Some), 1 => Just(None)],
@@ -719,6 +764,7 @@ pub fn sequence(len: RangeInclusive<usize>) -> impl Strategy<Value = Vec<Plan>> 
         4 => draft().prop_map(OpPlan::Assert),
         2 => outcome().prop_map(OpPlan::HostCall),
         1 => Just(OpPlan::Observe),
+        2 => ingest(),
         6 => end(0.6).prop_map(OpPlan::End),
         2 => (draft(), edges()).prop_map(|(draft, edges)| OpPlan::AssertWithEdges(draft, edges)),
         4 => (end(0.97), edges(), any::<bool>()).prop_map(|(end, edges, keep_assumptions)| {
@@ -728,9 +774,9 @@ pub fn sequence(len: RangeInclusive<usize>) -> impl Strategy<Value = Vec<Plan>> 
                 keep_assumptions,
             }
         }),
-        4 => withdrawable().prop_map(OpPlan::Withdraw),
+        5 => withdrawable().prop_map(OpPlan::Withdraw),
         2 => contest(),
-        4 => rests_on(),
+        5 => rests_on(),
     ];
     (
         prop::collection::vec(plan(opening), 3..=5),

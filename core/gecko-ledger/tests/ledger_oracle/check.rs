@@ -185,6 +185,20 @@ fn pair_replies(live: &mut Live, reply: &Reply, stored: Reply) -> Result<bool, F
             ids.pair(new, id)?;
             true
         }
+        (
+            Reply::Ingested { belief, episodes },
+            Reply::Ingested {
+                belief: id,
+                episodes: stored,
+            },
+        ) => {
+            ids.pair(belief, id)?;
+            let same = stored.len() == episodes.len();
+            for (new, id) in episodes.iter().zip(stored) {
+                ids.pair(new, id)?;
+            }
+            same
+        }
         (Reply::Ended(ended), Reply::Ended(stored)) => {
             let Ended {
                 id,

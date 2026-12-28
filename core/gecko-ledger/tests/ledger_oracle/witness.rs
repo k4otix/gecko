@@ -8,7 +8,7 @@ use gecko_extension_api::ledger::{
 };
 use gecko_extension_api::{EdgeId, MemId};
 
-use crate::model::{HowEnded, Kind, Model, Op, Refusal, Reply, Rule, Run, Step, T, UNIT};
+use crate::model::{HowEnded, Ingest, Kind, Model, Op, Refusal, Reply, Rule, Run, Step, T, UNIT};
 use crate::ops::{HOST, MISSING, RUNS, at};
 
 const H: Run = RUNS[0];
@@ -132,6 +132,15 @@ impl World {
         let belief = &self.model.beliefs[b];
         (belief.valid_from, belief.valid_to)
     }
+}
+
+fn ingest(visibility: Option<Audience>) -> Op {
+    Op::Ingest(Ingest {
+        text: "drawn".into(),
+        messages: 1,
+        confidence: None,
+        visibility,
+    })
 }
 
 fn contest(claims: &[&MemId]) -> Op {
@@ -464,6 +473,30 @@ fn only_a_direct_ok_observation_promotes_an_agent() {
     }
 }
 
+/// `a_team_episode_can_be_cited_and_does_not_promote` and
+/// `a_private_episode_is_refused_like_a_missing_one`.
+/// catches: a shared message that raises a belief above `llm`, and a private one that another
+/// actor can cite or tell from a missing one.
+#[test]
+fn a_message_is_cited_by_those_it_is_shared_with() {
+    let mut w = World::default();
+    let message = |w: &mut World, visibility| match w.accept(H, ingest(visibility)) {
+        Reply::Ingested { belief, episodes } => {
+            assert_eq!(w.method(&belief), Method::LlmSynthesis);
+            episodes[0].clone()
+        }
+        other => panic!("{other:?}"),
+    };
+    let shared = message(&mut w, Some(Audience::Team));
+    let citing_it = w.assert(A, citing(&[&shared], agent_team()));
+    assert_eq!(w.method(&citing_it), Method::LlmSynthesis);
+    let private = message(&mut w, None);
+    for id in [private, MemId::new(MISSING)] {
+        let op = Op::Assert(citing(&[&id], agent_team()));
+        w.refuse(A, op, Rule::EvidenceNotFound, not_found("evidence"));
+    }
+}
+
 /// catches: a pending observation citable outside its run, not stored by the batch that
 /// cites it, or stored by one that was refused.
 #[test]
@@ -505,6 +538,7 @@ fn the_host_writes_observations_only() {
     let link = w.rests_on(A, &low, &[&high]).remove(0);
     for op in [
         Op::Observe,
+        ingest(Some(Audience::Team)),
         Op::Assert(agent_team()),
         Op::End(retract(&low)),
         withdraw(&link),

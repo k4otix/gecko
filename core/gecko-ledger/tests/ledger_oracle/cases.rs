@@ -39,7 +39,7 @@ pub fn steps_of(case: usize) -> Vec<Plan> {
         failure_persistence: None,
         ..Config::default()
     });
-    let tree = sequence(8..=20).new_tree(&mut runner);
+    let tree = sequence(12..=24).new_tree(&mut runner);
     tree.expect("a sequence").current()
 }
 

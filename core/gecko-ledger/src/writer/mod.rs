@@ -13,6 +13,7 @@ mod assert;
 mod contest;
 mod end;
 mod host_observe;
+mod ingest;
 mod observe;
 mod rests_on;
 mod undermined;

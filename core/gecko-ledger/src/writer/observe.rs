@@ -1,5 +1,6 @@
 //! `observe` (SPEC 4.2).
 
+use gecko_extension_api::ledger::Audience;
 use gecko_extension_api::{DateTime, MemId, RunContext};
 
 use crate::{Ledger, Result, draft, head, mint, tql};
@@ -16,7 +17,13 @@ impl Ledger {
         let id = mint("mem/ep");
         let mut ops = tql::run::ensure_ops(ctx);
         let event_time = event_time.unwrap_or(ctx.occurred_at);
-        ops.push(tql::items::episode_op(ctx, &id, text, event_time));
+        ops.push(tql::items::episode_op(
+            ctx,
+            &id,
+            text,
+            event_time,
+            Audience::Private,
+        ));
         head::commit_beside(&*self.store, &ops).await?;
         Ok(id)
     }

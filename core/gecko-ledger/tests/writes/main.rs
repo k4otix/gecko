@@ -10,6 +10,7 @@ mod end;
 mod head;
 mod host_observe;
 mod index;
+mod ingest;
 mod links;
 mod observe;
 mod run;
