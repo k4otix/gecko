@@ -25,7 +25,7 @@ Every item has an id, an owner, a visibility (`private` or `team`), and `created
 
 | Item | Further contents |
 |---|---|
-| episode | text; event time; always `private` |
+| episode | text; event time |
 | observation, a kind of episode | extension, function, argument digest, result digest, result size, outcome (`ok` or `error`), a small typed summary; always `private` |
 | belief | text; method; optional confidence in [0, 1]; `valid_from`; optional `valid_to`; the actor class of its writer (from its run) |
 | anomaly | the hub of one contradiction; always `private`, but section 5.7 decides who sees it |
@@ -95,7 +95,7 @@ Authority to change a belief follows its tier, not its owner: any human may end 
 
 ### 3.3 Visibility
 
-`visible(x, actor)` is: `x` is `team`, or `actor` owns `x`. It must answer correctly for an actor that has no node in the graph. An owner always sees their own items; episodes and observations are visible to their owner alone. The summary of an observation (call, outcome, digests, time) may also be read by anyone who can see a belief that cites it.
+`visible(x, actor)` is: `x` is `team`, or `actor` owns `x`. It must answer correctly for an actor that has no node in the graph. An owner always sees their own items. An observation is visible to its owner alone, and so is an episode unless its writer made it `team` (4.11). The summary of an observation (call, outcome, digests, time) may also be read by anyone who can see a belief that cites it.
 
 An anomaly is the exception to `visible`: a reader sees it, and its contradiction, exactly when they see at least two of its claims. It can be neither evidence nor an assumption, for its owner either; an id that names one is refused there as one that names nothing.
 
@@ -107,9 +107,9 @@ An id the caller cannot see and an id that names nothing get the same refusal, w
 
 **Order.** Preconditions are checked in the order listed, and the first that fails gives the refusal. Every operation starts with the checks that read nothing.
 
-**Atomicity.** One call is one batch in one transaction. All it writes carries one stamp.
+**Atomicity.** One call is one batch in one transaction. All it writes carries one stamp. The exception is `ingest`, which writes one batch for each candidate (4.11).
 
-**Which batches move the head.** Every batch that writes a belief, an ending, a withdrawal, a rests-on or a contradiction. Episodes, observations written on their own, and the retrieval ledger do not.
+**Which batches move the head.** Every batch that writes a belief, an ending, a withdrawal, a rests-on or a contradiction. Episodes and observations written on their own, and the retrieval ledger, do not.
 
 **Protocol of a batch that moves the head:**
 
@@ -177,7 +177,7 @@ Belief checks, which read the evidence:
 
 | # | Precondition | Refusal | Model |
 |---|---|---|---|
-| B1 | every evidence id names a belief, episode or observation visible to the caller, stored or in this run's scratch | `NotFound` `evidence` | not found |
+| B1 | every evidence id names a belief, episode or observation visible to the caller, stored, in this run's scratch or written by the same batch | `NotFound` `evidence` | not found |
 | B2 | the method is `llm-synthesis` (3.2) only if the confidence is absent or below 1 | `Refused` `confidence` | llm confidence below one |
 
 A refused confidence is never adjusted. Evidence may be a belief that no longer holds.
@@ -328,6 +328,26 @@ A repeated declaration therefore records no second affirmation. An edge an agent
 ### 4.10 `recall`
 
 Reads as in 5.10. It then records, for the returned beliefs only, one retrieval event with a `surfaced` edge to each, and remembers them in the run's scratch. The event's method is `hybrid` for a present-time recall with an embedder and `typed` for any other. An edge carries the similarity, and none for a belief that has none. It does not move the head. A recall as of a past time that is asked outside a session, as over HTTP, belongs to no run: it is a read, which records nothing and takes no lock. One in a session or a playbook is recorded like any other.
+
+### 4.11 `ingest`
+
+Writes beliefs a caller drew from messages, each with the messages it cites.
+
+Inputs: `messages`, each a `text`, an optional `author` and an optional `at`, default the run's time; `candidates`, each a `text`, the places in `messages` it is drawn `from`, and an optional `confidence`; `visibility`, default `private`.
+
+| # | Precondition | Refusal | Model |
+|---|---|---|---|
+| 1 | the class is `human` or `agent` | `InvalidInput` | the host writes observations only |
+| 2 | there are 1 to 100 messages and 1 to 20 candidates; no text or author is blank, and no author has a line break; every `from` has 1 to 20 distinct places, all in `messages`; a confidence is in [0, 1) | refused before the ledger, naming the input | llm confidence below one |
+
+The candidates are taken in order, each compared and written by itself. For each:
+
+- **Near-duplicates** are looked for as 4.5 does. If there are any the candidate is *similar*: the reply lists them and nothing is written. A listed belief may say the same or the opposite, which similarity does not tell apart.
+- Otherwise one batch writes an episode for each message it cites that no earlier batch of the call wrote, and the belief, with the call's visibility and the window from the run's time on. The belief's method is `llm-synthesis` whoever calls, and its evidence is those episodes. The head moves. The reply has the belief's id, the episodes' ids, and the most similar beliefs that hold and are visible to the caller, from the snapshot the batch was checked against; none are named when nothing was compared. They are not recorded as a retrieval.
+
+An episode's text is `<author>: <text>`, or the text alone without an author. Its event time is `at`. A message no written candidate cites is not stored.
+
+A failure ends the call. While no candidate has been written it is the call's own; after that the call succeeds, and its reply says which candidate failed and which were not tried. Whether the one that failed was written may be unknown, as after any lost answer.
 
 ## 5 Reads
 
@@ -482,6 +502,8 @@ The run's facts, its actor class among them, and what it wrote that the reader m
 | N8 | An agent's `external-tool` belief directly cites an `ok` observation. | 3.2 | model check N8 |
 | N9 | A belief whose ending is withdrawn holds, at every `t`, exactly as before that ending; in recall by similarity once it is embedded, and by an identifier at once. | `holds` is computed from edges in force | model check N9; crate test for vector recall |
 | N10 | An agent never withdraws an edge a human wrote. | 4.7 rule 3 | model check N10 |
+| N11 | A belief cites only what its writer could see. | 4.4 rule B1 | model check N11; crate test |
+| N12 | An ingest writes beliefs of method `llm-synthesis` alone, with the visibility asked for, which their episodes share. | 4.11 | model check N12; crate test |
 
 N3 is section 7.
 
