@@ -464,10 +464,13 @@ async fn a_person_reads_the_messages_behind_an_agents_team_candidate() {
                 assert!(page.contains(&sources[0]), "{page}");
             }
         } else {
-            assert!(explained.is_err(), "{visibility:?}: {explained:?}");
-            let page = format!("{run:?}");
-            for hidden in ["it rains", id.as_str(), sources[0].as_str()] {
-                assert!(!page.contains(hidden), "{visibility:?}: {page}");
+            for page in [explained, run] {
+                let refused = page.unwrap_err().to_envelope();
+                assert_eq!(
+                    refused.code,
+                    ErrorCode::NotFound,
+                    "{visibility:?}: {refused:?}"
+                );
             }
         }
     }

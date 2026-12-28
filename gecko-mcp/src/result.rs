@@ -132,79 +132,82 @@ fn fit_written<T: Serialize>(outcome: &T) -> Result<Value, RuntimeError> {
     Ok(value)
 }
 
-/// Cuts the reply of an `ingest` to [`MAX_RESULT_BYTES`]: only the error of the candidate that
-/// failed when that is enough, and otherwise the beliefs `related` to each written candidate, then
-/// the near duplicates of each similar one, then that error. What was written, with its ids, is
+/// Cuts the reply of an `ingest` to [`MAX_RESULT_BYTES`]: the beliefs `related` to each written
+/// candidate, then the near duplicates of each similar one, and the error of the candidate that
+/// failed only when the reply is too long without those lists. What was written, with its ids, is
 /// never cut.
-fn fit_ingest(value: Value) -> Result<Value, RuntimeError> {
+fn fit_ingest(mut value: Value) -> Result<Value, RuntimeError> {
     let size = |v: &Value| serialize(v, "serializing the result").map(|json| json.len());
-    let mut value = match cut_ingest_error(value)? {
-        Ok(fitting) => return Ok(fitting),
-        Err(value) => value,
+    let mut bare = value.clone();
+    for list in INGEST_LISTS {
+        cut_ingest_list(&mut bare, list, 0);
+    }
+    let error = if size(&bare)? > MAX_RESULT_BYTES {
+        take_ingest_error(&mut value)
+    } else {
+        None
     };
-    for list in ["related", "near_duplicates"] {
+    for list in INGEST_LISTS {
         let lens = value["results"].as_array().into_iter().flatten();
-        let longest = lens.filter_map(|r| r[list].as_array()).map(Vec::len).max();
-        let Some(longest @ 1..) = longest else {
-            continue;
-        };
-        add_note(
-            &mut value,
-            format!("the reply was too long, so `{list}` was cut"),
-        );
-        for keep in (0..longest).rev() {
-            for result in value["results"].as_array_mut().into_iter().flatten() {
-                let Some(items) = result.get_mut(list).and_then(Value::as_array_mut) else {
-                    continue;
-                };
-                let cut = items.len() > keep;
-                items.truncate(keep);
-                if cut && list == "near_duplicates" {
-                    result["near_duplicates_more"] = Value::Bool(true);
-                }
-            }
-            if size(&value)? <= MAX_RESULT_BYTES {
-                return Ok(value);
-            }
+        let lens = lens.filter_map(|r| r[list].as_array()).map(Vec::len);
+        let mut keep = lens.max().unwrap_or(0);
+        while keep > 0 && size(&value)? > MAX_RESULT_BYTES {
+            keep -= 1;
+            cut_ingest_list(&mut value, list, keep);
         }
     }
-    Ok(cut_ingest_error(value)?.unwrap_or_else(|uncut| uncut))
+    if let Some((failed, message)) = error {
+        let budget = MAX_RESULT_BYTES.saturating_sub(size(&value)?);
+        value["results"][failed]["error"]["message"] = Value::String(cut_head(message, budget));
+    }
+    Ok(value)
 }
 
-fn add_note(value: &mut Value, note: String) {
-    let mut notes = value["notes"].as_array().cloned().unwrap_or_default();
-    notes.push(note.into());
-    value["notes"] = Value::Array(notes);
+/// The lists of an `ingest`'s results, in the order they are cut.
+const INGEST_LISTS: [&str; 2] = ["related", "near_duplicates"];
+
+/// Leaves at most `keep` entries in each `list` of the results.
+fn cut_ingest_list(value: &mut Value, list: &str, keep: usize) {
+    for result in value["results"].as_array_mut().into_iter().flatten() {
+        let Some(items) = result.get_mut(list).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let cut = items.len() > keep;
+        items.truncate(keep);
+        if cut && list == "near_duplicates" {
+            result["near_duplicates_more"] = Value::Bool(true);
+        }
+    }
+    add_note(
+        value,
+        format!("the reply was too long, so `{list}` was cut"),
+    );
 }
 
-/// Leaves out the details of a failed candidate's error and cuts its message, if the reply then
-/// fits; otherwise returns it as it was.
-fn cut_ingest_error(value: Value) -> Result<Result<Value, Value>, RuntimeError> {
-    let mut cut = value.clone();
-    let results = cut["results"].as_array_mut().into_iter().flatten();
-    let Some(error) = results
-        .filter_map(|r| r.get_mut("error").and_then(Value::as_object_mut))
-        .next()
-    else {
-        return Ok(Err(value));
-    };
+/// Takes the message of the failed candidate's error, with the candidate's place, and drops the
+/// error's details.
+fn take_ingest_error(value: &mut Value) -> Option<(usize, String)> {
+    let results = value["results"].as_array_mut()?;
+    let failed = results.iter().position(|r| r["error"].is_object())?;
+    let error = results[failed]["error"].as_object_mut()?;
     error.remove("details");
     let Some(Value::String(message)) = error.insert("message".to_owned(), Value::from("")) else {
-        return Ok(Err(value));
+        return None;
     };
     add_note(
-        &mut cut,
+        value,
         "the reply was too long, so the error was cut".to_owned(),
     );
-    let used = serialize(&cut, "serializing the result")?.len();
-    let Some(budget) = MAX_RESULT_BYTES.checked_sub(used) else {
-        return Ok(Err(value));
-    };
-    let results = cut["results"].as_array_mut().into_iter().flatten();
-    for error in results.filter_map(|r| r.get_mut("error")) {
-        error["message"] = Value::String(cut_head(message.clone(), budget));
+    Some((failed, message))
+}
+
+/// Adds `note` to the reply's, once.
+fn add_note(value: &mut Value, note: String) {
+    let mut notes = value["notes"].as_array().cloned().unwrap_or_default();
+    if !notes.iter().any(|n| *n == note) {
+        notes.push(note.into());
     }
-    Ok(Ok(cut))
+    value["notes"] = Value::Array(notes);
 }
 
 /// `value` as a tool result, or, over [`MAX_RESULT_BYTES`], an `INVALID_INPUT` on
@@ -1537,7 +1540,10 @@ mod tests {
         for (related, near, error, cut) in [
             (half, small, small, [true, false, false]),
             (half, half, small, [true, true, false]),
+            // Too long by less than the error, which is not what makes it long.
+            (MAX_RESULT_BYTES / 3 - 250, small, 300, [true, false, false]),
             (small, small, 2 * MAX_RESULT_BYTES, [false, false, true]),
+            (half, small, 2 * MAX_RESULT_BYTES, [true, false, true]),
             (half, half, 2 * MAX_RESULT_BYTES, [true, true, true]),
         ] {
             let written = CandidateResult::Written {
