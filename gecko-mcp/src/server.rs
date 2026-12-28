@@ -1671,6 +1671,7 @@ mod tests {
                 .as_array()
                 .is_some_and(|v| v.len() == 4)
         );
+        assert_eq!(values("cites"), serde_json::json!(["episode", null]));
     }
 
     #[test]
