@@ -53,14 +53,7 @@ async fn stored(db: &Database) -> Vec<usize> {
 
 /// The method and tier belief `id` has, as its owner reads it.
 async fn method_of(s: &MemSession, id: &str) -> (Method, Tier) {
-    let row = s
-        .database()
-        .belief_card(id)
-        .await
-        .expect("card")
-        .card
-        .row
-        .row;
+    let row = s.database().belief_card(id).await.expect("card").card.row;
     (row.method, row.entrenchment)
 }
 

@@ -364,6 +364,6 @@ const b = mem.assert("the layer answered", seen.map((o) => o.id));
     );
     let belief = output["belief"].as_str().expect("an id");
     let card = db.belief_card(belief).await.expect("card").card;
-    assert_eq!(card.row.row.method, gecko_runtime::Method::ExternalTool);
-    assert_eq!(card.row.supported, Some(true));
+    assert_eq!(card.row.method, gecko_runtime::Method::ExternalTool);
+    assert_eq!(card.supported, Some(true));
 }

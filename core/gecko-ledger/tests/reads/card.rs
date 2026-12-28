@@ -190,7 +190,7 @@ async fn a_card_reads_what_end_wrote() {
         db.seed(&h.rows).await;
         for (actor, successor) in [(READER, None), ("stranger", Some("next-hidden"))] {
             let card = card(db, actor, "seen").await;
-            assert_eq!(card.row.row.state.as_str(), "superseded", "for {actor}");
+            assert_eq!(card.row.state.as_str(), "superseded", "for {actor}");
             assert_eq!(card.ending.unwrap().successor.as_deref(), successor);
         }
     })
@@ -294,7 +294,7 @@ async fn a_card_the_reader_cannot_open_is_not_found() {
         assert_eq!(refusals[0], refusals[2], "an episode against missing");
 
         let nobody = fresh(ActorClass::Human).actor;
-        assert_eq!(card(db, nobody.as_str(), "team").await.row.row.id, "team");
+        assert_eq!(card(db, nobody.as_str(), "team").await.row.id, "team");
     })
     .await;
 }

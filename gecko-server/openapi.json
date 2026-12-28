@@ -811,7 +811,7 @@
         "type": "object"
       },
       "BeliefListRow": {
-        "description": "One belief with what its direct supports say of it, as the list and the card show it.",
+        "description": "One belief with what its direct supports say of it, as the list shows it.",
         "properties": {
           "confidence": {
             "format": "double",

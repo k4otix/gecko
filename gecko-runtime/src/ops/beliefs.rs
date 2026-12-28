@@ -388,7 +388,9 @@ mod tests {
             database: "d".into(),
             actor: "a".into(),
             card: BeliefCardView {
-                row: row(),
+                row: row().row,
+                supported: row().supported,
+                undermined: row().undermined,
                 retrieval_provenance: None,
                 intervals: vec![],
                 ending: None,

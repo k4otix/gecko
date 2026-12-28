@@ -667,8 +667,11 @@ fn domain_edge() -> DomainEdge {
 
 fn cards() -> Vec<BeliefCardView> {
     let mut rows = belief_list_rows();
+    let (second, last) = (rows.remove(1), rows.remove(2));
     let bare = BeliefCardView {
-        row: rows.remove(3),
+        row: last.row,
+        supported: last.supported,
+        undermined: last.undermined,
         intervals: Vec::new(),
         ending: None,
         replaces: Vec::new(),
@@ -678,7 +681,9 @@ fn cards() -> Vec<BeliefCardView> {
         domain_edges: Vec::new(),
     };
     let full = BeliefCardView {
-        row: rows.remove(1),
+        row: second.row,
+        supported: second.supported,
+        undermined: second.undermined,
         intervals: vec![interval()],
         ending: endings().into_iter().next(),
         replaces: replaced_views(),

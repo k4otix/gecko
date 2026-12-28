@@ -58,7 +58,7 @@ pub struct BeliefRow {
     pub contested: bool,
 }
 
-/// One belief with what its direct supports say of it, as the list and the card show it.
+/// One belief with what its direct supports say of it, as the list shows it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BeliefListRow {
