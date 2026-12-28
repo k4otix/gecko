@@ -122,10 +122,68 @@ fn fit_written<T: Serialize>(outcome: &T) -> Result<Value, RuntimeError> {
         value["near_duplicates_more"] = Value::Bool(true);
         return fit_lists(value, &["near_duplicates"]);
     }
+    if value.get("results").is_some() {
+        return fit_ingest(value);
+    }
     if value.get("edges").is_some() {
         value["notes"] = Value::from(vec!["the write committed; its reply was cut"]);
         return fit_lists(value, &["edges"]);
     }
+    Ok(value)
+}
+
+/// Cuts the reply of an `ingest` to [`MAX_RESULT_BYTES`]: first the beliefs `related` to each
+/// written candidate, then the near duplicates of each similar one, then the error of the one
+/// that failed. What was written, with its ids, is never cut.
+fn fit_ingest(mut value: Value) -> Result<Value, RuntimeError> {
+    let size = |v: &Value| serialize(v, "serializing the result").map(|json| json.len());
+    let mut notes = Vec::new();
+    for list in ["related", "near_duplicates"] {
+        let lens = value["results"].as_array().into_iter().flatten();
+        let longest = lens.filter_map(|r| r[list].as_array()).map(Vec::len).max();
+        let Some(longest @ 1..) = longest else {
+            continue;
+        };
+        notes.push(format!("the reply was too long, so `{list}` was cut"));
+        value["notes"] = Value::from(notes.clone());
+        for keep in (0..longest).rev() {
+            for result in value["results"].as_array_mut().into_iter().flatten() {
+                let Some(items) = result.get_mut(list).and_then(Value::as_array_mut) else {
+                    continue;
+                };
+                let cut = items.len() > keep;
+                items.truncate(keep);
+                if cut && list == "near_duplicates" {
+                    result["near_duplicates_more"] = Value::Bool(true);
+                }
+            }
+            if size(&value)? <= MAX_RESULT_BYTES {
+                return Ok(value);
+            }
+        }
+    }
+    notes.push("the reply was too long, so the error was cut".to_owned());
+    value["notes"] = Value::from(notes);
+    let failed = value["results"].as_array().into_iter().flatten();
+    let Some(failed) = failed.into_iter().position(|r| r["error"].is_object()) else {
+        return Ok(value);
+    };
+    let error = |value: &mut Value| -> Option<serde_json::Map<String, Value>> {
+        value["results"][failed]["error"]
+            .as_object_mut()
+            .map(std::mem::take)
+    };
+    let Some(mut cut) = error(&mut value) else {
+        return Ok(value);
+    };
+    cut.remove("details");
+    let message = match cut.insert("message".to_owned(), Value::from("")) {
+        Some(Value::String(message)) => message,
+        _ => String::new(),
+    };
+    value["results"][failed]["error"] = Value::Object(cut);
+    let budget = MAX_RESULT_BYTES.saturating_sub(size(&value)?);
+    value["results"][failed]["error"]["message"] = Value::String(cut_head(message, budget));
     Ok(value)
 }
 
@@ -1447,6 +1505,80 @@ mod tests {
         assert_eq!(body["outcome"], "near-duplicate");
         assert_eq!(body["near_duplicates_more"], true);
         assert!(!body["near_duplicates"].as_array().unwrap().is_empty());
+    }
+
+    /// catches: a committed write told as an error because its reply is long, a cut id, and a
+    /// cut that reads as "nothing was compared" or as "there are no more".
+    #[test]
+    fn an_oversized_ingest_reply_keeps_what_was_written() {
+        use gecko_runtime::{CandidateResult, ErrorCode, RelatedBelief, SimilarBelief};
+        let small = 10;
+        let half = MAX_RESULT_BYTES / 2;
+        for (related, near, error, cut) in [
+            (half, small, small, [true, false, false]),
+            (half, half, small, [true, true, false]),
+            (small, small, 2 * MAX_RESULT_BYTES, [true, true, true]),
+        ] {
+            let written = CandidateResult::Written {
+                id: "mem/bel/1".into(),
+                sources: vec!["mem/ep/1".into()],
+                related: Some(vec![
+                    RelatedBelief {
+                        id: "mem/bel/r".into(),
+                        text: "x".repeat(related),
+                        similarity: 0.5,
+                    };
+                    3
+                ]),
+            };
+            let similar = CandidateResult::Similar {
+                near_duplicates: vec![
+                    SimilarBelief {
+                        id: "mem/bel/n".into(),
+                        text: "x".repeat(near),
+                        similarity: 0.95,
+                        retracted: None,
+                    };
+                    3
+                ],
+                near_duplicates_more: false,
+            };
+            let failed = CandidateResult::Failed {
+                error: ErrorEnvelope {
+                    code: ErrorCode::StorageError,
+                    field: None,
+                    message: "y".repeat(error),
+                    details: Some(json!("d")),
+                },
+            };
+            let outcome = gecko_runtime::IngestOutcome {
+                database: "d".into(),
+                actor: "system".into(),
+                run_id: "r".into(),
+                uncited_messages: 0,
+                results: vec![written, similar, failed, CandidateResult::NotTried],
+            };
+            let result = written_result(&outcome);
+            assert_eq!(result.is_error, Some(false), "a candidate was written");
+            let body = result.structured_content.expect("structured");
+            assert!(body.to_string().len() <= MAX_RESULT_BYTES);
+            let results = &body["results"];
+            assert_eq!(results[0]["id"], "mem/bel/1");
+            assert_eq!(results[0]["sources"], json!(["mem/ep/1"]));
+            assert_eq!(results[1]["outcome"], "similar");
+            assert_eq!(results[2]["error"]["code"], "STORAGE_ERROR");
+            assert_eq!(results[3]["outcome"], "not-tried");
+            let kept = |list: &Value| list.as_array().expect("a list, not null").len();
+            let fewer = [
+                kept(&results[0]["related"]) < 3,
+                kept(&results[1]["near_duplicates"]) < 3,
+                results[2]["error"]["message"].as_str().unwrap().len() < error,
+            ];
+            assert_eq!(fewer, cut);
+            assert_eq!(results[1]["near_duplicates_more"], cut[1]);
+            let notes = body["notes"].as_array().expect("notes").len();
+            assert_eq!(notes, cut.iter().filter(|cut| **cut).count());
+        }
     }
 
     fn lines(n: usize, f: impl Fn(usize) -> String) -> Vec<String> {

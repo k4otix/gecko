@@ -6,12 +6,12 @@ use std::time::Instant;
 
 use gecko_runtime::policy::{AllowedRoots, CheckedDir};
 use gecko_runtime::{
-    ActorName, AssertOpts, Audience, BeliefDraft, BeliefListOpts, BeliefState, CheckExit,
-    CheckReport, ContestOpts, DEFAULT_QUERY_LIMIT, Database, EndOpts, MAX_BELIEF_PAGE,
-    MAX_PLAYBOOK_PAGE, MAX_PROVENANCE_DEPTH, MAX_PROVENANCE_NODES, MAX_RECALL_CHUNKS, MemSession,
-    ObserveOpts, ObservedCall, PlaybookListOpts, ProvenanceOpts, ProvenanceSource, QueryOpts,
-    RecallOpts, RestsOnOpts, RunOpts, RuntimeError, StatusOutcome, Surface, SyncOkfOutcome, Tier,
-    WithdrawOpts,
+    ActorName, AssertOpts, Audience, BeliefDraft, BeliefListOpts, BeliefState, Candidate,
+    CheckExit, CheckReport, ContestOpts, DEFAULT_QUERY_LIMIT, Database, EndOpts, IngestOpts,
+    MAX_BELIEF_PAGE, MAX_PLAYBOOK_PAGE, MAX_PROVENANCE_DEPTH, MAX_PROVENANCE_NODES,
+    MAX_RECALL_CHUNKS, MemSession, Message, ObserveOpts, ObservedCall, PlaybookListOpts,
+    ProvenanceOpts, ProvenanceSource, QueryOpts, RecallOpts, RestsOnOpts, RunOpts, RuntimeError,
+    StatusOutcome, Surface, SyncOkfOutcome, Tier, WithdrawOpts,
 };
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -57,8 +57,8 @@ pub const READ_TOOLS: [&str; 7] = [
 pub const CHECK_TOOL: &str = "check";
 
 /// The memory write tools `[mcp] allow_writes` offers.
-pub const WRITE_TOOLS: [&str; 6] = [
-    "observe", "assert", "end", "withdraw", "contest", "rests_on",
+pub const WRITE_TOOLS: [&str; 7] = [
+    "observe", "ingest", "assert", "end", "withdraw", "contest", "rests_on",
 ];
 
 /// The cyber detection reads offered when the config enables cyber.
@@ -272,6 +272,47 @@ pub(crate) struct ObserveInput {
     /// RFC 3339 time it happened; now when absent.
     #[serde(default)]
     pub(crate) event_time: Option<String>,
+}
+
+/// The arguments of `ingest`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IngestInput {
+    /// What was said: 1 to 100 messages. Only those a written belief cites are stored.
+    pub(crate) messages: Vec<MessageInput>,
+    /// The beliefs you drew from them: 1 to 20.
+    pub(crate) candidates: Vec<CandidateInput>,
+    /// Who may see the beliefs and the messages they cite: `private`, the default, or `team`.
+    #[serde(default)]
+    #[schemars(extend("enum" = ["private", "team", null]))]
+    pub(crate) visibility: Option<String>,
+}
+
+/// One message of an `ingest`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MessageInput {
+    /// What was said, stored word for word.
+    pub(crate) text: String,
+    /// Who said it, on one line.
+    #[serde(default)]
+    pub(crate) author: Option<String>,
+    /// RFC 3339 time it was said; now when absent.
+    #[serde(default)]
+    pub(crate) at: Option<String>,
+}
+
+/// One belief drawn from the messages of an `ingest`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CandidateInput {
+    /// The belief, understandable without the messages.
+    pub(crate) text: String,
+    /// The places in `messages`, from 0, of those that say it: 1 to 20, each named once.
+    pub(crate) from: Vec<usize>,
+    /// How sure, from 0 to below 1.
+    #[serde(default)]
+    pub(crate) confidence: Option<f64>,
 }
 
 /// The arguments of `assert`.
@@ -539,6 +580,34 @@ fn draft(
     })
 }
 
+/// The options of the `ingest` `input` asks for.
+fn ingest_opts(input: IngestInput) -> Result<IngestOpts, RuntimeError> {
+    let messages = input.messages.into_iter().enumerate();
+    let messages = messages.map(|(i, message)| {
+        Ok(Message {
+            text: message.text,
+            author: message.author,
+            at: rfc3339(&format!("messages[{i}].at"), message.at)?,
+        })
+    });
+    let candidates = input.candidates.into_iter().map(|candidate| Candidate {
+        text: candidate.text,
+        from: candidate.from,
+        confidence: candidate.confidence,
+    });
+    Ok(IngestOpts {
+        messages: messages.collect::<Result<_, RuntimeError>>()?,
+        candidates: candidates.collect(),
+        visibility: kebab_value(
+            "visibility",
+            input.visibility,
+            Audience::from_str,
+            "private, team",
+        )?,
+        source: tool("ingest"),
+    })
+}
+
 /// The options of the `assert` `input` asks for.
 fn assert_opts(input: AssertInput) -> Result<AssertOpts, RuntimeError> {
     let window = (input.valid_from, input.valid_to);
@@ -760,9 +829,12 @@ impl GeckoMcp {
         }
         if self.policy.allow_writes() {
             text.push_str(
-                " `observe` records an episode. `assert` writes a belief; a reply of \
-                 `near-duplicate` wrote nothing, so cite or correct what it lists, or send \
-                 `proceed`. An entry with `retracted` is a belief that a person rejected: say \
+                " `observe` records an episode. `ingest` writes beliefs you drew from messages, \
+                 each with the messages it cites. `assert` writes one belief; a reply of \
+                 `near-duplicate`, or `similar` from `ingest`, wrote nothing: what it lists may \
+                 say the same or the opposite, so read it, then cite, correct or `contest` it, \
+                 or send `assert` with `proceed`. After `failed` in a reply of `ingest`, send \
+                 only the candidates that were not written. An entry with `retracted` is a belief that a person rejected: say \
                  it again only on new evidence, and prefer its `successor`. `end` is how a belief is retracted or superseded: with a \
                  `successor` it is replaced, with `effective_at` it held until then, without \
                  it never held, and `same_claim` says the successor only rewords it. \
@@ -1205,10 +1277,36 @@ impl GeckoMcp {
         })
     }
 
+    /// Writes beliefs you drew from messages, such as a conversation, each with the
+    /// messages it cites; they are tier `llm` at most. `similar` means nothing was
+    /// written: a listed belief may say the same, or the opposite, so read it, then
+    /// cite it, `contest` it or `assert` yours with `replaces` or `proceed`. `related`
+    /// lists the closest beliefs to a written one: check them for contradictions.
+    /// Never cite a message that holds a secret: it is stored word for word and cannot
+    /// be deleted. Without the semantic index nothing is compared, so sending the same
+    /// call again writes everything twice.
+    #[tool(
+        input_schema = schema_for_type::<IngestInput>(),
+        annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = false)
+    )]
+    async fn ingest(
+        &self,
+        Parameters(args): Parameters<JsonObject>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let opts = match parse_input::<IngestInput>(args).and_then(ingest_opts) {
+            Ok(opts) => opts,
+            Err(e) => return Ok(err_result(&e, vec![])),
+        };
+        Ok(match self.session.ingest(opts).await {
+            Ok(outcome) => written_result(&outcome),
+            Err(e) => err_result(&e, vec![]),
+        })
+    }
+
     /// Writes a belief. Citing an observation of a call that succeeded makes it
-    /// `tool-derived`. A reply of `near-duplicate` wrote nothing; an entry with
-    /// `retracted` is a belief that a person rejected. `replaces`
-    /// corrects a belief with the new one.
+    /// `tool-derived`. A reply of `near-duplicate` wrote nothing: a listed belief may
+    /// say the same, or the opposite, so read it first. An entry with `retracted` is a
+    /// belief that a person rejected. `replaces` corrects a belief with the new one.
     #[tool(
         input_schema = schema_for_type::<AssertInput>(),
         annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = true)

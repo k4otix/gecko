@@ -401,3 +401,81 @@ async fn a_lost_race_compares_again() {
     })
     .await;
 }
+
+/// Embeds each text as a vector of its own, which looks random and is always the same.
+struct Scattered;
+
+fn scattered(text: &str) -> Vec<f32> {
+    let mut state = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    let mut vector: Vec<f32> = (0..1024)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % 2_001) as f32 - 1_000.0
+        })
+        .collect();
+    let norm = vector.iter().map(|x| x * x).sum::<f32>().sqrt();
+    vector.iter_mut().for_each(|x| *x /= norm);
+    vector
+}
+
+impl Embedder for Scattered {
+    fn model_id(&self) -> &str {
+        "scattered"
+    }
+
+    fn dim(&self) -> usize {
+        1024
+    }
+
+    fn embed_query(&self, text: &str) -> Result<Vec<f32>, EpistemicError> {
+        self.embed_document(text)
+    }
+
+    fn embed_document(&self, text: &str) -> Result<Vec<f32>, EpistemicError> {
+        Ok(scattered(text))
+    }
+}
+
+/// The time the largest ingest takes in a memory of 10,000 beliefs, without the model's own.
+/// `docs/KNOWN-LIMITATIONS.md` has it. Runs only with `GECKO_LEDGER_LATENCY` set.
+#[tokio::test]
+async fn ingest_latency_on_10k_beliefs() {
+    if std::env::var_os("GECKO_LEDGER_LATENCY").is_none() {
+        eprintln!("skipping: GECKO_LEDGER_LATENCY is not set");
+        return;
+    }
+    with_ledger(async |db| {
+        let ids: Vec<String> = (0..10_000).map(|i| format!("b{i:05}")).collect();
+        for ids in ids.chunks(500) {
+            let row = |id| {
+                Row::Belief(Belief {
+                    id,
+                    ..Belief::default()
+                })
+            };
+            let rows: Vec<Row<'_>> = ids.iter().map(|id| row(id.as_str())).collect();
+            db.seed(&rows).await;
+            let vectors = ids.iter().map(|id| (id.as_str(), scattered(id)));
+            db.embed_vectors("scattered", vectors).await;
+        }
+        let ledger = Ledger::new(db.store.clone(), Some(Arc::new(Scattered)));
+        let messages: Vec<String> = (0..100).map(|i| format!("message {i}")).collect();
+        let messages: Vec<&str> = messages.iter().map(String::as_str).collect();
+        let candidates = (0..20)
+            .map(|i| drawn(&format!("candidate {i}"), &[5 * i, 5 * i + 1, 5 * i + 2, 5 * i + 3, 5 * i + 4]))
+            .collect();
+        let request = request(&messages, candidates, Audience::Team);
+        let started = std::time::Instant::now();
+        let ingested = ledger.ingest(&agent("a"), request).await.unwrap();
+        println!("20 candidates of 5 messages: {:?}", started.elapsed());
+        let compared = ingested.results.iter().filter(|r| {
+            matches!(r, CandidateOutcome::Written { related: Some(related), .. } if related.len() == 5)
+        });
+        assert_eq!(compared.count(), 20);
+    })
+    .await;
+}

@@ -18,26 +18,26 @@ use gecko_runtime::{
     BeliefListOutcome, BeliefListRow, BeliefPage, BeliefRow, BeliefState, BlastDependent,
     BlastPreviewView, BlastRadiusPreview, BlastTarget, BlindAnalytic, Blinded, BlindedDetection,
     BlindedOutcome, BundleInfo, BundleKind, BundleListOutcome, BundleStatus, CallOutcome,
-    CheckOutcome, Citation, CitationTarget, ClaimOutcome, ClaimRef, ClaimReply, ConceptDetail,
-    ConceptLink, ConceptListOutcome, ConceptRow, ConceptValue, ContestOutcome, ContradictionView,
-    CoverageGaps, CoverageGapsOutcome, DatabasesOutcome, DerivationEdge, DetectionVerdict,
-    DispositionOutcome, DispositionReply, DomainEdge, DomainEdgePlayer, DownReport, DownStatus,
-    DropOutcome, EndOutcome, EndedSuccessor, EndingView, ErrorCode, ErrorEnvelope,
-    ExecutionFailure, ExecutionOutcome, FailureKind, IntervalView, LinkedBelief, LogSourceToAdd,
-    Method, MissingLogSource, ModelFetchOutcome, ModelFetchStatus, NearDuplicateRow, NodeKind,
-    ObservationDetail, ObservationListOutcome, ObservationPage, ObservationSummary,
-    ObservationView, ObserveOutcome, Origin, OriginLink, PlaybookDetail, PlaybookLifecycle,
-    PlaybookListOutcome, PlaybookSummary, PlaybookTimeout, Precision, PrecisionOutcome,
-    PromoteClaimOutcome, PromoteClaimReply, ProvNode, ProvenanceOutcome, ProvenanceView,
-    QueryOutcome, QueryPayload, RecallChunk, RecallOutcome, RecallRanking, Replaced, ReplacedView,
-    RestsOnEdge, RestsOnOutcome, RetiredTechnique, RetractionView, RetrievalView,
-    ReviseDispositionOutcome, ReviseDispositionReply, RunOutcome, RuntimeError, RuntimeEventView,
-    SchemaInitOutcome, SchemaOutcome, SensorRow, Sensors, SensorsOutcome, SourceRecommendation,
-    SourceRecommendationOutcome, SourceStep, StaleComponent, StatusOutcome, SubTechniqueCount,
-    SurfacedView, SyncOkfOutcome, SyncResult, SyncSensorsOutcome, SyncStixOutcome, TacticCoverage,
-    Tier, TypeCategory, UndermineRef, Undermined, UnderminedList, UndetectedTechnique,
-    UnfixableClaim, UnfixableReason, UpReport, UpStatus, Verification, Watermark, WithdrawOutcome,
-    WithdrawnKind,
+    CandidateResult, CheckOutcome, Citation, CitationTarget, ClaimOutcome, ClaimRef, ClaimReply,
+    ConceptDetail, ConceptLink, ConceptListOutcome, ConceptRow, ConceptValue, ContestOutcome,
+    ContradictionView, CoverageGaps, CoverageGapsOutcome, DatabasesOutcome, DerivationEdge,
+    DetectionVerdict, DispositionOutcome, DispositionReply, DomainEdge, DomainEdgePlayer,
+    DownReport, DownStatus, DropOutcome, EndOutcome, EndedSuccessor, EndingView, ErrorCode,
+    ErrorEnvelope, ExecutionFailure, ExecutionOutcome, FailureKind, IngestOutcome, IntervalView,
+    LinkedBelief, LogSourceToAdd, Method, MissingLogSource, ModelFetchOutcome, ModelFetchStatus,
+    NearDuplicateRow, NodeKind, ObservationDetail, ObservationListOutcome, ObservationPage,
+    ObservationSummary, ObservationView, ObserveOutcome, Origin, OriginLink, PlaybookDetail,
+    PlaybookLifecycle, PlaybookListOutcome, PlaybookSummary, PlaybookTimeout, Precision,
+    PrecisionOutcome, PromoteClaimOutcome, PromoteClaimReply, ProvNode, ProvenanceOutcome,
+    ProvenanceView, QueryOutcome, QueryPayload, RecallChunk, RecallOutcome, RecallRanking,
+    RelatedBelief, Replaced, ReplacedView, RestsOnEdge, RestsOnOutcome, RetiredTechnique,
+    RetractionView, RetrievalView, ReviseDispositionOutcome, ReviseDispositionReply, RunOutcome,
+    RuntimeError, RuntimeEventView, SchemaInitOutcome, SchemaOutcome, SensorRow, Sensors,
+    SensorsOutcome, SimilarBelief, SourceRecommendation, SourceRecommendationOutcome, SourceStep,
+    StaleComponent, StatusOutcome, SubTechniqueCount, SurfacedView, SyncOkfOutcome, SyncResult,
+    SyncSensorsOutcome, SyncStixOutcome, TacticCoverage, Tier, TypeCategory, UndermineRef,
+    Undermined, UnderminedList, UndetectedTechnique, UnfixableClaim, UnfixableReason, UpReport,
+    UpStatus, Verification, Watermark, WithdrawOutcome, WithdrawnKind,
 };
 use gecko_runtime::{
     AddedBelief, AddedCause, AnomalyListOutcome, AnomalyPage, AnomalyRow, AnomalyStatus,
@@ -74,7 +74,7 @@ use crate::routes::cyber::{ClaimBody, DispositionBody, PromoteClaimBody, ReviseD
 use crate::routes::jobs::JobList;
 use crate::routes::memory_read::RecallBody;
 use crate::routes::memory_write::{
-    AnomalyBody, BeliefBody, EndBody, EpisodeBody, RestsOnBody, WithdrawBody,
+    AnomalyBody, BeliefBody, EndBody, EpisodeBody, IngestBody, RestsOnBody, WithdrawBody,
 };
 use crate::routes::query::QueryBody;
 use crate::routes::run::RunBody;
@@ -2739,6 +2739,60 @@ fn fixtures() -> Vec<(&'static str, Value)> {
     for row in [&near, &rejected] {
         add("NearDuplicateRow", v(row));
     }
+    let related = RelatedBelief {
+        id: "b-4".into(),
+        text: "the road is wet".into(),
+        similarity: 0.6,
+    };
+    add("RelatedBelief", v(&related));
+    let similar = SimilarBelief {
+        id: "b-5".into(),
+        text: "it rained".into(),
+        similarity: 0.97,
+        retracted: None,
+    };
+    let retracted = SimilarBelief {
+        retracted: rejected.retracted.clone(),
+        ..similar.clone()
+    };
+    for belief in [&similar, &retracted] {
+        add("SimilarBelief", v(belief));
+    }
+    let written = |related| CandidateResult::Written {
+        id: "b-6".into(),
+        sources: vec!["e-1".into()],
+        related,
+    };
+    let results = vec![
+        written(Some(vec![related])),
+        written(None),
+        CandidateResult::Similar {
+            near_duplicates: vec![similar, retracted],
+            near_duplicates_more: true,
+        },
+        CandidateResult::Failed {
+            error: ErrorEnvelope {
+                code: ErrorCode::StorageError,
+                field: None,
+                message: "the disk is full".into(),
+                details: None,
+            },
+        },
+        CandidateResult::NotTried,
+    ];
+    for result in &results {
+        add("CandidateResult", v(result));
+    }
+    add(
+        "IngestOutcome",
+        v(IngestOutcome {
+            database: db(),
+            actor: actor(),
+            run_id: run(),
+            uncited_messages: 1,
+            results,
+        }),
+    );
     add(
         "AssertOutcome",
         v(AssertOutcome::NearDuplicate {
@@ -3574,6 +3628,15 @@ fn request_examples() -> Vec<(&'static str, Value, Deserializes)> {
             deserializes::<EpisodeBody>,
         ),
         (
+            "IngestBody",
+            json!({
+                "messages": [{"text": "it rained", "author": "ana", "at": "2026-12-01T10:00:00Z"}],
+                "candidates": [{"text": "it is wet", "from": [0], "confidence": 0.7}],
+                "visibility": "team",
+            }),
+            deserializes::<IngestBody>,
+        ),
+        (
             "BeliefBody",
             json!({
                 "text": "a belief",
@@ -3744,7 +3807,7 @@ fn required_names(schema: &Value) -> BTreeSet<&str> {
 fn no_optional_request_property_carries_a_default() {
     let doc = openapi().as_json().clone();
     let bodies = request_body_schemas(&doc);
-    assert_eq!(bodies.len(), 17, "request bodies: {bodies:?}");
+    assert_eq!(bodies.len(), 18, "request bodies: {bodies:?}");
     let mut offenders = Vec::new();
     for name in &bodies {
         let schema = &doc["components"]["schemas"][name];
@@ -3767,6 +3830,7 @@ fn every_write_body_accepts_its_required_fields_alone() {
     let mut failures = Vec::new();
     for (name, example, deserialize) in request_examples() {
         if ![
+            "IngestBody",
             "BeliefBody",
             "EndBody",
             "WithdrawBody",
