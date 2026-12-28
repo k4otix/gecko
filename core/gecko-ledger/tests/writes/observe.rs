@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use gecko_extension_api::EpistemicError;
-use gecko_extension_api::ledger::ActorClass;
+use gecko_extension_api::ledger::{ActorClass, Candidate, IngestRequest, Message};
 use gecko_ledger::Ledger;
 use serde_json::json;
 
@@ -52,15 +52,26 @@ async fn observe_writes_a_private_episode_and_leaves_the_head() {
 
 /// catches: a host run writing what only a caller can report.
 #[tokio::test]
-async fn a_host_run_neither_observes_nor_asserts() {
+async fn a_host_run_neither_observes_nor_asserts_nor_ingests() {
     with_ledger(async |db| {
         let ledger = db.ledger();
         let before = db.counts().await;
         let ctx = host("h");
         let draft = crate::common::draft(&ctx, "a claim", &[]);
+        let message = Message {
+            text: "it rained".into(),
+            ..Message::default()
+        };
+        let candidate = Candidate {
+            text: "a claim".into(),
+            from: vec![0],
+            confidence: None,
+        };
+        let ingest = IngestRequest::new(vec![message], vec![candidate], None).unwrap();
         for err in [
             ledger.observe(&ctx, "it rained", None).await.unwrap_err(),
             ledger.assert(&ctx, draft).await.unwrap_err(),
+            ledger.ingest(&ctx, ingest).await.unwrap_err(),
         ] {
             assert!(
                 matches!(&err, EpistemicError::InvalidInput(m) if m.contains("host")),
