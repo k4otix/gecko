@@ -20,15 +20,18 @@ pub(super) struct Resolved<'a> {
 }
 
 impl<'a> Resolved<'a> {
-    /// Finds the program of `check`, a valid table, and reads its variables.
+    /// Finds the program of `check`, a valid table, and reads its variables. A refusal names
+    /// the key alone, since every client of a host may read it; the host's log has the rest.
     pub(super) fn of(name: &str, check: &'a CheckConfig) -> Result<Self, RuntimeError> {
-        let refuse = |key: &str, message: String| {
+        let refuse = |key: &str, reason: &str, detail: String| {
             let field = check_field(name, key);
-            RuntimeError::config_message(Some(&field), format!("{field}: {message}"))
+            tracing::warn!(key = %field, "a check cannot start: {detail}");
+            let message = format!("{field} {reason}; the host's log says more");
+            RuntimeError::config_message(Some(&field), message)
         };
         if !check.cwd.is_dir() {
-            let message = format!("`{}` is not a directory", check.cwd.display());
-            return Err(refuse("cwd", message));
+            let detail = format!("`{}` is not a directory", check.cwd.display());
+            return Err(refuse("cwd", "is not a directory", detail));
         }
         let env: Vec<(&str, OsString)> = check
             .env
@@ -48,8 +51,8 @@ impl<'a> Resolved<'a> {
                 } else {
                     format!("on the path `{}`", path.display())
                 };
-                let message = format!("no executable file `{program}` {place}");
-                Err(refuse("command", message))
+                let detail = format!("no executable file `{program}` {place}");
+                Err(refuse("command", "names no executable file", detail))
             }
         }
     }

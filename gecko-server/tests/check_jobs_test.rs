@@ -251,6 +251,43 @@ async fn a_command_that_cannot_start_fails_its_job() {
     assert_eq!(list["observations"], json!([]), "{list}");
 }
 
+/// catches: the directory, the program or the host's `PATH` of a check that cannot start shown
+/// to every client of the API, and an owner left with no word of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn why_a_check_cannot_start_is_for_the_hosts_log() {
+    LazyLock::force(&LOGS);
+    let guard = created().await;
+    let cwd = tempfile::tempdir().unwrap();
+    let cwd = cwd.path().to_str().unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let toml = format!(
+        "[check.lost]\ncommand = [\"sh\"]\ncwd = \"{cwd}/hush-lost\"\n\
+         [check.absent]\ncommand = [\"./hush-absent\"]\ncwd = \"{cwd}\"\n\
+         [check.unknown]\ncommand = [\"hush-unknown\"]\ncwd = \"{cwd}\"\nenv = [\"PATH\"]\n"
+    );
+    let cfg = GeckoConfig::parse(&toml, "gecko.toml".as_ref()).expect("a config");
+    let state = state_with(
+        GeckoRuntime::new(cfg, common::conn()),
+        ServerConfig::default(),
+    );
+    for (name, key, detail) in [
+        ("lost", "cwd", "hush-lost"),
+        ("absent", "command", "hush-absent"),
+        ("unknown", "command", "hush-unknown"),
+    ] {
+        let id = start(&state, &guard.0, name).await;
+        finished(&state, id).await;
+        let (_, record) = get(&state, &format!("jobs/{id}")).await;
+        assert_eq!(record["error"]["code"], "CONFIG_ERROR", "{record}");
+        assert_eq!(record["error"]["field"], format!("check.{name}.{key}"));
+        let shown = record.to_string();
+        for hidden in ["hush", cwd, path.as_str()] {
+            assert!(!shown.contains(hidden), "{name}: {shown}");
+        }
+        assert!(LOGS.text().contains(detail), "{name} is not in the log");
+    }
+}
+
 /// catches: a job for a check that can never run, or a caller that chooses more than the
 /// name: the command, its directory, or whose authority it has.
 #[tokio::test(flavor = "multi_thread")]
