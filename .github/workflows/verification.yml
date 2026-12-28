@@ -75,7 +75,8 @@ jobs:
       - name: Check the fuzz crate builds
         # The prebuilt cargo-fuzz defaults to the musl target it was built for, which the
         # address sanitizer refuses.
-        run: cd fuzz && cargo +nightly fuzz check --target "$(rustc +nightly -vV | sed -n 's/^host: //p')"
+        run: |
+          cd fuzz && cargo +nightly fuzz check --target "$(rustc +nightly -vV | sed -n 's/^host: //p')"
 
       - name: Fuzz ${{ matrix.target }}
         env:
