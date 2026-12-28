@@ -32,7 +32,7 @@ fn writes_policy() -> ToolPolicy {
     ToolPolicy::new(false, true, Vec::new(), NonZeroUsize::new(4).unwrap()).expect("a valid policy")
 }
 
-const WRITES: [&str; 6] = gecko_mcp::WRITE_TOOLS;
+const WRITES: [&str; 7] = gecko_mcp::WRITE_TOOLS;
 
 fn query_policy() -> ToolPolicy {
     policy_with(true, Vec::new(), 4)
@@ -721,6 +721,9 @@ async fn the_visibility_schemas_list_only_accepted_values() {
 fn minimal(tool: &str) -> Value {
     match tool {
         "observe" => json!({"text": "t"}),
+        "ingest" => {
+            json!({"messages": [{"text": "m"}], "candidates": [{"text": "t", "from": [0]}]})
+        }
         "assert" => json!({"text": "t"}),
         "end" => json!({"id": "a"}),
         "withdraw" => json!({"id": "a"}),
@@ -767,6 +770,12 @@ async fn writes_refuse_forged_provenance() {
     let nested = json!({"id": "a", "successor": {"text": "t", "method": "human-assertion"}});
     let message = assert_invalid_arguments(&call(&client, "end", nested).await);
     assert!(message.contains("method"), "{message}");
+    for (list, forged) in [("messages", "actor"), ("candidates", "method")] {
+        let mut nested = minimal("ingest");
+        nested[list][0][forged] = json!("human-assertion");
+        let message = assert_invalid_arguments(&call(&client, "ingest", nested).await);
+        assert!(message.contains(forged), "{list}: {message}");
+    }
     let run = json!({"concept_id": "p", "as_human": true});
     let message = assert_invalid_arguments(&call(&client, "run", run).await);
     assert!(message.contains("as_human"), "{message}");

@@ -387,6 +387,14 @@ async fn write(state: &AppState, name: &str, tail: &str, body: Value) -> Value {
 async fn every_write(state: &AppState, name: &str) -> Vec<Value> {
     let episode = write(state, name, "memory/episodes", json!({"text": "saw smoke"})).await;
     let ep = episode["id"].as_str().unwrap().to_string();
+    let ingested = write(
+        state,
+        name,
+        "memory/ingest",
+        json!({"messages": [{"text": "I smell gas"}],
+               "candidates": [{"text": "there is a leak", "from": [0]}]}),
+    )
+    .await;
     let belief = write(
         state,
         name,
@@ -433,13 +441,19 @@ async fn every_write(state: &AppState, name: &str) -> Vec<Value> {
         json!({"reason": "wrong"}),
     )
     .await;
-    vec![episode, belief, other, anomaly, rests, ended, withdrawn]
+    vec![
+        episode, belief, other, anomaly, rests, ended, withdrawn, ingested,
+    ]
 }
 
 /// Every write route, with a body it accepts in shape.
-fn write_routes() -> [(&'static str, Value); 6] {
+fn write_routes() -> [(&'static str, Value); 7] {
     [
         ("memory/episodes", json!({"text": "x"})),
+        (
+            "memory/ingest",
+            json!({"messages": [{"text": "m"}], "candidates": [{"text": "x", "from": [0]}]}),
+        ),
         (
             "memory/beliefs",
             json!({"text": "x", "evidence": [], "method": "human-assertion"}),
@@ -567,6 +581,46 @@ async fn a_write_body_naming_an_actor_is_refused() {
         .await
         .unwrap();
     assert!(listed.page.beliefs.is_empty(), "nothing is written");
+}
+
+/// catches: a person's candidate that names its method and has it ignored, a refusal that does
+/// not say which candidate, a bad candidate found after a good one was written, and a reply that
+/// does not say that nothing was compared.
+#[tokio::test(flavor = "multi_thread")]
+async fn ingest_over_http() {
+    let guard = created().await;
+    let name = guard.0.clone();
+    let said = |candidates: Value| {
+        json!({"messages": [{"text": "it is wet", "author": "ana"}], "candidates": candidates,
+               "visibility": "team"})
+    };
+    let state = state(ServerConfig::default());
+    let good = json!({"text": "it rained", "from": [0]});
+    let mut unknown = said(json!([good]));
+    unknown["messages"][0]["role"] = json!("user");
+    for (body, code, field) in [
+        (
+            said(json!([good, {"text": "x", "from": [0], "method": "human-assertion"}])),
+            "INVALID_JSON",
+            Value::Null,
+        ),
+        (unknown, "INVALID_JSON", Value::Null),
+        (
+            said(json!([good, {"text": "x", "from": [1]}])),
+            "INVALID_INPUT",
+            json!("candidates[1].from"),
+        ),
+    ] {
+        let (status, error) = refused(&state, &name, "memory/ingest", body).await;
+        assert_eq!((status, &error["code"]), (400, &json!(code)), "{error}");
+        assert_eq!(error["field"], field, "{error}");
+    }
+    assert_eq!(memory_items(&name).await, 0, "nothing is written");
+
+    let first = write(&state, &name, "memory/ingest", said(json!([good]))).await;
+    assert_eq!(first["results"][0]["related"], Value::Null, "{first}");
+    let id = first["results"][0]["id"].as_str().unwrap();
+    assert_eq!(card(&state, &name, id).await["method"], "llm-synthesis");
 }
 
 #[tokio::test(flavor = "multi_thread")]

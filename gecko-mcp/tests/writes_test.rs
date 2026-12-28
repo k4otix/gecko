@@ -194,6 +194,22 @@ async fn each_write_tool_round_trips() {
         ["actor", "database", "id", "outcome", "replaced", "run_id"]
     );
     assert_eq!(mine["outcome"], "written");
+    let ingested = json!({
+        "messages": [{"text": "I patched host b", "author": "ana", "at": "2026-01-02T03:04:05Z"}],
+        "candidates": [{"text": "host b is patched", "from": [0], "confidence": 0.7}],
+    });
+    let ingested = success(&call(&client, "ingest", ingested).await);
+    assert_eq!(
+        keys(&ingested),
+        ["actor", "database", "results", "run_id", "uncited_messages"]
+    );
+    let drawn = &ingested["results"][0];
+    assert_eq!(drawn["outcome"], "written", "{ingested}");
+    assert_eq!(drawn["related"], Value::Null, "{ingested}");
+    let card = success(&call(&client, "belief", json!({"id": drawn["id"]})).await);
+    assert_eq!(card["visibility"], "private", "{card}");
+    let why = success(&call(&client, "provenance", json!({"id": drawn["id"]})).await);
+    assert!(why.to_string().contains("ana: I patched host b"), "{why}");
     let other = success(&call(&client, "assert", json!({"text": "port 22 is open"})).await);
     let ended = success(
         &call(
@@ -256,7 +272,9 @@ async fn each_write_tool_round_trips() {
     let back = success(&call(&client, "withdraw", json!({"id": gone["edge_id"]})).await);
     assert_eq!(back["kind"], "ending", "{back}");
     assert_eq!(back["restored"], ended["successor"], "{back}");
-    for result in [&mine, &other, &ended, &contest, &rests, &gone, &back] {
+    for result in [
+        &mine, &ingested, &other, &ended, &contest, &rests, &gone, &back,
+    ] {
         assert_eq!(result["run_id"], run_id);
     }
 }
