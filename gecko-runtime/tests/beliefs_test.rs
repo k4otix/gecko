@@ -54,14 +54,7 @@ async fn view_as_reads_another_actors_scope() {
     assert_eq!(listed.actor, "alice");
     assert!(listed.page.beliefs.iter().any(|b| b.row.id == private));
     assert_eq!(
-        alice
-            .belief_card(&private)
-            .await
-            .expect("card")
-            .card
-            .row
-            .row
-            .id,
+        alice.belief_card(&private).await.expect("card").card.row.id,
         private
     );
 

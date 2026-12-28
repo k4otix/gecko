@@ -5,7 +5,7 @@ use gecko_extension_api::{ActorId, BeliefState, BitemporalPoint, DateTime};
 
 use super::rows::contested;
 use super::{by_method, held, holds, in_force, with_edge};
-use crate::reads::BeliefQuery;
+use crate::reads::{BeliefQuery, Cited};
 use crate::tql::{Params, Read, visible_to_actor};
 
 /// Reads the ids of at most `limit` beliefs that `actor` can see, that came about by one of
@@ -60,6 +60,9 @@ pub(crate) fn page_read(
         params = with_kind;
         clauses.push_str(&with_edge);
     }
+    if let Some(cited) = query.cites {
+        clauses.push_str(&cites(cited));
+    }
     if let Some(cursor) = &query.cursor {
         params = params.string("cursor", cursor);
         clauses.push_str("$bc < $cursor;\n  ");
@@ -84,6 +87,19 @@ fn in_state(state: BeliefState) -> String {
             format!("not {{ not {{ {ending} not {{ {replaced} }}; }}; }};\n  ")
         }
     }
+}
+
+/// The match clause requiring belief `$b` to cite an item of kind `cited` that the actor in
+/// parameter `$aid` can see. It holds once however many it cites.
+fn cites(cited: Cited) -> String {
+    let kind = match cited {
+        // An observation is a subtype.
+        Cited::Episode => "$ci isa! episode;",
+    };
+    format!(
+        "not {{ not {{ derivation (derived: $b, source: $ci); {kind} {} }}; }};\n  ",
+        visible_to_actor("$ci", "ci")
+    )
 }
 
 /// Reads one document if `kind` is a relation that a belief can play a role in, and none if not.

@@ -4,12 +4,12 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use gecko_extension_api::ledger::{ActorClass, Audience, Method, Tier};
+use gecko_extension_api::ledger::{ActorClass, Audience, CallOutcome, Method, Tier};
 use gecko_extension_api::{BeliefState, EpistemicError, GraphReader, GraphSnapshots, GraphValue};
-use gecko_ledger::reads::{BeliefQuery, MAX_PAGE, ReadScope, belief_list};
+use gecko_ledger::reads::{BeliefQuery, Cited, MAX_PAGE, ReadScope, belief_list};
 use serde_json::{Value, json};
 
-use crate::common::seed::{Belief, By, CREATED, by};
+use crate::common::seed::{Belief, By, CREATED, Row, by};
 use crate::common::{RUN_TIME, at, fresh, with_ledger};
 use crate::views::{History, READER, ids, list, try_list, whole_page, write};
 
@@ -73,8 +73,7 @@ async fn each_filter_keeps_its_rows() {
         let withdrawn = h.end("i-restored", None);
         h.withdraw(withdrawn);
         for (id, owner) in [("mine", READER), ("theirs", "alice")] {
-            h.rows
-                .push(crate::common::seed::Row::Episode { id, by: by(owner) });
+            h.rows.push(Row::Episode { id, by: by(owner) });
         }
         db.seed(&h.rows).await;
         for (belief, relation, episode) in [
@@ -253,6 +252,111 @@ async fn each_filter_keeps_its_rows() {
     .await;
 }
 
+/// Beliefs by what they cite. Every source is dated against the order of its id.
+fn citing() -> History {
+    let mut h = History::default();
+    h.beliefs(&["a-source", "b-nothing", "c-several", "d-shared"]);
+    h.beliefs(&["e-hidden", "f-mixed", "g-receipt", "h-indirect"]);
+    h.private("z-hidden", "alice");
+    for (id, owner, visibility, said) in [
+        ("m-1", READER, Audience::Private, "2026-01-03T00:00:00Z"),
+        ("m-2", READER, Audience::Private, "2026-01-02T00:00:00Z"),
+        ("m-3", "alice", Audience::Team, "2026-01-01T00:00:00Z"),
+        ("m-4", "alice", Audience::Private, "2026-01-01T00:00:00Z"),
+        ("m-5", READER, Audience::Private, "2026-01-02T00:00:00Z"),
+    ] {
+        h.rows.push(Row::Message {
+            id,
+            by: by(owner),
+            visibility,
+            said: at(said),
+        });
+    }
+    h.observation("o-mine", READER, CallOutcome::Ok);
+    h.observation("o-theirs", "alice", CallOutcome::Error);
+    h.cites("a-source", &["m-1"]);
+    h.cites("c-several", &["m-1", "m-2", "m-3", "m-5"]);
+    h.cites("d-shared", &["m-3"]);
+    h.cites("e-hidden", &["m-4"]);
+    h.cites(
+        "f-mixed",
+        &["m-2", "m-4", "o-mine", "o-theirs", "a-source", "z-hidden"],
+    );
+    h.cites("g-receipt", &["o-mine"]);
+    h.cites("h-indirect", &["a-source"]);
+    h
+}
+
+/// catches: only the reader's own messages counted; a hidden one disclosed; a receipt, or a
+/// message behind a belief it cites, taken for one; a row repeated, which cuts the page short.
+#[tokio::test]
+async fn the_list_keeps_the_beliefs_that_cite_a_message_the_reader_can_see() {
+    with_ledger(async |db| {
+        db.seed(&citing().rows).await;
+        let mut cites = query(|q| q.cites = Some(Cited::Episode));
+        let page = list(db, READER, &cites).await;
+        assert_eq!(ids(&page), ["f-mixed", "d-shared", "c-several", "a-source"]);
+
+        cites.limit = NonZeroUsize::new(3).unwrap();
+        let page = list(db, READER, &cites).await;
+        assert_eq!(ids(&page), ["f-mixed", "d-shared", "c-several"]);
+        assert!(page.has_more);
+    })
+    .await;
+}
+
+/// catches: messages in the order of their ids; a hidden source shown or counted; one that the
+/// reader sees twice over counted twice; the message of a cited belief taken for its own.
+#[tokio::test]
+async fn a_row_has_the_messages_its_belief_cites() {
+    with_ledger(async |db| {
+        db.seed(&citing().rows).await;
+        let page = list(db, READER, &query(|q| q.messages = true)).await;
+        let shown: Vec<_> = page
+            .beliefs
+            .iter()
+            .map(|b| {
+                let messages = b.messages.as_ref().expect("the list asked for messages");
+                let messages: Vec<_> = messages.iter().map(|m| (&*m.text, m.event_time)).collect();
+                (b.row.id.as_str(), messages, b.other_sources)
+            })
+            .collect();
+        let [one, two, three] = [
+            "2026-01-01T00:00:00Z",
+            "2026-01-02T00:00:00Z",
+            "2026-01-03T00:00:00Z",
+        ]
+        .map(at);
+        assert_eq!(
+            shown,
+            [
+                ("h-indirect", vec![], Some(1)),
+                ("g-receipt", vec![], Some(1)),
+                // Two receipts, one the reader's own, and a belief.
+                ("f-mixed", vec![("m-2", two)], Some(3)),
+                ("e-hidden", vec![], Some(0)),
+                ("d-shared", vec![("m-3", one)], Some(0)),
+                (
+                    "c-several",
+                    vec![("m-3", one), ("m-2", two), ("m-5", two), ("m-1", three)],
+                    Some(0)
+                ),
+                ("b-nothing", vec![], Some(0)),
+                ("a-source", vec![("m-1", three)], Some(0)),
+            ]
+        );
+
+        let unasked = list(db, READER, &whole_page()).await;
+        assert!(
+            unasked
+                .beliefs
+                .iter()
+                .all(|b| b.messages.is_none() && b.other_sources.is_none())
+        );
+    })
+    .await;
+}
+
 /// catches: a relation of the ledger's own taken as an edge, which would tell the reader of
 /// recalls and contradictions they cannot see, a misspelt one answered with an empty page, and a
 /// page beyond the size the statuses are meant for.
@@ -385,6 +489,14 @@ async fn pages_are_exact_and_cost_the_same_at_any_size() {
             h.rests(pair[1], pair[0]);
         }
         h.end(visible[0], None);
+        // Each cites a message, and one several.
+        for id in ["m-1", "m-2", "m-3"] {
+            h.rows.push(Row::Episode { id, by: by(READER) });
+        }
+        h.cites(visible[100], &["m-1", "m-2", "m-3"]);
+        for id in &visible[..100] {
+            h.cites(id, &["m-1"]);
+        }
         db.seed(&h.rows).await;
         let newest_first: Vec<&str> = visible.iter().rev().copied().collect();
 
@@ -419,20 +531,99 @@ async fn pages_are_exact_and_cost_the_same_at_any_size() {
         assert_eq!(ids(&page), ["b-002", "b-001", "b-000"]);
         assert_eq!((page.has_more, page.next_cursor), (false, None));
 
-        let mut queries = Vec::new();
-        for size in [1, 100] {
-            let counting = Counting {
-                inner: db.store.snapshot().await.unwrap(),
-                queries: AtomicUsize::new(0),
-            };
-            let actor = READER.into();
-            let scope = ReadScope::new(&counting, &actor, at(RUN_TIME));
-            let query = query(|q| q.limit = NonZeroUsize::new(size).unwrap());
-            let page = belief_list(&scope, &query).await.unwrap();
-            assert_eq!(page.beliefs.len(), size);
-            queries.push(counting.queries.into_inner());
+        for (cites, messages) in [
+            (None, false),
+            (Some(Cited::Episode), false),
+            (Some(Cited::Episode), true),
+        ] {
+            let mut queries = Vec::new();
+            for size in [1, 100] {
+                let counting = Counting {
+                    inner: db.store.snapshot().await.unwrap(),
+                    queries: AtomicUsize::new(0),
+                };
+                let actor = READER.into();
+                let scope = ReadScope::new(&counting, &actor, at(RUN_TIME));
+                let query = query(|q| {
+                    q.limit = NonZeroUsize::new(size).unwrap();
+                    q.cites = cites;
+                    q.messages = messages;
+                });
+                let page = belief_list(&scope, &query).await.unwrap();
+                assert_eq!(page.beliefs.len(), size);
+                queries.push(counting.queries.into_inner());
+            }
+            assert_eq!(
+                queries[0], queries[1],
+                "queries for 1 row and for 100, {cites:?}, {messages}"
+            );
         }
-        assert_eq!(queries[0], queries[1], "queries for 1 row and for 100");
+    })
+    .await;
+}
+
+/// The time a page of 25 takes among 10,000 beliefs, half of which cite a receipt or a hidden
+/// message. Runs only with `GECKO_LEDGER_LATENCY` set.
+#[tokio::test]
+async fn list_latency_on_10k_beliefs() {
+    if std::env::var_os("GECKO_LEDGER_LATENCY").is_none() {
+        eprintln!("skipping: GECKO_LEDGER_LATENCY is not set");
+        return;
+    }
+    with_ledger(async |db| {
+        let mut h = History::default();
+        h.observation("o", READER, CallOutcome::Ok);
+        for i in 0..500 {
+            let owner = if i < 300 { READER } else { "alice" };
+            h.rows.push(Row::Episode {
+                id: format!("m-{i:03}").leak(),
+                by: by(owner),
+            });
+        }
+        db.seed(&h.rows).await;
+        for chunk in (0..10_000).collect::<Vec<usize>>().chunks(500) {
+            let mut h = History::default();
+            for &i in chunk {
+                let id: &str = format!("b-{i:05}").leak();
+                h.beliefs(&[id]);
+                let sources: Vec<&str> = match i {
+                    // One in a hundred is drawn from three messages.
+                    _ if i % 100 == 0 => (0..3)
+                        .map(|k| &*format!("m-{:03}", i / 100 * 3 + k).leak())
+                        .collect(),
+                    _ if i % 4 == 1 => vec!["o"],
+                    _ if i % 4 == 3 => vec![format!("m-{:03}", 300 + i % 200).leak()],
+                    _ => continue,
+                };
+                h.cites(id, sources.leak());
+            }
+            db.seed(&h.rows).await;
+        }
+        // The reader without a message of their own is the one with no match.
+        for (reader, matches) in [(READER, 25), ("stranger", 0)] {
+            for (cites, messages) in [
+                (None, false),
+                (None, true),
+                (Some(Cited::Episode), false),
+                (Some(Cited::Episode), true),
+            ] {
+                let query = query(|q| {
+                    q.limit = NonZeroUsize::new(25).unwrap();
+                    q.cites = cites;
+                    q.messages = messages;
+                });
+                let mut times = Vec::new();
+                for _ in 0..5 {
+                    let started = std::time::Instant::now();
+                    let page = list(db, reader, &query).await;
+                    times.push(started.elapsed());
+                    if cites.is_some() {
+                        assert_eq!(page.beliefs.len(), matches);
+                    }
+                }
+                println!("{reader}, {cites:?}, messages {messages}: {times:?}");
+            }
+        }
     })
     .await;
 }

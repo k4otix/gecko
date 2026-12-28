@@ -623,6 +623,67 @@ async fn ingest_over_http() {
     assert_eq!(card(&state, &name, id).await["method"], "llm-synthesis");
 }
 
+/// catches: a parameter that is parsed and not passed on; messages that only their owner is
+/// shown.
+#[tokio::test(flavor = "multi_thread")]
+async fn ingested_beliefs_are_listed_with_their_messages() {
+    let guard = created().await;
+    let name = guard.0.clone();
+    let state = state(ServerConfig::default());
+    let said = json!({
+        "messages": [
+            {"text": "yes, since noon", "author": "ben", "at": "2026-01-02T00:00:00Z"},
+            {"text": "is it raining?", "author": "ana", "at": "2026-01-01T00:00:00Z"},
+        ],
+        "candidates": [{"text": "it rained from noon", "from": [0, 1]}],
+        "visibility": "team",
+    });
+    let first = write(&state, &name, "memory/ingest", said).await;
+    let id = first["results"][0]["id"].as_str().unwrap();
+    let plain =
+        json!({"text": "the gate is shut", "method": "llm-synthesis", "visibility": "team"});
+    write(&state, &name, "memory/beliefs", plain).await;
+
+    for reader in ["", "&view_as=alice"] {
+        let tail = format!("memory/beliefs?cites=episode&messages=true{reader}");
+        let (status, body) = get(&name, &tail).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(ids(&body["beliefs"]), [id], "{body}");
+        let row = &body["beliefs"][0];
+        assert_eq!(row["other_sources"], 0, "{row}");
+        let messages: Vec<_> = row["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                (
+                    m["text"].as_str().unwrap(),
+                    m["event_time"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                ("ana: is it raining?", "2026-01-01T00:00:00Z"),
+                ("ben: yes, since noon", "2026-01-02T00:00:00Z"),
+            ]
+        );
+    }
+
+    let (_, body) = get(&name, "memory/beliefs").await;
+    assert_eq!(ids(&body["beliefs"]).len(), 2, "{body}");
+    for row in body["beliefs"].as_array().unwrap() {
+        assert!(row.get("messages").is_none(), "{row}");
+        assert!(row.get("other_sources").is_none(), "{row}");
+    }
+
+    let (status, body) = get(&name, "memory/beliefs?cites=belief").await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["code"], "INVALID_INPUT");
+    assert_eq!(body["error"]["field"], "cites");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn view_as_on_a_write_is_refused() {
     let guard = created().await;

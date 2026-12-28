@@ -4,13 +4,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::slice;
 
-use gecko_extension_api::{DateTime, EpistemicError, MemId};
+use gecko_extension_api::ledger::Undermined;
+use gecko_extension_api::{DateTime, EpistemicError, MemId, kebab};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::ReadScope;
 use super::domain_edges::{DomainEdge, domain_edges};
-use super::rows::{BeliefListRow, list_rows};
+use super::rows::{BeliefListRow, BeliefRow, list_rows};
 use crate::draft::Window;
 use crate::items::{self, Kind};
 use crate::{Result, row, tql};
@@ -21,7 +22,16 @@ use crate::{Result, row, tql};
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BeliefCardView {
     #[serde(flatten)]
-    pub row: BeliefListRow,
+    pub row: BeliefRow,
+    /// Whether it cites a call that succeeded; `None` unless its method claims that.
+    pub supported: Option<bool>,
+    /// What became of the supports the reader can see; `None` when all are intact.
+    #[serde(default, with = "kebab::option")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "Option<gecko_extension_api::kebab::KebabUndermined>")
+    )]
+    pub undermined: Option<Undermined>,
     /// What it held over and while which was recorded, in recorded order.
     pub intervals: Vec<IntervalView>,
     pub ending: Option<EndingView>,
@@ -106,7 +116,12 @@ pub async fn belief_card(scope: &ReadScope<'_>, id: &MemId) -> Result<BeliefCard
     let seen = items::visible(scope.snapshot, scope.actor, Kind::BELIEF, ids).await?;
     items::require("id", Kind::BELIEF, ids, |id| seen.contains(id))?;
     let absent = |what| EpistemicError::Storage(format!("belief `{id}` has no {what}"));
-    let row = list_rows(scope, ids, None)
+    let BeliefListRow {
+        row,
+        supported,
+        undermined,
+        ..
+    } = list_rows(scope, ids, None)
         .await?
         .pop()
         .ok_or_else(|| absent("row"))?;
@@ -126,6 +141,8 @@ pub async fn belief_card(scope: &ReadScope<'_>, id: &MemId) -> Result<BeliefCard
     };
     Ok(BeliefCardView {
         row,
+        supported,
+        undermined,
         intervals: intervals(&window, row::datetime(doc, "created")?, &endings),
         ending: endings
             .into_iter()

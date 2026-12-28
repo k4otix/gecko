@@ -185,6 +185,8 @@ fn expected_list(live: &Live, model: &Model, reader: &str, now: T) -> BeliefPage
             row: row(live, model, b, (reader, now), None),
             supported: model.supported(b),
             undermined: model.undermined(b, reader, now),
+            messages: None,
+            other_sources: None,
         })
         .collect();
     beliefs.sort_by_key(|b| Reverse(b.row.id.clone()));

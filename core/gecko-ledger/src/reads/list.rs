@@ -1,20 +1,31 @@
 //! The belief list: the beliefs the reader can see, filtered and paged newest first.
 
+use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroUsize;
 
 use gecko_extension_api::ledger::{Audience, Method, Tier};
-use gecko_extension_api::{ActorId, BeliefState, DateTime, EpistemicError, GraphReader};
+use gecko_extension_api::{ActorId, BeliefState, DateTime, EpistemicError, GraphReader, MemId};
 use serde::{Deserialize, Serialize};
 
-use super::rows::{BeliefListRow, list_rows};
+use super::provenance::hop;
+use super::rows::{BeliefListRow, CitedMessage, list_rows};
 use super::{ReadScope, ids, page_size};
-use crate::{Result, schema, tql};
+use crate::{Result, row, schema, tql};
 
 /// The page size of a [`BeliefQuery::default`].
 pub const DEFAULT_PAGE: NonZeroUsize = NonZeroUsize::new(25).expect("25 is positive");
 
 /// The most rows one page may ask for.
 pub const MAX_PAGE: usize = 100;
+
+/// What the beliefs listed cite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum Cited {
+    /// A message or another record of what happened, but not a receipt.
+    Episode,
+}
 
 /// What to list. Every filter is optional and they combine with AND.
 #[derive(Debug, Clone)]
@@ -34,6 +45,10 @@ pub struct BeliefQuery {
     /// item hidden from the reader. A relation that no belief can have in this database is
     /// refused.
     pub edge_kind: Option<String>,
+    /// A belief that cites, directly, an item of this kind that the reader can see.
+    pub cites: Option<Cited>,
+    /// Whether each row has the messages its belief cites.
+    pub messages: bool,
     /// World time: beliefs that held then.
     pub as_of: Option<DateTime>,
     /// Recorded time: beliefs, and contradictions, as they were recorded then.
@@ -55,6 +70,8 @@ impl Default for BeliefQuery {
             visibility: None,
             contested: None,
             edge_kind: None,
+            cites: None,
+            messages: false,
             as_of: None,
             known_at: None,
             limit: DEFAULT_PAGE,
@@ -121,9 +138,52 @@ pub async fn belief_list(scope: &ReadScope<'_>, query: &BeliefQuery) -> Result<B
     let mut ids = ids(scope.snapshot, read).await?;
     let has_more = ids.len() > limit;
     ids.truncate(limit);
+    let mut beliefs = list_rows(scope, &ids, query.known_at).await?;
+    if query.messages {
+        add_messages(scope, &ids, &mut beliefs).await?;
+    }
     Ok(BeliefPage {
-        beliefs: list_rows(scope, &ids, query.known_at).await?,
+        beliefs,
         has_more,
         next_cursor: ids.pop().filter(|_| has_more).map(|id| id.0),
     })
+}
+
+/// Gives `rows`, the beliefs `ids`, the messages they cite. The reader is told of the sources
+/// that provenance names to them, and of no other.
+async fn add_messages(
+    scope: &ReadScope<'_>,
+    ids: &[MemId],
+    rows: &mut [BeliefListRow],
+) -> Result<()> {
+    let sources: HashMap<String, Vec<String>> = hop(scope, ids)
+        .await?
+        .into_iter()
+        .map(|edge| (edge.derived, edge.sources))
+        .collect();
+    let distinct: BTreeSet<&String> = sources.values().flatten().collect();
+    let distinct: Vec<String> = distinct.into_iter().cloned().collect();
+    let mut said = HashMap::new();
+    for doc in tql::reads::runs::episodes_read(&distinct)
+        .run(scope.snapshot)
+        .await?
+    {
+        let message = CitedMessage {
+            id: row::string(&doc, "id")?.to_owned(),
+            text: row::string(&doc, "title")?.to_owned(),
+            event_time: row::datetime(&doc, "event")?,
+        };
+        said.insert(message.id.clone(), message);
+    }
+    for listed in rows {
+        let cited = sources.get(&listed.row.id).map_or(&[][..], Vec::as_slice);
+        let mut messages: Vec<CitedMessage> = cited
+            .iter()
+            .filter_map(|id| said.get(id).cloned())
+            .collect();
+        messages.sort_by(|a, b| (a.event_time, &a.id).cmp(&(b.event_time, &b.id)));
+        listed.other_sources = Some(cited.len() - messages.len());
+        listed.messages = Some(messages);
+    }
+    Ok(())
 }

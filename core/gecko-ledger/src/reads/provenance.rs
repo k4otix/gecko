@@ -190,7 +190,7 @@ async fn walk(
 }
 
 /// The derivations of the beliefs in `frontier`, with the sources the reader may be told of.
-async fn hop(scope: &ReadScope<'_>, frontier: &[MemId]) -> Result<Vec<DerivationEdge>> {
+pub(super) async fn hop(scope: &ReadScope<'_>, frontier: &[MemId]) -> Result<Vec<DerivationEdge>> {
     tql::reads::provenance::derivations_read(scope.actor, frontier)
         .run(scope.snapshot)
         .await?

@@ -80,9 +80,9 @@ pub use gecko_ledger::reads::{
 };
 pub use gecko_ledger::reads::{
     AssumptionView, BeliefCardView, BeliefListRow, BeliefPage, BeliefRow, BlastDependent,
-    BlastPreviewView, BlastTarget, ContradictionView, DerivationEdge, DomainEdge, DomainEdgePlayer,
-    EndingView, IntervalView, LinkedBelief, NodeKind, Origin, OriginLink, ProvNode, ProvenanceView,
-    ReplacedView, RetrievalView, SurfacedView,
+    BlastPreviewView, BlastTarget, Cited, CitedMessage, ContradictionView, DerivationEdge,
+    DomainEdge, DomainEdgePlayer, EndingView, IntervalView, LinkedBelief, NodeKind, Origin,
+    OriginLink, ProvNode, ProvenanceView, ReplacedView, RetrievalView, SurfacedView,
 };
 pub use gecko_ledger::reads::{
     ConceptStatus, RunBelief, RunConcept, RunContradiction, RunCounts, RunEnding, RunEpisode,

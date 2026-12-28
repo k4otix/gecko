@@ -250,7 +250,7 @@ pub async fn rows(db: &Database, tql: &str) -> usize {
 /// Whether belief `id` holds now, as its owner reads it.
 pub async fn holds(s: &MemSession, id: &str) -> bool {
     let card = s.database().belief_card(id).await.expect("card").card;
-    card.row.row.holds_now
+    card.row.holds_now
 }
 
 /// The field an invalid input was refused on.

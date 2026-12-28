@@ -18,26 +18,27 @@ use gecko_runtime::{
     BeliefListOutcome, BeliefListRow, BeliefPage, BeliefRow, BeliefState, BlastDependent,
     BlastPreviewView, BlastRadiusPreview, BlastTarget, BlindAnalytic, Blinded, BlindedDetection,
     BlindedOutcome, BundleInfo, BundleKind, BundleListOutcome, BundleStatus, CallOutcome,
-    CandidateResult, CheckOutcome, Citation, CitationTarget, ClaimOutcome, ClaimRef, ClaimReply,
-    ConceptDetail, ConceptLink, ConceptListOutcome, ConceptRow, ConceptValue, ContestOutcome,
-    ContradictionView, CoverageGaps, CoverageGapsOutcome, DatabasesOutcome, DerivationEdge,
-    DetectionVerdict, DispositionOutcome, DispositionReply, DomainEdge, DomainEdgePlayer,
-    DownReport, DownStatus, DropOutcome, EndOutcome, EndedSuccessor, EndingView, ErrorCode,
-    ErrorEnvelope, ExecutionFailure, ExecutionOutcome, FailureKind, IngestOutcome, IntervalView,
-    LinkedBelief, LogSourceToAdd, Method, MissingLogSource, ModelFetchOutcome, ModelFetchStatus,
-    NearDuplicateRow, NodeKind, ObservationDetail, ObservationListOutcome, ObservationPage,
-    ObservationSummary, ObservationView, ObserveOutcome, Origin, OriginLink, PlaybookDetail,
-    PlaybookLifecycle, PlaybookListOutcome, PlaybookSummary, PlaybookTimeout, Precision,
-    PrecisionOutcome, PromoteClaimOutcome, PromoteClaimReply, ProvNode, ProvenanceOutcome,
-    ProvenanceView, QueryOutcome, QueryPayload, RecallChunk, RecallOutcome, RecallRanking,
-    RelatedBelief, Replaced, ReplacedView, RestsOnEdge, RestsOnOutcome, RetiredTechnique,
-    RetractionView, RetrievalView, ReviseDispositionOutcome, ReviseDispositionReply, RunOutcome,
-    RuntimeError, RuntimeEventView, SchemaInitOutcome, SchemaOutcome, SensorRow, Sensors,
-    SensorsOutcome, SimilarBelief, SourceRecommendation, SourceRecommendationOutcome, SourceStep,
-    StaleComponent, StatusOutcome, SubTechniqueCount, SurfacedView, SyncOkfOutcome, SyncResult,
-    SyncSensorsOutcome, SyncStixOutcome, TacticCoverage, Tier, TypeCategory, UndermineRef,
-    Undermined, UnderminedList, UndetectedTechnique, UnfixableClaim, UnfixableReason, UpReport,
-    UpStatus, Verification, Watermark, WithdrawOutcome, WithdrawnKind,
+    CandidateResult, CheckOutcome, Citation, CitationTarget, CitedMessage, ClaimOutcome, ClaimRef,
+    ClaimReply, ConceptDetail, ConceptLink, ConceptListOutcome, ConceptRow, ConceptValue,
+    ContestOutcome, ContradictionView, CoverageGaps, CoverageGapsOutcome, DatabasesOutcome,
+    DerivationEdge, DetectionVerdict, DispositionOutcome, DispositionReply, DomainEdge,
+    DomainEdgePlayer, DownReport, DownStatus, DropOutcome, EndOutcome, EndedSuccessor, EndingView,
+    ErrorCode, ErrorEnvelope, ExecutionFailure, ExecutionOutcome, FailureKind, IngestOutcome,
+    IntervalView, LinkedBelief, LogSourceToAdd, Method, MissingLogSource, ModelFetchOutcome,
+    ModelFetchStatus, NearDuplicateRow, NodeKind, ObservationDetail, ObservationListOutcome,
+    ObservationPage, ObservationSummary, ObservationView, ObserveOutcome, Origin, OriginLink,
+    PlaybookDetail, PlaybookLifecycle, PlaybookListOutcome, PlaybookSummary, PlaybookTimeout,
+    Precision, PrecisionOutcome, PromoteClaimOutcome, PromoteClaimReply, ProvNode,
+    ProvenanceOutcome, ProvenanceView, QueryOutcome, QueryPayload, RecallChunk, RecallOutcome,
+    RecallRanking, RelatedBelief, Replaced, ReplacedView, RestsOnEdge, RestsOnOutcome,
+    RetiredTechnique, RetractionView, RetrievalView, ReviseDispositionOutcome,
+    ReviseDispositionReply, RunOutcome, RuntimeError, RuntimeEventView, SchemaInitOutcome,
+    SchemaOutcome, SensorRow, Sensors, SensorsOutcome, SimilarBelief, SourceRecommendation,
+    SourceRecommendationOutcome, SourceStep, StaleComponent, StatusOutcome, SubTechniqueCount,
+    SurfacedView, SyncOkfOutcome, SyncResult, SyncSensorsOutcome, SyncStixOutcome, TacticCoverage,
+    Tier, TypeCategory, UndermineRef, Undermined, UnderminedList, UndetectedTechnique,
+    UnfixableClaim, UnfixableReason, UpReport, UpStatus, Verification, Watermark, WithdrawOutcome,
+    WithdrawnKind,
 };
 use gecko_runtime::{
     AddedBelief, AddedCause, AnomalyListOutcome, AnomalyPage, AnomalyRow, AnomalyStatus,
@@ -478,6 +479,14 @@ fn belief_list_rows() -> Vec<BeliefListRow> {
         .into_iter()
         .zip(supports)
         .map(|(row, (supported, undermined))| BeliefListRow {
+            messages: supported.map(|_| {
+                vec![CitedMessage {
+                    id: "mem/ep/1".into(),
+                    text: "ana: it rained".into(),
+                    event_time: at("2026-01-02T03:04:05Z"),
+                }]
+            }),
+            other_sources: supported.map(|_| 1),
             row,
             supported,
             undermined,
@@ -667,8 +676,11 @@ fn domain_edge() -> DomainEdge {
 
 fn cards() -> Vec<BeliefCardView> {
     let mut rows = belief_list_rows();
+    let (second, last) = (rows.remove(1), rows.remove(2));
     let bare = BeliefCardView {
-        row: rows.remove(3),
+        row: last.row,
+        supported: last.supported,
+        undermined: last.undermined,
         intervals: Vec::new(),
         ending: None,
         replaces: Vec::new(),
@@ -678,7 +690,9 @@ fn cards() -> Vec<BeliefCardView> {
         domain_edges: Vec::new(),
     };
     let full = BeliefCardView {
-        row: rows.remove(1),
+        row: second.row,
+        supported: second.supported,
+        undermined: second.undermined,
         intervals: vec![interval()],
         ending: endings().into_iter().next(),
         replaces: replaced_views(),
@@ -2371,6 +2385,9 @@ fn fixtures() -> Vec<(&'static str, Value)> {
         add("BeliefRow", v(r));
     }
     for r in belief_list_rows() {
+        for m in r.messages.iter().flatten() {
+            add("CitedMessage", v(m));
+        }
         add("BeliefListRow", v(r));
     }
     add(
@@ -4017,6 +4034,16 @@ fn optional_and_required_kebab_enums_keep_their_wire_shape() {
         json!(["refuted", "expired", null]),
         "{undermined}"
     );
+
+    // The messages are a list's own, and only when it is asked for them.
+    for field in ["messages", "other_sources"] {
+        assert!(row["properties"][field].is_object(), "{field}: {row}");
+        assert!(!requires(row, field), "{field}: {row}");
+        assert!(
+            schemas["BeliefCard"]["properties"][field].is_null(),
+            "{field}"
+        );
+    }
 
     let check = &schemas["CheckResult"];
     assert!(

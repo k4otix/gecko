@@ -899,7 +899,7 @@ fn belief_id(outcome: &RunOutcome) -> String {
 
 async fn tier(db: &Database, id: &str) -> Tier {
     let card = db.belief_card(id).await.expect("card").card;
-    card.row.row.method.tier()
+    card.row.method.tier()
 }
 
 /// How many beliefs that a person stated hold.

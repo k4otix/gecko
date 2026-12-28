@@ -217,8 +217,11 @@ async fn undermined_follows_the_direct_supports() {
         let as_stranger = by_id(db, "stranger", &dependents()).await;
         let id = "rests on hidden-retracted";
         assert_eq!(as_stranger[id].undermined, Some(Refuted));
-        assert_eq!(card(db, "stranger", id).await.row, as_stranger[id]);
-        assert_eq!(card(db, READER, id).await.row, rows[id]);
+        for (actor, listed) in [("stranger", &as_stranger[id]), (READER, &rows[id])] {
+            let card = card(db, actor, id).await;
+            let shown = (&card.row, card.supported, card.undermined);
+            assert_eq!(shown, (&listed.row, listed.supported, listed.undermined));
+        }
     })
     .await;
 }
