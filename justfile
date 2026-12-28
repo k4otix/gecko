@@ -123,10 +123,10 @@ test-counts *args:
 
 # ---------- verification (opt-in; never in per-push CI) ----------
 
-# fuzz one target from its committed seeds and its dictionary, if any (nightly + cargo-fuzz); new inputs go to the ignored fuzz/corpus/
+# fuzz one target from its committed seeds and its dictionary, if any (nightly + cargo-fuzz), built for this host, which a prebuilt cargo-fuzz may not default to; new inputs go to the ignored fuzz/corpus/
 fuzz target secs="60":
     mkdir -p fuzz/corpus/{{target}}
-    cd fuzz && cargo +nightly fuzz run {{target}} corpus/{{target}} seeds/{{target}} -- -max_total_time={{secs}} -rss_limit_mb=2048 -seed=1 $([ -f dicts/{{target}}.dict ] && echo -dict=dicts/{{target}}.dict)
+    cd fuzz && cargo +nightly fuzz run --target "$(rustc +nightly -vV | sed -n 's/^host: //p')" {{target}} corpus/{{target}} seeds/{{target}} -- -max_total_time={{secs}} -rss_limit_mb=2048 -seed=1 $([ -f dicts/{{target}}.dict ] && echo -dict=dicts/{{target}}.dict)
 
 # fuzz every target `cargo fuzz list` names, in turn, for `secs` seconds each
 fuzz-all secs="600":
