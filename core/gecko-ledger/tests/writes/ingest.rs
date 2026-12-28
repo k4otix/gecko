@@ -344,7 +344,8 @@ async fn a_failure_after_a_write_keeps_what_was_written() {
             panic!("{ingested:?}")
         };
         assert_eq!(stored(db, id).await["text"], QUERY);
-        assert_eq!((batches, ingested.uncited_messages), (2, 1));
+        // The message of the one not tried is not stored either, but a candidate names it.
+        assert_eq!((batches, ingested.uncited_messages), (2, 0));
         let after = db.counts().await;
         assert_eq!(after.items - before.items, 2);
 

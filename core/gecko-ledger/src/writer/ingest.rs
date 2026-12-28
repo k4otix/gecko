@@ -56,7 +56,7 @@ impl Ledger {
         }
         Ok(Ingested {
             results,
-            uncited_messages: episodes.iter().filter(|episode| !episode.stored).count(),
+            uncited_messages: req.uncited_messages(),
         })
     }
 }

@@ -337,8 +337,8 @@ Inputs: `messages`, each a `text`, an optional `author` and an optional `at`, de
 
 | # | Precondition | Refusal | Model |
 |---|---|---|---|
-| 1 | the class is `human` or `agent` | `InvalidInput` | the host writes observations only |
-| 2 | there are 1 to 100 messages and 1 to 20 candidates; no text or author is blank, and no author has a line break; every `from` has 1 to 20 distinct places, all in `messages`; a confidence is in [0, 1) | refused before the ledger, naming the input | llm confidence below one |
+| 1 | there are 1 to 100 messages and 1 to 20 candidates; no text or author is blank, and no author has a line break; every `from` has 1 to 20 distinct places, all in `messages`; a confidence is in [0, 1) | refused before the ledger, naming the input | llm confidence below one |
+| 2 | the class is `human` or `agent` | `InvalidInput` | the host writes observations only |
 
 The candidates are taken in order, each compared and written by itself. For each:
 

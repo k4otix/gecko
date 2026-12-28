@@ -12,10 +12,11 @@ use gecko_extension_api::ledger::{
     IngestRequest, Message, Method, NearDuplicate, Related, Retraction, Tier, Undermined,
     UnderminedBeliefs, Withdrawn, WithdrawnKind,
 };
-use gecko_extension_api::{ActorId, EdgeId, MemId, ProvenanceSource, kebab};
+use gecko_extension_api::{ActorId, EdgeId, EpistemicError, MemId, ProvenanceSource, kebab};
 use gecko_ledger::reads::{self, BeliefRow, ReadScope};
 use gecko_ledger::{BeliefEdgeRegistry, Ledger};
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use crate::error::{ErrorEnvelope, RuntimeError};
 use crate::ops::build_ledger;
@@ -169,7 +170,7 @@ pub struct IngestOutcome {
     pub actor: String,
     /// The run the write is stamped with.
     pub run_id: String,
-    /// How many messages no written candidate cites. They are not stored.
+    /// How many messages no candidate names. They are not stored.
     pub uncited_messages: usize,
     /// What became of each candidate, in the order given.
     pub results: Vec<CandidateResult>,
@@ -187,8 +188,8 @@ pub enum CandidateResult {
         /// The episodes of the messages it cites, in the order it named them.
         sources: Vec<String>,
         /// The beliefs that hold and are most like it, the most similar first. They may agree
-        /// with it, contradict it or neither. `null` when it was compared with nothing, for
-        /// lack of a semantic index.
+        /// with it, contradict it or neither. `null` when it was compared with nothing: there is
+        /// no semantic index, or the text could not be embedded.
         related: Option<Vec<RelatedBelief>>,
     },
     /// Nothing was written, because of beliefs nearly the same in text: those that hold and,
@@ -206,7 +207,7 @@ pub enum CandidateResult {
     NotTried,
 }
 
-/// A belief that holds and is like a new one.
+/// A belief that holds, that the actor can see and that is like a new one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RelatedBelief {
@@ -589,6 +590,18 @@ impl MemSession {
         .await
     }
 
+    /// The error of a candidate that failed, logged by its code: the call itself succeeds.
+    fn failed_candidate(&self, e: EpistemicError, doing: &str) -> ErrorEnvelope {
+        let error = self.epistemic(e, doing).to_envelope();
+        warn!(
+            database = %self.database().name(),
+            run_id = %self.run_id(),
+            code = %error.code,
+            "a candidate of an ingest failed"
+        );
+        error
+    }
+
     fn candidate_result(&self, outcome: CandidateOutcome, doing: &str) -> CandidateResult {
         let related = |r: Related| RelatedBelief {
             id: r.id.0,
@@ -616,7 +629,7 @@ impl MemSession {
                 near_duplicates_more: near.more,
             },
             CandidateOutcome::Failed(e) => CandidateResult::Failed {
-                error: self.epistemic(e, doing).to_envelope(),
+                error: self.failed_candidate(e, doing),
             },
             CandidateOutcome::NotTried => CandidateResult::NotTried,
         }

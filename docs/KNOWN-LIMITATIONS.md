@@ -509,6 +509,10 @@ table leaves them off. The switch does not affect `run` (gated per playbook by i
 - **Messages cannot be deleted.** `ingest` stores a message that a written belief cites word for
   word, for everyone the call's `visibility` names, and ending the belief leaves it. Do not
   cite one that holds a secret.
+- **Sending the rest of an `ingest` that failed can store a message twice.** A message that a
+  written candidate cites too is stored again with the candidates sent anew. So is a `failed`
+  candidate, with its messages, when only the answer to its write was lost; with `candle` the
+  belief itself is then found to be `similar`.
 - **A large `ingest` takes seconds.** Each candidate is compared with every embedded belief: 20
   candidates of 5 messages took 10 s in a memory of 10,000 beliefs, without the model's own
   time.

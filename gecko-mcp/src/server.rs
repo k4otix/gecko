@@ -1282,6 +1282,8 @@ impl GeckoMcp {
     /// written: a listed belief may say the same, or the opposite, so read it, then
     /// cite it, `contest` it or `assert` yours with `replaces` or `proceed`. `related`
     /// lists the closest beliefs to a written one: check them for contradictions.
+    /// `failed` ended the call: send again only that candidate and the `not-tried`
+    /// ones, with the messages they cite.
     /// Never cite a message that holds a secret: it is stored word for word and cannot
     /// be deleted. Without the semantic index nothing is compared, so sending the same
     /// call again writes everything twice.

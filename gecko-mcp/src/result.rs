@@ -132,20 +132,26 @@ fn fit_written<T: Serialize>(outcome: &T) -> Result<Value, RuntimeError> {
     Ok(value)
 }
 
-/// Cuts the reply of an `ingest` to [`MAX_RESULT_BYTES`]: first the beliefs `related` to each
-/// written candidate, then the near duplicates of each similar one, then the error of the one
-/// that failed. What was written, with its ids, is never cut.
-fn fit_ingest(mut value: Value) -> Result<Value, RuntimeError> {
+/// Cuts the reply of an `ingest` to [`MAX_RESULT_BYTES`]: only the error of the candidate that
+/// failed when that is enough, and otherwise the beliefs `related` to each written candidate, then
+/// the near duplicates of each similar one, then that error. What was written, with its ids, is
+/// never cut.
+fn fit_ingest(value: Value) -> Result<Value, RuntimeError> {
     let size = |v: &Value| serialize(v, "serializing the result").map(|json| json.len());
-    let mut notes = Vec::new();
+    let mut value = match cut_ingest_error(value)? {
+        Ok(fitting) => return Ok(fitting),
+        Err(value) => value,
+    };
     for list in ["related", "near_duplicates"] {
         let lens = value["results"].as_array().into_iter().flatten();
         let longest = lens.filter_map(|r| r[list].as_array()).map(Vec::len).max();
         let Some(longest @ 1..) = longest else {
             continue;
         };
-        notes.push(format!("the reply was too long, so `{list}` was cut"));
-        value["notes"] = Value::from(notes.clone());
+        add_note(
+            &mut value,
+            format!("the reply was too long, so `{list}` was cut"),
+        );
         for keep in (0..longest).rev() {
             for result in value["results"].as_array_mut().into_iter().flatten() {
                 let Some(items) = result.get_mut(list).and_then(Value::as_array_mut) else {
@@ -162,29 +168,43 @@ fn fit_ingest(mut value: Value) -> Result<Value, RuntimeError> {
             }
         }
     }
-    notes.push("the reply was too long, so the error was cut".to_owned());
-    value["notes"] = Value::from(notes);
-    let failed = value["results"].as_array().into_iter().flatten();
-    let Some(failed) = failed.into_iter().position(|r| r["error"].is_object()) else {
-        return Ok(value);
+    Ok(cut_ingest_error(value)?.unwrap_or_else(|uncut| uncut))
+}
+
+fn add_note(value: &mut Value, note: String) {
+    let mut notes = value["notes"].as_array().cloned().unwrap_or_default();
+    notes.push(note.into());
+    value["notes"] = Value::Array(notes);
+}
+
+/// Leaves out the details of a failed candidate's error and cuts its message, if the reply then
+/// fits; otherwise returns it as it was.
+fn cut_ingest_error(value: Value) -> Result<Result<Value, Value>, RuntimeError> {
+    let mut cut = value.clone();
+    let results = cut["results"].as_array_mut().into_iter().flatten();
+    let Some(error) = results
+        .filter_map(|r| r.get_mut("error").and_then(Value::as_object_mut))
+        .next()
+    else {
+        return Ok(Err(value));
     };
-    let error = |value: &mut Value| -> Option<serde_json::Map<String, Value>> {
-        value["results"][failed]["error"]
-            .as_object_mut()
-            .map(std::mem::take)
+    error.remove("details");
+    let Some(Value::String(message)) = error.insert("message".to_owned(), Value::from("")) else {
+        return Ok(Err(value));
     };
-    let Some(mut cut) = error(&mut value) else {
-        return Ok(value);
+    add_note(
+        &mut cut,
+        "the reply was too long, so the error was cut".to_owned(),
+    );
+    let used = serialize(&cut, "serializing the result")?.len();
+    let Some(budget) = MAX_RESULT_BYTES.checked_sub(used) else {
+        return Ok(Err(value));
     };
-    cut.remove("details");
-    let message = match cut.insert("message".to_owned(), Value::from("")) {
-        Some(Value::String(message)) => message,
-        _ => String::new(),
-    };
-    value["results"][failed]["error"] = Value::Object(cut);
-    let budget = MAX_RESULT_BYTES.saturating_sub(size(&value)?);
-    value["results"][failed]["error"]["message"] = Value::String(cut_head(message, budget));
-    Ok(value)
+    let results = cut["results"].as_array_mut().into_iter().flatten();
+    for error in results.filter_map(|r| r.get_mut("error")) {
+        error["message"] = Value::String(cut_head(message.clone(), budget));
+    }
+    Ok(Ok(cut))
 }
 
 /// `value` as a tool result, or, over [`MAX_RESULT_BYTES`], an `INVALID_INPUT` on
@@ -1517,7 +1537,8 @@ mod tests {
         for (related, near, error, cut) in [
             (half, small, small, [true, false, false]),
             (half, half, small, [true, true, false]),
-            (small, small, 2 * MAX_RESULT_BYTES, [true, true, true]),
+            (small, small, 2 * MAX_RESULT_BYTES, [false, false, true]),
+            (half, half, 2 * MAX_RESULT_BYTES, [true, true, true]),
         ] {
             let written = CandidateResult::Written {
                 id: "mem/bel/1".into(),

@@ -1407,7 +1407,7 @@
                 "type": "string"
               },
               "related": {
-                "description": "The beliefs that hold and are most like it, the most similar first. They may agree\nwith it, contradict it or neither. `null` when it was compared with nothing, for\nlack of a semantic index.",
+                "description": "The beliefs that hold and are most like it, the most similar first. They may agree\nwith it, contradict it or neither. `null` when it was compared with nothing: there is\nno semantic index, or the text could not be embedded.",
                 "items": {
                   "$ref": "#/components/schemas/RelatedBelief"
                 },
@@ -4239,7 +4239,7 @@
             "type": "string"
           },
           "uncited_messages": {
-            "description": "How many messages no written candidate cites. They are not stored.",
+            "description": "How many messages no candidate names. They are not stored.",
             "format": "uint",
             "minimum": 0,
             "type": "integer"
@@ -7035,7 +7035,7 @@
         ]
       },
       "RelatedBelief": {
-        "description": "A belief that holds and is like a new one.",
+        "description": "A belief that holds, that the actor can see and that is like a new one.",
         "properties": {
           "id": {
             "type": "string"

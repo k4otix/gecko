@@ -149,6 +149,16 @@ impl IngestRequest {
     pub fn visibility(&self) -> Audience {
         self.visibility
     }
+
+    /// How many messages no candidate names.
+    pub fn uncited_messages(&self) -> usize {
+        let named: HashSet<usize> = self
+            .candidates
+            .iter()
+            .flat_map(|c| c.from.clone())
+            .collect();
+        self.messages.len() - named.len()
+    }
 }
 
 /// What an ingest did.
@@ -156,7 +166,7 @@ impl IngestRequest {
 pub struct Ingested {
     /// One for each candidate, in the order of the request.
     pub results: Vec<CandidateOutcome>,
-    /// How many messages no written candidate cites. They are not stored.
+    /// How many messages no candidate names. They are not stored.
     pub uncited_messages: usize,
 }
 
