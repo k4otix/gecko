@@ -714,6 +714,11 @@ when its evidence cites a successful observation and `llm` otherwise.
   structured form of types, attributes, roles or functions.
 - **A concept's linked beliefs are capped at 100 and list beliefs only.** Episodes and
   anomalies linked to a concept are not listed there.
+- **A concept search reads every concept.** `GET /concepts?q=` matches a substring of the
+  id, title or description, ignoring case, in at most 256 chars. It searches no body, tag or
+  code, and has no relevance order. Measured on Enterprise ATT&CK 20.1 (local TypeDB, test
+  build, opt-in `concept_search_latency_on_a_full_bundle`): 0.06 to 0.09 s a page, and
+  0.4 s for the first.
 - **A concept's inbound lists stop at 100.** `links_in`, `cited_by`, `children` and
   `supersedes` list at most 100 entries, first by concept id, each with a `*_truncated` flag
   and no total, and no route pages past the cap. The cap bounds the response, not the
