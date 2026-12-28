@@ -1011,7 +1011,8 @@ their analytics need.
 The memory store (`core/gecko-ledger`). A database made by an earlier version, which holds
 the schema of the earlier store, is refused with `SCHEMA_MISSING`; `gecko-ledger-import`
 moves its memory into a new database (README, "Moving from an earlier version"), and nothing
-moves it back.
+moves it back. Only what applies the schema tells such a database from a new one
+(`details.earlier_memory`); a memory read or write on either names both ways on.
 
 - **An import guesses who a run's writer was.** The earlier store does not record whether a
   human or an agent ran it. A manual run, and one that wrote or ended a belief above

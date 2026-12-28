@@ -135,7 +135,7 @@ Concept IDs are plain bundle-relative OKF paths, e.g. `playbooks/hello_js`. One 
 
 ## Moving from an earlier version
 
-A database that holds the memory of an earlier version is refused with `SCHEMA_MISSING`, and nothing is applied to it. To keep its memory, move it into a new database. `gecko-ledger-import` reads the old database, writes an export file (which must not exist), and imports it into the new one:
+A database that holds the memory of an earlier version is refused with `SCHEMA_MISSING`, and nothing is applied to it. A refused `schema-init` or bundle sync says which kind of database it met: `details.earlier_memory` is `true`. To keep its memory, move it into a new database. `gecko-ledger-import` reads the old database, writes an export file (which must not exist), and imports it into the new one:
 
 ```bash
 # 1. Make the new database and sync into it the bundles the old one had.
@@ -245,9 +245,9 @@ for (;;) {
 }
 ```
 
-Knowledge reads under `/api/v1/db/{db}/` are `GET /bundles`, `GET /concepts` (filtered, keyset paged), `GET /concept?id=` (one concept in full, with its linked beliefs) and `GET /schema` (the live schema text with its `@doc` notes). Run reads are `GET /runs` (the runs you can see, newest first, filtered by actor, kind or concept) and `GET /runs/{run_id}` (everything one run wrote to memory that you can see).
+Knowledge reads under `/api/v1/db/{db}/` are `GET /bundles`, `GET /concepts` (filtered, by a text `q` in the id, title or description among others; keyset paged), `GET /concept?id=` (one concept in full, with its linked beliefs) and `GET /schema` (the live schema text with its `@doc` notes). Run reads are `GET /runs` (the runs you can see, newest first, filtered by actor, kind or concept) and `GET /runs/{run_id}` (everything one run wrote to memory that you can see).
 
-Memory is under `/api/v1/db/{db}/memory/`. The server writes as the configured actor with a human's authority, so a write names its `method`: `POST episodes`, `beliefs`, `end?id=`, `withdraw?id=`, `anomalies`, `rests-on` and `recall`. A playbook run (`POST /playbooks/run`) writes as an agent unless its body sets `"as_human": true`. `POST /check` with `{"name": "<check>"}` runs a `[check.<name>]` command as a job; the job holds the receipt, and the end of the command's output is only in `GET /memory/observation?id=`, for the actor who asked. The reads are `beliefs`, `belief`, `provenance`, `blast-radius`, `timeline`, `diff`, `anomalies`, `observations` and `observation`.
+Memory is under `/api/v1/db/{db}/memory/`. The server writes as the configured actor with a human's authority, so a write names its `method`: `POST episodes`, `beliefs`, `end?id=`, `withdraw?id=`, `anomalies`, `rests-on` and `recall`. A playbook run (`POST /playbooks/run`) writes as an agent unless its body sets `"as_human": true`. `GET /api/v1/checks` lists the configured checks by name, with their `description` and `timeout_secs` and nothing of what they run. `POST /check` with `{"name": "<check>"}` runs a `[check.<name>]` command as a job; the job holds the receipt, and the end of the command's output is only in `GET /memory/observation?id=`, for the actor who asked. The reads are `beliefs`, `belief`, `provenance`, `blast-radius`, `timeline`, `diff`, `anomalies`, `observations` and `observation`.
 
 The contract is the committed [`gecko-server/openapi.json`](gecko-server/openapi.json) (OpenAPI 3.1); `just openapi` regenerates it.
 

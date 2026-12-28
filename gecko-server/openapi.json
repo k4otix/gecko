@@ -1399,6 +1399,22 @@
         ],
         "type": "object"
       },
+      "CheckList": {
+        "description": "The checks a request may name.",
+        "properties": {
+          "checks": {
+            "description": "By name. The same for every database.",
+            "items": {
+              "$ref": "#/components/schemas/ConfiguredCheck"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "checks"
+        ],
+        "type": "object"
+      },
       "CheckOutcome": {
         "description": "The receipt of a check, which holds none of its output.",
         "properties": {
@@ -2414,6 +2430,33 @@
             "type": "object"
           }
         ]
+      },
+      "ConfiguredCheck": {
+        "description": "One check of `gecko.toml`: its name and what its owner says of it. Never its command,\ndirectory or environment, which may hold a secret.",
+        "properties": {
+          "description": {
+            "description": "What it is for, as its owner describes it; `null` when they do not.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "timeout_secs": {
+            "description": "How long it may run before it is stopped.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "description",
+          "timeout_secs"
+        ],
+        "type": "object"
       },
       "ContestOutcome": {
         "description": "What a `contest` wrote.",
@@ -10359,6 +10402,87 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/v1/checks": {
+      "get": {
+        "operationId": "listChecks",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckList"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "The configured checks, by name, without what they run; needs no TypeDB",
+        "tags": [
+          "memory"
+        ]
+      }
+    },
     "/api/v1/databases": {
       "get": {
         "operationId": "listDatabases",
@@ -11117,6 +11241,15 @@
             "description": "Only the concepts with this OKF status, exactly; `stable` also matches a\nconcept with none, since absence means stable. Must not be blank.",
             "in": "query",
             "name": "okf_status",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only the concepts whose concept id, title or description contains this,\nignoring case; at most 256 chars. Must not be blank.",
+            "in": "query",
+            "name": "q",
             "required": false,
             "schema": {
               "type": "string"

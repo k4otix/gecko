@@ -20,6 +20,7 @@ const PATIENCE: Duration = Duration::from_secs(60);
 
 fn command(command: &[&str], cwd: &Path) -> CheckConfig {
     CheckConfig {
+        description: None,
         command: command.iter().map(|s| s.to_string()).collect(),
         cwd: cwd.to_path_buf(),
         timeout_secs: 600,

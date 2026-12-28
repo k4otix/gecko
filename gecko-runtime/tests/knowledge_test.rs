@@ -1398,3 +1398,68 @@ async fn the_last_kept_source_is_cut_by_link_text_in_order() {
     );
     assert_eq!(db.concept("hub").await.expect("hub again"), d);
 }
+
+/// catches: a field the search leaves out, a match on the body, a text whose alternatives
+/// escape the other filters, and a cursor that skips a match.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_finds_concepts_by_id_title_or_description() {
+    let tmp = tempfile::tempdir().unwrap();
+    let name = unique("gecko_kn_text");
+    let _cleanup = Cleanup(name.clone());
+    let db = runtime().database(&name);
+    db.schema_init(None).await.expect("schema init");
+    for (bundle, files) in [
+        (
+            "kb_a",
+            vec![
+                ("a/by-needle", "title: one", ""),
+                ("a/by-text", "title: two\ndescription: a Needle in hay", ""),
+                ("a/by-title", "title: The NEEDLE", ""),
+                ("a/not", "title: four\ndescription: hay", "needle"),
+            ],
+        ),
+        ("kb_b", vec![("b/needle", "title: five", "")]),
+    ] {
+        let okf = tmp.path().join(bundle);
+        for (path, front, body) in files {
+            let file = okf.join(format!("{path}.md"));
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let text = format!("---\ntype: note\n{front}\n---\n\n{body}\n");
+            std::fs::write(file, text).unwrap();
+        }
+        let manifest = serde_json::json!({ "name": bundle }).to_string();
+        std::fs::write(okf.join("bundle.json"), manifest).unwrap();
+        db.sync_okf(&okf).await.expect("sync");
+    }
+    let text = |q: &str| ConceptListOpts {
+        q: Some(q.into()),
+        ..ConceptListOpts::default()
+    };
+    let in_a = ["a/by-needle", "a/by-text", "a/by-title"];
+    let all = ["a/by-needle", "a/by-text", "a/by-title", "b/needle"];
+    assert_eq!(ids_of(&db, text("nEEdle")).await, just(&all));
+    let of_a = ConceptListOpts {
+        bundle: Some("kb_a".into()),
+        ..text("needle")
+    };
+    assert_eq!(ids_of(&db, of_a).await, just(&in_a));
+    assert_eq!(ids_of(&db, text("thimble")).await, just(&[]));
+
+    let mut paged = Vec::new();
+    let mut cursor = None;
+    loop {
+        let opts = ConceptListOpts {
+            limit: std::num::NonZeroUsize::new(1),
+            cursor,
+            ..text("needle")
+        };
+        let out = db.concept_list(opts).await.expect("a page");
+        paged.extend(listed(&out));
+        assert!(paged.len() <= all.len(), "{paged:?}");
+        cursor = out.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(paged, just(&all));
+}

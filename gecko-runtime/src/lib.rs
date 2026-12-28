@@ -121,6 +121,7 @@ pub use ops::lifecycle::{
     DatabasesOutcome, DownReport, DownStatus, DropOutcome, InitOutcome, ModelFetchOutcome,
     ModelFetchStatus, SchemaInitOutcome, UpReport, UpStatus, bundle_name, init_config,
 };
+pub use ops::list_guards::MAX_LIST_FILTER_LEN;
 pub use ops::memory::{
     AssertOpts, AssertOutcome, BeliefDraft, ContestOpts, ContestOutcome, EndOpts, EndOutcome,
     EndedSuccessor, NearDuplicateRow, ObserveOpts, ObserveOutcome, Replaced, RestsOnEdge,
@@ -134,7 +135,7 @@ pub use ops::observations::{
 #[doc(hidden)]
 pub use ops::playbooks::NON_BLANK;
 pub use ops::playbooks::{
-    DEFAULT_PLAYBOOK_PAGE, MAX_PLAYBOOK_FILTER_LEN, MAX_PLAYBOOK_PAGE, PlaybookDetail, PlaybookLifecycle, PlaybookListOpts,
+    DEFAULT_PLAYBOOK_PAGE, MAX_PLAYBOOK_PAGE, PlaybookDetail, PlaybookLifecycle, PlaybookListOpts,
     PlaybookListOutcome, PlaybookSummary, PlaybookTimeout,
 };
 pub use ops::query::{

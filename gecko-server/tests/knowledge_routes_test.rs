@@ -112,6 +112,10 @@ async fn concepts_filter_and_page() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(concept_ids(&body).len(), 4, "{body}");
 
+    let (status, body) = get(&name, "concepts?q=HELLO_js").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(concept_ids(&body), ["playbooks/hello_js"], "{body}");
+
     let (status, body) = get(&name, "concepts?bundle=no-such-bundle").await;
     assert_eq!(status, 200, "{body}");
     assert!(concept_ids(&body).is_empty(), "{body}");
@@ -121,6 +125,7 @@ async fn concepts_filter_and_page() {
         ("concepts?limit=0", "limit"),
         ("concepts?cursor=", "cursor"),
         ("concepts?type=%20", "type"),
+        ("concepts?q=%20", "q"),
     ] {
         let (status, body) = get(&name, tail).await;
         assert_eq!(status, 400, "{tail}: {body}");

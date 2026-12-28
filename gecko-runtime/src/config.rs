@@ -469,7 +469,9 @@ mode = "orchestrated"
 # The commands that may be run as checks, one table each, by the name they are asked for.
 # A command runs without a shell, sees no environment variable `env` does not name, and is
 # stopped with every process of its group when its time is up.
+# `description` is shown to every client of `gecko-server`; the rest, but for the time, is not.
 # [check.unit-tests]
+# description = "Unit tests, no database needed"
 # command = ["cargo", "test"]
 # cwd = "/abs/project"       # required; absolute
 # timeout_secs = 300
