@@ -484,7 +484,7 @@ a caller that has never written reads team items. A refused write writes nothing
 
 ## MCP memory writes
 
-`gecko-mcp` offers `observe`, `assert`, `end`, `withdraw`, `contest`, `rests_on` and, with a
+`gecko-mcp` offers `observe`, `ingest`, `assert`, `end`, `withdraw`, `contest`, `rests_on` and, with a
 `[check.<name>]` table, `check` only when `[mcp] allow_writes = true`; an absent `[mcp]`
 table leaves them off. The switch does not affect `run` (gated per playbook by its
 `scopes`), `sync` (gated by `sync_roots`) or `recall`.
@@ -498,6 +498,27 @@ table leaves them off. The switch does not affect `run` (gated per playbook by i
   retrieval still held that surfaced one of its evidence ids, and not to older ones.
 - **Near duplicates are refused only with `candle`.** The stub embedder's vectors carry no
   meaning, so `assert` writes beside a copy.
+- **`ingest` can take a contradiction for a repetition.** An embedding says how alike two texts
+  are, not whether they agree. Of ten opposites with `bge-large-en-v1.5`, one was over the
+  near-duplicate threshold, so nothing was written, and the other nine were among the five
+  beliefs in `related`; of ten rewordings, four and six. That was among 30 texts: in a large
+  memory other beliefs can crowd out the one that matters. GECKO opens no contradiction by
+  itself, so the caller has to read what the reply lists.
+- **Without `candle`, `ingest` compares nothing,** and says so with a `related` of `null`.
+  Sending the same call again then writes everything twice.
+- **Messages cannot be deleted.** `ingest` stores a message that a written belief cites word for
+  word, for everyone the call's `visibility` names, and ending the belief leaves it. Do not
+  cite one that holds a secret.
+- **Sending the rest of an `ingest` that failed can store a message twice.** A message that a
+  written candidate cites too is stored again with the candidates sent anew. So is a `failed`
+  candidate, with its messages, when only the answer to its write was lost; with `candle` the
+  belief itself is then found to be `similar`.
+- **A large `ingest` takes seconds.** Each candidate is compared with every embedded belief: 20
+  candidates of 5 messages took 10 s in a memory of 10,000 beliefs, without the model's own
+  time.
+- **The schema's note on `episode` says that it is always private.** That is so of one written
+  by `observe`; one written by `ingest` can be shared. TypeDB refuses to change the note of a
+  type that exists.
 - **A claim in entirely other words is no near duplicate.** With `bge-large-en-v1.5` such
   pairs score below pairs of beliefs that say different things, so no threshold finds them.
   The threshold, 0.92, was chosen on some 40 beliefs of one database.

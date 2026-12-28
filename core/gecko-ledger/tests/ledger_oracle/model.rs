@@ -47,11 +47,21 @@ pub struct Step {
     pub op: Op,
 }
 
+/// An ingest of one candidate, which cites each of its messages.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ingest {
+    pub text: String,
+    pub messages: usize,
+    pub confidence: Option<f64>,
+    pub visibility: Option<Audience>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
     /// The host executes a call of the run and holds its observation as pending.
     HostCall(CallOutcome),
     Observe,
+    Ingest(Ingest),
     Assert(Draft),
     AssertWithEdges(Draft, Vec<BeliefEdge>),
     End(EndRequest),
@@ -70,6 +80,10 @@ pub enum Reply {
     /// The id of an episode or of a pending observation.
     Observed(MemId),
     Asserted(MemId),
+    Ingested {
+        belief: MemId,
+        episodes: Vec<MemId>,
+    },
     Ended(Ended),
     Withdrawn(Withdrawn),
     Contested(Contested),
@@ -297,12 +311,23 @@ impl Boundaries {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Episode {
+    pub owner: &'static str,
+    pub visibility: Audience,
+}
+
+impl Episode {
+    pub fn seen_by(&self, actor: &str) -> bool {
+        self.visibility == Audience::Team || self.owner == actor
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Model {
     pub head: Option<T>,
     pub beliefs: BTreeMap<MemId, Belief>,
-    /// Each episode's owner.
-    pub episodes: BTreeMap<MemId, &'static str>,
+    pub episodes: BTreeMap<MemId, Episode>,
     pub observations: BTreeMap<MemId, Observation>,
     /// In the order written.
     pub edges: Vec<Edge>,
@@ -332,11 +357,8 @@ impl Model {
                 self.observations.insert(id.clone(), observation);
                 Ok(Reply::Observed(id))
             }
-            Op::Observe => {
-                let id = MemId::new(format!("e{:03}", self.episodes.len()));
-                self.episodes.insert(id.clone(), step.run.actor);
-                Ok(Reply::Observed(id))
-            }
+            Op::Observe => Ok(Reply::Observed(self.write_episode(step, Audience::Private))),
+            Op::Ingest(ingest) => Ok(self.ingest(step, ingest)),
             Op::Assert(draft) => self.assert(step, draft, &[]).map(Reply::Asserted),
             Op::AssertWithEdges(draft, edges) => {
                 valid(!edges.is_empty() && fitting(edges), Rule::UnfitEdges)?;
@@ -366,6 +388,32 @@ impl Model {
                 .rests_on(step, resting, assumptions)
                 .map(Reply::RestsOn),
         }
+    }
+
+    /// SPEC 4.11, for a candidate like nothing there is.
+    fn ingest(&mut self, step: &Step, ingest: &Ingest) -> Reply {
+        let visibility = ingest.visibility.unwrap_or(Audience::Private);
+        self.move_head(step.stamp);
+        let episodes: Vec<MemId> = (0..ingest.messages)
+            .map(|_| self.write_episode(step, visibility))
+            .collect();
+        let draft = Draft {
+            text: ingest.text.clone(),
+            confidence: ingest.confidence,
+            evidence: episodes.clone(),
+            ..Draft::default()
+        };
+        let window = (step.time, None);
+        let belief = self.write_belief(step, &draft, Method::LlmSynthesis, visibility, window, &[]);
+        Reply::Ingested { belief, episodes }
+    }
+
+    fn write_episode(&mut self, step: &Step, visibility: Audience) -> MemId {
+        let id = MemId::new(format!("e{:03}", self.episodes.len()));
+        let owner = step.run.actor;
+        self.episodes
+            .insert(id.clone(), Episode { owner, visibility });
+        id
     }
 
     /// SPEC 4.5. A plain assert has no `edges`.
@@ -832,11 +880,11 @@ impl Model {
             .is_some_and(|b| b.visibility == Audience::Team || b.owner == actor)
     }
 
-    /// Whether `run` may cite `id`: a visible belief, or its actor's own episode or
+    /// Whether `run` may cite `id`: a visible belief or episode, or its actor's own
     /// observation, stored or pending in this very run.
     pub fn sees_item(&self, run: Run, id: &MemId) -> bool {
         self.sees_belief(run.actor, id)
-            || self.episodes.get(id).is_some_and(|o| *o == run.actor)
+            || self.episodes.get(id).is_some_and(|e| e.seen_by(run.actor))
             || self.observations.get(id).is_some_and(|o| {
                 o.owner == run.actor && o.pending_in.is_none_or(|holder| holder == run.id)
             })

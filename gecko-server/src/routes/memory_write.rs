@@ -6,9 +6,10 @@
 use axum::extract::State;
 use chrono::{DateTime, Utc};
 use gecko_runtime::{
-    AssertOpts, AssertOutcome, Audience, BeliefDraft, ContestOpts, ContestOutcome, EndOpts,
-    EndOutcome, KebabAudience, KebabMethod, KebabTier, Method, ObserveOpts, ObserveOutcome,
-    ProvenanceSource, RestsOnOpts, RestsOnOutcome, Tier, WithdrawOpts, WithdrawOutcome, kebab,
+    AssertOpts, AssertOutcome, Audience, BeliefDraft, Candidate, ContestOpts, ContestOutcome,
+    EndOpts, EndOutcome, IngestOpts, IngestOutcome, KebabAudience, KebabMethod, KebabTier, Message,
+    Method, ObserveOpts, ObserveOutcome, ProvenanceSource, RestsOnOpts, RestsOnOutcome, Tier,
+    WithdrawOpts, WithdrawOutcome, kebab,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -23,7 +24,7 @@ use crate::state::AppState;
 
 const TAG: &str = "memory";
 
-/// Errors an episode write, which names no id, can answer with.
+/// Errors an episode write or an ingest, which name no id, can answer with.
 const EPISODE_WRITE_ERRORS: [&str; 10] = [
     "INVALID_INPUT",
     "INVALID_JSON",
@@ -92,6 +93,45 @@ pub struct EpisodeBody {
     pub text: String,
     /// When it happened, RFC 3339; the time of the request when absent.
     pub event_time: Option<DateTime<Utc>>,
+}
+
+/// Messages, and the beliefs drawn from them.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IngestBody {
+    /// What was said: 1 to 100 messages. Only those a written belief cites are stored.
+    pub messages: Vec<MessageBody>,
+    /// The beliefs drawn from them: 1 to 20.
+    pub candidates: Vec<CandidateBody>,
+    /// Who may see the beliefs and the messages they cite; private when absent.
+    #[serde(default, with = "kebab::option")]
+    #[schemars(with = "Option<KebabAudience>")]
+    pub visibility: Option<Audience>,
+}
+
+/// One message.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MessageBody {
+    /// What was said, stored word for word.
+    pub text: String,
+    /// Who said it, on one line.
+    pub author: Option<String>,
+    /// When it was said, RFC 3339; the time of the request when absent.
+    pub at: Option<DateTime<Utc>>,
+}
+
+/// One belief drawn from the messages of an ingest. A model drew it, whoever sends it, so its
+/// method is `llm-synthesis` and none is named.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateBody {
+    /// The belief.
+    pub text: String,
+    /// The places in `messages`, from 0, of those that say it: 1 to 20, each named once.
+    pub from: Vec<usize>,
+    /// How sure the writer is, from 0 to below 1.
+    pub confidence: Option<f64>,
 }
 
 /// A belief to assert.
@@ -220,6 +260,17 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         observe,
     )
     .post(
+        "/api/v1/db/{db}/memory/ingest",
+        Op {
+            id: "ingest",
+            summary: "Write the beliefs drawn from messages, each with the messages it cites, \
+                      unless there are beliefs nearly the same in text",
+            tag: TAG,
+            errors: &EPISODE_WRITE_ERRORS,
+        },
+        ingest,
+    )
+    .post(
         "/api/v1/db/{db}/memory/beliefs",
         Op {
             id: "assertBelief",
@@ -295,6 +346,32 @@ async fn observe(
     };
     let session = db.session();
     run_held(guard, async move { session.observe(opts).await }).await
+}
+
+async fn ingest(
+    State(state): State<AppState>,
+    db: WriteDb,
+    ApiJson(body): ApiJson<IngestBody>,
+) -> ApiResult<IngestOutcome> {
+    let guard = hold(&state, &db)?;
+    let messages = body.messages.into_iter().map(|message| Message {
+        text: message.text,
+        author: message.author,
+        at: message.at,
+    });
+    let candidates = body.candidates.into_iter().map(|candidate| Candidate {
+        text: candidate.text,
+        from: candidate.from,
+        confidence: candidate.confidence,
+    });
+    let opts = IngestOpts {
+        messages: messages.collect(),
+        candidates: candidates.collect(),
+        visibility: body.visibility,
+        source: ProvenanceSource::Manual,
+    };
+    let session = db.session();
+    run_held(guard, async move { session.ingest(opts).await }).await
 }
 
 async fn assert(
@@ -408,6 +485,7 @@ mod tests {
     fn the_writes_take_no_view_as_and_name_their_bodies() {
         for (path, body) in [
             ("/api/v1/db/{db}/memory/episodes", "EpisodeBody"),
+            ("/api/v1/db/{db}/memory/ingest", "IngestBody"),
             ("/api/v1/db/{db}/memory/beliefs", "BeliefBody"),
             ("/api/v1/db/{db}/memory/end", "EndBody"),
             ("/api/v1/db/{db}/memory/withdraw", "WithdrawBody"),
@@ -459,7 +537,7 @@ mod tests {
             writes.push(path);
         }
         let cyber = if cfg!(feature = "cyber") { 4 } else { 0 };
-        assert_eq!(writes.len(), 7 + cyber, "{writes:?}");
+        assert_eq!(writes.len(), 8 + cyber, "{writes:?}");
     }
 
     #[test]

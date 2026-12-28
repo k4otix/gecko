@@ -390,6 +390,197 @@ mod tests {
             );
         }
 
+        /// What a second text says of the first, both about one project.
+        const PAIRS: [(&str, &str, &str); 30] = [
+            (
+                "opposite",
+                "The near-duplicate check cannot find a full rewording of a claim.",
+                "The near-duplicate check can find a full rewording of a claim.",
+            ),
+            (
+                "opposite",
+                "The ledger accepts cycles of rests-on edges.",
+                "The ledger refuses cycles of rests-on edges.",
+            ),
+            (
+                "opposite",
+                "A finished job is kept for one hour.",
+                "A finished job is kept forever.",
+            ),
+            (
+                "opposite",
+                "Ana wants the weekly report on Monday.",
+                "Ana no longer wants the weekly report on Monday.",
+            ),
+            (
+                "opposite",
+                "The gateway at 10.0.0.1 is patched.",
+                "The gateway at 10.0.0.1 is still vulnerable.",
+            ),
+            (
+                "opposite",
+                "Deploys are allowed on Fridays.",
+                "Deploys are forbidden on Fridays.",
+            ),
+            (
+                "opposite",
+                "The cache is written before the database.",
+                "The database is written before the cache.",
+            ),
+            (
+                "opposite",
+                "The service listens on port 8080.",
+                "The service listens on port 9090.",
+            ),
+            (
+                "opposite",
+                "Retries make the import safe to repeat.",
+                "Repeating the import writes every row twice.",
+            ),
+            (
+                "opposite",
+                "The team chose Postgres for the event store.",
+                "The team rejected Postgres for the event store.",
+            ),
+            (
+                "same",
+                "The build fails when the disk is full.",
+                "A full disk makes the build fail.",
+            ),
+            (
+                "same",
+                "Tokens expire after fifteen minutes.",
+                "A token is valid for 15 minutes.",
+            ),
+            (
+                "same",
+                "Backups run every night at two.",
+                "There is a nightly backup at 02:00.",
+            ),
+            (
+                "same",
+                "The parser rejects files with a byte order mark.",
+                "Files that begin with a BOM are refused by the parser.",
+            ),
+            (
+                "same",
+                "Maria owns the billing service.",
+                "The billing service is owned by Maria.",
+            ),
+            (
+                "same",
+                "Logs are deleted after thirty days.",
+                "Log retention is 30 days.",
+            ),
+            (
+                "same",
+                "The mobile client does not support dark mode.",
+                "Dark mode is missing from the mobile app.",
+            ),
+            (
+                "same",
+                "Host alpha beacons to an external address.",
+                "There is outbound beaconing from host alpha.",
+            ),
+            (
+                "same",
+                "Integration tests need a running TypeDB.",
+                "Without a running TypeDB the integration tests cannot run.",
+            ),
+            (
+                "same",
+                "The invoice export times out for large customers.",
+                "Large customers hit a timeout when they export invoices.",
+            ),
+            (
+                "unrelated",
+                "The login page loads a font from a CDN.",
+                "The scheduler skips jobs without an owner.",
+            ),
+            (
+                "unrelated",
+                "Metrics are scraped every ten seconds.",
+                "The legal team reviews each new vendor.",
+            ),
+            (
+                "unrelated",
+                "The queue drops messages over one megabyte.",
+                "Interns get access to staging only.",
+            ),
+            (
+                "unrelated",
+                "The search index is rebuilt on Sundays.",
+                "The office router was replaced in May.",
+            ),
+            (
+                "unrelated",
+                "Feature flags are read once at startup.",
+                "The logo must not be stretched.",
+            ),
+            (
+                "unrelated",
+                "The API returns dates in UTC.",
+                "Support answers tickets within one day.",
+            ),
+            (
+                "unrelated",
+                "The worker holds a lock while it writes.",
+                "Travel is booked through the portal.",
+            ),
+            (
+                "unrelated",
+                "The schema has twelve entity types.",
+                "The pager rotates each Wednesday.",
+            ),
+            (
+                "unrelated",
+                "Passwords are hashed with Argon2.",
+                "The demo uses a smaller dataset.",
+            ),
+            (
+                "unrelated",
+                "The graph is drawn with SVG.",
+                "Contracts are renewed every spring.",
+            ),
+        ];
+
+        /// How often what an ingest answers for a text names the text it speaks of: as a near
+        /// duplicate, or among the five most like it. A measurement, which prints its counts;
+        /// `docs/KNOWN-LIMITATIONS.md` has them.
+        #[test]
+        fn opposites_and_repetitions_on_the_real_model() {
+            let Some(e) = staged_embedder() else {
+                eprintln!("GECKO_SMOKE_MODEL_DIR unset — skipping the measurement of pairs");
+                return;
+            };
+            let embed = |text: &str| e.embed_document(text).unwrap();
+            let stored: Vec<Vec<f32>> = PAIRS.iter().map(|(_, text, _)| embed(text)).collect();
+            for wanted in ["opposite", "same", "unrelated"] {
+                let (mut near, mut related, mut neither) = (0, 0, 0);
+                let mut scores = Vec::new();
+                for (i, (kind, _, text)) in PAIRS.iter().enumerate() {
+                    if *kind != wanted {
+                        continue;
+                    }
+                    let new = embed(text);
+                    let score = cos(&new, &stored[i]);
+                    let closer = stored.iter().filter(|other| cos(&new, other) > score);
+                    match closer.count() {
+                        _ if score >= 0.92 => near += 1,
+                        0..5 => related += 1,
+                        _ => neither += 1,
+                    }
+                    scores.push(score);
+                }
+                assert_eq!(scores.len(), 10, "{wanted}");
+                scores.sort_by(f32::total_cmp);
+                let (least, most) = (scores[0], scores[9]);
+                println!(
+                    "{wanted}: {near} near duplicates, {related} related, {neither} neither, cosine {least:.3} to {most:.3}"
+                );
+            }
+        }
+
         /// Nearest-neighbour ranking over a small corpus: the consent-grant
         /// detection — not an unrelated cyber concept — must be the top hit for the
         /// OAuth-persistence query (the plan's worked example).

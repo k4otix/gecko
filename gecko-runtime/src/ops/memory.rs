@@ -1,21 +1,24 @@
-//! A [`MemSession`]'s direct memory writes: `observe`, `assert`, `end`, `withdraw`,
-//! `contest` and `rests_on`, validated by the sandbox's own rules
-//! (`gecko_engine::sandbox::mem_host::request`) and stamped with the caller's source.
+//! A [`MemSession`]'s direct memory writes: `observe`, `ingest`, `assert`, `end`, `withdraw`,
+//! `contest` and `rests_on`, stamped with the caller's source. All but `ingest`, which no
+//! playbook can call, are validated by the sandbox's own rules
+//! (`gecko_engine::sandbox::mem_host::request`).
 
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use gecko_engine::sandbox::mem_host::request::{Assert, Contest, End, Observe, RestsOn, Withdraw};
 use gecko_extension_api::ledger::{
-    AssertRequest, Asserted, Audience, Draft, EndRequest, Ended, Method, NearDuplicate, Tier,
-    Undermined, UnderminedBeliefs, Withdrawn, WithdrawnKind,
+    AssertRequest, Asserted, Audience, Candidate, CandidateOutcome, Draft, EndRequest, Ended,
+    IngestRequest, Message, Method, NearDuplicate, Related, Retraction, Tier, Undermined,
+    UnderminedBeliefs, Withdrawn, WithdrawnKind,
 };
-use gecko_extension_api::{ActorId, EdgeId, MemId, ProvenanceSource, kebab};
+use gecko_extension_api::{ActorId, EdgeId, EpistemicError, MemId, ProvenanceSource, kebab};
 use gecko_ledger::reads::{self, BeliefRow, ReadScope};
 use gecko_ledger::{BeliefEdgeRegistry, Ledger};
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
-use crate::error::RuntimeError;
+use crate::error::{ErrorEnvelope, RuntimeError};
 use crate::ops::build_ledger;
 use crate::ops::session::MemSession;
 
@@ -26,6 +29,17 @@ pub struct ObserveOpts {
     pub text: String,
     /// When it happened; the call's time when absent.
     pub event_time: Option<DateTime<Utc>>,
+    /// Where the write comes from.
+    pub source: ProvenanceSource,
+}
+
+/// Messages, and the beliefs the caller drew from them.
+#[derive(Debug, Clone)]
+pub struct IngestOpts {
+    pub messages: Vec<Message>,
+    pub candidates: Vec<Candidate>,
+    /// Who may see the beliefs and the messages they cite; private when absent.
+    pub visibility: Option<Audience>,
     /// Where the write comes from.
     pub source: ProvenanceSource,
 }
@@ -144,6 +158,75 @@ pub struct ObserveOutcome {
     pub run_id: String,
     /// The new episode.
     pub id: String,
+}
+
+/// What an `ingest` did.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct IngestOutcome {
+    /// The database written.
+    pub database: String,
+    /// The actor the write ran as.
+    pub actor: String,
+    /// The run the write is stamped with.
+    pub run_id: String,
+    /// How many messages no candidate names. They are not stored.
+    pub uncited_messages: usize,
+    /// What became of each candidate, in the order given.
+    pub results: Vec<CandidateResult>,
+}
+
+/// What became of one candidate of an `ingest`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "outcome", rename_all = "kebab-case")]
+pub enum CandidateResult {
+    /// It was written.
+    Written {
+        /// The new belief.
+        id: String,
+        /// The episodes of the messages it cites, in the order it named them.
+        sources: Vec<String>,
+        /// The beliefs that hold and are most like it, the most similar first. They may agree
+        /// with it, contradict it or neither. `null` when it was compared with nothing: there is
+        /// no semantic index, or the text could not be embedded.
+        related: Option<Vec<RelatedBelief>>,
+    },
+    /// Nothing was written, because of beliefs nearly the same in text: those that hold and,
+    /// for an agent, those that a person retracted. They may say the same or the opposite.
+    Similar {
+        /// Those beliefs, the most similar first.
+        near_duplicates: Vec<SimilarBelief>,
+        /// Whether there are more than the ones listed.
+        near_duplicates_more: bool,
+    },
+    /// It failed, and ended the call. The candidates before it are as they say. Unless `error`
+    /// says that nothing was written, it may have been.
+    Failed { error: ErrorEnvelope },
+    /// The call had ended before its turn, and nothing of it was written.
+    NotTried,
+}
+
+/// A belief that holds, that the actor can see and that is like a new one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RelatedBelief {
+    pub id: String,
+    pub text: String,
+    /// The cosine similarity of the two texts' embeddings.
+    pub similarity: f64,
+}
+
+/// A belief nearly the same in text as a candidate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SimilarBelief {
+    pub id: String,
+    pub text: String,
+    /// The cosine similarity of the two texts' embeddings.
+    pub similarity: f64,
+    /// How a person ended it as never having held; `null` for a belief that holds.
+    pub retracted: Option<RetractionView>,
 }
 
 /// A belief that a write left without intact support.
@@ -270,6 +353,18 @@ pub struct RetractionView {
     pub reason: Option<String>,
     /// The belief that replaced it, when there is one and the actor can see it.
     pub successor: Option<String>,
+}
+
+impl From<Retraction> for RetractionView {
+    fn from(r: Retraction) -> Self {
+        Self {
+            edge_id: r.edge.0,
+            ender: r.ender.0,
+            at: r.at,
+            reason: r.reason,
+            successor: r.successor.map(|id| id.0),
+        }
+    }
 }
 
 /// What an `end` wrote. The ending committed whenever this is returned.
@@ -469,6 +564,77 @@ impl MemSession {
         .await
     }
 
+    /// Writes the beliefs a caller drew from messages, each with the messages it cites, unless
+    /// one that holds, or for an agent one that a person retracted, is nearly the same.
+    pub async fn ingest(&self, opts: IngestOpts) -> Result<IngestOutcome, RuntimeError> {
+        let doing = "ingesting";
+        self.logged("ingest", self.run_id(), async {
+            let req = IngestRequest::new(opts.messages, opts.candidates, opts.visibility)?;
+            let ledger = self.embedding_ledger(doing).await?;
+            let ctx = self.context(opts.source);
+            let ingested = ledger
+                .ingest(&ctx, req)
+                .await
+                .map_err(|e| self.epistemic(e, doing))?;
+            let (database, actor, run_id) = self.stamp();
+            // Nothing is read here: a failure would hide what was written.
+            let results = ingested.results.into_iter();
+            Ok(IngestOutcome {
+                database,
+                actor,
+                run_id,
+                uncited_messages: ingested.uncited_messages,
+                results: results.map(|r| self.candidate_result(r, doing)).collect(),
+            })
+        })
+        .await
+    }
+
+    /// The error of a candidate that failed, logged by its code: the call itself succeeds.
+    fn failed_candidate(&self, e: EpistemicError, doing: &str) -> ErrorEnvelope {
+        let error = self.epistemic(e, doing).to_envelope();
+        warn!(
+            database = %self.database().name(),
+            run_id = %self.run_id(),
+            code = %error.code,
+            "a candidate of an ingest failed"
+        );
+        error
+    }
+
+    fn candidate_result(&self, outcome: CandidateOutcome, doing: &str) -> CandidateResult {
+        let related = |r: Related| RelatedBelief {
+            id: r.id.0,
+            text: r.text,
+            similarity: r.similarity,
+        };
+        let similar = |b: NearDuplicate| SimilarBelief {
+            id: b.id.0,
+            text: b.text,
+            similarity: b.similarity,
+            retracted: b.retracted.map(Into::into),
+        };
+        match outcome {
+            CandidateOutcome::Written {
+                id,
+                sources,
+                related: closest,
+            } => CandidateResult::Written {
+                id: id.0,
+                sources: sources.into_iter().map(|id| id.0).collect(),
+                related: closest.map(|r| r.into_iter().map(related).collect()),
+            },
+            CandidateOutcome::Similar(near) => CandidateResult::Similar {
+                near_duplicates: near.beliefs.into_iter().map(similar).collect(),
+                near_duplicates_more: near.more,
+            },
+            CandidateOutcome::Failed(e) => CandidateResult::Failed {
+                error: self.failed_candidate(e, doing),
+            },
+            CandidateOutcome::NotTried => CandidateResult::NotTried,
+        }
+    }
+
     /// Writes a belief, unless one that holds, or for an agent one that a person retracted, says
     /// nearly the same and the call neither proceeds nor replaces.
     pub async fn assert(&self, opts: AssertOpts) -> Result<AssertOutcome, RuntimeError> {
@@ -543,13 +709,7 @@ impl MemSession {
             .map(|(belief, near)| NearDuplicateRow {
                 belief,
                 similarity: near.similarity,
-                retracted: near.retracted.map(|r| RetractionView {
-                    edge_id: r.edge.0,
-                    ender: r.ender.0,
-                    at: r.at,
-                    reason: r.reason,
-                    successor: r.successor.map(|id| id.0),
-                }),
+                retracted: near.retracted.map(Into::into),
             })
             .collect())
     }

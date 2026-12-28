@@ -16,6 +16,12 @@ use crate::provenance::RunContext;
 use crate::semantic::kebab_enum;
 
 pub mod clauses;
+mod ingest;
+
+pub use ingest::{
+    Candidate, CandidateOutcome, FieldRefusal, IngestRequest, Ingested, MAX_INGEST_CANDIDATES,
+    MAX_INGEST_MESSAGES, MAX_INGEST_SOURCES, Message, Related,
+};
 
 type Result<T> = std::result::Result<T, EpistemicError>;
 

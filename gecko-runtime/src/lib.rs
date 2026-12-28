@@ -71,7 +71,7 @@ pub use gecko_engine::sandbox::engine::FailureKind;
 pub use gecko_engine::sandbox::wasm_executor::MAX_RUN_ARGS_LEN;
 pub use gecko_engine::syncer::bundle::SyncResult;
 pub use gecko_extension_api::ledger::{
-    ActorClass, Audience, CallOutcome, Method, Tier, Undermined, WithdrawnKind,
+    ActorClass, Audience, CallOutcome, Candidate, Message, Method, Tier, Undermined, WithdrawnKind,
 };
 pub use gecko_extension_api::{BeliefState, ClaimsBasis, ObservedCall, ProvenanceSource, shown};
 pub use gecko_ledger::reads::{
@@ -123,10 +123,10 @@ pub use ops::lifecycle::{
 };
 pub use ops::list_guards::MAX_LIST_FILTER_LEN;
 pub use ops::memory::{
-    AssertOpts, AssertOutcome, BeliefDraft, ContestOpts, ContestOutcome, EndOpts, EndOutcome,
-    EndedSuccessor, NearDuplicateRow, ObserveOpts, ObserveOutcome, Replaced, RestsOnEdge,
-    RestsOnOpts, RestsOnOutcome, RetractionView, UndermineRef, UnderminedList, WithdrawOpts,
-    WithdrawOutcome,
+    AssertOpts, AssertOutcome, BeliefDraft, CandidateResult, ContestOpts, ContestOutcome, EndOpts,
+    EndOutcome, EndedSuccessor, IngestOpts, IngestOutcome, NearDuplicateRow, ObserveOpts,
+    ObserveOutcome, RelatedBelief, Replaced, RestsOnEdge, RestsOnOpts, RestsOnOutcome,
+    RetractionView, SimilarBelief, UndermineRef, UnderminedList, WithdrawOpts, WithdrawOutcome,
 };
 pub use ops::observations::{
     DEFAULT_OBSERVATION_PAGE, MAX_OBSERVATION_PAGE, ObservationDetail, ObservationListOpts,
@@ -925,6 +925,24 @@ pub(crate) mod tests {
                 .observe(crate::ObserveOpts {
                     text: "t".into(),
                     event_time: None,
+                    source: manual(),
+                })
+                .await,
+        );
+        assert_no_extension_error(
+            "ingest",
+            session
+                .ingest(crate::IngestOpts {
+                    messages: vec![crate::Message {
+                        text: "t".into(),
+                        ..Default::default()
+                    }],
+                    candidates: vec![crate::Candidate {
+                        text: "t".into(),
+                        from: vec![0],
+                        confidence: None,
+                    }],
+                    visibility: None,
                     source: manual(),
                 })
                 .await,

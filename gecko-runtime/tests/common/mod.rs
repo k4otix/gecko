@@ -9,10 +9,10 @@ use gecko_engine::db::RouterGraphStore;
 use gecko_engine::db::router::{DbConfig, SharedConnection, TlsMode};
 use gecko_runtime::config::SemanticIndexConfig;
 use gecko_runtime::{
-    ActorName, AssertOpts, AssertOutcome, BeliefDraft, ConnectionOpts, ContestOpts, ContestOutcome,
-    Database, EndOpts, EndOutcome, ErrorEnvelope, GeckoConfig, GeckoRuntime, MemSession, Method,
-    ObserveOpts, ProvenanceSource, QueryOpts, QueryPayload, RestsOnOpts, RestsOnOutcome,
-    RuntimeError, Surface, WithdrawOpts,
+    ActorName, AssertOpts, AssertOutcome, Audience, BeliefDraft, Candidate, ConnectionOpts,
+    ContestOpts, ContestOutcome, Database, EndOpts, EndOutcome, ErrorEnvelope, GeckoConfig,
+    GeckoRuntime, IngestOpts, MemSession, Message, Method, ObserveOpts, ProvenanceSource,
+    QueryOpts, QueryPayload, RestsOnOpts, RestsOnOutcome, RuntimeError, Surface, WithdrawOpts,
 };
 
 pub const LIVE: &str = "127.0.0.1:1729";
@@ -117,6 +117,22 @@ pub fn observe_opts(text: &str) -> ObserveOpts {
         text: text.into(),
         event_time: None,
         source: tool("observe"),
+    }
+}
+
+pub fn ingest_opts(text: &str, visibility: Option<Audience>) -> IngestOpts {
+    IngestOpts {
+        messages: vec![Message {
+            text: format!("the message of {text}"),
+            ..Message::default()
+        }],
+        candidates: vec![Candidate {
+            text: text.into(),
+            from: vec![0],
+            confidence: None,
+        }],
+        visibility,
+        source: tool("ingest"),
     }
 }
 

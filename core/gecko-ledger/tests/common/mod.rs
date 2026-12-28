@@ -28,6 +28,7 @@ use serde_json::Value;
 
 pub mod angle;
 pub mod extension;
+pub mod failing;
 pub mod refusal;
 pub mod rival;
 pub mod seed;

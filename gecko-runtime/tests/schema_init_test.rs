@@ -307,6 +307,7 @@ async fn every_memory_operation_sends_a_database_of_the_earlier_memory_to_the_im
     let rebuild = gecko_runtime::RebuildOpts::default();
     for (what, refused) in [
         ("observe", s.observe(observe_opts("x")).await.err()),
+        ("ingest", s.ingest(ingest_opts("x", None)).await.err()),
         ("assert", s.assert(said).await.err()),
         ("end", s.end(end_opts(id)).await.err()),
         (

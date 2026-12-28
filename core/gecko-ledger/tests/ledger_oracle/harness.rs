@@ -5,7 +5,10 @@ use std::fmt::Display;
 use std::sync::{Arc, Mutex};
 
 use gecko_engine::db::graph_store::RouterGraphStore;
-use gecko_extension_api::ledger::{Draft, EdgedEnd, EndRequest, LedgerEdgeWriter};
+use gecko_extension_api::ledger::{
+    Candidate, CandidateOutcome, Draft, EdgedEnd, EndRequest, IngestRequest, LedgerEdgeWriter,
+    Message,
+};
 use gecko_extension_api::{
     ActorId, DateTime, EpistemicError, GraphReader, GraphWrite, MemId, ProvenanceSource,
     RunContext, RunId, SharedScratch, WriteClock,
@@ -210,6 +213,32 @@ impl Live {
         Ok(match &step.op {
             Op::HostCall(outcome) => Reply::Observed(ctx.push_observation(common::call(*outcome))),
             Op::Observe => Reply::Observed(self.ledger.observe(ctx, "an episode", None).await?),
+            Op::Ingest(ingest) => {
+                let message = Message {
+                    text: "a message".into(),
+                    ..Message::default()
+                };
+                let candidate = Candidate {
+                    text: ingest.text.clone(),
+                    from: (0..ingest.messages).collect(),
+                    confidence: ingest.confidence,
+                };
+                let messages = vec![message; ingest.messages];
+                let request = IngestRequest::new(messages, vec![candidate], ingest.visibility)
+                    .expect("a valid request");
+                let mut results = self.ledger.ingest(ctx, request).await?.results;
+                match results.pop() {
+                    Some(CandidateOutcome::Written {
+                        id,
+                        sources,
+                        related: None,
+                    }) if results.is_empty() => Reply::Ingested {
+                        belief: id,
+                        episodes: sources,
+                    },
+                    other => panic!("one belief, compared with nothing: {other:?}"),
+                }
+            }
             Op::Assert(draft) => Reply::Asserted(self.ledger.assert(ctx, ids.draft(draft)).await?),
             Op::AssertWithEdges(draft, edges) => {
                 let belief = self.edges.assert_with_edges(ctx, ids.draft(draft), edges);

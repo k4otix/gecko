@@ -54,9 +54,10 @@ pub(crate) fn episode_op(
     id: &MemId,
     text: &str,
     event_time: DateTime,
+    visibility: Audience,
 ) -> GraphWrite {
     run::params(ctx)
-        .string("vis", Audience::Private.as_str())
+        .string("vis", visibility.as_str())
         .string("id", id.as_str())
         .string("text", text)
         .datetime("event", event_time)

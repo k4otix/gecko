@@ -12,8 +12,9 @@ use common::*;
 use gecko_extension_api::{Embedder, EpistemicError};
 use gecko_runtime::{
     AssertOpts, AssertOutcome, Audience, BeliefDraft, BeliefListOpts, BeliefState, CallOutcome,
-    CheckExit, CheckReport, Database, EndOpts, ErrorCode, GeckoConfig, GeckoRuntime, MemSession,
-    Method, ObservationListOpts, RecallOpts, Surface, Tier, Undermined, WithdrawnKind,
+    CandidateResult, CheckExit, CheckReport, Database, EndOpts, ErrorCode, GeckoConfig,
+    GeckoRuntime, IngestOpts, MemSession, Method, ObservationListOpts, ProvenanceOpts, RecallOpts,
+    Surface, Tier, Undermined, WithdrawnKind,
 };
 use gecko_semantic_index::StubEmbedder;
 
@@ -361,6 +362,117 @@ async fn a_cap_holds_a_person_and_tightens_an_agent() {
             .await
             .expect("within an agent's cap");
         assert!(!holds(&s, &id).await);
+    }
+}
+
+/// catches: a reply that loses what a candidate is like, or what a person said when they
+/// retracted a belief like it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ingest_tells_what_each_candidate_is_like() {
+    let rt = runtime(Some("stub"));
+    assert!(rt.set_embedder(Arc::new(Meaning(StubEmbedder::new(1024)))));
+    let (db, _cleanup) = fresh(&rt, "gecko_mem_similar").await;
+    let owner = person(&db, "human:owner");
+    let ice = assert_team(&owner, "the road is icy").await;
+    let retracting = EndOpts {
+        reason: Some("it was salt".into()),
+        ..end_opts(&ice)
+    };
+    let edge = owner.end(retracting).await.unwrap().edge_id;
+    let fog = assert_team(&owner, "there is fog").await;
+
+    let s = agent(&db, "agent:reader");
+    let drawn = |text: &str| ingest_opts(text, None).candidates.remove(0);
+    let opts = IngestOpts {
+        candidates: vec![
+            drawn("the road is icy"),
+            drawn("there is fog"),
+            drawn("it is late"),
+        ],
+        ..ingest_opts("", None)
+    };
+    let results = s.ingest(opts).await.unwrap().results;
+    let [
+        CandidateResult::Similar {
+            near_duplicates: rejected,
+            ..
+        },
+        CandidateResult::Similar {
+            near_duplicates: known,
+            near_duplicates_more: false,
+        },
+        CandidateResult::Written {
+            related: Some(related),
+            ..
+        },
+    ] = &results[..]
+    else {
+        panic!("{results:?}");
+    };
+    let [rejected] = &rejected[..] else {
+        panic!("{rejected:?}");
+    };
+    let retraction = rejected.retracted.as_ref().expect("a person retracted it");
+    assert_eq!(
+        (&rejected.id, &rejected.text[..]),
+        (&ice, "the road is icy")
+    );
+    assert_eq!(
+        (
+            &retraction.edge_id,
+            &retraction.ender[..],
+            retraction.reason.as_deref()
+        ),
+        (&edge, "human:owner", Some("it was salt"))
+    );
+    assert_eq!((&known[0].id, &known[0].retracted), (&fog, &None));
+    assert_eq!(
+        (&related[0].id, &related[0].text[..]),
+        (&fog, "there is fog")
+    );
+    assert_eq!((known.len(), related.len()), (1, 1));
+    assert!(known[0].similarity > 0.99 && related[0].similarity < 0.9);
+}
+
+/// catches: an agent's shared belief whose message the person who reviews it cannot read, and a
+/// message shown to others that the agent did not say to share.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_reads_the_messages_behind_an_agents_team_candidate() {
+    let (db, _cleanup) = fresh(&runtime(None), "gecko_mem_ingest").await;
+    let reviewer = as_actor(&db, "human:reviewer");
+    for (visibility, shown) in [
+        (Some(Audience::Team), true),
+        (Some(Audience::Private), false),
+        (None, false),
+    ] {
+        let s = agent(&db, "agent:reader");
+        let ingested = s.ingest(ingest_opts("it rains", visibility)).await.unwrap();
+        let [CandidateResult::Written { id, sources, .. }] = &ingested.results[..] else {
+            panic!("{ingested:?}");
+        };
+        let explained = reviewer.provenance(ProvenanceOpts {
+            id: id.clone(),
+            max_depth: None,
+            max_nodes: None,
+        });
+        let explained = explained.await.map(|p| serde_json::to_string(&p).unwrap());
+        let run = reviewer.run_detail(&ingested.run_id).await;
+        let run = run.map(|r| serde_json::to_string(&r).unwrap());
+        if shown {
+            for page in [explained.unwrap(), run.unwrap()] {
+                assert!(page.contains("the message of it rains"), "{page}");
+                assert!(page.contains(&sources[0]), "{page}");
+            }
+        } else {
+            for page in [explained, run] {
+                let refused = page.unwrap_err().to_envelope();
+                assert_eq!(
+                    refused.code,
+                    ErrorCode::NotFound,
+                    "{visibility:?}: {refused:?}"
+                );
+            }
+        }
     }
 }
 

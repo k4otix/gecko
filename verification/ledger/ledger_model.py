@@ -96,6 +96,7 @@ class Withdrawal(NamedTuple):
 class Observation(NamedTuple):
     owner: str  # the actor of the run whose host call it records
     outcome: Optional[str]  # None for an episode a caller reports
+    visibility: str = PRIVATE
 
 
 class State(NamedTuple):
@@ -323,7 +324,7 @@ def new_belief(s, run, new, visibility, window, stamp):
     for source in new.sources:
         visible_belief(s, run, source)
     for o in new.receipts:
-        require(0 <= o < len(s.observations) and s.observations[o].owner == run.actor, "not found")
+        require(0 <= o < len(s.observations) and visible(s.observations[o], run.actor), "not found")
     method = new.method
     if run.actor_class == AGENT:
         promoted = any(s.observations[o].outcome == OK for o in new.receipts)
@@ -345,6 +346,19 @@ def observe(s, run):
     """Records an episode the caller reports: an observation with no outcome."""
     require_writer(run)
     return s._replace(observations=s.observations + (Observation(run.actor, None),))
+
+
+def ingest(s, run, visibility=None, episodes=1, confidence=None):
+    """One candidate of an ingest: the new episodes it cites and the belief, in one batch. The
+    candidates of one call are so many of these."""
+    require_writer(run)
+    visibility = visibility or PRIVATE
+    cited = tuple(range(len(s.observations), len(s.observations) + episodes))
+    s = s._replace(observations=s.observations + (Observation(run.actor, None, visibility),) * episodes)
+    new = New(LLM if run.actor_class == HUMAN else None, visibility, receipts=cited, confidence=confidence)
+    stamp = next_stamp(s, run)
+    belief = new_belief(s, run, new, visibility, (run.time, None), stamp)
+    return s._replace(head=stamp, beliefs=s.beliefs + (belief,))
 
 
 def assert_belief(s, run, new, proceed=False, replaces=None):
@@ -633,6 +647,24 @@ def witness_citation_through_a_belief_does_not_promote():
 def witness_a_reported_episode_does_not_promote():
     s = assert_belief(observe(State(), A), A, AGENT_TEAM._replace(receipts=(0,)))
     expect(s.beliefs[0].method == LLM, "only the host's observations promote")
+
+
+def witness_a_team_episode_can_be_cited_and_does_not_promote():
+    s = ingest(State(), H, TEAM)
+    s = assert_belief(s, A, AGENT_TEAM._replace(receipts=(0,)))
+    expect([b.method for b in s.beliefs] == [LLM, LLM], "a message promotes nobody's belief")
+
+
+def witness_a_private_episode_is_refused_like_a_missing_one():
+    s = ingest(State(), H)
+    expect(s.beliefs[0].visibility == s.observations[0].visibility == PRIVATE, "private by default")
+    for o in (0, 1):
+        expect_refused("not found", assert_belief, s, A, AGENT_TEAM._replace(receipts=(o,)))
+
+
+def witness_an_ingest_refuses_certainty():
+    for run in (H, A):
+        expect_refused("llm confidence below one", ingest, State(), run, TEAM, confidence=100)
 
 
 def witness_assert_may_replace_a_belief():
@@ -925,7 +957,7 @@ def run_witnesses():
 # Each is evaluated on every committed transition. The text after a name says which
 # transitions put it to work; the search prints how many did.
 CHECKS = {
-    "H0": ("owner, visibility, method and confidence of a belief never change",
+    "H0": ("owner, visibility, method and confidence of an item never change",
            "a belief with a confidence existed"),
     "N2": ("at most one ending in force per belief at every recorded time and at present",
            "a belief has two or more endings"),
@@ -949,6 +981,10 @@ CHECKS = {
            "an ending was withdrawn"),
     "N10": ("an agent never withdraws an edge a human wrote",
             "an agent withdrew an edge"),
+    "N11": ("a belief cites only what its writer could see",
+            "a belief was written with evidence"),
+    "N12": ("an ingest writes an llm belief, visible as asked, as are its episodes",
+            "a candidate was ingested"),
 }
 
 
@@ -981,15 +1017,17 @@ class Reads:
         return self._as_of["undermined"]
 
 
-def check_transition(before, after, run, same_claim, record):
+def check_transition(before, after, run, same_claim, ingested, record):
     """Calls `record(name, exercised, passed)` for each check this transition concerns.
-    `same_claim` is what the caller asked for, not what was stored."""
+    `same_claim` is what the caller asked for, not what was stored, and so is `ingested`, the
+    visibility of an ingest and None for any other operation."""
     a, b = before.s, after.s
     if a.beliefs:
         fixed = [(x.owner, x.visibility, x.method, x.confidence) for x in a.beliefs]
         confident = any(x.confidence is not None for x in a.beliefs)
         record("H0", confident, fixed == [(x.owner, x.visibility, x.method, x.confidence)
                                           for x in b.beliefs[:len(a.beliefs)]])
+    record("H0", False, a.observations == b.observations[:len(a.observations)])
 
     withdrew = len(b.withdrawals) > len(a.withdrawals)
     if b != a._replace(observations=b.observations):
@@ -1033,6 +1071,13 @@ def check_transition(before, after, run, same_claim, record):
     for new in b.beliefs[len(a.beliefs):]:
         if new.writer_class == AGENT and new.method == TOOL:
             record("N8", True, any(b.observations[o].outcome == OK for o in new.receipts))
+        cited = [b.beliefs[x] for x in new.sources] + [b.observations[o] for o in new.receipts]
+        record("N11", bool(cited), all(visible(item, run.actor) for item in cited))
+
+    if ingested is not None:
+        wrote = b.beliefs[len(a.beliefs):] + b.observations[len(a.observations):]
+        record("N12", True, b.beliefs[-1].method == LLM
+               and all(item.visibility == ingested for item in wrote))
 
     for w in b.withdrawals[len(a.withdrawals):]:
         for e in b.endings + b.rests_on + b.contradictions:
@@ -1070,6 +1115,9 @@ def operations(s, slots):
                 yield run, assert_belief, (new._replace(window=(0, 2)),), {}
             yield run, assert_belief, (
                 New(methods[0], TEAM, confidence=50, extension_edge=True),), {}
+            if len(s.observations) < 2:
+                for visibility in (TEAM, PRIVATE):
+                    yield run, ingest, (visibility,), {}
         for b in ids:
             for effective_at in (None, *PROBES):
                 yield run, end, (b,), {"effective_at": effective_at}
@@ -1147,7 +1195,8 @@ def expand(job):
                 if not passed and name not in failures:
                     failures[name] = trace + (describe((run, function, args, kwargs)),)
 
-            check_transition(before, Reads(t), run, kwargs.get("same_claim", False), record)
+            ingested = args[0] if function is ingest else None
+            check_transition(before, Reads(t), run, kwargs.get("same_claim", False), ingested, record)
             key = hash(t) if last else t
             if key not in reached:
                 reached[key] = None if last else trace + (describe((run, function, args, kwargs)),)
@@ -1294,6 +1343,15 @@ MUTATIONS = (
     ("N8", "any cited observation promotes",
      "        promoted = any(s.observations[o].outcome == OK for o in new.receipts)",
      "        promoted = bool(new.receipts)"),
+    ("N11", "a hidden episode or observation can be cited",
+     "0 <= o < len(s.observations) and visible(s.observations[o], run.actor)",
+     "0 <= o < len(s.observations)"),
+    ("N12", "a candidate a human ingests is external-tool",
+     "    new = New(LLM if run.actor_class == HUMAN else None,",
+     "    new = New(TOOL if run.actor_class == HUMAN else None,"),
+    ("N12", "the episodes of an ingest are team whatever was asked",
+     "(Observation(run.actor, None, visibility),) * episodes",
+     "(Observation(run.actor, None, TEAM),) * episodes"),
     ("N9", "holds ignores withdrawals",
      "        e.effective is not None and t < e.effective for e in endings_in_force(s, b))\n\n\ndef held(",
      "        e.effective is not None and t < e.effective for e in s.endings if e.ended == b)\n\n\ndef held("),

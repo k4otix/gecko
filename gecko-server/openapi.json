@@ -1360,6 +1360,136 @@
         ],
         "type": "object"
       },
+      "CandidateBody": {
+        "additionalProperties": false,
+        "description": "One belief drawn from the messages of an ingest. A model drew it, whoever sends it, so its\nmethod is `llm-synthesis` and none is named.",
+        "properties": {
+          "confidence": {
+            "description": "How sure the writer is, from 0 to below 1.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "from": {
+            "description": "The places in `messages`, from 0, of those that say it: 1 to 20, each named once.",
+            "items": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "text": {
+            "description": "The belief.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text",
+          "from"
+        ],
+        "type": "object"
+      },
+      "CandidateResult": {
+        "description": "What became of one candidate of an `ingest`.",
+        "oneOf": [
+          {
+            "description": "It was written.",
+            "properties": {
+              "id": {
+                "description": "The new belief.",
+                "type": "string"
+              },
+              "outcome": {
+                "const": "written",
+                "type": "string"
+              },
+              "related": {
+                "description": "The beliefs that hold and are most like it, the most similar first. They may agree\nwith it, contradict it or neither. `null` when it was compared with nothing: there is\nno semantic index, or the text could not be embedded.",
+                "items": {
+                  "$ref": "#/components/schemas/RelatedBelief"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "sources": {
+                "description": "The episodes of the messages it cites, in the order it named them.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "outcome",
+              "id",
+              "sources",
+              "related"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Nothing was written, because of beliefs nearly the same in text: those that hold and,\nfor an agent, those that a person retracted. They may say the same or the opposite.",
+            "properties": {
+              "near_duplicates": {
+                "description": "Those beliefs, the most similar first.",
+                "items": {
+                  "$ref": "#/components/schemas/SimilarBelief"
+                },
+                "type": "array"
+              },
+              "near_duplicates_more": {
+                "description": "Whether there are more than the ones listed.",
+                "type": "boolean"
+              },
+              "outcome": {
+                "const": "similar",
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcome",
+              "near_duplicates",
+              "near_duplicates_more"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "It failed, and ended the call. The candidates before it are as they say. Unless `error`\nsays that nothing was written, it may have been.",
+            "properties": {
+              "error": {
+                "$ref": "#/components/schemas/ErrorEnvelope"
+              },
+              "outcome": {
+                "const": "failed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcome",
+              "error"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The call had ended before its turn, and nothing of it was written.",
+            "properties": {
+              "outcome": {
+                "const": "not-tried",
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "CellStatus": {
         "description": "A cell's detection status.",
         "oneOf": [
@@ -4049,6 +4179,81 @@
         ],
         "type": "object"
       },
+      "IngestBody": {
+        "additionalProperties": false,
+        "description": "Messages, and the beliefs drawn from them.",
+        "properties": {
+          "candidates": {
+            "description": "The beliefs drawn from them: 1 to 20.",
+            "items": {
+              "$ref": "#/components/schemas/CandidateBody"
+            },
+            "type": "array"
+          },
+          "messages": {
+            "description": "What was said: 1 to 100 messages. Only those a written belief cites are stored.",
+            "items": {
+              "$ref": "#/components/schemas/MessageBody"
+            },
+            "type": "array"
+          },
+          "visibility": {
+            "description": "Who may see the beliefs and the messages they cite; private when absent.",
+            "enum": [
+              "private",
+              "team",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "messages",
+          "candidates"
+        ],
+        "type": "object"
+      },
+      "IngestOutcome": {
+        "description": "What an `ingest` did.",
+        "properties": {
+          "actor": {
+            "description": "The actor the write ran as.",
+            "type": "string"
+          },
+          "database": {
+            "description": "The database written.",
+            "type": "string"
+          },
+          "results": {
+            "description": "What became of each candidate, in the order given.",
+            "items": {
+              "$ref": "#/components/schemas/CandidateResult"
+            },
+            "type": "array"
+          },
+          "run_id": {
+            "description": "The run the write is stamped with.",
+            "type": "string"
+          },
+          "uncited_messages": {
+            "description": "How many messages no candidate names. They are not stored.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "run_id",
+          "uncited_messages",
+          "results"
+        ],
+        "type": "object"
+      },
       "IntervalView": {
         "description": "A window of world time, and the stretch of recorded time over which it was the belief's.",
         "properties": {
@@ -5187,6 +5392,35 @@
           "unassessed",
           "undetected",
           "claims_on_retired_techniques"
+        ],
+        "type": "object"
+      },
+      "MessageBody": {
+        "additionalProperties": false,
+        "description": "One message.",
+        "properties": {
+          "at": {
+            "description": "When it was said, RFC 3339; the time of the request when absent.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "author": {
+            "description": "Who said it, on one line.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "description": "What was said, stored word for word.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
         ],
         "type": "object"
       },
@@ -6799,6 +7033,28 @@
             "type": "string"
           }
         ]
+      },
+      "RelatedBelief": {
+        "description": "A belief that holds, that the actor can see and that is like a new one.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "similarity": {
+            "description": "The cosine similarity of the two texts' embeddings.",
+            "format": "double",
+            "type": "number"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "text",
+          "similarity"
+        ],
+        "type": "object"
       },
       "RemovedBelief": {
         "description": "A belief that held at `from` but not at `to`.",
@@ -8954,6 +9210,40 @@
           "NOT_CANCELLABLE"
         ],
         "type": "string"
+      },
+      "SimilarBelief": {
+        "description": "A belief nearly the same in text as a candidate.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "retracted": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RetractionView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How a person ended it as never having held; `null` for a belief that holds."
+          },
+          "similarity": {
+            "description": "The cosine similarity of the two texts' embeddings.",
+            "format": "double",
+            "type": "number"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "text",
+          "similarity",
+          "retracted"
+        ],
+        "type": "object"
       },
       "SourceRecommendationOutcome": {
         "description": "The log sources to add to unblind claims, in one database.",
@@ -15461,6 +15751,137 @@
           }
         },
         "summary": "Record an episode",
+        "tags": [
+          "memory"
+        ]
+      }
+    },
+    "/api/v1/db/{db}/memory/ingest": {
+      "post": {
+        "operationId": "ingest",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IngestBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IngestOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT, INVALID_JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFLICT, LEDGER_CONTENDED, SCHEMA_MISSING"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Write the beliefs drawn from messages, each with the messages it cites, unless there are beliefs nearly the same in text",
         "tags": [
           "memory"
         ]
