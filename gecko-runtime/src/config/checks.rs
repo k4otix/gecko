@@ -16,6 +16,10 @@ pub const MAX_CHECK_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CheckConfig {
+    /// What the check is for, in the owner's words. The API shows it, and shows nothing
+    /// else of the table but the name and `timeout_secs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// The program and its arguments, passed on as they are: no shell reads them.
     ///
     /// A program given with a `/` is a path, relative to `cwd`. A bare name is looked up
@@ -58,6 +62,20 @@ impl CheckConfig {
             let message = format!("{field} {problem}");
             Err(RuntimeError::config_message(Some(&field), message))
         };
+        if name.trim().is_empty() {
+            let message = "check: a check's name must not be blank";
+            return Err(RuntimeError::config_message(
+                Some("check"),
+                message.to_string(),
+            ));
+        }
+        if self
+            .description
+            .as_ref()
+            .is_some_and(|d| d.trim().is_empty())
+        {
+            return refuse("description", "must not be blank; leave it out instead");
+        }
         if self.command.first().is_none_or(String::is_empty) {
             return refuse("command", "must start with a program");
         }
@@ -93,13 +111,14 @@ mod tests {
     fn a_check_table_is_read_with_its_defaults() {
         let cfg = parse(
             "[check.unit]\ncommand = [\"cargo\", \"test\"]\ncwd = \"/src\"\n\
-             [check.lint]\ncommand = [\"lint\"]\ncwd = \"/\"\ntimeout_secs = 5\n\
+             [check.lint]\ndescription = \"No warnings\"\ncommand = [\"lint\"]\ncwd = \"/\"\ntimeout_secs = 5\n\
              env = [\"PATH\", \"HOME\"]\nmax_output_bytes = 0\n",
         )
         .unwrap();
         assert_eq!(
             cfg.checks["unit"],
             CheckConfig {
+                description: None,
                 command: vec!["cargo".into(), "test".into()],
                 cwd: "/src".into(),
                 timeout_secs: 300,
@@ -110,6 +129,7 @@ mod tests {
         assert_eq!(
             cfg.checks["lint"],
             CheckConfig {
+                description: Some("No warnings".into()),
                 command: vec!["lint".into()],
                 cwd: "/".into(),
                 timeout_secs: 5,
@@ -128,6 +148,10 @@ mod tests {
             ("command = [\"\", \"x\"]\ncwd = \"/\"", "command"),
             ("command = [\"x\"]\ncwd = \"here\"", "cwd"),
             (
+                "command = [\"x\"]\ncwd = \"/\"\ndescription = \" \"",
+                "description",
+            ),
+            (
                 "command = [\"x\"]\ncwd = \"/\"\ntimeout_secs = 0",
                 "timeout_secs",
             ),
@@ -143,6 +167,21 @@ mod tests {
                     field: Some(named), ..
                 }) => assert_eq!(named, format!("check.unit.{field}"), "{keys}"),
                 other => panic!("expected a Config error for {keys}, got {other:?}"),
+            }
+        }
+    }
+
+    /// catches: a check listed under a name that no request can ask for.
+    #[test]
+    fn a_blank_check_name_is_refused() {
+        for name in ["", " "] {
+            match parse(&format!(
+                "[check.\"{name}\"]\ncommand = [\"x\"]\ncwd = \"/\"\n"
+            )) {
+                Err(RuntimeError::Config {
+                    field: Some(named), ..
+                }) => assert_eq!(named, "check"),
+                other => panic!("expected a Config error for `{name}`, got {other:?}"),
             }
         }
     }

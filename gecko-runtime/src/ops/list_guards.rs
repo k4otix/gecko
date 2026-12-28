@@ -22,6 +22,9 @@ pub(crate) fn stale_guard(stale: bool) -> String {
     }
 }
 
+/// The longest text, `q` or a `prefix`, that a list filters by, in chars.
+pub const MAX_LIST_FILTER_LEN: usize = 256;
+
 /// The smallest string greater than every string starting with `prefix`, or `None`
 /// when `prefix` is only `char::MAX`.
 pub(crate) fn prefix_end(prefix: &str) -> Option<String> {

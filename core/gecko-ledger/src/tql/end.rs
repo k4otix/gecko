@@ -27,7 +27,7 @@ pub(crate) fn beliefs_read(actor: &ActorId, ids: &[MemId]) -> Read {
       $e isa ending, links (ended: $b), has edge-id $edge;
       not {{ withdrawal (withdrawn: $e); }};
     fetch {{
-      \"edge\": $edge,
+      \"edge\": $edge, \"effective\": $e.effective-at,
       \"replaced\": [ match $e links (successor: $r); fetch {{ \"since\": $r.created-at }}; ],
       \"successor\": [
         match $e links (successor: $s); $s has concept-id $sc;

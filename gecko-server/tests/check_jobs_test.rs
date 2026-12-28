@@ -377,3 +377,37 @@ async fn observations_are_their_owners() {
     assert!(out.get("output_tail").is_none(), "{out}");
     assert!(!out.to_string().contains(PRINTED), "{out}");
 }
+
+/// The body of `GET /checks` over the config `toml`.
+async fn listed(toml: &str) -> Value {
+    let cfg = GeckoConfig::parse(toml, "gecko.toml".as_ref()).expect("a config");
+    let state = state_with(
+        GeckoRuntime::new(cfg, common::conn()),
+        ServerConfig::default(),
+    );
+    let (status, body) = send(state, Method::GET, "/api/v1/checks", None).await;
+    assert_eq!(status, 200, "{body}");
+    body
+}
+
+/// catches: a check that can be run and is not listed, a client told nothing where the owner
+/// wrote no description, and a secret in a command, a directory or a variable's name shown to
+/// every client of the API.
+#[tokio::test]
+async fn the_configured_checks_are_listed_without_what_they_run() {
+    assert_eq!(listed("").await, json!({ "checks": [] }));
+    let body = listed(
+        "[check.unit]\ncommand = [\"/opt/hush-a\", \"--token=hush-b\"]\ncwd = \"/hush-c\"\n\
+         env = [\"HUSH-D\"]\nmax_output_bytes = 4711\n\
+         [check.lint]\ndescription = \"No warnings\"\ncommand = [\"lint\"]\ncwd = \"/\"\n\
+         timeout_secs = 5\n",
+    )
+    .await;
+    assert_eq!(
+        body,
+        json!({ "checks": [
+            { "name": "lint", "description": "No warnings", "timeout_secs": 5 },
+            { "name": "unit", "description": null, "timeout_secs": 300 },
+        ] })
+    );
+}

@@ -16,7 +16,7 @@ use crate::Database;
 use crate::error::RuntimeError;
 use crate::ops::knowledge::{datetime, optional_str};
 use crate::ops::list_guards::{
-    okf_status_guard, prefix_end, prefix_guard, stale_guard, text_guard,
+    MAX_LIST_FILTER_LEN, okf_status_guard, prefix_end, prefix_guard, stale_guard, text_guard,
 };
 use crate::ops::query::{document_json, drain_limited};
 use crate::ops::run::stored_timeout;
@@ -29,8 +29,6 @@ const PLAYBOOK: &str = "playbook";
 pub const DEFAULT_PLAYBOOK_PAGE: usize = 50;
 /// The most playbooks one page lists.
 pub const MAX_PLAYBOOK_PAGE: usize = 200;
-/// The longest `prefix` or `q` a playbook list takes, in chars.
-pub const MAX_PLAYBOOK_FILTER_LEN: usize = 256;
 
 /// A TypeQL `like` pattern matching a `code-block` with at least one character
 /// that `str::trim` keeps: what makes a stored program runnable.
@@ -412,7 +410,7 @@ impl Database {
         }
         for (field, value) in [("prefix", &opts.prefix), ("q", &opts.q)] {
             if let Some(value) = value {
-                at_most(field, value.chars().count(), MAX_PLAYBOOK_FILTER_LEN)?;
+                at_most(field, value.chars().count(), MAX_LIST_FILTER_LEN)?;
             }
         }
         let limit = opts.limit.map_or(DEFAULT_PLAYBOOK_PAGE, NonZeroUsize::get);
@@ -787,7 +785,7 @@ mod tests {
         let set_prefix: fn(&mut PlaybookListOpts, String) = |o, v| o.prefix = Some(v);
         let set_q: fn(&mut PlaybookListOpts, String) = |o, v| o.q = Some(v);
         let set_status: fn(&mut PlaybookListOpts, String) = |o, v| o.okf_status = Some(v);
-        let over = "x".repeat(MAX_PLAYBOOK_FILTER_LEN + 1);
+        let over = "x".repeat(MAX_LIST_FILTER_LEN + 1);
         for (name, set) in [("prefix", set_prefix), ("q", set_q)] {
             assert_eq!(field(db.playbook_list(with(set, " ".into())).await), name);
             assert_eq!(field(db.playbook_list(with(set, over.clone())).await), name);
@@ -796,7 +794,7 @@ mod tests {
             field(db.playbook_list(with(set_status, String::new())).await),
             "okf_status"
         );
-        let at_cap = "é".repeat(MAX_PLAYBOOK_FILTER_LEN);
+        let at_cap = "é".repeat(MAX_LIST_FILTER_LEN);
         let err = db.playbook_list(with(set_q, at_cap)).await.unwrap_err();
         assert_eq!(
             err.to_envelope().code,

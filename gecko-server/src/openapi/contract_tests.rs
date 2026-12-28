@@ -69,7 +69,7 @@ use serde_json::{Value, json};
 use crate::error::{ApiError, ApiErrorBody, ApiErrorDetail, ServerErrorCode};
 use crate::jobs::{JobEvent, JobFrame, JobId, JobKind, JobRecord, JobResult, JobState, JobStatus};
 use crate::locks::{Conflict, HoldKind, Holder};
-use crate::routes::check::CheckBody;
+use crate::routes::check::{CheckBody, CheckList, ConfiguredCheck};
 use crate::routes::cyber::{ClaimBody, DispositionBody, PromoteClaimBody, ReviseDispositionBody};
 use crate::routes::jobs::JobList;
 use crate::routes::memory_read::RecallBody;
@@ -2186,6 +2186,20 @@ fn fixtures() -> Vec<(&'static str, Value)> {
             }),
         );
     }
+    let configured = |name: &str, description: Option<&str>| ConfiguredCheck {
+        name: name.into(),
+        description: description.map(Into::into),
+        timeout_secs: 300,
+    };
+    for description in [None, Some("No warnings")] {
+        add("ConfiguredCheck", v(configured("lint", description)));
+    }
+    add(
+        "CheckList",
+        v(CheckList {
+            checks: vec![configured("lint", None)],
+        }),
+    );
     for status in [Status::Ok, Status::Warn, Status::Fail] {
         add("Status", v(status));
     }
@@ -3799,6 +3813,7 @@ fn required_fields_match_the_wire() {
         "ConceptDetail",
         "Citation",
         "LinkedBelief",
+        "ConfiguredCheck",
     ] {
         let values: Vec<&Value> = fixtures
             .iter()

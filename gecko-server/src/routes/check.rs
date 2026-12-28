@@ -1,14 +1,14 @@
-//! The check route: a command the owner configured, run as a job that records its
-//! receipt while holding its database shared.
+//! The check routes: the checks the owner configured, and one of them run as a job that
+//! records its receipt while holding its database shared.
 
 use axum::extract::State;
 use gecko_runtime::{CheckExit, MemSession, ProvenanceSource, RuntimeError};
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::db::WriteDb;
 use crate::error::ApiError;
-use crate::extract::ApiJson;
+use crate::extract::{ApiJson, ApiResult};
 use crate::jobs::{
     Accepted, JobContext, JobExit, JobId, JobKind, JobPlan, JobRecord, JobResult,
     start_cancellable_job,
@@ -44,9 +44,37 @@ pub struct CheckBody {
     pub name: String,
 }
 
-/// Adds the check route to `r`.
+/// The checks a request may name.
+#[derive(Serialize, JsonSchema)]
+pub struct CheckList {
+    /// By name. The same for every database.
+    pub checks: Vec<ConfiguredCheck>,
+}
+
+/// One check of `gecko.toml`: its name and what its owner says of it. Never its command,
+/// directory or environment, which may hold a secret.
+#[derive(Serialize, JsonSchema)]
+pub struct ConfiguredCheck {
+    pub name: String,
+    /// What it is for, as its owner describes it; `null` when they do not.
+    pub description: Option<String>,
+    /// How long it may run before it is stopped.
+    pub timeout_secs: u64,
+}
+
+/// Adds the check routes to `r`.
 pub fn routes(r: ApiRouter) -> ApiRouter {
-    r.post(
+    r.get(
+        "/api/v1/checks",
+        Op {
+            id: "listChecks",
+            summary: "The configured checks, by name, without what they run; needs no TypeDB",
+            tag: TAG,
+            errors: &[],
+        },
+        list,
+    )
+    .post(
         "/api/v1/db/{db}/check",
         Op {
             id: "runCheck",
@@ -58,6 +86,20 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         },
         check,
     )
+}
+
+async fn list(State(state): State<AppState>) -> ApiResult<CheckList> {
+    let checks = &state.rt.config().checks;
+    Ok(ApiJson(CheckList {
+        checks: checks
+            .iter()
+            .map(|(name, check)| ConfiguredCheck {
+                name: name.clone(),
+                description: check.description.clone(),
+                timeout_secs: check.timeout_secs,
+            })
+            .collect(),
+    }))
 }
 
 /// A check's work: runs `name` until it ends or the job is cancelled. The job keeps the

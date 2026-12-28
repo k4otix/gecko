@@ -121,6 +121,7 @@ pub use ops::lifecycle::{
     DatabasesOutcome, DownReport, DownStatus, DropOutcome, InitOutcome, ModelFetchOutcome,
     ModelFetchStatus, SchemaInitOutcome, UpReport, UpStatus, bundle_name, init_config,
 };
+pub use ops::list_guards::MAX_LIST_FILTER_LEN;
 pub use ops::memory::{
     AssertOpts, AssertOutcome, BeliefDraft, ContestOpts, ContestOutcome, EndOpts, EndOutcome,
     EndedSuccessor, NearDuplicateRow, ObserveOpts, ObserveOutcome, Replaced, RestsOnEdge,
@@ -134,8 +135,8 @@ pub use ops::observations::{
 #[doc(hidden)]
 pub use ops::playbooks::NON_BLANK;
 pub use ops::playbooks::{
-    DEFAULT_PLAYBOOK_PAGE, MAX_PLAYBOOK_FILTER_LEN, MAX_PLAYBOOK_PAGE, PlaybookDetail,
-    PlaybookLifecycle, PlaybookListOpts, PlaybookListOutcome, PlaybookSummary, PlaybookTimeout,
+    DEFAULT_PLAYBOOK_PAGE, MAX_PLAYBOOK_PAGE, PlaybookDetail, PlaybookLifecycle, PlaybookListOpts,
+    PlaybookListOutcome, PlaybookSummary, PlaybookTimeout,
 };
 pub use ops::query::{
     ConceptValue, DEFAULT_QUERY_LIMIT, QueryOpts, QueryOutcome, QueryPayload, QueryStreamItem,
@@ -662,8 +663,8 @@ fn named_field(message: &str) -> Option<&str> {
 /// The entity type of the ledger's head.
 const LEDGER_HEAD: &str = "ledger-head";
 
-/// The error for a `database` with no ledger, a new one and one that holds the earlier memory
-/// alike.
+/// The error for a `database` with no ledger, from a caller that cannot tell a new one from
+/// one that holds the memory of an earlier version.
 pub(crate) fn ledger_missing(database: &str, context: Option<&str>) -> RuntimeError {
     let message = format!(
         "database `{database}` holds no memory ledger; run `gecko schema-init --database \
@@ -673,10 +674,24 @@ pub(crate) fn ledger_missing(database: &str, context: Option<&str>) -> RuntimeEr
     RuntimeError::SchemaMissing {
         database: database.to_string(),
         label: Some(LEDGER_HEAD.to_string()),
+        earlier_memory: false,
         message: match context {
             Some(context) => format!("{context}: {message}"),
             None => message,
         },
+    }
+}
+
+/// The refusal to apply a schema over the memory of an earlier version, which `database` holds.
+pub(crate) fn earlier_memory_kept(database: &str) -> RuntimeError {
+    RuntimeError::SchemaMissing {
+        database: database.to_string(),
+        label: Some(LEDGER_HEAD.to_string()),
+        earlier_memory: true,
+        message: format!(
+            "database `{database}` holds the memory of an earlier version, and nothing was \
+             applied to it; move its memory into a new database with `gecko-ledger-import`"
+        ),
     }
 }
 
@@ -698,6 +713,7 @@ fn schema_missing(
     RuntimeError::SchemaMissing {
         database: database.to_string(),
         label,
+        earlier_memory: false,
         message: match context {
             Some(context) => format!("{context}: {message}"),
             None => message,
@@ -1316,11 +1332,12 @@ pub(crate) mod tests {
         let refused = EpistemicError::Refused {
             field: "id",
             message: "it was retracted".into(),
-            ended: Some(EndedBelief {
+            ended: Some(Box::new(EndedBelief {
                 id: MemId::new("x"),
                 state: EndedState::Retracted,
                 edge: Some(gecko_extension_api::EdgeId("e".into())),
-            }),
+                effective_at: None,
+            })),
         };
         let env = rt
             .inner

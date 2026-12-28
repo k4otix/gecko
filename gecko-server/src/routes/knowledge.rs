@@ -28,6 +28,9 @@ pub struct ConceptListQuery {
     pub concept_type: Option<String>,
     /// Only the concepts with this tag, exactly; must not be blank.
     pub tag: Option<String>,
+    /// Only the concepts whose concept id, title or description contains this,
+    /// ignoring case; at most 256 chars. Must not be blank.
+    pub q: Option<String>,
     /// Only the concepts with this trust tier; `unverified` also matches a concept
     /// with none, since absence means unverified.
     pub trust_tier: Option<TrustTierFilter>,
@@ -105,6 +108,7 @@ async fn concepts(
         bundle: q.bundle,
         concept_type: q.concept_type,
         tag: q.tag,
+        q: q.q,
         trust_tier: q.trust_tier,
         okf_status: q.okf_status,
         stale: q.stale,

@@ -140,13 +140,15 @@ async fn an_end_is_refused_by_the_first_check_it_fails() {
             max_tier: Some(Tier::Llm),
             ..request
         };
-        let ended = |id, edge: &str, state| {
+        let ended_at = |id, edge: &str, state, effective_at: Option<&str>| {
             Refusal::Ended(EndedBelief {
                 id: mem(id),
                 state,
                 edge: Some(edge.into()),
+                effective_at: effective_at.map(at),
             })
         };
+        let ended = |id, edge, state| ended_at(id, edge, state, None);
         let retracted = || ended("retracted", "e1", EndedState::Retracted);
         let superseded = |successor| EndedState::Superseded { successor };
         let (feb10, feb20) = ("2026-02-10T00:00:00Z", "2026-02-20T00:00:00Z");
@@ -237,7 +239,12 @@ async fn an_end_is_refused_by_the_first_check_it_fails() {
                 "8 scheduled",
                 &human,
                 retraction("scheduled"),
-                ended("scheduled", "e4", EndedState::Retracted),
+                ended_at(
+                    "scheduled",
+                    "e4",
+                    EndedState::Retracted,
+                    Some("2099-01-01T00:00:00Z"),
+                ),
             ),
             (
                 "9 before the window",
@@ -840,6 +847,77 @@ async fn an_ended_belief_keeps_its_embedding_only_while_one_is_of_use() {
     .await;
 }
 
+/// catches: an ending to come told as if it had happened, one that takes effect at this very
+/// instant told as still to come, and a hidden successor named with its time.
+#[tokio::test]
+async fn a_refusal_says_whether_the_ending_has_taken_effect() {
+    with_ledger(async |db| {
+        let (past, now, to_come) = (
+            "2026-01-15T00:00:00Z",
+            RUN_TIME,
+            "2099-01-01T00:00:00Z",
+        );
+        let stated = |id| {
+            Row::Belief(Belief {
+                id,
+                ..Belief::default()
+            })
+        };
+        let hidden = Row::Belief(Belief {
+            id: "hidden",
+            visibility: Audience::Private,
+            ..Belief::default()
+        });
+        db.seed(&["never", "past", "now", "ends", "replaced", "unseen", "new"].map(stated))
+            .await;
+        db.seed(&[hidden]).await;
+        let ending = |edge, ended, successor, effective_at: Option<&str>| Row::Ending {
+            edge,
+            by: by("b"),
+            ended,
+            successor,
+            effective_at: effective_at.map(at),
+            same_claim: false,
+        };
+        db.seed(&[
+            ending("e1", "never", None, None),
+            ending("e2", "past", None, Some(past)),
+            ending("e3", "now", None, Some(now)),
+            ending("e4", "ends", None, Some(to_come)),
+            ending("e5", "replaced", Some("new"), Some(to_come)),
+            ending("e6", "unseen", Some("hidden"), Some(to_come)),
+        ])
+        .await;
+        let time = at(to_come).to_rfc3339();
+        for (id, says) in [
+            ("never", "`never` was retracted, by the ending `e1`".to_string()),
+            ("past", "`past` was retracted, by the ending `e2`".to_string()),
+            ("now", "`now` was retracted, by the ending `e3`".to_string()),
+            (
+                "ends",
+                format!("`ends` is already set to end at {time}, by the ending `e4`"),
+            ),
+            (
+                "replaced",
+                format!(
+                    "`replaced` is already set to be superseded by `new` at {time}, by the ending `e5`"
+                ),
+            ),
+            (
+                "unseen",
+                format!("`unseen` is already set to be superseded at {time}, by the ending `e6`"),
+            ),
+        ] {
+            let err = db.ledger().end(&human("a"), retraction(id)).await.unwrap_err();
+            let EpistemicError::Refused { message, .. } = &err else {
+                panic!("{id}: {err:?}");
+            };
+            assert_eq!(*message, format!("{says}; nothing was written"), "{id}");
+        }
+    })
+    .await;
+}
+
 /// catches: a precondition read outside the snapshot the head came from: the belief is
 /// ended by another process after the checks, and would get a second ending.
 #[tokio::test]
@@ -865,6 +943,7 @@ async fn an_ending_that_got_there_first_refuses_the_second() {
             id: mem("old"),
             state: EndedState::Retracted,
             edge: Some(EdgeId::new(first["edge"].as_str().unwrap())),
+            effective_at: None,
         })
         .assert_is("the second", &err);
         assert_eq!(

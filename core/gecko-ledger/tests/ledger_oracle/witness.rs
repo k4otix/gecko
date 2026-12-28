@@ -252,6 +252,7 @@ fn a_scheduled_end_is_amended_by_withdrawing_it() {
         edge: first.edge.clone(),
         superseded: false,
         successor: None,
+        effective: Some(at(5)),
     };
     let expected = Kind::Refused {
         field: "id",
@@ -864,6 +865,7 @@ fn a_refused_end_hides_a_private_successor() {
             edge: ended.edge.clone(),
             superseded: true,
             successor,
+            effective: None,
         });
         assert_eq!(kind, Kind::Refused { field: "id", ended });
     }

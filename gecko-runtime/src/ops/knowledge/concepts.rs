@@ -13,7 +13,7 @@ use typedb_driver::concept::Value;
 use super::{datetime, optional_str, required};
 use crate::Database;
 use crate::error::RuntimeError;
-use crate::ops::list_guards::{okf_status_guard, stale_guard};
+use crate::ops::list_guards::{MAX_LIST_FILTER_LEN, okf_status_guard, stale_guard, text_guard};
 use crate::ops::playbooks::{
     NON_BLANK, bundle_guard, executable_guard, given_row, no_program_guard, sorted_list,
 };
@@ -58,6 +58,8 @@ pub struct ConceptListOpts {
     pub concept_type: Option<String>,
     /// Only the concepts with this tag, exactly.
     pub tag: Option<String>,
+    /// Only the concepts whose concept id, title or description contains this, ignoring case.
+    pub q: Option<String>,
     /// Only the concepts with this trust tier; `unverified` also matches one with none.
     pub trust_tier: Option<TrustTierFilter>,
     /// Only the concepts with this `okf-status`; `stable` also matches one with none.
@@ -149,6 +151,10 @@ fn list_filter(opts: ConceptListOpts, now: DateTime<Utc>) -> ListFilter {
     if let Some(tag) = opts.tag {
         bind("tag", tag);
         guards.push_str("not { not { $c has tag $tg; $tg == $tag; }; };\n");
+    }
+    if let Some(q) = opts.q {
+        bind("q", q);
+        guards.push_str(text_guard());
     }
     if let Some(tier) = opts.trust_tier {
         bind("tier", tier.as_str().to_string());
@@ -300,11 +306,15 @@ impl Database {
             ("bundle", &opts.bundle),
             ("type", &opts.concept_type),
             ("tag", &opts.tag),
+            ("q", &opts.q),
             ("okf_status", &opts.okf_status),
         ] {
             if let Some(value) = value {
                 non_blank(field, value)?;
             }
+        }
+        if let Some(q) = &opts.q {
+            at_most("q", q.chars().count(), MAX_LIST_FILTER_LEN)?;
         }
         let limit = opts.limit.map_or(DEFAULT_CONCEPT_PAGE, NonZeroUsize::get);
         at_most("limit", limit, MAX_CONCEPT_PAGE)?;
@@ -372,6 +382,7 @@ mod tests {
             bundle: Some("b".into()),
             concept_type: Some("t".into()),
             tag: Some("g".into()),
+            q: Some("needle".into()),
             okf_status: Some("draft".into()),
             trust_tier: Some(TrustTierFilter::MachineConfirmed),
             stale: Some(true),
@@ -381,12 +392,21 @@ mod tests {
         let vars: Vec<&str> = f.bindings.iter().map(|(v, _)| *v).collect();
         assert_eq!(
             vars,
-            ["cursor", "bundle", "ctype", "tag", "tier", "status", "now"]
+            [
+                "cursor", "bundle", "ctype", "tag", "q", "tier", "status", "now"
+            ]
         );
-        for value in ["\"b\"", "\"t\"", "\"g\"", "\"draft\"", "machine-confirmed"] {
+        for value in [
+            "\"b\"",
+            "\"t\"",
+            "\"g\"",
+            "needle",
+            "\"draft\"",
+            "machine-confirmed",
+        ] {
             assert!(!f.guards.contains(value), "inlined {value}: {}", f.guards);
         }
-        assert_eq!(f.guards.matches("not { not {").count(), 6, "{}", f.guards);
+        assert_eq!(f.guards.matches("not { not {").count(), 7, "{}", f.guards);
     }
 
     #[test]
@@ -512,6 +532,20 @@ mod tests {
                     ..ConceptListOpts::default()
                 },
                 "tag",
+            ),
+            (
+                ConceptListOpts {
+                    q: blank(),
+                    ..ConceptListOpts::default()
+                },
+                "q",
+            ),
+            (
+                ConceptListOpts {
+                    q: Some("x".repeat(MAX_LIST_FILTER_LEN + 1)),
+                    ..ConceptListOpts::default()
+                },
+                "q",
             ),
             (
                 ConceptListOpts {

@@ -169,6 +169,7 @@ async fn a_refused_extension_on_a_fresh_database_has_no_rebuild_hint() {
 
 /// catches: a schema applied over the memory of an earlier version, or a bundle written
 /// beside it, before anyone moved it: each entry must refuse and leave the database as it is.
+/// Also a refusal that sends the caller back to `schema-init`, which has just refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_database_of_the_earlier_memory_is_refused_untouched() {
     let (name, _cleanup) = earlier_memory("gecko_si_earlier").await;
@@ -198,10 +199,16 @@ async fn a_database_of_the_earlier_memory_is_refused_untouched() {
             .unwrap_or_else(|| panic!("{what} went through"))
             .to_envelope();
         assert_eq!(env.code, ErrorCode::SchemaMissing, "{what}: {env:?}");
-        assert_eq!(env.details.as_ref().unwrap()["database"], name.as_str());
-        for way in ["gecko schema-init", "gecko-ledger-import"] {
-            assert!(env.message.contains(way), "{what}: {}", env.message);
-        }
+        assert_eq!(
+            env.details,
+            Some(serde_json::json!({
+                "database": name, "label": "ledger-head", "earlier_memory": true
+            })),
+            "{what}"
+        );
+        let says = &env.message;
+        assert!(says.contains("gecko-ledger-import"), "{what}: {says}");
+        assert!(!says.contains("schema-init"), "{what}: {says}");
     }
     assert_eq!(schema_of(&name).await, before);
     assert_eq!(rows(&db, "match $b isa bundle;").await, 0);
@@ -337,11 +344,12 @@ async fn every_memory_operation_sends_a_database_of_the_earlier_memory_to_the_im
         let refused = refused.unwrap_or_else(|| panic!("{what} answered"));
         let env = refused.to_envelope();
         assert_eq!(env.code, ErrorCode::SchemaMissing, "{what}: {env:?}");
-        assert!(
-            env.message.contains("gecko-ledger-import"),
-            "{what}: {}",
-            env.message
-        );
+        for way in ["gecko schema-init", "gecko-ledger-import"] {
+            assert!(env.message.contains(way), "{what}: {}", env.message);
+        }
+        // Absent, not false: these do not tell the earlier memory from a new database.
+        let details = env.details.unwrap();
+        assert!(details.get("earlier_memory").is_none(), "{what}: {details}");
     }
     assert_eq!(schema_of(&name).await, before);
 }

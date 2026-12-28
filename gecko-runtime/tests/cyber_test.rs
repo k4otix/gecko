@@ -2797,6 +2797,38 @@ mod stix_reads {
         (out, start.elapsed())
     }
 
+    /// Opt-in: times a text search of the concept list over a full ATT&CK bundle
+    /// (`GECKO_ATTACK_BUNDLE`), for a common word, a rare one and one that nothing holds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concept_search_latency_on_a_full_bundle() {
+        let Ok(path) = std::env::var("GECKO_ATTACK_BUNDLE") else {
+            eprintln!("skipping: GECKO_ATTACK_BUNDLE is not set");
+            return;
+        };
+        let name = unique("gecko_kn_search_full");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        db.schema_init(None).await.expect("schema with cyber");
+        db.sync_stix(Path::new(&path), None)
+            .await
+            .expect("sync ATT&CK");
+        for q in ["the", "rundll32", "zzqqxx"] {
+            for round in 1..=3 {
+                let opts = gecko_runtime::ConceptListOpts {
+                    q: Some(q.into()),
+                    ..Default::default()
+                };
+                let (out, time) = timed(db.concept_list(opts)).await;
+                let out = out.expect("a search");
+                eprintln!(
+                    "q={q} round {round}: {time:?} ({} rows, more {})",
+                    out.concepts.len(),
+                    out.has_more
+                );
+            }
+        }
+    }
+
     /// Opt-in: times the catalog over a full ATT&CK bundle (`GECKO_ATTACK_BUNDLE`) with no
     /// filter and with a query, after 50 techniques are claimed.
     #[tokio::test(flavor = "multi_thread")]

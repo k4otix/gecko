@@ -221,7 +221,7 @@ pub(crate) async fn apply_all_schemas(
         .await
         .map_err(|e| RuntimeError::from_db(e, &address, Some("Failed to apply core schema")))?;
     if holds_earlier_memory(&current) {
-        return Err(crate::ledger_missing(db.database(), None));
+        return Err(crate::earlier_memory_kept(db.database()));
     }
     let ext_hint = gecko_engine::db::required::defines_entity(&current, "concept")
         .then(|| stale_schema_hint(db.database()));

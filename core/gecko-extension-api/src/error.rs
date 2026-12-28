@@ -48,7 +48,7 @@ pub enum EpistemicError {
     Refused {
         field: &'static str,
         message: String,
-        ended: Option<EndedBelief>,
+        ended: Option<Box<EndedBelief>>,
     },
 
     /// Invariant 7: the caller lacks the authority for the write, as when an agent ends a
@@ -109,13 +109,16 @@ impl MissingIds {
     }
 }
 
-/// A belief that is not current, and how it ended.
+/// A belief that has an ending, and how it ends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndedBelief {
     pub id: MemId,
     pub state: EndedState,
     /// The ending by which it stopped, the one to withdraw to undo it.
     pub edge: Option<EdgeId>,
+    /// When the ending takes effect, which may be still to come. `None` when the belief never
+    /// held.
+    pub effective_at: Option<crate::DateTime>,
 }
 
 /// How a belief ended.

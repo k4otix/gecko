@@ -1074,12 +1074,12 @@ async fn a_refused_revision_names_the_ending_over_http() {
         (
             "claim/promote",
             promote(&claim),
-            json!({ "id": claim, "state": "retracted", "edge_id": claim_edge }),
+            json!({ "id": claim, "state": "retracted", "edge_id": claim_edge, "effective_at": to_come }),
         ),
         (
             "disposition/revise",
             revise,
-            json!({ "id": verdict, "state": "retracted", "edge_id": verdict_edge }),
+            json!({ "id": verdict, "state": "retracted", "edge_id": verdict_edge, "effective_at": to_come }),
         ),
         (
             "claim/promote",
