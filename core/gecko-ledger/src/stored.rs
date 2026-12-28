@@ -4,7 +4,9 @@
 use std::collections::BTreeSet;
 
 use gecko_extension_api::ledger::{Audience, Method};
-use gecko_extension_api::{ActorId, EdgeId, EpistemicError, GraphReader, MemId, RunContext};
+use gecko_extension_api::{
+    ActorId, DateTime, EdgeId, EpistemicError, GraphReader, MemId, RunContext,
+};
 use serde_json::Value;
 
 use crate::draft::Window;
@@ -34,6 +36,8 @@ pub(crate) struct EndingInForce {
     pub(crate) replaced: bool,
     /// The successor it names, when the caller can see it.
     pub(crate) successor: Option<MemId>,
+    /// When it takes effect; `None` when the belief never held.
+    pub(crate) effective_at: Option<DateTime>,
 }
 
 /// Reads those of the beliefs `ids`, all distinct, that `actor` can see, in no order.
@@ -87,6 +91,7 @@ impl EndingInForce {
                 .first()
                 .map(|successor| row::string(successor, "id").map(MemId::from))
                 .transpose()?,
+            effective_at: row::optional(doc, "effective", row::datetime)?,
         })
     }
 }

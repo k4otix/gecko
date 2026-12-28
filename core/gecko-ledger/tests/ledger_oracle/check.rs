@@ -167,6 +167,7 @@ fn is_refusal(live: &Live, taken: &Taken, refusal: &Refusal, err: &EpistemicErro
                         EndedState::Retracted
                     },
                     edge: Some(ids.store(&how.edge).0.into()),
+                    effective_at: how.effective,
                 }
             });
             field == found && *stored == expected

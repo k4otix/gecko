@@ -140,6 +140,8 @@ pub struct HowEnded {
     pub superseded: bool,
     /// The successor, if the caller sees it.
     pub successor: Option<MemId>,
+    /// When it takes effect, unless the belief never held.
+    pub effective: Option<T>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -431,6 +433,7 @@ impl Model {
                     .successor
                     .filter(|s| self.sees_belief(step.run.actor, s))
                     .cloned(),
+                effective: ending.effective,
             };
             return Err(Refusal {
                 rule: Rule::OneEndingInForce,

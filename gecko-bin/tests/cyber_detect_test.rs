@@ -3238,6 +3238,7 @@ async fn a_revision_finds_only_a_visible_target_and_is_refused_by_its_ending() {
                 id: id.clone(),
                 state: EndedState::Retracted,
                 edge: Some(edge.clone()),
+                effective_at,
             };
             assert!(
                 matches!(refused, DetectError::Epistemic(EpistemicError::Refused {

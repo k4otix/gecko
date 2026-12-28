@@ -325,6 +325,7 @@ async fn a_replacement_ends_the_old_belief_in_the_same_batch() {
                 successor: Some(new),
             },
             edge: Some(ended.edge),
+            effective_at: None,
         })
         .assert_is("again", &err);
     })

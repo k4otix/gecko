@@ -226,7 +226,7 @@ Inputs: `id`; `successor`, an optional draft; `effective_at`; `same_claim`, defa
 | 5 | the belief is visible to the caller | `NotFound` `id` | not found |
 | 6 | an agent: its tier is within the cap | `EntrenchmentViolation` | above the agent cap |
 | 7 | its tier is at most `max_tier`, if given | `EntrenchmentViolation` | above the caller's cap |
-| 8 | it has no ending in force, scheduled ones included | `Refused` `id`, with `ended`: how it ended, the ending's edge id, and the successor if the caller sees it | one ending in force |
+| 8 | it has no ending in force, scheduled ones included | `Refused` `id`, with `ended`: how it ends, the ending's edge id, its effective time if it has one, and the successor if the caller sees it | one ending in force |
 | 9 | `effective_at` lies in `[valid_from, valid_to)` of the belief | `Refused` `effective_at` | effective time inside the window |
 | 10 | with a successor, B1 and B2 | as listed | |
 | 11 | the successor's tier is at least the belief's, for every actor | `EntrenchmentViolation` | tier never falls |

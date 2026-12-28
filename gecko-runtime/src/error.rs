@@ -230,11 +230,14 @@ pub enum RuntimeError {
     },
 
     /// The database's schema lacks a type the operation needs, or defines it other
-    /// than declared. `label` names the type when known.
+    /// than declared. `label` names the type when known. `earlier_memory` is true when the
+    /// database was found to hold the memory of an earlier version, and false when that is
+    /// not known.
     #[error("{message}")]
     SchemaMissing {
         database: String,
         label: Option<String>,
+        earlier_memory: bool,
         message: String,
     },
 
@@ -657,10 +660,12 @@ impl RuntimeError {
             E::SchemaMissing {
                 database,
                 label,
+                earlier_memory,
                 message,
             } => E::SchemaMissing {
                 database,
                 label,
+                earlier_memory,
                 message: wrap(message),
             },
             E::TypeDbUnreachable {
@@ -818,11 +823,17 @@ impl RuntimeError {
             ),
             RuntimeError::Schema { .. } => (ErrorCode::SchemaError, None, None),
             RuntimeError::SchemaMissing {
-                database, label, ..
+                database,
+                label,
+                earlier_memory,
+                ..
             } => {
                 let mut details = json!({ "database": database });
                 if let Some(label) = label {
                     details["label"] = json!(label);
+                }
+                if *earlier_memory {
+                    details["earlier_memory"] = json!(true);
                 }
                 (ErrorCode::SchemaMissing, None, Some(details))
             }
@@ -878,8 +889,9 @@ fn type_changes(ids: &[(String, String, String)]) -> Vec<Value> {
         .collect()
 }
 
-/// The details of a refusal over a belief that ended. `successor` is absent when there
-/// is none to show.
+/// The details of a refusal over a belief with an ending. `successor` is absent when there
+/// is none to show, and `effective_at`, which may be still to come, when the belief never
+/// held.
 fn ended_details(ended: &EndedBelief) -> Value {
     let (state, successor) = match &ended.state {
         EndedState::Retracted => (BeliefState::Retracted, None),
@@ -891,6 +903,9 @@ fn ended_details(ended: &EndedBelief) -> Value {
     }
     if let Some(edge) = &ended.edge {
         details["edge_id"] = json!(edge);
+    }
+    if let Some(effective_at) = ended.effective_at {
+        details["effective_at"] = json!(effective_at);
     }
     details
 }
@@ -915,6 +930,11 @@ mod tests {
 
     /// A refusal on `id` because belief `x` ended as `state`.
     fn ended(state: EndedState) -> RuntimeError {
+        ended_at(state, None)
+    }
+
+    /// As [`ended`], by an ending that takes effect at `effective_at`.
+    fn ended_at(state: EndedState, effective_at: Option<&str>) -> RuntimeError {
         RuntimeError::InputRefused {
             field: "id",
             message: "x ended".into(),
@@ -922,6 +942,7 @@ mod tests {
                 id: MemId::new("x"),
                 state,
                 edge: None,
+                effective_at: effective_at.map(|at| at.parse().unwrap()),
             }),
         }
     }
@@ -1016,6 +1037,13 @@ mod tests {
                 ErrorCode::InvalidInput,
                 Some("id"),
                 Some(json!({"id": "x", "state": "superseded"})),
+            ),
+            (
+                ended_at(EndedState::Retracted, Some("2099-01-01T00:00:00Z")),
+                ErrorCode::InvalidInput,
+                Some("id"),
+                Some(json!({"id": "x", "state": "retracted",
+                            "effective_at": "2099-01-01T00:00:00Z"})),
             ),
             (
                 RuntimeError::InputRefused {

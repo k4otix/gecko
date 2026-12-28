@@ -168,7 +168,7 @@ impl End<'_> {
             ));
         }
         if let Some(ending) = &belief.ending {
-            return Err(already_ended(&self.id, ending));
+            return Err(already_ended(&self.id, ending, self.ctx.occurred_at));
         }
         if let Some(at) = self.effective_at.filter(|at| !belief.window.contains(*at)) {
             return Err(refused(
@@ -282,29 +282,36 @@ impl Attempt for End<'_> {
     }
 }
 
-/// The refusal to end belief `id` a second time. A successor the caller cannot see is not
-/// mentioned.
-fn already_ended(id: &MemId, ending: &EndingInForce) -> EpistemicError {
-    let (state, how) = if ending.replaced {
-        let how = match &ending.successor {
-            Some(successor) => format!("superseded by `{successor}`"),
-            None => "superseded".to_string(),
-        };
+/// The refusal at `now` to end belief `id` a second time. A successor the caller cannot see
+/// is not mentioned.
+fn already_ended(id: &MemId, ending: &EndingInForce, now: DateTime) -> EpistemicError {
+    let superseded = match &ending.successor {
+        Some(successor) => format!("superseded by `{successor}`"),
+        None => "superseded".to_string(),
+    };
+    let how = match (ending.effective_at.filter(|at| *at > now), ending.replaced) {
+        (None, false) => "was retracted".to_string(),
+        (None, true) => format!("was {superseded}"),
+        (Some(at), false) => format!("is already set to end at {}", at.to_rfc3339()),
+        (Some(at), true) => format!("is already set to be {superseded} at {}", at.to_rfc3339()),
+    };
+    let state = if ending.replaced {
         let successor = ending.successor.clone();
-        (EndedState::Superseded { successor }, how)
+        EndedState::Superseded { successor }
     } else {
-        (EndedState::Retracted, "retracted".to_string())
+        EndedState::Retracted
     };
     EpistemicError::Refused {
         field: "id",
         message: format!(
-            "`{id}` was {how}, by the ending `{}`; nothing was written",
+            "`{id}` {how}, by the ending `{}`; nothing was written",
             ending.edge
         ),
         ended: Some(EndedBelief {
             id: id.clone(),
             state,
             edge: Some(ending.edge.clone()),
+            effective_at: ending.effective_at,
         }),
     }
 }
