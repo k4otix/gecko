@@ -1432,6 +1432,8 @@ mod tests {
                         row: big_row(i),
                         supported: None,
                         undermined: None,
+                        messages: None,
+                        other_sources: None,
                     })
                     .collect(),
                 has_more: false,

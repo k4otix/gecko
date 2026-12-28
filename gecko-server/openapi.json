@@ -840,6 +840,13 @@
           "id": {
             "type": "string"
           },
+          "messages": {
+            "description": "The messages it cites that the reader can see, in the order they were said. Only in a\nlist that asked for them.",
+            "items": {
+              "$ref": "#/components/schemas/CitedMessage"
+            },
+            "type": "array"
+          },
           "method": {
             "enum": [
               "human-assertion",
@@ -847,6 +854,12 @@
               "llm-synthesis"
             ],
             "type": "string"
+          },
+          "other_sources": {
+            "description": "How many other sources its provenance names to the reader. Given with `messages`.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
           },
           "owners": {
             "items": {
@@ -1697,6 +1710,38 @@
             "type": "object"
           }
         ]
+      },
+      "Cited": {
+        "description": "What the beliefs listed cite.",
+        "oneOf": [
+          {
+            "const": "episode",
+            "description": "A message or another record of what happened, but not a receipt.",
+            "type": "string"
+          }
+        ]
+      },
+      "CitedMessage": {
+        "description": "An episode that a belief cites: a message, with its author in front when it has one.",
+        "properties": {
+          "event_time": {
+            "description": "When it was said.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "text",
+          "event_time"
+        ],
+        "type": "object"
       },
       "ClaimBody": {
         "additionalProperties": false,
@@ -14837,6 +14882,15 @@
             }
           },
           {
+            "description": "Beliefs that cite, directly, an item of this kind that the actor can see: `episode`\nfor those drawn from messages.",
+            "in": "query",
+            "name": "cites",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Cited"
+            }
+          },
+          {
             "description": "`true`: a contradiction over the belief has another claim the actor can see.",
             "in": "query",
             "name": "contested",
@@ -14896,6 +14950,16 @@
               "format": "uint",
               "minimum": 1,
               "type": "integer"
+            }
+          },
+          {
+            "description": "`true`: each row has the `messages` its belief cites and the actor can see, in the\norder they were said, and a count of its `other_sources`.",
+            "in": "query",
+            "name": "messages",
+            "required": false,
+            "schema": {
+              "default": false,
+              "type": "boolean"
             }
           },
           {

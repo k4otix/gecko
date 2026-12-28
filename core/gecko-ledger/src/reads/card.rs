@@ -120,6 +120,7 @@ pub async fn belief_card(scope: &ReadScope<'_>, id: &MemId) -> Result<BeliefCard
         row,
         supported,
         undermined,
+        ..
     } = list_rows(scope, ids, None)
         .await?
         .pop()

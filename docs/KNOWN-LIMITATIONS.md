@@ -543,6 +543,14 @@ actor cannot see and an id that is not a belief return the same `NOT_FOUND`.
   see is shown with `sources: []`, which is common for a team belief derived from a private
   episode. The provenance walk stops at a hidden node, so a visible ancestor reached only
   through it is not shown.
+- **A list says less of a belief whose messages are hidden.** `cites` keeps a belief only for
+  a message the actor can see, and a row's `messages` and `other_sources` cover what its
+  provenance names to them, so a belief drawn only from another actor's private messages is
+  left out and nothing says so. `messages` is offered over HTTP only: a message has no cap on
+  its length, and an MCP result has.
+- **A list page reads the whole memory.** Its time grows with the number of beliefs: a page of
+  25 among 10,000 took 0.4 to 0.6 s in a debug build, and 0.2 to 0.3 s with `cites`. The
+  messages add little to it.
 - **Another actor's recall shows trimmed.** A recall that informed a belief the actor can
   see is shown with only the surfaced items the actor can see.
 - **The blast radius can reveal a hidden link.** It lists beliefs the actor can see that

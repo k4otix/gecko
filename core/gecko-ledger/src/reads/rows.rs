@@ -73,6 +73,23 @@ pub struct BeliefListRow {
         schemars(with = "Option<gecko_extension_api::kebab::KebabUndermined>")
     )]
     pub undermined: Option<Undermined>,
+    /// The messages it cites that the reader can see, in the order they were said. Only in a
+    /// list that asked for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<Vec<CitedMessage>>,
+    /// How many other sources its provenance names to the reader. Given with `messages`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_sources: Option<usize>,
+}
+
+/// An episode that a belief cites: a message, with its author in front when it has one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CitedMessage {
+    pub id: String,
+    pub text: String,
+    /// When it was said.
+    pub event_time: DateTime,
 }
 
 /// The rows of beliefs `ids`, all of which the scope's actor can see, in their order and by
@@ -121,6 +138,8 @@ pub(crate) async fn list_rows(
         .map(|row| BeliefListRow {
             supported: supported.get(row.id.as_str()).copied(),
             undermined: undermined.get(row.id.as_str()).copied(),
+            messages: None,
+            other_sources: None,
             row,
         })
         .collect())

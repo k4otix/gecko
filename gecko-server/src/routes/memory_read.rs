@@ -8,7 +8,7 @@ use axum::extract::State;
 use chrono::{DateTime, Utc};
 use gecko_runtime::{
     ActorName, Audience, BeliefCard, BeliefListOpts, BeliefListOutcome, BeliefState,
-    BlastRadiusPreview, KebabAudience, KebabBeliefState, KebabTier, ProvenanceOpts,
+    BlastRadiusPreview, Cited, KebabAudience, KebabBeliefState, KebabTier, ProvenanceOpts,
     ProvenanceOutcome, ProvenanceSource, RecallOpts, RecallOutcome, Surface, Tier, kebab,
 };
 use schemars::JsonSchema;
@@ -45,6 +45,13 @@ pub struct BeliefListQuery {
     /// Beliefs with an edge of this relation, which an extension defines
     /// (`technique-detection`, for example); one the database lacks is refused.
     pub edge_kind: Option<String>,
+    /// Beliefs that cite, directly, an item of this kind that the actor can see: `episode`
+    /// for those drawn from messages.
+    pub cites: Option<Cited>,
+    /// `true`: each row has the `messages` its belief cites and the actor can see, in the
+    /// order they were said, and a count of its `other_sources`.
+    #[serde(default)]
+    pub messages: bool,
     /// Beliefs this actor owns; visibility still applies.
     pub owner: Option<String>,
     /// The belief's visibility.
@@ -187,6 +194,8 @@ async fn belief_list(
         entrenchment: q.entrenchment,
         min_tier: q.min_tier,
         edge_kind: q.edge_kind,
+        cites: q.cites,
+        messages: q.messages,
         owner,
         visibility: q.visibility,
         as_of: q.as_of,
@@ -283,6 +292,8 @@ mod tests {
             "entrenchment",
             "min_tier",
             "edge_kind",
+            "cites",
+            "messages",
             "owner",
             "visibility",
             "as_of",

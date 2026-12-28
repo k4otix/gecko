@@ -45,7 +45,7 @@ pub use diff::{
 };
 pub use domain_edges::{DomainEdge, DomainEdgePlayer, KeyHint};
 pub use linked::{LinkedBelief, LinkedBeliefs, linked_beliefs};
-pub use list::{BeliefPage, BeliefQuery, DEFAULT_PAGE, MAX_PAGE, belief_list};
+pub use list::{BeliefPage, BeliefQuery, Cited, DEFAULT_PAGE, MAX_PAGE, belief_list};
 pub use observations::{
     ObservationPage, ObservationQuery, ObservationSummary, ObservationView, observation,
     observation_list,
@@ -55,7 +55,7 @@ pub use provenance::{
     RetrievalView, provenance,
 };
 pub use recalls::SurfacedView;
-pub use rows::{BeliefListRow, BeliefRow, belief_rows};
+pub use rows::{BeliefListRow, BeliefRow, CitedMessage, belief_rows};
 pub use runs::{
     ConceptStatus, DEFAULT_RUN_PAGE, RUN_SECTION_CAP, RunBelief, RunConcept, RunContradiction,
     RunCounts, RunEnding, RunEpisode, RunFacts, RunPage, RunQuery, RunRestsOn, RunRetrieval,

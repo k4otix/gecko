@@ -489,6 +489,28 @@ async fn a_cancelled_check_stops_and_records_nothing() {
     );
 }
 
+/// catches: the filter accepted and dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn beliefs_can_be_filtered_by_what_they_cite() {
+    let db = TestDb::new("mcp_writes_cites");
+    let rt = runtime();
+    let client = serve(&rt, &db).await;
+    let said = json!({
+        "messages": [{"text": "I patched host b"}],
+        "candidates": [{"text": "host b is patched", "from": [0]}],
+    });
+    let ingested = success(&call(&client, "ingest", said).await);
+    let drawn = ingested["results"][0]["id"].as_str().expect("an id");
+    success(&call(&client, "assert", json!({"text": "port 22 is open"})).await);
+
+    let cites = json!({"cites": "episode"});
+    let listed = success(&call(&client, "beliefs", cites).await);
+    assert_eq!(ids(&listed["beliefs"], "id"), [drawn], "{listed}");
+    let refused = error(&call(&client, "beliefs", json!({"cites": "belief"})).await);
+    assert_eq!(refused["code"], "INVALID_INPUT", "{refused}");
+    assert_eq!(refused["field"], "cites", "{refused}");
+}
+
 /// catches: a filter of `recall` accepted and dropped.
 #[tokio::test(flavor = "multi_thread")]
 async fn recall_forwards_its_filters() {

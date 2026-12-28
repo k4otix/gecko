@@ -7,7 +7,7 @@ use std::time::Instant;
 use gecko_runtime::policy::{AllowedRoots, CheckedDir};
 use gecko_runtime::{
     ActorName, AssertOpts, Audience, BeliefDraft, BeliefListOpts, BeliefState, Candidate,
-    CheckExit, CheckReport, ContestOpts, DEFAULT_QUERY_LIMIT, Database, EndOpts, IngestOpts,
+    CheckExit, CheckReport, Cited, ContestOpts, DEFAULT_QUERY_LIMIT, Database, EndOpts, IngestOpts,
     MAX_BELIEF_PAGE, MAX_PLAYBOOK_PAGE, MAX_PROVENANCE_DEPTH, MAX_PROVENANCE_NODES,
     MAX_RECALL_CHUNKS, MemSession, Message, ObserveOpts, ObservedCall, PlaybookListOpts,
     ProvenanceOpts, ProvenanceSource, QueryOpts, RecallOpts, RestsOnOpts, RunOpts, RuntimeError,
@@ -441,6 +441,10 @@ pub(crate) struct BeliefsInput {
     #[serde(default)]
     #[schemars(extend("enum" = ["user-stated", "tool-derived", "llm", null]))]
     pub(crate) entrenchment: Option<String>,
+    /// `episode`: beliefs that cite, directly, a message or another episode you can see.
+    #[serde(default)]
+    #[schemars(extend("enum" = ["episode", null]))]
+    pub(crate) cites: Option<String>,
     /// Beliefs this actor owns; you still see only beliefs visible to you.
     #[serde(default)]
     pub(crate) owner: Option<String>,
@@ -538,6 +542,14 @@ fn beliefs_opts(input: BeliefsInput) -> Result<BeliefListOpts, RuntimeError> {
         entrenchment: mcp_tier("entrenchment", input.entrenchment)?,
         min_tier: None,
         edge_kind: None,
+        cites: kebab_value(
+            "cites",
+            input.cites,
+            |raw| (raw == "episode").then_some(Cited::Episode),
+            "episode",
+        )?,
+        // A message has no cap on its length, and a tool result has.
+        messages: false,
         owner,
         visibility: mcp_visibility(input.visibility)?,
         as_of: rfc3339("as_of", input.as_of)?,

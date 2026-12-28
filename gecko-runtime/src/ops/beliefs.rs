@@ -8,7 +8,7 @@ use gecko_engine::db::{GraphHandle, TransactionReader};
 use gecko_extension_api::ledger::{Audience, Tier};
 use gecko_extension_api::{ActorId, BeliefState, EpistemicError, MemId};
 use gecko_ledger::reads::{
-    self, BeliefCardView, BeliefPage, BeliefQuery, BlastPreviewView, ProvenanceBounds,
+    self, BeliefCardView, BeliefPage, BeliefQuery, BlastPreviewView, Cited, ProvenanceBounds,
     ProvenanceView, ReadScope,
 };
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,10 @@ pub struct BeliefListOpts {
     pub min_tier: Option<Tier>,
     /// Beliefs with an edge of this relation, which an extension defines.
     pub edge_kind: Option<String>,
+    /// Beliefs that cite, directly, an item of this kind that the actor can see.
+    pub cites: Option<Cited>,
+    /// Whether each row has the messages its belief cites.
+    pub messages: bool,
     /// Beliefs this actor owns; visibility still applies.
     pub owner: Option<ActorName>,
     pub visibility: Option<Audience>,
@@ -165,6 +169,8 @@ impl Database {
             entrenchment: opts.entrenchment,
             min_tier: opts.min_tier,
             edge_kind: opts.edge_kind,
+            cites: opts.cites,
+            messages: opts.messages,
             owner: opts.owner.map(|o| ActorId::new(o.as_str())),
             visibility: opts.visibility,
             as_of: opts.as_of,
@@ -354,6 +360,8 @@ mod tests {
             },
             supported: None,
             undermined: Some(Undermined::Expired),
+            messages: None,
+            other_sources: None,
         }
     }
 

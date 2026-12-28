@@ -85,6 +85,13 @@ pub enum Row<'a> {
         id: &'a str,
         by: By<'a>,
     },
+    /// An episode that says when it happened and who may see it.
+    Message {
+        id: &'a str,
+        by: By<'a>,
+        visibility: Audience,
+        said: DateTime,
+    },
     Observation {
         id: &'a str,
         by: By<'a>,
@@ -133,6 +140,7 @@ impl Row<'_> {
             Row::Belief(belief) => Some(belief.by),
             Row::Derivation { .. } => None,
             Row::Episode { by, .. }
+            | Row::Message { by, .. }
             | Row::Observation { by, .. }
             | Row::Ending { by, .. }
             | Row::RestsOn { by, .. }
@@ -271,6 +279,18 @@ fn row_op(row: &Row<'_>) -> GraphWrite {
             let mut op = Op::by(by);
             let attributes = ", has title == $id, has event-time == $created";
             op.insert_item("episode", id, Audience::Private, attributes);
+            op.write()
+        }
+        Row::Message {
+            id,
+            by,
+            visibility,
+            said,
+        } => {
+            let mut op = Op::by(by);
+            op.datetime("said", *said);
+            let attributes = ", has title == $id, has event-time == $said";
+            op.insert_item("episode", id, *visibility, attributes);
             op.write()
         }
         Row::Observation { id, by, outcome } => {
