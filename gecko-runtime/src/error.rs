@@ -124,7 +124,7 @@ pub enum RuntimeError {
     InputRefused {
         field: &'static str,
         message: String,
-        ended: Option<EndedBelief>,
+        ended: Option<Box<EndedBelief>>,
     },
 
     /// `gecko.toml` or another configuration source is unusable. `field` names the
@@ -758,7 +758,7 @@ impl RuntimeError {
             RuntimeError::InputRefused { field, ended, .. } => (
                 ErrorCode::InvalidInput,
                 Some(field.to_string()),
-                ended.as_ref().map(ended_details),
+                ended.as_deref().map(ended_details),
             ),
             RuntimeError::NotFound { resource, id, .. } => (
                 ErrorCode::NotFound,
@@ -938,12 +938,12 @@ mod tests {
         RuntimeError::InputRefused {
             field: "id",
             message: "x ended".into(),
-            ended: Some(EndedBelief {
+            ended: Some(Box::new(EndedBelief {
                 id: MemId::new("x"),
                 state,
                 edge: None,
                 effective_at: effective_at.map(|at| at.parse().unwrap()),
-            }),
+            })),
         }
     }
 

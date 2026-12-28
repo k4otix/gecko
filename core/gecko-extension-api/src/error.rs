@@ -48,7 +48,7 @@ pub enum EpistemicError {
     Refused {
         field: &'static str,
         message: String,
-        ended: Option<EndedBelief>,
+        ended: Option<Box<EndedBelief>>,
     },
 
     /// Invariant 7: the caller lacks the authority for the write, as when an agent ends a

@@ -41,7 +41,7 @@ impl Refusal {
                     ended: Some(ended),
                     ..
                 },
-            ) => ended == expected,
+            ) => **ended == *expected,
             _ => false,
         };
         assert!(is, "{case}: expected {self:?}, got {err:?}");

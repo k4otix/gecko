@@ -1332,12 +1332,12 @@ pub(crate) mod tests {
         let refused = EpistemicError::Refused {
             field: "id",
             message: "it was retracted".into(),
-            ended: Some(EndedBelief {
+            ended: Some(Box::new(EndedBelief {
                 id: MemId::new("x"),
                 state: EndedState::Retracted,
                 edge: Some(gecko_extension_api::EdgeId("e".into())),
                 effective_at: None,
-            }),
+            })),
         };
         let env = rt
             .inner

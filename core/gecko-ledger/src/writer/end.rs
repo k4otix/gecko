@@ -307,11 +307,11 @@ fn already_ended(id: &MemId, ending: &EndingInForce, now: DateTime) -> Epistemic
             "`{id}` {how}, by the ending `{}`; nothing was written",
             ending.edge
         ),
-        ended: Some(EndedBelief {
+        ended: Some(Box::new(EndedBelief {
             id: id.clone(),
             state,
             edge: Some(ending.edge.clone()),
             effective_at: ending.effective_at,
-        }),
+        })),
     }
 }

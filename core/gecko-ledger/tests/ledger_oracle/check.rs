@@ -170,7 +170,7 @@ fn is_refusal(live: &Live, taken: &Taken, refusal: &Refusal, err: &EpistemicErro
                     effective_at: how.effective,
                 }
             });
-            field == found && *stored == expected
+            field == found && stored.as_deref() == expected.as_ref()
         }
         _ => false,
     }

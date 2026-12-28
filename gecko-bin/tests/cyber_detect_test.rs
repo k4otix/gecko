@@ -3243,7 +3243,7 @@ async fn a_revision_finds_only_a_visible_target_and_is_refused_by_its_ending() {
             assert!(
                 matches!(refused, DetectError::Epistemic(EpistemicError::Refused {
                     field: "id", ended: Some(ended), ..
-                }) if *ended == by_its_ending),
+                }) if **ended == by_its_ending),
                 "{effective_at:?}: {refused:?}"
             );
         }
