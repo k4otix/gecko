@@ -135,7 +135,7 @@ Concept IDs are plain bundle-relative OKF paths, e.g. `playbooks/hello_js`. One 
 
 ## Moving from an earlier version
 
-A database that holds the memory of an earlier version is refused with `SCHEMA_MISSING`, and nothing is applied to it. A refused `schema-init` or bundle sync says which kind of database it met: `details.earlier_memory` is `true`. To keep its memory, move it into a new database. `gecko-ledger-import` reads the old database, writes an export file (which must not exist), and imports it into the new one:
+A database that holds the memory of an earlier version is refused with `SCHEMA_MISSING`, and nothing is applied to it. A refused `schema-init`, OKF sync or STIX sync says which kind of database it met: `details.earlier_memory` is `true`. To keep its memory, move it into a new database. `gecko-ledger-import` reads the old database, writes an export file (which must not exist), and imports it into the new one:
 
 ```bash
 # 1. Make the new database and sync into it the bundles the old one had.
