@@ -1743,6 +1743,19 @@ mod tests {
             .len()
     }
 
+    /// catches: a result cut to its limit that no longer says what the run could not do.
+    #[test]
+    fn a_cut_run_still_names_the_scopes_that_were_off() {
+        let output = json!({ "blob": "x".repeat(MAX_RESULT_BYTES + 10) });
+        let result = run_result(RunOutcome {
+            revoked_scopes: vec!["mem:assert".into()],
+            ..outcome(ExecutionOutcome::succeeded(output, 3))
+        });
+        let body = text(&result);
+        assert_eq!(body["execution"]["output"], Value::Null);
+        assert_eq!(body["revoked_scopes"], json!(["mem:assert"]));
+    }
+
     #[test]
     fn an_oversized_run_output_is_left_out_with_a_note() {
         let output = json!({ "blob": "x".repeat(MAX_RESULT_BYTES + 10) });

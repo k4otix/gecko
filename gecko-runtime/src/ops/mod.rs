@@ -150,7 +150,8 @@ pub(crate) fn stale_schema_hint(db: &str) -> String {
     };
     format!(
         "database `{db}` may hold an earlier alpha schema, which GECKO does not migrate: \
-         {drop} and run `gecko schema-init --database {db}`"
+         {drop}, which takes its memory and its playbook permissions with it, and run \
+         `gecko schema-init --database {db}`"
     )
 }
 
@@ -424,6 +425,8 @@ mod tests {
     fn only_a_refused_schema_gets_the_rebuild_hint() {
         let hint = stale_schema_hint("kb");
         assert!(hint.contains("`gecko drop kb`"), "{hint}");
+        // catches: a person who follows the hint and does not know what it takes away.
+        assert!(hint.contains("playbook permissions"), "{hint}");
         assert!(
             hint.ends_with("`gecko schema-init --database kb`"),
             "{hint}"

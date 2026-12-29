@@ -957,7 +957,8 @@ impl GeckoMcp {
     }
 
     /// Opens one playbook: its summary and markdown body, which says what it does
-    /// and the arguments it reads from `gecko.args`.
+    /// and the arguments it reads from `gecko.args`. `permissions` says which of the
+    /// scopes it declares a run may use; only a person turns one off or on.
     #[tool(
         input_schema = schema_for_type::<PlaybookInput>(),
         annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
@@ -978,7 +979,8 @@ impl GeckoMcp {
 
     /// Runs a playbook concept in the sandbox and returns its run id, output and
     /// logs, and a `lifecycle` block when the playbook is not stable, is replaced
-    /// or is stale. A run's beliefs are an agent's: a write that names a method, or
+    /// or is stale. `revoked_scopes` names the scopes a person had turned off, whose
+    /// calls were refused. A run's beliefs are an agent's: a write that names a method, or
     /// ends a belief whose entrenchment is above `tool-derived`, fails that call in
     /// the playbook.
     #[tool(

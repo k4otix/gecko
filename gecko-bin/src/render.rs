@@ -352,12 +352,32 @@ pub fn run(outcome: &RunOutcome) {
     }
 }
 
-/// Writes the run's lifecycle warning, when it has one. A failed write (a closed
-/// stderr) drops it; the run's outcome still prints.
+/// Writes the run's warnings, of its lifecycle and of the scopes that were off, when it
+/// has them. A failed write (a closed stderr) drops one; the run's outcome still prints.
 fn write_run_warning(out: &mut impl std::io::Write, outcome: &RunOutcome) {
-    if let Some(warning) = run_warning(outcome) {
+    for warning in [run_warning(outcome), revoked_warning(outcome)]
+        .into_iter()
+        .flatten()
+    {
         let _ = writeln!(out, "{warning}");
     }
+}
+
+/// The `warning:` line naming the scopes a person had turned off, when there are any.
+/// They come from a bundle, so each is made terminal-safe.
+fn revoked_warning(outcome: &RunOutcome) -> Option<String> {
+    let off: Vec<_> = outcome
+        .revoked_scopes
+        .iter()
+        .map(|scope| terminal_safe(scope))
+        .collect();
+    (!off.is_empty()).then(|| {
+        format!(
+            "warning: {} ran with {} turned off",
+            terminal_safe(&outcome.concept_id),
+            off.join(", ")
+        )
+    })
 }
 
 /// The `warning:` line naming what the playbook's lifecycle reports: a status that
@@ -495,7 +515,6 @@ mod tests {
         RunOutcome {
             concept_id: concept_id.into(),
             lifecycle: Some(lifecycle),
-            revoked_scopes: vec![],
             ..outcome(gecko_runtime::ExecutionOutcome::succeeded(json!(null), 1))
         }
     }
@@ -586,6 +605,29 @@ mod tests {
             run_warning(&undated).as_deref(),
             Some("warning: playbooks/x is stale")
         );
+    }
+
+    /// catches: a run that did less than it says, in silence.
+    #[test]
+    fn a_run_warns_of_the_scopes_that_were_off() {
+        let run = |scopes: &[&str]| RunOutcome {
+            revoked_scopes: scopes.iter().map(|s| s.to_string()).collect(),
+            ..outcome(gecko_runtime::ExecutionOutcome::succeeded(json!(null), 1))
+        };
+        for (scopes, warning) in [
+            (&["mem:end"][..], "ran with mem:end turned off"),
+            (
+                &["mem:assert", "mem:end"],
+                "ran with mem:assert, mem:end turned off",
+            ),
+            (&["mem:a\u{1b}[31m"], "ran with mem:a\\u{1b}[31m turned off"),
+        ] {
+            assert_eq!(
+                revoked_warning(&run(scopes)),
+                Some(format!("warning: playbooks/p {warning}"))
+            );
+        }
+        assert_eq!(revoked_warning(&run(&[])), None);
     }
 
     #[test]

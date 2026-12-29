@@ -15,7 +15,9 @@ The guest imports two functions from module `env`. Only the guest calls them.
   1. It reads the extension and function names (at most 256 bytes each).
   2. It refuses a name that is empty or holds `:` or whitespace, since it could never be a
      scope half.
-  3. It checks the S3 scope: a granted `ext:func` whose halves equal the two names.
+  3. It checks the S3 scope: a declared `ext:func` whose halves equal the two names and that
+     no person has turned off. A scope that is turned off is refused with its own text,
+     `scope 'ext:func' is turned off for this playbook`.
   4. It reads and parses the args JSON (at most 8 MiB).
   5. It runs the extension callback **at most once**.
 

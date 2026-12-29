@@ -6274,6 +6274,25 @@
         ],
         "type": "object"
       },
+      "PermissionBody": {
+        "additionalProperties": false,
+        "description": "A person's change to what a playbook may call.",
+        "properties": {
+          "allowed": {
+            "description": "Whether the playbook's runs may use it from now on.",
+            "type": "boolean"
+          },
+          "scope": {
+            "description": "The scope to change, one that the playbook declares, as in `mem:assert`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope",
+          "allowed"
+        ],
+        "type": "object"
+      },
       "PlatformCell": {
         "description": "A claimed cell's status on one evaluation platform.",
         "properties": {
@@ -6352,6 +6371,13 @@
             "description": "Its OKF lifecycle status as written; absent means stable.",
             "type": "string"
           },
+          "permissions": {
+            "description": "One for each declared scope, by scope: whether a run may use it.",
+            "items": {
+              "$ref": "#/components/schemas/PlaybookPermission"
+            },
+            "type": "array"
+          },
           "scopes": {
             "description": "The host-capability scopes it grants, sorted.",
             "items": {
@@ -6389,7 +6415,8 @@
           "superseded_by",
           "is_stale",
           "bundles",
-          "scopes"
+          "scopes",
+          "permissions"
         ],
         "type": "object"
       },
@@ -6451,6 +6478,52 @@
           "playbooks",
           "has_more",
           "next_cursor"
+        ],
+        "type": "object"
+      },
+      "PlaybookPermission": {
+        "description": "One scope a playbook declares, and whether its runs may use it.",
+        "properties": {
+          "allowed": {
+            "description": "Whether a run may make the call. False when a person turned it off.",
+            "type": "boolean"
+          },
+          "description": {
+            "description": "What the call does, when a loaded extension says.",
+            "type": "string"
+          },
+          "scope": {
+            "description": "The declared scope, as in `mem:assert`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope",
+          "allowed"
+        ],
+        "type": "object"
+      },
+      "PlaybookPermissions": {
+        "description": "The permissions of one playbook after a change.",
+        "properties": {
+          "concept_id": {
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "permissions": {
+            "description": "One for each scope the playbook declares, by scope.",
+            "items": {
+              "$ref": "#/components/schemas/PlaybookPermission"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "database",
+          "concept_id",
+          "permissions"
         ],
         "type": "object"
       },
@@ -8263,6 +8336,13 @@
           "lifecycle": {
             "$ref": "#/components/schemas/PlaybookLifecycle",
             "description": "The playbook's OKF lifecycle, when it is not stable, is replaced, or is stale.\nThe run is never refused for it."
+          },
+          "revoked_scopes": {
+            "description": "The scopes the playbook declares that a person had turned off when the run started,\nby scope. Its calls to them were refused.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "run_id": {
             "description": "The host-minted id of this run, stamped on every belief it wrote.",
@@ -17106,6 +17186,156 @@
           }
         },
         "summary": "One playbook with its markdown body",
+        "tags": [
+          "playbooks"
+        ]
+      }
+    },
+    "/api/v1/db/{db}/playbook/permission": {
+      "post": {
+        "operationId": "setPlaybookPermission",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The record's identifier.",
+            "in": "query",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PermissionBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlaybookPermissions"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT, INVALID_JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONCEPT_RETIRED, CONFLICT, LEDGER_CONTENDED, SCHEMA_MISSING"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "NOT_EXECUTABLE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Turn a scope that the playbook declares off, or on again, for its next runs",
         "tags": [
           "playbooks"
         ]

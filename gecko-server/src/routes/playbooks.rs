@@ -2,14 +2,17 @@
 
 use std::num::NonZeroUsize;
 
-use gecko_runtime::{PlaybookDetail, PlaybookListOpts, PlaybookListOutcome};
+use axum::extract::State;
+use gecko_runtime::{PlaybookDetail, PlaybookListOpts, PlaybookListOutcome, PlaybookPermissions};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::db::PlainDb;
+use crate::db::{PlainDb, WriteDb};
 use crate::extract::{ApiJson, ApiQuery, ApiResult};
+use crate::locks::{HoldKind, Holder};
 use crate::openapi::{ApiRouter, Op};
-use crate::routes::{IdQuery, required_id};
+use crate::routes::{IdQuery, required_id, run_held};
+use crate::state::AppState;
 
 const TAG: &str = "playbooks";
 
@@ -34,6 +37,16 @@ pub struct PlaybookListQuery {
     pub limit: Option<NonZeroUsize>,
     /// The `next_cursor` of the previous page.
     pub cursor: Option<String>,
+}
+
+/// A person's change to what a playbook may call.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionBody {
+    /// The scope to change, one that the playbook declares, as in `mem:assert`.
+    pub scope: String,
+    /// Whether the playbook's runs may use it from now on.
+    pub allowed: bool,
 }
 
 /// Adds the playbook routes to `r`.
@@ -73,6 +86,29 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         },
         get,
     )
+    .post(
+        "/api/v1/db/{db}/playbook/permission",
+        Op {
+            id: "setPlaybookPermission",
+            summary: "Turn a scope that the playbook declares off, or on again, for its next runs",
+            tag: TAG,
+            errors: &[
+                "INVALID_INPUT",
+                "INVALID_JSON",
+                "DATABASE_NOT_FOUND",
+                "NOT_FOUND",
+                "CONCEPT_RETIRED",
+                "NOT_EXECUTABLE",
+                "CONFLICT",
+                "LEDGER_CONTENDED",
+                "SCHEMA_MISSING",
+                "STORAGE_ERROR",
+                "TYPEDB_AUTH_FAILED",
+                "TYPEDB_CONNECTION_CONFIG",
+            ],
+        },
+        set_permission,
+    )
 }
 
 async fn list(
@@ -93,4 +129,20 @@ async fn list(
 
 async fn get(PlainDb(db): PlainDb, ApiQuery(q): ApiQuery<IdQuery>) -> ApiResult<PlaybookDetail> {
     Ok(ApiJson(db.playbook(required_id(&q.id)?).await?))
+}
+
+async fn set_permission(
+    State(state): State<AppState>,
+    WriteDb(db): WriteDb,
+    ApiQuery(q): ApiQuery<IdQuery>,
+    ApiJson(body): ApiJson<PermissionBody>,
+) -> ApiResult<PlaybookPermissions> {
+    let id = required_id(&q.id)?.to_string();
+    let holder = Holder::request(HoldKind::MemoryWrite);
+    let guard = state.locks.try_shared(db.name(), holder)?;
+    run_held(guard, async move {
+        db.set_playbook_permission(&id, &body.scope, body.allowed)
+            .await
+    })
+    .await
 }

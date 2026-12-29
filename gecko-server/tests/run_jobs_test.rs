@@ -157,6 +157,47 @@ async fn a_run_writes_as_a_person_only_when_asked() {
     }
 }
 
+/// catches: a switch that is parsed and not passed on, or whose mistakes answer with the
+/// wrong status.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scope_is_turned_off_over_http() {
+    let db = synced().await;
+    let state = state(ServerConfig::default());
+    let set = async |id: &str, body: Value| {
+        let path = format!("/api/v1/db/{}/playbook/permission?id={id}", db.0);
+        send(state.clone(), Method::POST, &path, Some(body)).await
+    };
+    let off = json!({ "scope": "mem:assert", "allowed": false });
+
+    let (status, answer) = set("playbooks/state", off.clone()).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["concept_id"], "playbooks/state", "{answer}");
+    let path = format!("/api/v1/db/{}/playbook?id=playbooks/state", db.0);
+    let (status, detail) = send(state.clone(), Method::GET, &path, None).await;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(answer["permissions"], detail["permissions"]);
+    let switches = detail["permissions"].as_array().expect("a list");
+    assert!(
+        switches
+            .iter()
+            .any(|p| p["scope"] == "mem:assert" && p["allowed"] == false),
+        "{detail}"
+    );
+    assert!(state.locks.holders(None).is_empty(), "the hold is released");
+
+    let (status, body) = run(&state, &db.0, "playbooks/state", json!({})).await;
+    let outcome = run_outcome(finished(&state, accepted(status, &body)).await);
+    assert_eq!(outcome.revoked_scopes, ["mem:assert"]);
+
+    let undeclared = json!({ "scope": "mem:contest", "allowed": false });
+    let (status, answer) = set("playbooks/state", undeclared).await;
+    assert_eq!(status, 400, "{answer}");
+    assert_eq!(answer["error"]["field"], "scope", "{answer}");
+    let (status, answer) = set("playbooks/none", off).await;
+    assert_eq!(status, 404, "{answer}");
+    assert_eq!(answer["error"]["code"], "NOT_FOUND", "{answer}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn oversized_args_are_refused_before_a_job_exists() {
     let db = synced().await;

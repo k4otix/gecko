@@ -596,6 +596,11 @@ actor cannot see and an id that is not a belief return the same `NOT_FOUND`.
 - **An external-URL `superseded_by` is not shown.** Only a replacement that resolves to a
   concept of the bundle becomes `superseded_by`; a URL stays in `metadata-json`, which the
   playbook reads do not return.
+- **A scope switch is stored in the database.** `gecko drop` forgets the switches, and a
+  switch goes by the playbook's id, so another playbook that takes the id has it too. A
+  switch covers only that playbook's own calls, not other ways to do the same thing, such as
+  an agent's own MCP tools. A `gecko-mcp` or `gecko-server` process started by an older
+  version ignores switches until it is restarted.
 
 ## Cyber claim and verdict visibility
 
