@@ -72,7 +72,7 @@ approves it again.
   3,800 characters of prose, or 1,400 of log lines.
 
   It is set for Ollama's window of 4,096 tokens, of which 2,050 were left to the prompt. At the
-  limit, the prompts tried took 1,050 tokens for prose, 980 to 1,210 for log lines, 550 to 1,270
+  limit, the prompts tried took 1,050 tokens for prose, 980 to 1,380 for log lines, 550 to 1,270
   for digits, and 1,850 for random letters, the most of any. Raise it with the window
   (`OLLAMA_CONTEXT_LENGTH`): by 5,000 for every 4,096 tokens.
 - **`similar` in the output** means that nothing was written, because a held belief is nearly the
