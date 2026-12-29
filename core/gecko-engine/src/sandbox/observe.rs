@@ -73,7 +73,7 @@ fn small(extension: &str, function: &str, summary: Map<String, Value>) -> Value 
 }
 
 /// `sha256:` and the digest of `text` in hexadecimal.
-fn digest(text: &str) -> String {
+pub fn digest(text: &str) -> String {
     let hex: String = Sha256::digest(text)
         .iter()
         .map(|byte| format!("{byte:02x}"))

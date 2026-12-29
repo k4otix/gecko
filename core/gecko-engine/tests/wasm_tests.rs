@@ -1105,3 +1105,64 @@ async fn a_real_runs_streamed_lines_equal_its_logs() {
     assert_eq!(result.logs, expected);
     assert!(!watch.cut.load(Ordering::SeqCst));
 }
+
+/// catches: a guest function that sends its arguments in the wrong place, or under a name
+/// the host does not read.
+#[tokio::test]
+async fn http_functions_send_what_they_are_given() {
+    for (code, want) in [
+        (r#"http.get("c")"#, json!({ "method": "GET" })),
+        (
+            r#"http.get("c", "files/x", { query: { a: 1 }, headers: { accept: "t" } })"#,
+            json!({ "method": "GET", "path": "files/x", "query": { "a": 1 },
+                    "headers": { "accept": "t" } }),
+        ),
+        (
+            r#"http.post("c", ["a/b", "c"], { json: { q: ["x"] } })"#,
+            json!({ "method": "POST", "path": ["a/b", "c"], "json": { "q": ["x"] } }),
+        ),
+        (
+            r#"http.post("c", undefined, { body: "text" })"#,
+            json!({ "method": "POST", "body": "text" }),
+        ),
+        (
+            r#"http.request("c", { method: "POST", path: "p", json: 1 })"#,
+            json!({ "method": "POST", "path": "p", "json": 1 }),
+        ),
+        (r#"http.request("c")"#, json!({})),
+    ] {
+        let (cb, calls) = recording(|_| Ok(json!({ "status": 404, "headers": {}, "body": "b" })));
+        let (ok, out, err) = run(code, &["http:c"], cb).await;
+        assert!(ok, "{code}: {err}");
+        assert_eq!(out["status"], 404, "{code}");
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "{code}");
+        assert_eq!((calls[0].0.as_str(), calls[0].1.as_str()), ("http", "c"));
+        assert_eq!(calls[0].2, want, "{code}");
+    }
+}
+
+/// catches: a mistake in a request that is sent without what it says.
+#[tokio::test]
+async fn http_functions_refuse_what_they_do_not_know() {
+    for (code, needle) in [
+        ("http.get()", "connection"),
+        (r#"http.get("c", "p", { params: {} })"#, "params"),
+        (r#"http.get("c", "p", { json: {} })"#, "json"),
+        (r#"http.post("c", "p", { path: "q" })"#, "path"),
+        (
+            r#"http.request("c", { url: "https://evil.example" })"#,
+            "url",
+        ),
+        (r#"http.request("c", "p")"#, "request"),
+    ] {
+        let (cb, count) = counting(Ok(json!({})));
+        let (ok, _, err) = run(code, &["http:c"], cb).await;
+        assert!(!ok, "{code}");
+        assert!(
+            err.contains("TypeError") && err.contains(needle),
+            "{code}: {err}"
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 0, "{code}: no host call");
+    }
+}
