@@ -17,7 +17,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gecko_extension_api::ledger::{
-    Asserted, LedgerReader, LedgerWriter, UnderminedBeliefs, Withdrawn,
+    Asserted, CandidateOutcome, Ingested, LedgerReader, LedgerWriter, NearDuplicates,
+    UnderminedBeliefs, Withdrawn,
 };
 use gecko_extension_api::{EpistemicError, RunContext, shown};
 use serde_json::{Value, json};
@@ -27,7 +28,7 @@ use super::engine::ExtensionCallback;
 
 pub mod request;
 
-use request::{Assert, Contest, End, MemInputError, Observe, Recall, RestsOn, Withdraw};
+use request::{Assert, Contest, End, Ingest, MemInputError, Observe, Recall, RestsOn, Withdraw};
 
 /// The extension name of the memory functions.
 pub const MEM: &str = "mem";
@@ -43,11 +44,12 @@ pub enum MemHostFn {
     RestsOn,
     Recall,
     Observations,
+    Ingest,
 }
 
 impl MemHostFn {
     /// Every function.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Observe,
         Self::Assert,
         Self::End,
@@ -56,12 +58,14 @@ impl MemHostFn {
         Self::RestsOn,
         Self::Recall,
         Self::Observations,
+        Self::Ingest,
     ];
 
     /// The name it is called and granted by, as in the scope `mem:rests_on`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Observe => "observe",
+            Self::Ingest => "ingest",
             Self::Assert => "assert",
             Self::End => "end",
             Self::Withdraw => "withdraw",
@@ -76,6 +80,7 @@ impl MemHostFn {
     pub fn description(self) -> &'static str {
         match self {
             Self::Observe => "Record something that happened as an episode",
+            Self::Ingest => "Write beliefs drawn from messages, with those messages",
             Self::Assert => "Write a new belief",
             Self::End => "Retract a belief, or replace it with another",
             Self::Withdraw => "Undo an ending, a dependency or a contradiction",
@@ -139,6 +144,7 @@ pub async fn dispatch(
             let id = Observe::parse(payload)?.run(writer, ctx).await?;
             json!({ "id": id })
         }
+        MemHostFn::Ingest => ingested(Ingest::parse(payload)?.run(writer, ctx).await?),
         MemHostFn::Assert => {
             let assert = Assert::parse(ctx.class, payload)?;
             asserted(assert.run(writer, ctx).await?)
@@ -203,25 +209,61 @@ fn asserted(asserted: Asserted) -> Value {
             add_undermined(&mut replaced, ended.undermined);
             json!({ "id": ended.successor, "replaced": replaced })
         }
-        Asserted::NearDuplicates(near) => {
-            let beliefs: Vec<Value> = near
-                .beliefs
-                .into_iter()
-                .map(|b| {
-                    let retracted = b.retracted.map(|r| {
-                        json!({
-                            "edge_id": r.edge, "ender": r.ender, "at": r.at,
-                            "reason": r.reason, "successor": r.successor,
-                        })
-                    });
-                    json!({
-                        "id": b.id, "text": b.text, "similarity": b.similarity,
-                        "retracted": retracted,
-                    })
+        Asserted::NearDuplicates(near) => near_duplicates(near),
+    }
+}
+
+/// The beliefs that a new one is nearly the same as.
+fn near_duplicates(near: NearDuplicates) -> Value {
+    let beliefs: Vec<Value> = near
+        .beliefs
+        .into_iter()
+        .map(|b| {
+            let retracted = b.retracted.map(|r| {
+                json!({
+                    "edge_id": r.edge, "ender": r.ender, "at": r.at,
+                    "reason": r.reason, "successor": r.successor,
                 })
-                .collect();
-            json!({ "near_duplicates": beliefs, "near_duplicates_more": near.more })
+            });
+            json!({
+                "id": b.id, "text": b.text, "similarity": b.similarity,
+                "retracted": retracted,
+            })
+        })
+        .collect();
+    json!({ "near_duplicates": beliefs, "near_duplicates_more": near.more })
+}
+
+/// The reply to an `ingest`: what became of each candidate, in order.
+fn ingested(ingested: Ingested) -> Value {
+    let results: Vec<Value> = ingested.results.into_iter().map(candidate).collect();
+    json!({ "uncited_messages": ingested.uncited_messages, "results": results })
+}
+
+fn candidate(outcome: CandidateOutcome) -> Value {
+    match outcome {
+        CandidateOutcome::Written {
+            id,
+            sources,
+            related,
+        } => {
+            let related: Option<Vec<Value>> = related.map(|related| {
+                related
+                    .into_iter()
+                    .map(|r| json!({ "id": r.id, "text": r.text, "similarity": r.similarity }))
+                    .collect()
+            });
+            json!({ "outcome": "written", "id": id, "sources": sources, "related": related })
         }
+        CandidateOutcome::Similar(near) => {
+            let mut reply = near_duplicates(near);
+            reply["outcome"] = json!("similar");
+            reply
+        }
+        CandidateOutcome::Failed(error) => {
+            json!({ "outcome": "failed", "error": error.to_string() })
+        }
+        CandidateOutcome::NotTried => json!({ "outcome": "not-tried" }),
     }
 }
 

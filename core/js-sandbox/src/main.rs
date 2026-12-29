@@ -224,6 +224,17 @@ fn mem_observe(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRe
     call_mem("observe", payload, context)
 }
 
+/// `mem.ingest(messages, candidates, { visibility }?)` → `{ uncited_messages, results }`, one
+/// result for each candidate, in order. The host judges the two lists, entries included.
+fn mem_ingest(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let mut payload = Payload::new();
+    add_arg(&mut payload, args, 0, "messages", context)?;
+    add_arg(&mut payload, args, 1, "candidates", context)?;
+    let opts = read_bag(args, 2, "opts", &[("visibility", "visibility")], context)?;
+    payload.extend(opts.unwrap_or_default());
+    call_mem("ingest", payload, context)
+}
+
 /// `mem.assert(text, evidence?, opts?)` → `{ id }`, with `replaced` beside it when
 /// `opts.replaces` names a belief, or `{ near_duplicates }` when nothing was written.
 fn mem_assert(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -320,7 +331,7 @@ type GuestFn = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
 type Named = (&'static str, GuestFn, usize);
 
 /// The functions of the `mem` object, each with its name and its number of parameters.
-const MEM_FUNCTIONS: [Named; 8] = [
+const MEM_FUNCTIONS: [Named; 9] = [
     ("observe", mem_observe, 2),
     ("assert", mem_assert, 3),
     ("end", mem_end, 3),
@@ -329,6 +340,7 @@ const MEM_FUNCTIONS: [Named; 8] = [
     ("restsOn", mem_rests_on, 2),
     ("recall", mem_recall, 2),
     ("observations", mem_observations, 0),
+    ("ingest", mem_ingest, 3),
 ];
 
 // ── http.* namespace ─────────────────────────────────────────────────────────

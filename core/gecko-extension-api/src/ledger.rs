@@ -379,6 +379,10 @@ pub trait LedgerWriter: Send + Sync {
         event_time: Option<DateTime>,
     ) -> Result<MemId>;
 
+    /// Writes the beliefs a caller drew from messages, each in a batch of its own with the
+    /// messages it cites, and none beside a near duplicate.
+    async fn ingest(&self, ctx: &RunContext, req: IngestRequest) -> Result<Ingested>;
+
     /// Writes a new belief, and with it the pending observations it cites, whatever near
     /// duplicates it has.
     async fn assert(&self, ctx: &RunContext, draft: Draft) -> Result<MemId>;

@@ -206,6 +206,26 @@ approvals file cannot be read.
 - **Check.** `gecko doctor --check connections` lists the connections that are ready and why any
   is not.
 
+### A model for the sample playbook
+
+`sample-bundle/playbooks/extract_beliefs.md` calls a model through the connection `model`. For
+Ollama on this computer:
+
+```toml
+[connection.model]
+description  = "Local model"
+url          = "http://127.0.0.1:11434/v1"
+methods      = ["POST"]
+timeout_secs = 300
+```
+
+- Leave `evidence` off: what a model says is not evidence.
+- Ollama silently drops the start of a prompt that is longer than the model's context window,
+  and answers all the same. Raise the window with `OLLAMA_CONTEXT_LENGTH` before you raise
+  `MAX_SIZE` in the playbook.
+- Give each agent an `[identity] actor` of its own, other than the server's, so that private
+  candidates stay out of its recall.
+
 ## Reference: what's bundled vs. what's runtime
 
 | Artifact | In the release binary? | How it gets there |

@@ -6,7 +6,8 @@
 
 use gecko_engine::sandbox::mem_host::MemHostFn;
 use gecko_engine::sandbox::mem_host::request::{
-    Assert, Contest, End, Observe, Recall, RestsOn, Withdraw, allowed_keys, parse_observations,
+    Assert, Contest, End, Ingest, Observe, Recall, RestsOn, Withdraw, allowed_keys,
+    parse_observations,
 };
 use gecko_engine::sandbox::wasm_executor::decode_guest_args;
 use gecko_extension_api::ledger::ActorClass;
@@ -36,6 +37,7 @@ fuzz_target!(|data: &[u8]| {
         MemHostFn::RestsOn => RestsOn::parse(&args).map(drop),
         MemHostFn::Recall => Recall::parse(&args).map(drop),
         MemHostFn::Observations => parse_observations(&args),
+        MemHostFn::Ingest => Ingest::parse(&args).map(drop),
     };
     match outcome {
         Ok(()) => {
@@ -45,6 +47,19 @@ fuzz_target!(|data: &[u8]| {
                     allowed_keys(func).contains(&key.as_str()),
                     "{func:?} accepted {key:?}"
                 );
+            }
+            for (list, keys) in [
+                ("messages", ["text", "author", "at"]),
+                ("candidates", ["text", "from", "confidence"]),
+            ] {
+                let entries = args.get(list).and_then(|list| list.as_array());
+                for key in entries.into_iter().flatten().flat_map(|e| {
+                    e.as_object()
+                        .expect("an accepted entry is an object")
+                        .keys()
+                }) {
+                    assert!(keys.contains(&key.as_str()), "{list} accepted {key:?}");
+                }
             }
             for draft in [Some(&args), args.get("successor")].into_iter().flatten() {
                 let method = draft.get("method").filter(|m| !m.is_null());

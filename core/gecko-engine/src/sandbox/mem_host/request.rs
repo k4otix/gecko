@@ -5,12 +5,14 @@
 //! and then goes through `new`, so both refuse the same input in the same words, before
 //! anything is read. What needs the graph, or the time of the run, the ledger checks.
 
+use std::borrow::Cow;
 use std::slice;
 
 use gecko_extension_api::kebab::KebabEnum;
 use gecko_extension_api::ledger::{
-    ActorClass, AssertRequest, Asserted, Audience, Contested, Draft, EndRequest, Ended,
-    LedgerReader, LedgerWriter, Method, RecallRequest, Tier, Withdrawn,
+    ActorClass, AssertRequest, Asserted, Audience, Candidate, Contested, Draft, EndRequest, Ended,
+    FieldRefusal, IngestRequest, Ingested, LedgerReader, LedgerWriter, Message, Method,
+    RecallRequest, Tier, Withdrawn,
 };
 use gecko_extension_api::{
     Chunk, DateTime, DerivationMethod, EdgeId, EpistemicError, MemId, RunContext, shown,
@@ -33,6 +35,12 @@ const DRAFT_KEYS: [&str; 7] = [
     "valid_to",
     "visibility",
 ];
+
+/// The keys of a message of an ingest.
+const MESSAGE_KEYS: [&str; 3] = ["text", "author", "at"];
+
+/// The keys of a candidate of an ingest.
+const CANDIDATE_KEYS: [&str; 3] = ["text", "from", "confidence"];
 
 /// Where the fields of a successor are in the request that names it.
 const SUCCESSOR: &str = "successor.";
@@ -125,6 +133,38 @@ impl Observe {
     /// Records it and returns its id.
     pub async fn run(self, writer: &dyn LedgerWriter, ctx: &RunContext) -> Written<MemId> {
         writer.observe(ctx, &self.text, self.event_time).await
+    }
+}
+
+/// A validated `ingest`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ingest(IngestRequest);
+
+impl Ingest {
+    /// `candidates`, drawn from `messages`. `visibility` is that of the beliefs and of the
+    /// messages they cite, private when absent.
+    pub fn new(
+        messages: Vec<Message>,
+        candidates: Vec<Candidate>,
+        visibility: Option<Audience>,
+    ) -> Input<Self> {
+        IngestRequest::new(messages, candidates, visibility)
+            .map(Self)
+            .map_err(|FieldRefusal { field, message }| MemInputError { field, message })
+    }
+
+    /// The candidates a guest hands over.
+    pub fn parse(payload: &Value) -> Input<Self> {
+        let fields = Fields::of(MemHostFn::Ingest, payload)?;
+        let messages = fields.entries("messages", &MESSAGE_KEYS, Fields::message)?;
+        let candidates = fields.entries("candidates", &CANDIDATE_KEYS, Fields::candidate)?;
+        let visibility = fields.one_of("visibility", Audience::ALL)?;
+        Self::new(messages, candidates, visibility)
+    }
+
+    /// Writes each candidate with the messages it cites, unless it has near duplicates.
+    pub async fn run(self, writer: &dyn LedgerWriter, ctx: &RunContext) -> Written<Ingested> {
+        writer.ingest(ctx, self.0).await
     }
 }
 
@@ -369,6 +409,7 @@ pub fn parse_observations(payload: &Value) -> Input<()> {
 pub fn allowed_keys(func: MemHostFn) -> &'static [&'static str] {
     match func {
         MemHostFn::Observe => &["text", "event_time"],
+        MemHostFn::Ingest => &["messages", "candidates", "visibility"],
         MemHostFn::Assert => &[
             "text",
             "evidence",
@@ -402,7 +443,7 @@ pub fn allowed_keys(func: MemHostFn) -> &'static [&'static str] {
 struct Fields<'a> {
     object: &'a Map<String, Value>,
     /// What a refusal puts before a key.
-    at: &'static str,
+    at: Cow<'static, str>,
 }
 
 impl<'a> Fields<'a> {
@@ -415,7 +456,13 @@ impl<'a> Fields<'a> {
     }
 
     /// `value`, the object `what`, which may hold only `allowed` keys.
-    fn read(value: &'a Value, what: &str, allowed: &[&str], at: &'static str) -> Input<Self> {
+    fn read(
+        value: &'a Value,
+        what: &str,
+        allowed: &[&str],
+        at: impl Into<Cow<'static, str>>,
+    ) -> Input<Self> {
+        let at = at.into();
         let Some(object) = value.as_object() else {
             return refuse(
                 what,
@@ -495,6 +542,45 @@ impl<'a> Fields<'a> {
     fn count(&self, key: &str) -> Input<Option<usize>> {
         self.typed(key, "a whole number", |v| {
             whole_number(v).and_then(|n| usize::try_from(n).ok())
+        })
+    }
+
+    /// The array `key` of objects, each of which may hold only `allowed` keys and is read by
+    /// `read`.
+    fn entries<T>(
+        &self,
+        key: &str,
+        allowed: &[&str],
+        read: impl Fn(&Fields<'a>) -> Input<T>,
+    ) -> Input<Vec<T>> {
+        let entries = self.typed(key, "an array", Value::as_array)?;
+        let entries = self.required(key, entries)?;
+        let read = |(i, entry)| {
+            let what = format!("{}{key}[{i}]", self.at);
+            read(&Fields::read(entry, &what, allowed, format!("{what}."))?)
+        };
+        entries.iter().enumerate().map(read).collect()
+    }
+
+    fn message(&self) -> Input<Message> {
+        Ok(Message {
+            text: self.text("text")?,
+            author: self.optional_text("author")?,
+            at: self.time("at")?,
+        })
+    }
+
+    fn candidate(&self) -> Input<Candidate> {
+        let from = self.typed("from", "an array of whole numbers", |v| {
+            let places = v.as_array()?.iter();
+            places
+                .map(|place| usize::try_from(whole_number(place)?).ok())
+                .collect()
+        })?;
+        Ok(Candidate {
+            text: self.text("text")?,
+            from: self.required("from", from)?,
+            confidence: self.typed("confidence", "a number", Value::as_f64)?,
         })
     }
 

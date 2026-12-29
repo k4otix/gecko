@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gecko_engine::db::RouterGraphStore;
 use gecko_engine::db::router::{DbConfig, SharedConnection, TlsMode};
+use gecko_extension_api::{Embedder, EpistemicError};
 use gecko_runtime::config::SemanticIndexConfig;
 use gecko_runtime::{
     ActorName, AssertOpts, AssertOutcome, Audience, BeliefDraft, Candidate, ConnectionOpts,
@@ -14,6 +15,7 @@ use gecko_runtime::{
     GeckoRuntime, IngestOpts, MemSession, Message, Method, ObserveOpts, ProvenanceSource,
     QueryOpts, QueryPayload, RestsOnOpts, RestsOnOutcome, RuntimeError, Surface, WithdrawOpts,
 };
+use gecko_semantic_index::StubEmbedder;
 
 pub const LIVE: &str = "127.0.0.1:1729";
 
@@ -296,4 +298,25 @@ pub async fn store(name: &str) -> RouterGraphStore {
         .await
         .expect("a handle");
     RouterGraphStore::from_handle(handle)
+}
+
+/// The stub, taken at its word: the same text is as similar as can be to itself.
+pub struct Meaning(pub StubEmbedder);
+
+impl Embedder for Meaning {
+    fn model_id(&self) -> &str {
+        "meaning"
+    }
+
+    fn dim(&self) -> usize {
+        self.0.dim()
+    }
+
+    fn embed_query(&self, text: &str) -> Result<Vec<f32>, EpistemicError> {
+        self.0.embed_query(text)
+    }
+
+    fn embed_document(&self, text: &str) -> Result<Vec<f32>, EpistemicError> {
+        self.0.embed_document(text)
+    }
 }

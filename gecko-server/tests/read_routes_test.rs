@@ -62,13 +62,17 @@ async fn playbook_filters_narrow_over_http() {
             .map(|p| p["concept_id"].as_str().expect("id").to_string())
             .collect()
     };
-    let both = ["playbooks/hello_js", "playbooks/mem_recall_demo"];
+    let all = [
+        "playbooks/extract_beliefs",
+        "playbooks/hello_js",
+        "playbooks/mem_recall_demo",
+    ];
     for (tail, want) in [
-        ("playbooks?prefix=playbooks/hello", &both[..1]),
-        ("playbooks?q=RECALL", &both[1..]),
+        ("playbooks?prefix=playbooks/hello", &all[1..2]),
+        ("playbooks?q=RECALL", &all[2..]),
         ("playbooks?okf_status=deprecated", &[][..]),
         ("playbooks?stale=true", &[][..]),
-        ("playbooks?okf_status=stable", &both[..]),
+        ("playbooks?okf_status=stable", &all[..]),
     ] {
         let (status, body) = get(&name, tail).await;
         assert_eq!(status, 200, "{tail}: {body}");

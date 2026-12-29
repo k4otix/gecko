@@ -1,9 +1,9 @@
 use std::sync::Mutex;
 
 use gecko_extension_api::ledger::{
-    ActorClass, AssertRequest, Audience, CallOutcome, Contested, Draft, EndRequest, Ended, Method,
-    NearDuplicate, NearDuplicates, ObservationDraft, RecallRequest, Retraction, Tier, Undermined,
-    WithdrawnKind,
+    ActorClass, AssertRequest, Audience, CallOutcome, Candidate, Contested, Draft, EndRequest,
+    Ended, IngestRequest, Message, Method, NearDuplicate, NearDuplicates, ObservationDraft,
+    RecallRequest, Related, Retraction, Tier, Undermined, WithdrawnKind,
 };
 use gecko_extension_api::{
     ActorId, Chunk, ConceptId, DateTime, EdgeId, MemId, ProvenanceSource, RunId,
@@ -16,6 +16,7 @@ use super::*;
 #[derive(Debug, Clone, PartialEq)]
 enum Asked {
     Observe(String, Option<DateTime>),
+    Ingest(IngestRequest),
     Assert(AssertRequest),
     End(EndRequest),
     Withdraw(String, Option<String>),
@@ -29,6 +30,8 @@ type Answer<T> = Result<T, EpistemicError>;
 /// A ledger that notes what it is asked, by which run, and gives set answers.
 struct FakeLedger {
     asked: Mutex<Vec<(RunContext, Asked)>>,
+    /// The answer to the first `ingest`.
+    ingested: Mutex<Option<Ingested>>,
     asserted: Asserted,
     ended: Ended,
     withdrawn: Withdrawn,
@@ -40,6 +43,10 @@ impl Default for FakeLedger {
     fn default() -> Self {
         Self {
             asked: Mutex::default(),
+            ingested: Mutex::new(Some(Ingested {
+                results: Vec::new(),
+                uncited_messages: 0,
+            })),
             asserted: Asserted::Written("mem/bel/new".into()),
             ended: ended(),
             withdrawn: Withdrawn {
@@ -91,6 +98,11 @@ impl LedgerWriter for FakeLedger {
             return Err(EpistemicError::EntrenchmentViolation("not yours".into()));
         }
         Ok("mem/ep/1".into())
+    }
+
+    async fn ingest(&self, ctx: &RunContext, req: IngestRequest) -> Answer<Ingested> {
+        self.note(ctx, Asked::Ingest(req));
+        Ok(self.ingested.lock().unwrap().take().expect("one ingest"))
     }
 
     async fn assert(&self, _: &RunContext, _: Draft) -> Answer<MemId> {
@@ -243,6 +255,49 @@ async fn every_field_of_a_payload_reaches_the_ledger() {
             MemHostFn::Observe,
             json!({ "text": "t", "event_time": null }),
             Asked::Observe("t".into(), None),
+        ),
+        (
+            MemHostFn::Ingest,
+            json!({
+                "messages": [
+                    { "text": "m", "author": "ben", "at": "2026-03-02T02:00:00+02:00" },
+                    { "text": "n", "author": null },
+                ],
+                "candidates": [
+                    { "text": "c", "from": [1, 0.0], "confidence": 0.5 },
+                    { "text": "d", "from": [0] },
+                ],
+                "visibility": "team",
+            }),
+            Asked::Ingest(
+                IngestRequest::new(
+                    vec![
+                        Message {
+                            text: "m".into(),
+                            author: Some("ben".into()),
+                            at: Some(at(2)),
+                        },
+                        Message {
+                            text: "n".into(),
+                            ..Message::default()
+                        },
+                    ],
+                    vec![
+                        Candidate {
+                            text: "c".into(),
+                            from: vec![1, 0],
+                            confidence: Some(0.5),
+                        },
+                        Candidate {
+                            text: "d".into(),
+                            from: vec![0],
+                            confidence: None,
+                        },
+                    ],
+                    Some(Audience::Team),
+                )
+                .unwrap(),
+            ),
         ),
         (
             MemHostFn::Assert,
@@ -470,6 +525,31 @@ async fn bad_input_is_refused_on_its_field_before_the_ledger() {
             }),
             "successor.valid_from",
         ),
+        (Agent, Ingest, json!({ "candidates": [] }), "messages"),
+        (
+            Agent,
+            Ingest,
+            json!({ "messages": { "text": "m" }, "candidates": [] }),
+            "messages",
+        ),
+        (
+            Agent,
+            Ingest,
+            json!({ "messages": ["m"], "candidates": [] }),
+            "messages[0]",
+        ),
+        (
+            Agent,
+            Ingest,
+            json!({ "messages": [{ "text": "m" }, { "text": "n", "role": "user" }] }),
+            "messages[1].role",
+        ),
+        (
+            Agent,
+            Ingest,
+            json!({ "messages": [{ "text": "m", "at": "noon" }] }),
+            "messages[0].at",
+        ),
         (Agent, Withdraw, json!({ "id": " " }), "id"),
         (Agent, Withdraw, json!({ "id": "e", "reason": 5 }), "reason"),
         (
@@ -548,6 +628,29 @@ async fn bad_input_is_refused_on_its_field_before_the_ledger() {
         (Agent, Recall, json!({ "text": "q", "actor": "x" }), "actor"),
         (Agent, Observations, json!({ "run_id": "x" }), "run_id"),
     ];
+    for (field, more, candidate) in [
+        ("method", json!({ "method": "human-assertion" }), json!({})),
+        ("visibility", json!({ "visibility": "all" }), json!({})),
+        ("candidates[0].method", json!({}), json!({ "method": "x" })),
+        ("candidates[0].from", json!({}), json!({ "from": null })),
+        ("candidates[0].from", json!({}), json!({ "from": 0 })),
+        ("candidates[0].from", json!({}), json!({ "from": [0.5] })),
+        ("candidates[0].from", json!({}), json!({ "from": [-1] })),
+        ("candidates[0].from", json!({}), json!({ "from": ["0"] })),
+        // The request's own rule, whose field comes through.
+        ("candidates[0].from", json!({}), json!({ "from": [1] })),
+    ] {
+        let over = |mut base: Value, with: Value| {
+            let fields = with.as_object().unwrap().clone();
+            base.as_object_mut().unwrap().extend(fields);
+            base
+        };
+        let candidate = over(json!({ "text": "c", "from": [0] }), candidate);
+        let payload = json!({ "messages": [{ "text": "m" }], "candidates": [candidate] });
+        for class in [Agent, Human] {
+            cases.push((class, Ingest, over(payload.clone(), more.clone()), field));
+        }
+    }
     let successors = agent.clone().map(|(field, draft)| {
         (
             json!({ "id": "b", "successor": draft }),
@@ -629,6 +732,42 @@ async fn a_reply_says_all_that_happened() {
         },
         ..FakeLedger::default()
     };
+    let near = |id: &str| NearDuplicates {
+        beliefs: vec![NearDuplicate {
+            id: id.into(),
+            text: "same".into(),
+            similarity: 0.5,
+            retracted: None,
+        }],
+        more: true,
+    };
+    let written = |id: &str, related| CandidateOutcome::Written {
+        id: id.into(),
+        sources: ids(&["mem/ep/2", "mem/ep/1"]),
+        related,
+    };
+    let ingested = FakeLedger {
+        ingested: Mutex::new(Some(Ingested {
+            results: vec![
+                written(
+                    "mem/bel/1",
+                    Some(vec![Related {
+                        id: "mem/bel/0".into(),
+                        text: "like it".into(),
+                        similarity: 0.5,
+                    }]),
+                ),
+                written("mem/bel/2", Some(Vec::new())),
+                written("mem/bel/3", None),
+                CandidateOutcome::Similar(near("mem/bel/4")),
+                CandidateOutcome::Failed(EpistemicError::Unreachable("gone".into())),
+                CandidateOutcome::NotTried,
+            ],
+            uncited_messages: 3,
+        })),
+        ..FakeLedger::default()
+    };
+    let sources = json!(["mem/ep/2", "mem/ep/1"]);
     let assert = json!({ "text": "t" });
     let end = json!({ "id": "mem/bel/old" });
     let withdraw = json!({ "id": "mem/edge/1" });
@@ -639,6 +778,39 @@ async fn a_reply_says_all_that_happened() {
             MemHostFn::Observe,
             json!({ "text": "t" }),
             json!({ "id": "mem/ep/1" }),
+        ),
+        (
+            ingested,
+            MemHostFn::Ingest,
+            json!({
+                "messages": [{ "text": "m" }], "candidates": [{ "text": "c", "from": [0] }],
+            }),
+            json!({
+                "uncited_messages": 3,
+                "results": [
+                    {
+                        "outcome": "written", "id": "mem/bel/1", "sources": sources,
+                        "related": [{ "id": "mem/bel/0", "text": "like it", "similarity": 0.5 }],
+                    },
+                    { "outcome": "written", "id": "mem/bel/2", "sources": sources, "related": [] },
+                    {
+                        "outcome": "written", "id": "mem/bel/3", "sources": sources,
+                        "related": null,
+                    },
+                    {
+                        "outcome": "similar", "near_duplicates_more": true,
+                        "near_duplicates": [{
+                            "id": "mem/bel/4", "text": "same", "similarity": 0.5,
+                            "retracted": null,
+                        }],
+                    },
+                    {
+                        "outcome": "failed",
+                        "error": EpistemicError::Unreachable("gone".into()).to_string(),
+                    },
+                    { "outcome": "not-tried" },
+                ],
+            }),
         ),
         (
             FakeLedger::default(),

@@ -52,7 +52,7 @@ async fn bundles_and_schema_answer() {
     let bundles = body["bundles"].as_array().unwrap();
     assert_eq!(bundles.len(), 1, "{body}");
     assert_eq!(bundles[0]["name"], "gecko-sample", "{body}");
-    assert_eq!(bundles[0]["live_concepts"], 4, "{body}");
+    assert_eq!(bundles[0]["live_concepts"], 5, "{body}");
     assert_eq!(bundles[0]["retired_concepts"], 0, "{body}");
 
     let (status, body) = get(&name, "schema").await;
@@ -68,7 +68,7 @@ async fn concepts_filter_and_page() {
     let (status, body) = get(&name, "concepts").await;
     assert_eq!(status, 200, "{body}");
     let all = concept_ids(&body);
-    assert_eq!(all.len(), 4, "{body}");
+    assert_eq!(all.len(), 5, "{body}");
     assert!(all.contains(&"playbooks/hello_js"), "{body}");
     assert_eq!(body["has_more"], false, "{body}");
     assert_eq!(body["next_cursor"], Value::Null, "{body}");
@@ -110,7 +110,7 @@ async fn concepts_filter_and_page() {
 
     let (status, body) = get(&name, "concepts?trust_tier=unverified&stale=false").await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(concept_ids(&body).len(), 4, "{body}");
+    assert_eq!(concept_ids(&body).len(), 5, "{body}");
 
     let (status, body) = get(&name, "concepts?q=HELLO_js").await;
     assert_eq!(status, 200, "{body}");

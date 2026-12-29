@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 
 use common::{Db, agent, human, with_ledger};
 
-const EVERY_SCOPE: [&str; 10] = [
+const EVERY_SCOPE: [&str; 11] = [
     "mem:observe",
     "mem:assert",
     "mem:end",
@@ -29,6 +29,7 @@ const EVERY_SCOPE: [&str; 10] = [
     "mem:rests_on",
     "mem:recall",
     "mem:observations",
+    "mem:ingest",
     "probe:scan",
     "probe:fail",
 ];
@@ -300,6 +301,59 @@ async fn a_playbook_can_use_every_operation() {
             .read("match $x isa informs-synthesis; fetch { \"n\": 1 };")
             .await;
         assert_eq!(informed.len(), 1);
+    })
+    .await;
+}
+
+/// catches: a candidate that a run raises above `llm`, with a person's authority, with a call
+/// that succeeded or by citing the message again; a message stored that no written candidate
+/// cites; and a candidate that others see though nobody said so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_playbook_ingests_candidates_that_stay_llm() {
+    with_ledger(async |db| {
+        for (ctx, method) in [
+            (agent("ada"), ""),
+            (human("ada"), r#", { method: "llm-synthesis" }"#),
+        ] {
+            let before = db.counts().await.items;
+            let out = output(
+                db,
+                &ctx,
+                &format!(
+                    r#"
+                    gecko.callExtension("probe", "scan", {{}});
+                    const drawn = mem.ingest(
+                        [{{ text: "it moved", author: "ben", at: "2026-03-01T00:00:00Z" }}, {{ text: "lunch?" }}],
+                        [{{ text: "the database moved", from: [0] }}],
+                    );
+                    const again = mem.assert("it moved, ben said", drawn.results[0].sources{method});
+                    ({{ drawn, again }})
+                    "#
+                ),
+            )
+            .await;
+            let drawn = &out["drawn"];
+            assert_eq!(drawn["uncited_messages"], 1, "{drawn}");
+            let result = &drawn["results"][0];
+            assert_eq!(result["outcome"], "written", "{drawn}");
+            assert_eq!(result["sources"].as_array().unwrap().len(), 1, "{drawn}");
+            assert_eq!(db.method(&id(&result["id"])).await, Method::LlmSynthesis);
+            if method.is_empty() {
+                let again = id(&out["again"]["id"]);
+                assert_eq!(db.method(&again).await, Method::LlmSynthesis);
+            }
+            let items = db.counts().await.items - before;
+            assert_eq!(items, 3, "two beliefs, and the one message that is cited");
+            let candidate = result["id"].as_str().unwrap();
+            for item in [candidate, result["sources"][0].as_str().unwrap()] {
+                let hidden = format!(
+                    r#"match $x isa memory-item, has concept-id "{item}";
+                       $o isa ownership, links (owned: $x), has visibility "private";
+                       fetch {{ "n": 1 }};"#
+                );
+                assert_eq!(db.read(&hidden).await.len(), 1, "{item} is private");
+            }
+        }
     })
     .await;
 }

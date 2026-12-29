@@ -3,7 +3,8 @@
 
 use async_trait::async_trait;
 use gecko_extension_api::ledger::{
-    AssertRequest, Asserted, Contested, Draft, EndRequest, Ended, LedgerWriter, Withdrawn,
+    AssertRequest, Asserted, Contested, Draft, EndRequest, Ended, IngestRequest, Ingested,
+    LedgerWriter, Withdrawn,
 };
 use gecko_extension_api::{DateTime, EdgeId, MemId, RunContext};
 
@@ -28,6 +29,10 @@ impl LedgerWriter for Ledger {
         event_time: Option<DateTime>,
     ) -> Result<MemId> {
         self.observe(ctx, text, event_time).await
+    }
+
+    async fn ingest(&self, ctx: &RunContext, req: IngestRequest) -> Result<Ingested> {
+        self.ingest(ctx, req).await
     }
 
     async fn assert(&self, ctx: &RunContext, draft: Draft) -> Result<MemId> {
