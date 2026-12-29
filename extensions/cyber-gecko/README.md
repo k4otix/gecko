@@ -5,14 +5,14 @@ ATT&CK bundles into typed cyber entities, loads a sensor file describing what yo
 monitor, and gives playbooks the `cyber-gecko` host imports [`claim`](#claim),
 [`promote_claim`](#promote_claim), [`disposition`](#disposition),
 [`revise_disposition`](#revise_disposition), [`coverage_gaps`](#coverage_gaps),
-[`blinded`](#blinded), [`recommend_sources`](#recommend_sources) and
-[`precision`](#precision). It compiles in under
+[`blinded`](#blinded), [`recommend_sources`](#recommend_sources),
+[`precision`](#precision) and [`procedures`](#procedures). It compiles in under
 the `cyber` feature and is activated with `"cyber"` in `gecko.toml`'s `[extensions] enabled`.
 An agent on `gecko-mcp` reaches the same operations as the tools `cyber_claim`,
 `cyber_promote_claim`, `cyber_disposition`, `cyber_revise_disposition`,
-`cyber_coverage_gaps`, `cyber_blinded`, `cyber_recommend_sources` and `cyber_precision`
-(the writes only with `[mcp] allow_writes`; an agent names no `method`). The [worked example](#worked-example) walks through all of them but the
-two revisions. The
+`cyber_coverage_gaps`, `cyber_blinded`, `cyber_recommend_sources`, `cyber_precision` and
+`cyber_procedures` (the writes only with `[mcp] allow_writes`; an agent names no `method`). The [worked example](#worked-example) walks through all of them but the
+two revisions and the procedures. The
 extension contract it follows is [`extensions/README.md`](../README.md); its caveats
 are in [`docs/KNOWN-LIMITATIONS.md`](../../docs/KNOWN-LIMITATIONS.md).
 
@@ -90,6 +90,76 @@ After the sync it prints a notice for each log source no live analytic reads, ea
 sensor platform outside the file's `platforms`, and each declared platform no live
 analytic runs on. A re-sync under the same bundle name replaces the previous file. Two
 sensor files can share a database under two bundle names; `blinded` reads their union.
+
+## Procedures
+
+A procedure is an OKF document of `type: attack-procedure`. It describes one observable way
+to perform an ATT&CK technique. The sample
+[`schtasks_create.md`](sample-procedures/procedures/schtasks_create.md) is one:
+
+```yaml
+---
+type: attack-procedure
+title: Scheduled task created with schtasks.exe
+description: An adversary runs schtasks.exe to register a task that starts their program again.
+techniques: [T1053.005]
+platforms: [Windows]
+visible_in: [WinEventLog:Sysmon, WinEventLog:Security]
+tags: [windows, persistence]
+---
+```
+
+Sync the sample bundle into the database that holds ATT&CK:
+
+```bash
+gecko sync extensions/cyber-gecko/sample-procedures --database attack
+```
+
+- `techniques` (required): the ATT&CK ids of the techniques or sub-techniques it is a way to
+  perform.
+- `platforms` (required): the platforms it runs on, spelled as ATT&CK spells them (`Windows`,
+  `macOS`).
+- `visible_in` (required): the log sources that can show it, named as the sensor file names
+  them, such as `WinEventLog:Sysmon`.
+
+The body says what the adversary does, what it leaves behind, and what varies and does not
+matter.
+
+**One procedure or two?** Ask whether a competent hunt could see one of the two ways and miss
+the other. If it could, write two procedures. GECKO cannot check this. Two procedures may
+share a log source or an event.
+
+A sync checks each procedure against the ATT&CK data and the sensors in the database:
+
+| In the bundle | Result |
+| --- | --- |
+| A required field is missing, blank or of the wrong shape | Refused |
+| A technique id ATT&CK does not have | Refused |
+| The database holds no ATT&CK techniques | Refused: name the database that holds them with `--database`, or sync the ATT&CK bundle into this one first |
+| A platform ATT&CK spells otherwise, such as `windows` for `Windows` | Refused, as in the sensor file |
+| A platform no ATT&CK technique or analytic names | Warned |
+| A `visible_in` name no live analytic reads and no sensor collects | Warned |
+| A technique ATT&CK has retired | Linked, with a warning that names its replacement when it has one |
+
+A refusal writes no document. The malformed fields of every file are refused together, and once
+there are none, everything that the database contradicts. The second kind comes after the
+schema is applied, so it leaves a database that did not exist yet created and empty.
+
+`status` is OKF's own field. `draft` marks a procedure nobody has accepted. `deprecated` with
+`superseded_by` marks one that was split or replaced. Reads show the status as written.
+
+With cyber not enabled in `gecko.toml`, the same files sync as plain documents. They are typed
+again at the next sync with cyber enabled. That sync without cyber gives no warning, and the
+procedures leave the list until then. A document that a belief refers to cannot change its type
+either way: a sync that would is refused.
+
+Read the procedures with the `cyber_procedures` MCP tool, with
+`GET /api/v1/db/{db}/cyber/procedures?technique=T1053.005`, or from a playbook with
+`gecko.callExtension("cyber-gecko", "procedures", { technique: "T1053.005" })` (scope
+`cyber-gecko:procedures`). Without `technique`, every procedure is listed. A parent's id does
+not select its sub-techniques' procedures. An id ATT&CK does not have is `NOT_FOUND`. With
+`technique`, `other_ways` is `unknown`: the list holds what was written down, not every way
+the technique can be performed.
 
 ## Worked example
 

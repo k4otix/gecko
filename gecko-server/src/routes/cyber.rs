@@ -13,9 +13,9 @@ use gecko_runtime::{
     DetectionOutcome, DetectionVerdict, DetectionsOutcome, DispositionOpts, DispositionOutcome,
     KebabAudience, KebabMethod, MatrixOpts, MatrixOutcome, Method, NavigatorLayer,
     NeighborhoodOpts, NeighborhoodOutcome, PrecisionOpts, PrecisionOutcome, PrecisionWindow,
-    PromoteClaimOpts, PromoteClaimOutcome, ProvenanceSource, ReviseDispositionOpts,
-    ReviseDispositionOutcome, SensorsOutcome, SourceRecommendationOutcome, StixCatalogOpts,
-    StixCatalogOutcome, TelemetryMapOpts, TelemetryMapOutcome, kebab,
+    ProceduresOutcome, PromoteClaimOpts, PromoteClaimOutcome, ProvenanceSource,
+    ReviseDispositionOpts, ReviseDispositionOutcome, SensorsOutcome, SourceRecommendationOutcome,
+    StixCatalogOpts, StixCatalogOutcome, TelemetryMapOpts, TelemetryMapOutcome, kebab,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -135,6 +135,13 @@ impl From<TelemetryMapQuery> for TelemetryMapOpts {
             known_at: q.known_at,
         }
     }
+}
+
+/// The technique whose procedures are read, or every procedure when none is named.
+#[derive(Deserialize, JsonSchema)]
+pub struct ProceduresQuery {
+    /// An ATT&CK id, live or retired: every procedure when absent, and a parent's id does not select its sub-techniques' procedures.
+    pub technique: Option<String>,
 }
 
 /// What the STIX catalog lists: the filters, the page size and the page to resume at.
@@ -380,6 +387,16 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         sensors,
     )
     .get(
+        "/api/v1/db/{db}/cyber/procedures",
+        Op {
+            id: "cyberProcedures",
+            summary: "The procedures the team has written down, each an observable way to perform an ATT&CK technique, or those of one technique",
+            tag: TAG,
+            errors: &JUDGED_READ_ERRORS,
+        },
+        procedures,
+    )
+    .get(
         "/api/v1/db/{db}/cyber/matrix",
         Op {
             id: "cyberMatrix",
@@ -554,6 +571,14 @@ async fn recommend_sources(
 
 async fn sensors(_: CyberEnabled, PlainDb(db): PlainDb) -> ApiResult<SensorsOutcome> {
     Ok(ApiJson(db.cyber_sensors().await?))
+}
+
+async fn procedures(
+    _: CyberEnabled,
+    PlainDb(db): PlainDb,
+    ApiQuery(q): ApiQuery<ProceduresQuery>,
+) -> ApiResult<ProceduresOutcome> {
+    Ok(ApiJson(db.cyber_procedures(q.technique).await?))
 }
 
 async fn matrix(

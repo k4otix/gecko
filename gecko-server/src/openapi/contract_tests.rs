@@ -63,6 +63,7 @@ use gecko_runtime::{
 use gecko_runtime::{
     MapPlatform, MapRule, MapStart, MapTechnique, ReachCounts, TelemetryMap, TelemetryMapOutcome,
 };
+use gecko_runtime::{OtherWays, ProcedureRow, Procedures, ProceduresOutcome};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -2916,6 +2917,52 @@ fn fixtures() -> Vec<(&'static str, Value)> {
                 declared_platforms: vec!["Windows".into()],
                 sensors: vec![sensor],
                 stale_components: vec![stale_component()],
+            },
+        }),
+    );
+    let procedure_technique = TechniqueRef {
+        concept_id: "stix/attack-pattern/t1053-005".into(),
+        attack_id: Some("T1053.005".into()),
+        name: Some("Scheduled Task".into()),
+        live: true,
+        retired_attack_id: Some("T1053".into()),
+        replaced_by: Some("T1053.005".into()),
+    };
+    let procedure = ProcedureRow {
+        concept_id: "procedures/schtasks-remote".into(),
+        title: Some("Remote scheduled task".into()),
+        status: Some("draft".into()),
+        techniques: vec![procedure_technique],
+        platforms: vec!["Windows".into()],
+        log_sources: vec!["WinEventLog:Security".into()],
+    };
+    add("ProcedureRow", v(procedure.clone()));
+    add(
+        "ProcedureRow",
+        v(ProcedureRow {
+            title: None,
+            status: None,
+            ..procedure.clone()
+        }),
+    );
+    add("OtherWays", v(OtherWays::Unknown));
+    add(
+        "ProceduresOutcome",
+        v(ProceduresOutcome {
+            database: db(),
+            procedures: Procedures {
+                procedures: vec![procedure.clone()],
+                other_ways: Some(OtherWays::Unknown),
+            },
+        }),
+    );
+    add(
+        "ProceduresOutcome",
+        v(ProceduresOutcome {
+            database: db(),
+            procedures: Procedures {
+                procedures: vec![procedure],
+                other_ways: None,
             },
         }),
     );
