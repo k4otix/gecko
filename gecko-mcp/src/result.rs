@@ -969,6 +969,7 @@ mod tests {
         fn detail(description: Option<String>, body: Option<String>) -> PlaybookDetail {
             PlaybookDetail {
                 database: "db".into(),
+                permissions: vec![],
                 playbook: PlaybookSummary {
                     concept_id: "playbooks/a".into(),
                     title: None,
@@ -1628,6 +1629,7 @@ mod tests {
             extensions: vec![],
             execution,
             lifecycle: None,
+            revoked_scopes: vec![],
         }
     }
 
@@ -1739,6 +1741,19 @@ mod tests {
             .expect("text content")
             .text
             .len()
+    }
+
+    /// catches: a result cut to its limit that no longer says what the run could not do.
+    #[test]
+    fn a_cut_run_still_names_the_scopes_that_were_off() {
+        let output = json!({ "blob": "x".repeat(MAX_RESULT_BYTES + 10) });
+        let result = run_result(RunOutcome {
+            revoked_scopes: vec!["mem:assert".into()],
+            ..outcome(ExecutionOutcome::succeeded(output, 3))
+        });
+        let body = text(&result);
+        assert_eq!(body["execution"]["output"], Value::Null);
+        assert_eq!(body["revoked_scopes"], json!(["mem:assert"]));
     }
 
     #[test]
@@ -2514,8 +2529,14 @@ mod prop_tests {
             #[test]
             fn playbook_result_fits_the_limit(unit in unit(), delta in delta()) {
                 let text = unit.repeat(count_near(escaped_len(&unit), delta));
+                let permissions = vec![gecko_runtime::PlaybookPermission {
+                    scope: "mem:assert".into(),
+                    allowed: false,
+                    description: Some("Write a new belief".into()),
+                }];
                 let detail = PlaybookDetail {
                     database: "db".into(),
+                    permissions: permissions.clone(),
                     playbook: PlaybookSummary {
                         concept_id: "playbooks/a".into(),
                         title: None,
@@ -2532,6 +2553,7 @@ mod prop_tests {
                 };
                 let r = playbook_result(detail);
                 let v = fitted(&r)?;
+                prop_assert_eq!(&v["permissions"], &json!(permissions));
                 let got = v["body"].as_str().unwrap();
                 prop_assert!(text.starts_with(got));
                 let cut = got.len() < text.len();
@@ -2595,6 +2617,7 @@ mod prop_tests {
                     extensions: vec![],
                     execution: execution.with_logs(vec!["line".into()], false),
                     lifecycle: None,
+                    revoked_scopes: vec![],
                 };
                 let r = run_result(outcome);
                 prop_assert_eq!(r.is_error, Some(!success));

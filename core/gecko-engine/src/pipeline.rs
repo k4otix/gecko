@@ -12,18 +12,13 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::db::router::{DbError, TypeDbRouter};
-use crate::okf::types::OkfConcept;
 use crate::sandbox::engine::{ExecutionResult, ExtensionCallback, HostImports};
 use crate::sandbox::wasm_executor::SandboxRun;
 use crate::sandbox::wasm_pool::SandboxPool;
 use crate::state::registry::StateRegistry;
 
-/// A source-agnostic description of the program to execute.
-///
-/// Built either from a parsed [`OkfConcept`] (a bundle/in-memory run, via
-/// [`PlaybookRun::from_concept`]) or reconstructed from the knowledge graph (the
-/// `gecko run <concept-id>` path). Holding only the executable essentials keeps the
-/// pipeline independent of how the concept was obtained.
+/// The program to execute, and what it may call. The caller leaves out of `scopes` what a
+/// person turned off, since the pipeline does not read it.
 #[derive(Clone, Copy)]
 pub struct PlaybookRun<'a> {
     /// The concept's ID (for logging and the execution record).
@@ -32,6 +27,9 @@ pub struct PlaybookRun<'a> {
     pub program: &'a str,
     /// Granted host-capability scopes; the sandbox default-denies ungranted calls (S3).
     pub scopes: &'a [String],
+    /// The declared scopes that a person turned off, which `scopes` leaves out. They only
+    /// word the refusal of a call.
+    pub revoked: &'a [String],
     /// Optional execution timeout in `1..=MAX_TIMEOUT_MS` milliseconds; the sandbox
     /// applies its default when `None`.
     pub timeout_ms: Option<u64>,
@@ -52,29 +50,13 @@ impl std::fmt::Debug for PlaybookRun<'_> {
             .field("concept_id", &self.concept_id)
             .field("program", &self.program)
             .field("scopes", &self.scopes)
+            .field("revoked", &self.revoked)
             .field("timeout_ms", &self.timeout_ms)
             .field("args", &self.args)
             .field("stop", &self.stop)
             .field("cancel", &self.cancel)
             .field("logs", &self.logs.is_some())
             .finish()
-    }
-}
-
-impl<'a> PlaybookRun<'a> {
-    /// Borrows the executable parts of a parsed concept. Returns `None` when the
-    /// concept has no program (it is documentation, not executable).
-    pub fn from_concept(concept: &'a OkfConcept) -> Option<Self> {
-        Some(Self {
-            concept_id: &concept.concept_id,
-            program: concept.program.as_deref()?,
-            scopes: &concept.scopes,
-            timeout_ms: concept.timeout_ms,
-            args: None,
-            stop: None,
-            cancel: None,
-            logs: None,
-        })
     }
 }
 
@@ -135,6 +117,7 @@ pub async fn execute_playbook(
             SandboxRun {
                 code: run.program,
                 scopes: run.scopes,
+                revoked: run.revoked,
                 timeout_ms: run.timeout_ms,
                 args: run.args,
                 stop: run.stop,

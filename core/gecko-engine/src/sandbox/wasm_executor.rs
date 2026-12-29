@@ -88,6 +88,9 @@ pub struct SandboxRun<'a> {
     /// The granted capability scopes; a `callExtension(ext, func)` is permitted only if
     /// `"ext:func"` is present (S3, default-deny).
     pub scopes: &'a [String],
+    /// The declared scopes that a person turned off, which `scopes` leaves out. They only
+    /// word the refusal of a call.
+    pub revoked: &'a [String],
     /// Execution timeout in `1..=MAX_TIMEOUT_MS` milliseconds; defaults to
     /// [`DEFAULT_TIMEOUT_MS`].
     pub timeout_ms: Option<u64>,
@@ -110,6 +113,7 @@ impl std::fmt::Debug for SandboxRun<'_> {
         f.debug_struct("SandboxRun")
             .field("code", &self.code)
             .field("scopes", &self.scopes)
+            .field("revoked", &self.revoked)
             .field("timeout_ms", &self.timeout_ms)
             .field("args", &self.args)
             .field("stop", &self.stop)
@@ -164,7 +168,14 @@ enum CallGate {
 
 /// Checks a host call's names, then its scope (S3), then the run's cancel, so an
 /// ungranted call is refused as ungranted whatever the cancel says.
-fn call_gate(scopes: &[Scope], ext: &str, func: &str, cancel: Option<&RunCancel>) -> CallGate {
+/// `revoked` only words the refusal: what may be called is what `scopes` holds.
+fn call_gate(
+    scopes: &[Scope],
+    revoked: &[String],
+    ext: &str,
+    func: &str,
+    cancel: Option<&RunCancel>,
+) -> CallGate {
     // A name that could never be a scope half is refused first, so no two calls can
     // share one scope.
     if !is_scope_part(ext) || !is_scope_part(func) {
@@ -176,7 +187,12 @@ fn call_gate(scopes: &[Scope], ext: &str, func: &str, cancel: Option<&RunCancel>
     // S3: default-deny, checked before the args are read, so an ungranted call
     // learns nothing about its payload.
     if !scopes.iter().any(|s| s.grants(ext, func)) {
-        return CallGate::Refuse(format!("scope '{ext}:{func}' not granted to this concept"));
+        let scope = format!("{ext}:{func}");
+        return CallGate::Refuse(if revoked.contains(&scope) {
+            format!("scope '{scope}' is turned off for this playbook")
+        } else {
+            format!("scope '{scope}' not granted to this concept")
+        });
     }
     if cancel.is_some_and(RunCancel::is_requested) {
         return CallGate::Cancelled;
@@ -386,6 +402,8 @@ struct ExecutorCtx {
     wasi: WasiP1Ctx,
     limits: StoreLimits,
     allowed_scopes: Vec<Scope>,
+    /// The declared scopes a person turned off, as `ext:func`.
+    revoked: Vec<String>,
     extension_callback: Option<ExtensionCallback>,
     /// The outcome of the last `host_call_extension`, until `host_read_reply` takes it.
     pending_reply: Option<Vec<u8>>,
@@ -550,6 +568,7 @@ impl WasmExecutor {
         let SandboxRun {
             code,
             scopes,
+            revoked,
             timeout_ms,
             args,
             stop,
@@ -644,6 +663,7 @@ impl WasmExecutor {
                 .trap_on_grow_failure(true)
                 .build(),
             allowed_scopes,
+            revoked: revoked.to_vec(),
             extension_callback,
             pending_reply: None,
             stop: stop.cloned(),
@@ -716,6 +736,7 @@ impl WasmExecutor {
                         let data = caller.data();
                         match call_gate(
                             &data.allowed_scopes,
+                            &data.revoked,
                             ext_name,
                             func_name,
                             data.cancel.as_deref(),
@@ -869,6 +890,7 @@ mod tests {
                 SandboxRun {
                     code,
                     scopes: &[],
+                    revoked: &[],
                     timeout_ms,
                     args: None,
                     stop: None,
@@ -964,6 +986,7 @@ mod tests {
                 SandboxRun {
                     code: r#"console.log("before"); gecko.callExtension("t", "f", {})"#,
                     scopes: &["t:f".to_string()],
+                    revoked: &[],
                     timeout_ms: None,
                     args: None,
                     stop: Some(&stop),
@@ -1083,6 +1106,7 @@ gecko.callExtension("t", "f", {});
                 SandboxRun {
                     code: CATCH_AND_RETRY,
                     scopes: &["t:f".to_string()],
+                    revoked: &[],
                     timeout_ms: None,
                     args: None,
                     stop: Some(stop),
@@ -1134,23 +1158,44 @@ gecko.callExtension("t", "f", {});
         let raised = RunCancel::default();
         raised.request();
         assert_eq!(
-            call_gate(&scopes, "ext", "b", Some(&raised)),
+            call_gate(&scopes, &[], "ext", "b", Some(&raised)),
             CallGate::Refuse("scope 'ext:b' not granted to this concept".to_string())
         );
         assert_eq!(
-            call_gate(&scopes, "bad name", "b", Some(&raised)),
+            call_gate(&scopes, &[], "bad name", "b", Some(&raised)),
             CallGate::Refuse(
                 "the extension and function names must be non-empty, with no ':' or whitespace"
                     .to_string()
             )
         );
         assert_eq!(
-            call_gate(&scopes, "ext", "a", Some(&raised)),
+            call_gate(&scopes, &[], "ext", "a", Some(&raised)),
             CallGate::Cancelled
         );
-        assert_eq!(call_gate(&scopes, "ext", "a", None), CallGate::Proceed);
+        assert_eq!(call_gate(&scopes, &[], "ext", "a", None), CallGate::Proceed);
         assert_eq!(
-            call_gate(&scopes, "ext", "a", Some(&RunCancel::default())),
+            call_gate(&scopes, &[], "ext", "a", Some(&RunCancel::default())),
+            CallGate::Proceed
+        );
+    }
+
+    /// catches: a scope a person turned off worded as one the playbook never declared, or
+    /// the other way round.
+    #[test]
+    fn call_gate_words_a_revoked_scope_apart() {
+        let scopes = [Scope::parse("ext:a").unwrap()];
+        let revoked = ["ext:b".to_string()];
+        let refused = |text: &str| CallGate::Refuse(text.to_string());
+        assert_eq!(
+            call_gate(&scopes, &revoked, "ext", "b", None),
+            refused("scope 'ext:b' is turned off for this playbook")
+        );
+        assert_eq!(
+            call_gate(&scopes, &revoked, "ext", "c", None),
+            refused("scope 'ext:c' not granted to this concept")
+        );
+        assert_eq!(
+            call_gate(&scopes, &revoked, "ext", "a", None),
             CallGate::Proceed
         );
     }
@@ -1169,6 +1214,7 @@ gecko.callExtension("t", "f", {});
                 SandboxRun {
                     code,
                     scopes: &["t:f".to_string()],
+                    revoked: &[],
                     timeout_ms,
                     args: None,
                     stop,
@@ -1474,6 +1520,7 @@ gecko.callExtension("t", "f", {});
                     SandboxRun {
                         code: r#"gecko.callExtension("t", "f", {}); while (true) {}"#,
                         scopes: &["t:f".to_string()],
+                        revoked: &[],
                         timeout_ms: Some(500),
                         args: None,
                         stop: None,

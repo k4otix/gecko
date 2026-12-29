@@ -72,6 +72,20 @@ impl MemHostFn {
         }
     }
 
+    /// What it does, in a few words for a person.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Observe => "Record something that happened as an episode",
+            Self::Assert => "Write a new belief",
+            Self::End => "Retract a belief, or replace it with another",
+            Self::Withdraw => "Undo an ending, a dependency or a contradiction",
+            Self::Contest => "Record that beliefs contradict each other",
+            Self::RestsOn => "Record that one belief depends on another",
+            Self::Recall => "Search the beliefs in memory",
+            Self::Observations => "List the calls this run has made",
+        }
+    }
+
     /// The function called `name`.
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|func| func.as_str() == name)

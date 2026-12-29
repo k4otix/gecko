@@ -17,6 +17,7 @@ async fn test_wasm_simple_execution() {
             SandboxRun {
                 code,
                 scopes: &[],
+                revoked: &[],
                 timeout_ms: None,
                 args: None,
                 stop: None,
@@ -56,6 +57,7 @@ async fn test_wasm_host_bindings() {
             SandboxRun {
                 code,
                 scopes: &["test-ext:echo".to_string()],
+                revoked: &[],
                 timeout_ms: None,
                 args: None,
                 stop: None,
@@ -88,6 +90,7 @@ async fn test_wasm_scope_denied() {
             SandboxRun {
                 code,
                 scopes: &[], // no scopes granted
+                revoked: &[],
                 timeout_ms: None,
                 args: None,
                 stop: None,
@@ -119,6 +122,7 @@ async fn test_wasm_epoch_timeout() {
             SandboxRun {
                 code,
                 scopes: &[],
+                revoked: &[],
                 timeout_ms: Some(50),
                 args: None,
                 stop: None,
@@ -153,6 +157,7 @@ async fn eval_with_timeout(code: &str, timeout_ms: Option<u64>) -> (ExecutionRes
             SandboxRun {
                 code,
                 scopes: &["t:hit".to_string()],
+                revoked: &[],
                 timeout_ms,
                 args: None,
                 stop: None,
@@ -238,6 +243,7 @@ async fn run(code: &str, scopes: &[&str], cb: ExtensionCallback) -> (bool, Value
             SandboxRun {
                 code,
                 scopes: &scopes,
+                revoked: &[],
                 timeout_ms: Some(30_000),
                 args: None,
                 stop: None,
@@ -659,6 +665,7 @@ async fn eval_with_args(code: &str, args: Option<&serde_json::Value>) -> Executi
             SandboxRun {
                 code,
                 scopes: &[],
+                revoked: &[],
                 timeout_ms: None,
                 args: args.map(|a| a.as_object().expect("an object")),
                 stop: None,
@@ -758,6 +765,7 @@ async fn oversized_run_args_are_refused() {
             SandboxRun {
                 code: r#"gecko.callExtension("t", "hit", {}); 1"#,
                 scopes: &["t:hit".to_string()],
+                revoked: &[],
                 timeout_ms: None,
                 args: args.as_object(),
                 stop: None,
@@ -870,6 +878,7 @@ async fn output_over_the_cap_names_the_cap() {
             SandboxRun {
                 code: "'x'.repeat(11 * 1024 * 1024)",
                 scopes: &[],
+                revoked: &[],
                 timeout_ms: None,
                 args: None,
                 stop: None,
@@ -898,6 +907,7 @@ async fn run_result(code: &str, scopes: &[&str], cb: ExtensionCallback) -> Execu
             SandboxRun {
                 code,
                 scopes: &scopes,
+                revoked: &[],
                 timeout_ms: Some(30_000),
                 args: None,
                 stop: None,
@@ -1036,6 +1046,7 @@ async fn eval_watched(code: &str, watch: &Arc<Watch>) -> ExecutionResult {
             SandboxRun {
                 code,
                 scopes: &[],
+                revoked: &[],
                 timeout_ms: Some(30_000),
                 args: None,
                 stop: None,

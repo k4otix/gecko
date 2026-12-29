@@ -171,7 +171,8 @@ with no `:` or whitespace; the gate matches the `(ext, func)` pair, so a call wh
 names break that rule is refused before any scope lookup. The gate is checked
 **before** the args are read or any dispatch runs, so a host function never has to
 re-check scopes. Assembly refuses an extension whose `name()` or host-import name could
-not be a scope half.
+not be a scope half. The gate also refuses a scope that a person turned off. A host import's
+`HostImportDef` `description` is what that person reads beside the switch, so write it for them.
 
 `ext` and `func` must be strings, or the guest throws a `TypeError`. An absent,
 `undefined` or `null` `args` is sent as `{}`. Any other `args` must convert to JSON:

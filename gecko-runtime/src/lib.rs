@@ -132,6 +132,7 @@ pub use ops::observations::{
     DEFAULT_OBSERVATION_PAGE, MAX_OBSERVATION_PAGE, ObservationDetail, ObservationListOpts,
     ObservationListOutcome,
 };
+pub use ops::permissions::{PlaybookPermission, PlaybookPermissions};
 #[doc(hidden)]
 pub use ops::playbooks::NON_BLANK;
 pub use ops::playbooks::{

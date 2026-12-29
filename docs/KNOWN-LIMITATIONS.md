@@ -596,6 +596,14 @@ actor cannot see and an id that is not a belief return the same `NOT_FOUND`.
 - **An external-URL `superseded_by` is not shown.** Only a replacement that resolves to a
   concept of the bundle becomes `superseded_by`; a URL stays in `metadata-json`, which the
   playbook reads do not return.
+- **A scope switch is stored in the database.** `gecko drop` forgets the switches. A
+  switch goes by the playbook's id in one database: another playbook that takes the id has it
+  too, and the same program under another id, or in another database, starts with every scope
+  on. A `gecko-mcp` or `gecko-server` process started by an older
+  version ignores switches until it is restarted.
+- **A scope switch covers the calls of that scope and no more.** An extension's function that
+  the playbook also declares can do the same thing by itself: `cyber-gecko:claim` writes a
+  belief with `mem:assert` off. So can an agent's own MCP tools.
 
 ## Cyber claim and verdict visibility
 

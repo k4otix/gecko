@@ -27,18 +27,18 @@ use gecko_runtime::{
     IntervalView, LinkedBelief, LogSourceToAdd, Method, MissingLogSource, ModelFetchOutcome,
     ModelFetchStatus, NearDuplicateRow, NodeKind, ObservationDetail, ObservationListOutcome,
     ObservationPage, ObservationSummary, ObservationView, ObserveOutcome, Origin, OriginLink,
-    PlaybookDetail, PlaybookLifecycle, PlaybookListOutcome, PlaybookSummary, PlaybookTimeout,
-    Precision, PrecisionOutcome, PromoteClaimOutcome, PromoteClaimReply, ProvNode,
-    ProvenanceOutcome, ProvenanceView, QueryOutcome, QueryPayload, RecallChunk, RecallOutcome,
-    RecallRanking, RelatedBelief, Replaced, ReplacedView, RestsOnEdge, RestsOnOutcome,
-    RetiredTechnique, RetractionView, RetrievalView, ReviseDispositionOutcome,
-    ReviseDispositionReply, RunOutcome, RuntimeError, RuntimeEventView, SchemaInitOutcome,
-    SchemaOutcome, SensorRow, Sensors, SensorsOutcome, SimilarBelief, SourceRecommendation,
-    SourceRecommendationOutcome, SourceStep, StaleComponent, StatusOutcome, SubTechniqueCount,
-    SurfacedView, SyncOkfOutcome, SyncResult, SyncSensorsOutcome, SyncStixOutcome, TacticCoverage,
-    Tier, TypeCategory, UndermineRef, Undermined, UnderminedList, UndetectedTechnique,
-    UnfixableClaim, UnfixableReason, UpReport, UpStatus, Verification, Watermark, WithdrawOutcome,
-    WithdrawnKind,
+    PlaybookDetail, PlaybookLifecycle, PlaybookListOutcome, PlaybookPermission,
+    PlaybookPermissions, PlaybookSummary, PlaybookTimeout, Precision, PrecisionOutcome,
+    PromoteClaimOutcome, PromoteClaimReply, ProvNode, ProvenanceOutcome, ProvenanceView,
+    QueryOutcome, QueryPayload, RecallChunk, RecallOutcome, RecallRanking, RelatedBelief, Replaced,
+    ReplacedView, RestsOnEdge, RestsOnOutcome, RetiredTechnique, RetractionView, RetrievalView,
+    ReviseDispositionOutcome, ReviseDispositionReply, RunOutcome, RuntimeError, RuntimeEventView,
+    SchemaInitOutcome, SchemaOutcome, SensorRow, Sensors, SensorsOutcome, SimilarBelief,
+    SourceRecommendation, SourceRecommendationOutcome, SourceStep, StaleComponent, StatusOutcome,
+    SubTechniqueCount, SurfacedView, SyncOkfOutcome, SyncResult, SyncSensorsOutcome,
+    SyncStixOutcome, TacticCoverage, Tier, TypeCategory, UndermineRef, Undermined, UnderminedList,
+    UndetectedTechnique, UnfixableClaim, UnfixableReason, UpReport, UpStatus, Verification,
+    Watermark, WithdrawOutcome, WithdrawnKind,
 };
 use gecko_runtime::{
     AddedBelief, AddedCause, AnomalyListOutcome, AnomalyPage, AnomalyRow, AnomalyStatus,
@@ -77,6 +77,7 @@ use crate::routes::memory_read::RecallBody;
 use crate::routes::memory_write::{
     AnomalyBody, BeliefBody, EndBody, EpisodeBody, IngestBody, RestsOnBody, WithdrawBody,
 };
+use crate::routes::playbooks::PermissionBody;
 use crate::routes::query::QueryBody;
 use crate::routes::run::RunBody;
 use crate::routes::sync::{OkfSyncBody, SensorsSyncBody, StixSyncBody};
@@ -201,6 +202,21 @@ fn playbook(concept: &str, timeout: PlaybookTimeout) -> PlaybookSummary {
         scopes: strings(&["mem:derive", "mem:recall"]),
         timeout,
     }
+}
+
+fn playbook_permissions() -> Vec<PlaybookPermission> {
+    vec![
+        PlaybookPermission {
+            scope: "mem:assert".into(),
+            allowed: false,
+            description: Some("Write a new belief".into()),
+        },
+        PlaybookPermission {
+            scope: "other:thing".into(),
+            allowed: true,
+            description: None,
+        },
+    ]
 }
 
 fn playbooks() -> Vec<PlaybookSummary> {
@@ -2287,11 +2303,24 @@ fn fixtures() -> Vec<(&'static str, Value)> {
             "PlaybookDetail",
             v(PlaybookDetail {
                 database: db(),
+                permissions: playbook_permissions(),
                 playbook: p,
                 body: Some("# Hello".into()),
             }),
         );
     }
+
+    for p in playbook_permissions() {
+        add("PlaybookPermission", v(p));
+    }
+    add(
+        "PlaybookPermissions",
+        v(PlaybookPermissions {
+            database: db(),
+            concept_id: "playbooks/a".into(),
+            permissions: playbook_permissions(),
+        }),
+    );
 
     // Knowledge.
     for b in bundle_infos() {
@@ -3057,6 +3086,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
                 extensions: strings(&["cyber"]),
                 execution,
                 lifecycle: None,
+                revoked_scopes: vec![],
             }),
         );
     }
@@ -3086,6 +3116,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
                 extensions: Vec::new(),
                 execution: executions().remove(0),
                 lifecycle: Some(lifecycle),
+                revoked_scopes: vec!["mem:assert".into()],
             }),
         );
     }
@@ -3217,6 +3248,7 @@ fn job_fixtures() -> Vec<(&'static str, Value)> {
         extensions: strings(&["cyber"]),
         execution: executions().remove(0),
         lifecycle: None,
+        revoked_scopes: vec![],
     };
     let check = |outcome, exit_code, timed_out| CheckOutcome {
         database: db(),
@@ -3242,7 +3274,7 @@ fn job_fixtures() -> Vec<(&'static str, Value)> {
         JobResult::SyncOkf(okf),
         JobResult::SyncStix(stix),
         JobResult::SyncSensors(sensors),
-        JobResult::PlaybookRun(run),
+        JobResult::PlaybookRun(Box::new(run)),
         JobResult::Check(checks[0].clone()),
     ];
     for result in &results {
@@ -3766,6 +3798,11 @@ fn request_examples() -> Vec<(&'static str, Value, Deserializes)> {
             deserializes::<SensorsSyncBody>,
         ),
         (
+            "PermissionBody",
+            json!({"scope": "mem:assert", "allowed": false}),
+            deserializes::<PermissionBody>,
+        ),
+        (
             "RunBody",
             json!({"args": {"logic_id": "detections/x", "limit": 3}, "as_human": true}),
             deserializes::<RunBody>,
@@ -3824,7 +3861,7 @@ fn required_names(schema: &Value) -> BTreeSet<&str> {
 fn no_optional_request_property_carries_a_default() {
     let doc = openapi().as_json().clone();
     let bodies = request_body_schemas(&doc);
-    assert_eq!(bodies.len(), 18, "request bodies: {bodies:?}");
+    assert_eq!(bodies.len(), 19, "request bodies: {bodies:?}");
     let mut offenders = Vec::new();
     for name in &bodies {
         let schema = &doc["components"]["schemas"][name];
