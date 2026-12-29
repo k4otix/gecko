@@ -3329,7 +3329,9 @@ mod tests {
         .expect_err("refused");
         assert!(err.contains("\"reasons\""), "{err}");
         assert!(
-            err.contains("belief_id, method, confidence, evidence, visibility, reason"),
+            err.contains(
+                "belief_id, procedure_id, method, confidence, evidence, visibility, reason"
+            ),
             "{err}"
         );
         decode_detect_args("promote_claim", &promote_args()).expect("accepted");
@@ -3449,8 +3451,8 @@ mod tests {
         assert_eq!(kept, [(true, false, false)]);
     }
 
-    /// catches: a promotion that loses the assumptions or the mark, or that silently keeps an
-    /// edge of the claim it does not write.
+    /// catches: a promotion that loses the assumptions, the mark, or an edge the claim has
+    /// beside its technique.
     #[tokio::test]
     async fn a_promotion_carries_assumptions_and_the_mark() {
         let edges = RecordingEdges::default();
@@ -3468,7 +3470,7 @@ mod tests {
             .iter()
             .map(|c| (c.keep_assumptions, c.keep_others, c.end.same_claim))
             .collect();
-        assert_eq!(kept, [(true, false, true)]);
+        assert_eq!(kept, [(true, true, true)]);
     }
 
     #[tokio::test]
