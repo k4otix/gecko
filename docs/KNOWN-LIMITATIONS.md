@@ -649,8 +649,8 @@ run's actor, MCP as the configured actor, and the server as the configured actor
 ## Cyber detection over MCP
 
 When `[extensions] enabled` lists `"cyber"` (and the build has the `cyber` feature),
-`gecko-mcp` lists `cyber_coverage_gaps`, `cyber_blinded`, `cyber_recommend_sources` and
-`cyber_precision`, and with `[mcp] allow_writes` also `cyber_claim`,
+`gecko-mcp` lists `cyber_coverage_gaps`, `cyber_blinded`, `cyber_recommend_sources`,
+`cyber_precision` and `cyber_procedures`, and with `[mcp] allow_writes` also `cyber_claim`,
 `cyber_promote_claim`, `cyber_disposition` and `cyber_revise_disposition`. They run cyber-gecko's detect operations directly, on the server's
 `MemSession` for the writes, so a claim or verdict citing evidence the session recalled is
 linked to that recall. None takes a `method`: an agent's claim or verdict is `tool-derived`
@@ -667,13 +667,13 @@ when its evidence cites a successful observation and `llm` otherwise.
   out of the precision counts.
 - **The detect reads follow the visibility rule** in
   [Cyber claim and verdict visibility](#cyber-claim-and-verdict-visibility).
-- **The three large reports take no filter.** Over the 1 MiB result limit,
+- **The large reports take no filter.** Over the 1 MiB result limit,
   `cyber_coverage_gaps`, `cyber_blinded` and `cyber_recommend_sources` keep the leading
   entries of their main list (`undetected_techniques`, `blinded_detections`, `steps`)
   that fit, with `<list>_truncated`, `<list>_total` and a note, and cut the second list
   the same way if that is not enough. When the second list alone is over the limit it is
-  cut first, so a short main list stays whole. Enterprise ATT&CK fits well under the
-  limit.
+  cut first, so a short main list stays whole. `cyber_procedures` is cut the same way,
+  along its `procedures` list. Enterprise ATT&CK fits well under the limit.
 - **The sample playbooks run over MCP are an agent's.** They name no `method`; a playbook
   that does fails in an agent's run. An agent cannot withdraw a claim or verdict above
   `tool-derived`.
@@ -968,6 +968,14 @@ settings parses `gecko.toml`, or its own file, itself.
   50 techniques claimed) reads a 200-row page of its 1842 objects in 56 ms and `q=power`
   (19 matches) in 46 ms. A 2-hop neighborhood (`neighborhood_latency_on_a_full_bundle`)
   around G0016 reads in 122 ms and around T1059 in 62 ms, each cut at the 150-node cap.
+
+## cyber-gecko procedures
+
+- A procedure loses its link when an ATT&CK import drops the technique. While the technique is
+  missing, a sync of the procedures is refused; the link returns with the first sync after
+  ATT&CK holds it again.
+- `procedures` lists what the team has written down. It cannot say how many other ways there
+  are.
 
 ## cyber-gecko telemetry map
 
