@@ -678,6 +678,7 @@ impl Database {
             concept_id,
             program: &playbook.code_block,
             scopes: &playbook.scopes,
+            revoked: &[],
             timeout_ms: playbook.timeout_ms,
             args: opts.args.as_ref(),
             stop: Some(store.stop_flag()),

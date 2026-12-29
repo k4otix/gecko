@@ -80,6 +80,7 @@ async fn play(db: &Db, ctx: &RunContext, scopes: &[&str], code: &str) -> Executi
             SandboxRun {
                 code,
                 scopes: &scopes,
+                revoked: &[],
                 timeout_ms: Some(60_000),
                 args: None,
                 stop: None,

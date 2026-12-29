@@ -32,6 +32,9 @@ pub struct PlaybookRun<'a> {
     pub program: &'a str,
     /// Granted host-capability scopes; the sandbox default-denies ungranted calls (S3).
     pub scopes: &'a [String],
+    /// The declared scopes that a person turned off, which `scopes` leaves out. They only
+    /// word the refusal of a call.
+    pub revoked: &'a [String],
     /// Optional execution timeout in `1..=MAX_TIMEOUT_MS` milliseconds; the sandbox
     /// applies its default when `None`.
     pub timeout_ms: Option<u64>,
@@ -52,6 +55,7 @@ impl std::fmt::Debug for PlaybookRun<'_> {
             .field("concept_id", &self.concept_id)
             .field("program", &self.program)
             .field("scopes", &self.scopes)
+            .field("revoked", &self.revoked)
             .field("timeout_ms", &self.timeout_ms)
             .field("args", &self.args)
             .field("stop", &self.stop)
@@ -69,6 +73,7 @@ impl<'a> PlaybookRun<'a> {
             concept_id: &concept.concept_id,
             program: concept.program.as_deref()?,
             scopes: &concept.scopes,
+            revoked: &[],
             timeout_ms: concept.timeout_ms,
             args: None,
             stop: None,
@@ -135,6 +140,7 @@ pub async fn execute_playbook(
             SandboxRun {
                 code: run.program,
                 scopes: run.scopes,
+                revoked: run.revoked,
                 timeout_ms: run.timeout_ms,
                 args: run.args,
                 stop: run.stop,

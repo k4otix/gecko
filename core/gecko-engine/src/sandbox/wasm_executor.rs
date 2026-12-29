@@ -88,6 +88,9 @@ pub struct SandboxRun<'a> {
     /// The granted capability scopes; a `callExtension(ext, func)` is permitted only if
     /// `"ext:func"` is present (S3, default-deny).
     pub scopes: &'a [String],
+    /// The declared scopes that a person turned off, which `scopes` leaves out. They only
+    /// word the refusal of a call.
+    pub revoked: &'a [String],
     /// Execution timeout in `1..=MAX_TIMEOUT_MS` milliseconds; defaults to
     /// [`DEFAULT_TIMEOUT_MS`].
     pub timeout_ms: Option<u64>,
@@ -110,6 +113,7 @@ impl std::fmt::Debug for SandboxRun<'_> {
         f.debug_struct("SandboxRun")
             .field("code", &self.code)
             .field("scopes", &self.scopes)
+            .field("revoked", &self.revoked)
             .field("timeout_ms", &self.timeout_ms)
             .field("args", &self.args)
             .field("stop", &self.stop)
@@ -164,7 +168,13 @@ enum CallGate {
 
 /// Checks a host call's names, then its scope (S3), then the run's cancel, so an
 /// ungranted call is refused as ungranted whatever the cancel says.
-fn call_gate(scopes: &[Scope], ext: &str, func: &str, cancel: Option<&RunCancel>) -> CallGate {
+fn call_gate(
+    scopes: &[Scope],
+    _revoked: &[String],
+    ext: &str,
+    func: &str,
+    cancel: Option<&RunCancel>,
+) -> CallGate {
     // A name that could never be a scope half is refused first, so no two calls can
     // share one scope.
     if !is_scope_part(ext) || !is_scope_part(func) {
@@ -386,6 +396,8 @@ struct ExecutorCtx {
     wasi: WasiP1Ctx,
     limits: StoreLimits,
     allowed_scopes: Vec<Scope>,
+    /// The declared scopes a person turned off, as `ext:func`.
+    revoked: Vec<String>,
     extension_callback: Option<ExtensionCallback>,
     /// The outcome of the last `host_call_extension`, until `host_read_reply` takes it.
     pending_reply: Option<Vec<u8>>,
@@ -550,6 +562,7 @@ impl WasmExecutor {
         let SandboxRun {
             code,
             scopes,
+            revoked,
             timeout_ms,
             args,
             stop,
@@ -644,6 +657,7 @@ impl WasmExecutor {
                 .trap_on_grow_failure(true)
                 .build(),
             allowed_scopes,
+            revoked: revoked.to_vec(),
             extension_callback,
             pending_reply: None,
             stop: stop.cloned(),
@@ -716,6 +730,7 @@ impl WasmExecutor {
                         let data = caller.data();
                         match call_gate(
                             &data.allowed_scopes,
+                            &data.revoked,
                             ext_name,
                             func_name,
                             data.cancel.as_deref(),
@@ -869,6 +884,7 @@ mod tests {
                 SandboxRun {
                     code,
                     scopes: &[],
+                    revoked: &[],
                     timeout_ms,
                     args: None,
                     stop: None,
@@ -964,6 +980,7 @@ mod tests {
                 SandboxRun {
                     code: r#"console.log("before"); gecko.callExtension("t", "f", {})"#,
                     scopes: &["t:f".to_string()],
+                    revoked: &[],
                     timeout_ms: None,
                     args: None,
                     stop: Some(&stop),
@@ -1083,6 +1100,7 @@ gecko.callExtension("t", "f", {});
                 SandboxRun {
                     code: CATCH_AND_RETRY,
                     scopes: &["t:f".to_string()],
+                    revoked: &[],
                     timeout_ms: None,
                     args: None,
                     stop: Some(stop),
@@ -1134,23 +1152,23 @@ gecko.callExtension("t", "f", {});
         let raised = RunCancel::default();
         raised.request();
         assert_eq!(
-            call_gate(&scopes, "ext", "b", Some(&raised)),
+            call_gate(&scopes, &[], "ext", "b", Some(&raised)),
             CallGate::Refuse("scope 'ext:b' not granted to this concept".to_string())
         );
         assert_eq!(
-            call_gate(&scopes, "bad name", "b", Some(&raised)),
+            call_gate(&scopes, &[], "bad name", "b", Some(&raised)),
             CallGate::Refuse(
                 "the extension and function names must be non-empty, with no ':' or whitespace"
                     .to_string()
             )
         );
         assert_eq!(
-            call_gate(&scopes, "ext", "a", Some(&raised)),
+            call_gate(&scopes, &[], "ext", "a", Some(&raised)),
             CallGate::Cancelled
         );
-        assert_eq!(call_gate(&scopes, "ext", "a", None), CallGate::Proceed);
+        assert_eq!(call_gate(&scopes, &[], "ext", "a", None), CallGate::Proceed);
         assert_eq!(
-            call_gate(&scopes, "ext", "a", Some(&RunCancel::default())),
+            call_gate(&scopes, &[], "ext", "a", Some(&RunCancel::default())),
             CallGate::Proceed
         );
     }
@@ -1169,6 +1187,7 @@ gecko.callExtension("t", "f", {});
                 SandboxRun {
                     code,
                     scopes: &["t:f".to_string()],
+                    revoked: &[],
                     timeout_ms,
                     args: None,
                     stop,
@@ -1474,6 +1493,7 @@ gecko.callExtension("t", "f", {});
                     SandboxRun {
                         code: r#"gecko.callExtension("t", "f", {}); while (true) {}"#,
                         scopes: &["t:f".to_string()],
+                        revoked: &[],
                         timeout_ms: Some(500),
                         args: None,
                         stop: None,
