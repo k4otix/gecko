@@ -126,6 +126,12 @@ define
     plays citation:cited-resource,
     plays citation:citing-concept;
 
+  attribute revoked-playbook @doc("The concept id of the playbook a revocation is of. Not a concept-id, so that a sync or a retirement of the concept never reaches the revocation."), value string;
+  attribute revoked-scope @doc("The host-capability scope a revocation turns off, as in mem:assert."), value string;
+  entity playbook-revocation @doc("A scope that a person turned off for one playbook: a run makes no call to it, whatever the concept declares. It outlives a sync that drops the scope or the concept, and two of one pair mean what one does."),
+    owns revoked-playbook @card(1),
+    owns revoked-scope @card(1);
+
   entity external-resource @doc("A source outside the bundle, as written: a URL, a locator nobody can follow, or a scope descriptor; the cited end of a citation."),
     owns target-url @key,
     plays citation:cited-resource;

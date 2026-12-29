@@ -19,6 +19,7 @@ use crate::error::RuntimeError;
 use crate::observer::{Observer, RuntimeEvent};
 use crate::ops::build_host_bridge;
 use crate::ops::knowledge::{datetime, optional_str};
+use crate::ops::permissions::revoked_scopes;
 use crate::ops::playbooks::{PlaybookLifecycle, check_retired, first_program, sorted_list};
 use crate::{Database, RuntimeInner};
 use gecko_engine::sandbox::{LogSink, RunCancel};
@@ -255,6 +256,10 @@ pub struct RunOutcome {
     /// The run is never refused for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<PlaybookLifecycle>,
+    /// The scopes the playbook declares that a person had turned off when the run started,
+    /// by scope. Its calls to them were refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked_scopes: Vec<String>,
 }
 
 /// Parses `run --args`: a JSON object of at most [`MAX_RUN_ARGS_LEN`] bytes, both as
@@ -654,6 +659,15 @@ impl Database {
         gecko_ledger::require_head(&*store)
             .await
             .map_err(|e| self.read_error(e, "running a playbook"))?;
+        // Read once: a run keeps the permissions it started with.
+        let off = revoked_scopes(&*store, concept_id)
+            .await
+            .map_err(|e| self.read_error(e, "reading a playbook's permissions"))?;
+        let (mut revoked, allowed): (Vec<String>, Vec<String>) = playbook
+            .scopes
+            .into_iter()
+            .partition(|scope| off.contains(scope));
+        revoked.sort();
         let ext_cb = build_host_bridge(
             &run_ctx,
             &self.inner,
@@ -677,8 +691,8 @@ impl Database {
         let run = PlaybookRun {
             concept_id,
             program: &playbook.code_block,
-            scopes: &playbook.scopes,
-            revoked: &[],
+            scopes: &allowed,
+            revoked: &revoked,
             timeout_ms: playbook.timeout_ms,
             args: opts.args.as_ref(),
             stop: Some(store.stop_flag()),
@@ -712,6 +726,7 @@ impl Database {
             extensions: extension_names,
             execution,
             lifecycle: playbook.lifecycle,
+            revoked_scopes: revoked,
         })))
     }
 }
@@ -928,6 +943,7 @@ mod tests {
             extensions: vec!["mem".into()],
             execution,
             lifecycle: None,
+            revoked_scopes: vec![],
         }
     }
 

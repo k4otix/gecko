@@ -30,6 +30,7 @@ pub mod lifecycle;
 pub(crate) mod list_guards;
 pub mod memory;
 pub mod observations;
+pub mod permissions;
 pub mod playbooks;
 pub mod query;
 pub mod recall;

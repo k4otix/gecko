@@ -1019,3 +1019,285 @@ async fn a_run_reports_its_lifecycle_and_still_runs() {
         Some("draft")
     );
 }
+
+/// Tries to assert its argument `text` and to recall, and says how each went.
+const TRIES: &str = "const tried = (f) => { try { f(); return \"ok\"; } catch (e) { return String(e); } };\n\
+     ({ asserted: tried(() => mem.assert(gecko.args.text, [])), \
+        recalled: tried(() => mem.recall(\"anything\")) })";
+const TRIES_SCOPES: &str = "scopes: [mem:assert, mem:recall]\n";
+
+/// Runs `playbooks/{name}`, which holds [`TRIES`], and returns what its assert said.
+/// Checks that the outcome names exactly `off`, that the recall worked, and that a belief
+/// was written if and only if the assert says so.
+async fn try_run(db: &Database, name: &str, opts: gecko_runtime::RunOpts, off: &[&str]) -> String {
+    let text = unique("belief");
+    let args = serde_json::json!({ "text": text });
+    let run = db
+        .run_playbook(
+            &format!("playbooks/{name}"),
+            opts.with_args(args.as_object().cloned()),
+        )
+        .await
+        .expect("run");
+    assert!(run.execution.success(), "{run:?}");
+    assert_eq!(run.revoked_scopes, off, "{run:?}");
+    let output = run.execution.output;
+    assert_eq!(output["recalled"], "ok", "{output}");
+    let asserted = output["asserted"].as_str().expect("a string").to_string();
+    let written = read(
+        db,
+        &format!("match $b isa belief, has title \"{text}\"; fetch {{ \"id\": $b.concept-id }};"),
+    )
+    .await;
+    assert_eq!(written.len(), usize::from(asserted == "ok"), "{asserted}");
+    asserted
+}
+
+/// A person's switches on `mem:assert` and `mem:recall`, by scope.
+async fn switches(db: &Database, name: &str) -> Vec<(String, bool)> {
+    db.playbook(&format!("playbooks/{name}"))
+        .await
+        .expect("open")
+        .permissions
+        .into_iter()
+        .map(|p| (p.scope, p.allowed))
+        .collect()
+}
+
+fn agents() -> gecko_runtime::RunOpts {
+    gecko_runtime::RunOpts::cli(false)
+}
+
+const TURNED_OFF: &str = "scope 'mem:assert' is turned off for this playbook";
+
+/// catches: a switch that is stored and not applied, or applied to agents' runs alone, or to
+/// another playbook, or that cannot be turned on again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scope_turned_off_stops_its_calls_and_no_others() {
+    let tmp = tempfile::tempdir().unwrap();
+    let name = unique("gecko_pb_off");
+    let _cleanup = Cleanup(name.clone());
+    let db = runtime().database(&name);
+    db.sync_okf(&write_bundle(
+        tmp.path(),
+        "rig",
+        &[
+            ("p", TRIES_SCOPES, TRIES),
+            (
+                "q",
+                "scopes: [mem:assert, mem:recall, other:thing]\n",
+                TRIES,
+            ),
+        ],
+    ))
+    .await
+    .expect("sync");
+
+    let set = db
+        .set_playbook_permission("playbooks/p", "mem:assert", false)
+        .await
+        .expect("turn off");
+    assert_eq!(set.concept_id, "playbooks/p");
+    let opened = db.playbook("playbooks/p").await.expect("open").permissions;
+    assert_eq!(set.permissions, opened);
+    assert_eq!(
+        switches(&db, "p").await,
+        [("mem:assert".into(), false), ("mem:recall".into(), true)]
+    );
+    for opts in [agents(), gecko_runtime::RunOpts::cli(true)] {
+        let said = try_run(&db, "p", opts, &["mem:assert"]).await;
+        assert!(said.contains(TURNED_OFF), "{said}");
+    }
+    assert_eq!(try_run(&db, "q", agents(), &[]).await, "ok");
+
+    let described: Vec<(String, bool)> = db
+        .playbook("playbooks/q")
+        .await
+        .expect("open")
+        .permissions
+        .into_iter()
+        .map(|p| (p.scope, p.description.is_some()))
+        .collect();
+    assert_eq!(
+        described,
+        [
+            ("mem:assert".into(), true),
+            ("mem:recall".into(), true),
+            ("other:thing".into(), false)
+        ]
+    );
+
+    let undeclared = db
+        .set_playbook_permission("playbooks/p", "mem:end", false)
+        .await;
+    assert!(
+        matches!(&undeclared, Err(RuntimeError::InvalidInput { field, .. }) if field == "scope"),
+        "{undeclared:?}"
+    );
+
+    db.set_playbook_permission("playbooks/p", "mem:assert", true)
+        .await
+        .expect("turn on");
+    assert_eq!(try_run(&db, "p", agents(), &[]).await, "ok");
+}
+
+/// catches: a sync that turns a scope on again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_outlives_what_a_sync_does() {
+    let tmp = tempfile::tempdir().unwrap();
+    let name = unique("gecko_pb_off_sync");
+    let _cleanup = Cleanup(name.clone());
+    let db = runtime().database(&name);
+    let sync = async |playbooks: &[PlaybookFile<'_>]| {
+        let dir = tmp.path().join("rig");
+        let _ = std::fs::remove_dir_all(&dir);
+        db.sync_okf(&write_bundle(tmp.path(), "rig", playbooks))
+            .await
+            .expect("sync");
+    };
+    let keep = ("keep", "", "1");
+    let whole = ("p", TRIES_SCOPES, TRIES);
+    sync(&[keep, whole]).await;
+    db.set_playbook_permission("playbooks/p", "mem:assert", false)
+        .await
+        .expect("turn off");
+
+    let edited = format!("{TRIES} // edited");
+    sync(&[keep, ("p", TRIES_SCOPES, &edited)]).await;
+    let said = try_run(&db, "p", agents(), &["mem:assert"]).await;
+    assert!(said.contains(TURNED_OFF), "after an edit: {said}");
+
+    sync(&[keep, ("p", "scopes: [mem:recall]\n", TRIES)]).await;
+    assert_eq!(switches(&db, "p").await, [("mem:recall".into(), true)]);
+    let said = try_run(&db, "p", agents(), &[]).await;
+    assert!(said.contains("not granted to this concept"), "{said}");
+
+    sync(&[keep]).await;
+    let gone = db.playbook("playbooks/p").await;
+    assert!(
+        matches!(gone, Err(RuntimeError::NotFound { .. })),
+        "{gone:?}"
+    );
+
+    sync(&[keep, whole]).await;
+    let said = try_run(&db, "p", agents(), &["mem:assert"]).await;
+    assert!(said.contains(TURNED_OFF), "once it is back: {said}");
+}
+
+/// catches: an upgrade that stops every playbook of a database made before it, or that
+/// refuses a switch without naming the remedy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_made_before_the_switches_still_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let name = unique("gecko_pb_off_old");
+    let _cleanup = Cleanup(name.clone());
+    let db = runtime().database(&name);
+    db.sync_okf(&write_bundle(
+        tmp.path(),
+        "rig",
+        &[("p", TRIES_SCOPES, TRIES)],
+    ))
+    .await
+    .expect("sync");
+    shared()
+        .router(&name)
+        .apply_schema("undefine playbook-revocation; revoked-playbook; revoked-scope;")
+        .await
+        .expect("take the types away");
+
+    assert_eq!(try_run(&db, "p", agents(), &[]).await, "ok");
+    assert!(switches(&db, "p").await.iter().all(|(_, allowed)| *allowed));
+    db.set_playbook_permission("playbooks/p", "mem:assert", true)
+        .await
+        .expect("it is on already");
+    let refused = db
+        .set_playbook_permission("playbooks/p", "mem:assert", false)
+        .await;
+    assert!(
+        matches!(&refused, Err(RuntimeError::SchemaMissing { label: Some(l), .. })
+            if l == "playbook-revocation"),
+        "{refused:?}"
+    );
+
+    db.schema_init(None).await.expect("add the types");
+    db.set_playbook_permission("playbooks/p", "mem:assert", false)
+        .await
+        .expect("turn off");
+    try_run(&db, "p", agents(), &["mem:assert"]).await;
+}
+
+/// Two processes at once can each write the same revocation.
+///
+/// catches: turning on that takes away one of the two, or refuses both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scope_written_off_twice_is_turned_on_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let name = unique("gecko_pb_off_twice");
+    let _cleanup = Cleanup(name.clone());
+    let db = runtime().database(&name);
+    db.sync_okf(&write_bundle(
+        tmp.path(),
+        "rig",
+        &[("p", TRIES_SCOPES, TRIES)],
+    ))
+    .await
+    .expect("sync");
+    for _ in 0..2 {
+        raw_write(
+            &name,
+            "given $p: string, $s: string; \
+             insert $r isa playbook-revocation, has revoked-playbook == $p, has revoked-scope == $s;",
+            &["p", "s"],
+            vec!["playbooks/p".into(), "mem:assert".into()],
+        )
+        .await;
+    }
+    assert_eq!(
+        switches(&db, "p").await,
+        [("mem:assert".into(), false), ("mem:recall".into(), true)]
+    );
+    db.set_playbook_permission("playbooks/p", "mem:assert", true)
+        .await
+        .expect("turn on");
+    assert_eq!(try_run(&db, "p", agents(), &[]).await, "ok");
+}
+
+/// Two people, each on a connection and a write gate of their own as two processes are.
+/// One turns a scope off while the other turns another on, which TypeDB can refuse as a
+/// conflict.
+///
+/// catches: one of the two changes lost, or refused as a broken database.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_changes_at_once_are_both_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let name = unique("gecko_pb_off_race");
+    let _cleanup = Cleanup(name.clone());
+    let (one, two) = (runtime().database(&name), runtime().database(&name));
+    one.sync_okf(&write_bundle(
+        tmp.path(),
+        "rig",
+        &[("p", TRIES_SCOPES, TRIES)],
+    ))
+    .await
+    .expect("sync");
+    one.set_playbook_permission("playbooks/p", "mem:recall", false)
+        .await
+        .expect("turn off");
+    for round in 0..10 {
+        let assert_on = round % 2 == 1;
+        let (a, b) = tokio::join!(
+            one.set_playbook_permission("playbooks/p", "mem:assert", assert_on),
+            two.set_playbook_permission("playbooks/p", "mem:recall", !assert_on),
+        );
+        a.unwrap_or_else(|e| panic!("round {round}, assert: {e:?}"));
+        b.unwrap_or_else(|e| panic!("round {round}, recall: {e:?}"));
+        assert_eq!(
+            switches(&one, "p").await,
+            [
+                ("mem:assert".into(), assert_on),
+                ("mem:recall".into(), !assert_on)
+            ],
+            "round {round}"
+        );
+    }
+}

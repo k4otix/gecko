@@ -2287,6 +2287,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
             "PlaybookDetail",
             v(PlaybookDetail {
                 database: db(),
+                permissions: vec![],
                 playbook: p,
                 body: Some("# Hello".into()),
             }),
@@ -3057,6 +3058,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
                 extensions: strings(&["cyber"]),
                 execution,
                 lifecycle: None,
+                revoked_scopes: vec![],
             }),
         );
     }
@@ -3086,6 +3088,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
                 extensions: Vec::new(),
                 execution: executions().remove(0),
                 lifecycle: Some(lifecycle),
+                revoked_scopes: vec![],
             }),
         );
     }
@@ -3217,6 +3220,7 @@ fn job_fixtures() -> Vec<(&'static str, Value)> {
         extensions: strings(&["cyber"]),
         execution: executions().remove(0),
         lifecycle: None,
+        revoked_scopes: vec![],
     };
     let check = |outcome, exit_code, timed_out| CheckOutcome {
         database: db(),

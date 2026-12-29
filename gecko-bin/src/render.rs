@@ -487,6 +487,7 @@ mod tests {
             extensions: vec![],
             execution,
             lifecycle: None,
+            revoked_scopes: vec![],
         }
     }
 
@@ -494,6 +495,7 @@ mod tests {
         RunOutcome {
             concept_id: concept_id.into(),
             lifecycle: Some(lifecycle),
+            revoked_scopes: vec![],
             ..outcome(gecko_runtime::ExecutionOutcome::succeeded(json!(null), 1))
         }
     }

@@ -18,6 +18,7 @@ use crate::ops::knowledge::{datetime, optional_str};
 use crate::ops::list_guards::{
     MAX_LIST_FILTER_LEN, okf_status_guard, prefix_end, prefix_guard, stale_guard, text_guard,
 };
+use crate::ops::permissions::PlaybookPermission;
 use crate::ops::query::{document_json, drain_limited};
 use crate::ops::run::stored_timeout;
 use crate::ops::{at_most, non_blank};
@@ -235,6 +236,8 @@ pub struct PlaybookDetail {
     pub database: String,
     #[serde(flatten)]
     pub playbook: PlaybookSummary,
+    /// One for each declared scope, by scope: whether a run may use it.
+    pub permissions: Vec<PlaybookPermission>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
 }
@@ -539,9 +542,13 @@ impl Database {
                 ),
             });
         }
+        let playbook = summary(&doc, Utc::now())?;
         Ok(PlaybookDetail {
             database: self.name.clone(),
-            playbook: summary(&doc, Utc::now())?,
+            permissions: self
+                .playbook_permissions(concept_id, &playbook.scopes)
+                .await?,
+            playbook,
             body: optional_str(&doc, "body", PLAYBOOK)?,
         })
     }
@@ -832,6 +839,7 @@ mod tests {
         let detail = |body: Option<&str>| PlaybookDetail {
             database: "db".into(),
             playbook: row("playbooks/a"),
+            permissions: vec![],
             body: body.map(str::to_string),
         };
         assert_shape(

@@ -969,6 +969,7 @@ mod tests {
         fn detail(description: Option<String>, body: Option<String>) -> PlaybookDetail {
             PlaybookDetail {
                 database: "db".into(),
+                permissions: vec![],
                 playbook: PlaybookSummary {
                     concept_id: "playbooks/a".into(),
                     title: None,
@@ -1628,6 +1629,7 @@ mod tests {
             extensions: vec![],
             execution,
             lifecycle: None,
+            revoked_scopes: vec![],
         }
     }
 
@@ -2516,6 +2518,7 @@ mod prop_tests {
                 let text = unit.repeat(count_near(escaped_len(&unit), delta));
                 let detail = PlaybookDetail {
                     database: "db".into(),
+                    permissions: vec![],
                     playbook: PlaybookSummary {
                         concept_id: "playbooks/a".into(),
                         title: None,
@@ -2595,6 +2598,7 @@ mod prop_tests {
                     extensions: vec![],
                     execution: execution.with_logs(vec!["line".into()], false),
                     lifecycle: None,
+                    revoked_scopes: vec![],
                 };
                 let r = run_result(outcome);
                 prop_assert_eq!(r.is_error, Some(!success));

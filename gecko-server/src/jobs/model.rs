@@ -369,6 +369,7 @@ mod tests {
             extensions: vec![],
             execution: gecko_runtime::ExecutionOutcome::succeeded(json!(null), 1),
             lifecycle: None,
+            revoked_scopes: vec![],
         })
     }
 
