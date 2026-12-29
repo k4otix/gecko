@@ -162,11 +162,56 @@ impl RouterGraphStore {
     }
 }
 
+impl RouterGraphStore {
+    /// Runs `ops` as [`GraphStore::write`] does, except that a batch refused because a
+    /// concurrent transaction wrote what it touches is [`EpistemicError::Contended`]:
+    /// nothing was written, and the caller may read again and retry.
+    pub async fn write_or_contend(&self, ops: &[GraphWrite]) -> Result<(), EpistemicError> {
+        self.write_batch(ops)
+            .await
+            .map(drop)
+            .map_err(BatchError::or_contended)
+    }
+
+    /// Runs `ops` in one write transaction and commits it. Returns the instant the batch's
+    /// write stamps resolved to, if it holds any.
+    async fn write_batch(&self, ops: &[GraphWrite]) -> Result<Option<DateTime>, BatchError> {
+        let handle = self.handle().await?;
+        let wtx = handle
+            .begin_write()
+            .await
+            .map_err(|e| self.epistemic_error(e))?;
+        // Stamped under the writer gate, so stamps follow commit order.
+        let (ops, stamp) = resolve_write_stamp(ops, Some(handle.stamper()))?;
+        self.run_and_commit(handle, wtx, &ops).await?;
+        Ok(stamp)
+    }
+}
+
 /// Why a write batch failed. Nothing of it was written.
 struct BatchError {
     /// A concurrent transaction committed a conflicting write first.
     conflict: bool,
     error: EpistemicError,
+}
+
+impl BatchError {
+    /// The error, with a conflict as [`EpistemicError::Contended`].
+    fn or_contended(self) -> EpistemicError {
+        match self.error {
+            EpistemicError::Storage(message) if self.conflict => EpistemicError::Contended(message),
+            error => error,
+        }
+    }
+}
+
+impl From<EpistemicError> for BatchError {
+    fn from(error: EpistemicError) -> Self {
+        Self {
+            conflict: false,
+            error,
+        }
+    }
 }
 
 /// Maps a neutral [`GraphValue`] onto the driver's `given`-row value.
@@ -290,17 +335,7 @@ pub(crate) async fn run_writes(
 #[async_trait]
 impl GraphStore for RouterGraphStore {
     async fn write(&self, ops: &[GraphWrite]) -> Result<Option<DateTime>, EpistemicError> {
-        let handle = self.handle().await?;
-        let wtx = handle
-            .begin_write()
-            .await
-            .map_err(|e| self.epistemic_error(e))?;
-        // Stamped under the writer gate, so stamps follow commit order.
-        let (ops, stamp) = resolve_write_stamp(ops, Some(handle.stamper()))?;
-        self.run_and_commit(handle, wtx, &ops)
-            .await
-            .map_err(|e| e.error)?;
-        Ok(stamp)
+        self.write_batch(ops).await.map_err(|e| e.error)
     }
 
     async fn write_above(
@@ -322,12 +357,7 @@ impl GraphStore for RouterGraphStore {
         let stamp = handle.stamper().stamp_above(floor);
         self.run_and_commit(handle, wtx, &with_write_stamp(ops, stamp))
             .await
-            .map_err(|e| match e.error {
-                EpistemicError::Storage(message) if e.conflict => {
-                    EpistemicError::Contended(message)
-                }
-                error => error,
-            })?;
+            .map_err(BatchError::or_contended)?;
         Ok(stamp)
     }
 }

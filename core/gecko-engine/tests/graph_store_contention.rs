@@ -162,6 +162,22 @@ async fn a_conflicting_commit_is_contended() {
     .await;
 }
 
+/// catches: a lost race taken for a broken database, which nobody tries again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plain_batch_that_loses_can_say_so() {
+    with_box(|database| async move {
+        let losing = losing_store(&database, at("2026-02-01T00:00:00Z")).await;
+        let err = losing.write_or_contend(&[stamp_box()]).await.unwrap_err();
+        assert!(matches!(err, EpistemicError::Contended(_)), "{err:?}");
+
+        losing
+            .write_or_contend(&[stamp_box()])
+            .await
+            .expect("with no rival left the same batch commits");
+    })
+    .await;
+}
+
 /// catches: calling every refused batch a conflict, so that a writer retries one that
 /// can never commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
