@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::db::router::{DbError, TypeDbRouter};
 use crate::sandbox::engine::{ExecutionResult, ExtensionCallback, HostImports};
-use crate::sandbox::wasm_executor::SandboxRun;
+use crate::sandbox::wasm_executor::{RefusedScope, SandboxRun};
 use crate::sandbox::wasm_pool::SandboxPool;
 use crate::state::registry::StateRegistry;
 
@@ -27,9 +27,9 @@ pub struct PlaybookRun<'a> {
     pub program: &'a str,
     /// Granted host-capability scopes; the sandbox default-denies ungranted calls (S3).
     pub scopes: &'a [String],
-    /// The declared scopes that a person turned off, which `scopes` leaves out. They only
+    /// The declared scopes that this run may not use, which `scopes` leaves out. They only
     /// word the refusal of a call.
-    pub revoked: &'a [String],
+    pub refused: &'a [RefusedScope],
     /// Optional execution timeout in `1..=MAX_TIMEOUT_MS` milliseconds; the sandbox
     /// applies its default when `None`.
     pub timeout_ms: Option<u64>,
@@ -39,7 +39,7 @@ pub struct PlaybookRun<'a> {
     /// stops there.
     pub stop: Option<&'a std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// When requested, the run stops at its next checkpoint.
-    pub cancel: Option<&'a std::sync::Arc<crate::sandbox::RunCancel>>,
+    pub cancel: Option<&'a std::sync::Arc<crate::sandbox::RunControl>>,
     /// Hears each log line while the guest runs.
     pub logs: Option<&'a std::sync::Arc<dyn crate::sandbox::LogSink>>,
 }
@@ -50,7 +50,7 @@ impl std::fmt::Debug for PlaybookRun<'_> {
             .field("concept_id", &self.concept_id)
             .field("program", &self.program)
             .field("scopes", &self.scopes)
-            .field("revoked", &self.revoked)
+            .field("refused", &self.refused)
             .field("timeout_ms", &self.timeout_ms)
             .field("args", &self.args)
             .field("stop", &self.stop)
@@ -117,7 +117,7 @@ pub async fn execute_playbook(
             SandboxRun {
                 code: run.program,
                 scopes: run.scopes,
-                revoked: run.revoked,
+                refused: run.refused,
                 timeout_ms: run.timeout_ms,
                 args: run.args,
                 stop: run.stop,

@@ -7,7 +7,7 @@ use gecko_engine::db::RouterGraphStore;
 use gecko_engine::db::router::TypeDbRouter;
 use gecko_engine::pipeline::{self, PlaybookRun};
 use gecko_engine::sandbox::engine::{ExecutionResult, FailureKind, HostImports};
-use gecko_engine::sandbox::wasm_executor::{MAX_RUN_ARGS_LEN, MAX_TIMEOUT_MS};
+use gecko_engine::sandbox::wasm_executor::{MAX_RUN_ARGS_LEN, MAX_TIMEOUT_MS, RefusedScope};
 use gecko_extension_api::ledger::ActorClass;
 use gecko_extension_api::{ActorId, ConceptId, ProvenanceSource, RunContext};
 use serde::{Deserialize, Serialize};
@@ -22,7 +22,7 @@ use crate::ops::knowledge::{datetime, optional_str};
 use crate::ops::permissions::revoked_scopes;
 use crate::ops::playbooks::{PlaybookLifecycle, check_retired, first_program, sorted_list};
 use crate::{Database, RuntimeInner};
-use gecko_engine::sandbox::{LogSink, RunCancel};
+use gecko_engine::sandbox::{LogSink, RunControl};
 
 /// How a cancellable playbook run ended.
 #[derive(Debug)]
@@ -592,7 +592,7 @@ impl Database {
         concept_id: &str,
         opts: RunOpts,
     ) -> Result<RunOutcome, RuntimeError> {
-        let never = Arc::new(RunCancel::default());
+        let never = Arc::new(RunControl::default());
         match self
             .run_playbook_cancellable(concept_id, opts, &never)
             .await?
@@ -616,7 +616,7 @@ impl Database {
         &self,
         concept_id: &str,
         opts: RunOpts,
-        cancel: &Arc<RunCancel>,
+        cancel: &Arc<RunControl>,
     ) -> Result<PlaybookRunExit, RuntimeError> {
         if let Some(args) = &opts.args {
             check_run_args(args)?;
@@ -668,6 +668,13 @@ impl Database {
             .into_iter()
             .partition(|scope| off.contains(scope));
         revoked.sort();
+        let refused: Vec<RefusedScope> = revoked
+            .iter()
+            .map(|scope| RefusedScope {
+                scope: scope.clone(),
+                refusal: format!("scope '{scope}' is turned off for this playbook"),
+            })
+            .collect();
         let ext_cb = build_host_bridge(
             &run_ctx,
             &self.inner,
@@ -692,7 +699,7 @@ impl Database {
             concept_id,
             program: &playbook.code_block,
             scopes: &allowed,
-            revoked: &revoked,
+            refused: &refused,
             timeout_ms: playbook.timeout_ms,
             args: opts.args.as_ref(),
             stop: Some(store.stop_flag()),

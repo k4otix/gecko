@@ -67,7 +67,7 @@ pub use cyber_gecko::detect::{
 pub use error::{ErrorCode, ErrorEnvelope, RuntimeError};
 pub use gecko_engine::db::router::TlsMode;
 pub use gecko_engine::db::surface::BeliefTierChange;
-pub use gecko_engine::sandbox::RunCancel;
+pub use gecko_engine::sandbox::RunControl;
 pub use gecko_engine::sandbox::engine::FailureKind;
 pub use gecko_engine::sandbox::wasm_executor::MAX_RUN_ARGS_LEN;
 pub use gecko_engine::syncer::bundle::SyncResult;

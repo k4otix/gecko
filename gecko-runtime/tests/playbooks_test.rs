@@ -677,7 +677,7 @@ async fn a_cancel_raised_before_the_run_returns_cancelled_without_resolving() {
     let tmp = tempfile::tempdir().unwrap();
     let (db, _cleanup) = cancel_bundle(tmp.path()).await;
     let recorder = Arc::new(Recorder::default());
-    let cancel = Arc::new(gecko_runtime::RunCancel::default());
+    let cancel = Arc::new(gecko_runtime::RunControl::default());
     cancel.request();
     let exit = db
         .with_observer(recorder.clone())
@@ -714,7 +714,7 @@ async fn a_playbook_cancelled_mid_run_returns_cancelled_with_its_logs() {
     let tmp = tempfile::tempdir().unwrap();
     let (db, _cleanup) = cancel_bundle(tmp.path()).await;
     let recorder = Arc::new(Recorder::default());
-    let cancel = Arc::new(gecko_runtime::RunCancel::default());
+    let cancel = Arc::new(gecko_runtime::RunControl::default());
     let run = {
         let (db, cancel, recorder) = (db.clone(), Arc::clone(&cancel), recorder.clone());
         tokio::spawn(async move {
