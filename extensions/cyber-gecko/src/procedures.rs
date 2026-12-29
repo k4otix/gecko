@@ -19,8 +19,8 @@ use crate::sensors::{
 pub const PROCEDURE_TYPE: &str = "attack-procedure";
 
 /// The refusal of a bundle with procedures when the target database holds no technique.
-const NO_TECHNIQUES: &str =
-    "the database holds no ATT&CK techniques; sync the ATT&CK bundle into it first";
+const NO_TECHNIQUES: &str = "the database holds no ATT&CK techniques; \
+     sync into the database that holds them, or sync the ATT&CK bundle into this one first";
 
 /// What a procedure's frontmatter says, each list without repeats and in file order.
 struct Fields {

@@ -111,10 +111,12 @@ every other OKF sync call three methods, in this order:
    transaction. It runs at every sync, for unchanged files too, so it is the place to
    reconcile the relations of the bundle's documents.
 
-Each step reports every problem it finds in one `INVALID_INPUT`, and nothing is written. The
+The first two steps each report every problem they find in one `INVALID_INPUT`, and no
+document is written; the second has already created the database and applied its schema. The
 host adds the file's name to what `document_type` says. A document that two loaded extensions
 claim is refused. A file typed while an extension was loaded becomes a plain `concept` at the
-next sync without it, and typed again at the next one with it.
+next sync without it, and typed again at the next one with it, unless a belief refers to it:
+then the sync that would change its type is refused.
 
 ## The schema fragment
 

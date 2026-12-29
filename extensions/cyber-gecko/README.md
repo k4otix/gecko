@@ -135,21 +135,23 @@ A sync checks each procedure against the ATT&CK data and the sensors in the data
 | --- | --- |
 | A required field is missing, blank or of the wrong shape | Refused |
 | A technique id ATT&CK does not have | Refused |
-| The database holds no ATT&CK techniques | Refused: sync the ATT&CK bundle into it first |
+| The database holds no ATT&CK techniques | Refused: name the database that holds them with `--database`, or sync the ATT&CK bundle into this one first |
 | A platform ATT&CK spells otherwise, such as `windows` for `Windows` | Refused, as in the sensor file |
 | A platform no ATT&CK technique or analytic names | Warned |
 | A `visible_in` name no live analytic reads and no sensor collects | Warned |
 | A technique ATT&CK has retired | Linked, with a warning that names its replacement when it has one |
 
-A refusal writes nothing. The malformed fields of every file are refused together, and once
-there are none, everything that the database contradicts.
+A refusal writes no document. The malformed fields of every file are refused together, and once
+there are none, everything that the database contradicts. The second kind comes after the
+schema is applied, so it leaves a database that did not exist yet created and empty.
 
 `status` is OKF's own field. `draft` marks a procedure nobody has accepted. `deprecated` with
 `superseded_by` marks one that was split or replaced. Reads show the status as written.
 
 With cyber not enabled in `gecko.toml`, the same files sync as plain documents. They are typed
-again at the next sync with cyber enabled. A procedure that a belief refers to keeps its type:
-a sync without cyber is then refused, and says to enable it.
+again at the next sync with cyber enabled. That sync without cyber gives no warning, and the
+procedures leave the list until then. A document that a belief refers to cannot change its type
+either way: a sync that would is refused.
 
 Read the procedures with the `cyber_procedures` MCP tool, with
 `GET /api/v1/db/{db}/cyber/procedures?technique=T1053.005`, or from a playbook with

@@ -153,6 +153,22 @@ fn linked(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Claims that the document `logic` detects `T1053.005`, so that a belief refers to it.
+async fn claim(db: &Database, logic: &str) {
+    common::agent(db, "hunter")
+        .claim(ClaimOpts {
+            logic_id: logic.into(),
+            technique_id: "T1053.005".into(),
+            method: None,
+            confidence: 0.8,
+            evidence: vec![],
+            visibility: Audience::Private,
+            source: common::tool("cyber_claim"),
+        })
+        .await
+        .expect("a claim on the procedure");
+}
+
 const ANY_PROCEDURE: &str = "match $p isa attack-procedure; select $p;";
 
 #[tokio::test(flavor = "multi_thread")]
@@ -220,7 +236,8 @@ async fn without_attack_only_procedures_are_refused() {
     let files = [("a.md", on("[T1053.005]")), ("b.md", on("[T1059.001]"))];
     assert_eq!(
         refused(sync(&db, &files).await).message,
-        "the database holds no ATT&CK techniques; sync the ATT&CK bundle into it first"
+        "the database holds no ATT&CK techniques; sync into the database that holds them, or \
+         sync the ATT&CK bundle into this one first"
     );
     db.sync_okf(&repo("extensions/cyber-gecko/sample-bundle"))
         .await
@@ -354,18 +371,7 @@ async fn cyber_turned_on_and_off_retypes_procedures() {
     assert_eq!(rows(&db, ANY_PROCEDURE).await, 0);
 
     sync(&db, &files).await.expect("sync with cyber again");
-    common::agent(&db, "hunter")
-        .claim(ClaimOpts {
-            logic_id: "p".into(),
-            technique_id: "T1053.005".into(),
-            method: None,
-            confidence: 0.8,
-            evidence: vec![],
-            visibility: Audience::Private,
-            source: common::tool("cyber_claim"),
-        })
-        .await
-        .expect("a claim on the procedure");
+    claim(&db, "p").await;
     let refusal = sync(&plain, &files)
         .await
         .expect_err("a belief refers to it")
@@ -513,4 +519,31 @@ async fn the_sample_procedures_sync_beside_the_sample_detections() {
             "procedures/schtasks_create"
         ]
     );
+}
+
+/// catches: a retired procedure still listed, one that loses what identifies its definition,
+/// and a required field that makes retiring it keep its platforms or log sources.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_procedure_keeps_only_its_definition_hash() {
+    let (db, _cleanup) = seeded("gecko_procedures_gone", &walkthrough::bundle()).await;
+    let (p, q) = (("p.md", on("[T1053.005]")), ("q.md", on("[T1053.005]")));
+    let both = [p, q.clone()];
+    let stored = "match $p isa attack-procedure, has concept-id \"p\", has definition-hash $h; \
+                  fetch { \"hash\": $h, \"platforms\": [$p.platform], \
+                          \"names\": [$p.log-source-name], \"keys\": [$p.log-source-key] };";
+    sync(&db, &both).await.expect("sync");
+    let hash = documents(&db, stored).await[0]["hash"].clone();
+    claim(&db, "p").await;
+
+    let outcome = sync(&db, &[q]).await.expect("sync without p");
+    assert_eq!(outcome.result.concepts_retired, 1, "{outcome:?}");
+    assert_eq!(
+        documents(&db, stored).await,
+        [json!({ "hash": hash, "platforms": [], "names": [], "keys": [] })]
+    );
+    assert_eq!(ids(&listed(&db, None).await), ["q"]);
+    assert_eq!(ids(&listed(&db, Some("T1053.005")).await), ["q"]);
+
+    sync(&db, &both).await.expect("sync with p again");
+    assert_eq!(ids(&listed(&db, Some("T1053.005")).await), ["p", "q"]);
 }

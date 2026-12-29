@@ -974,6 +974,11 @@ settings parses `gecko.toml`, or its own file, itself.
 - A procedure loses its link when an ATT&CK import drops the technique. While the technique is
   missing, a sync of the procedures is refused; the link returns with the first sync after
   ATT&CK holds it again.
+- A sync without cyber enabled turns the bundle's procedures into plain documents without a
+  warning; the next sync with cyber enabled types and links them again. A document that a
+  belief refers to cannot change its type, so a sync that would is refused. A procedure first
+  synced without cyber and then used in a claim therefore cannot become an `attack-procedure`,
+  even after the claim is ended, unless its file is renamed.
 - `procedures` lists what the team has written down. It cannot say how many other ways there
   are.
 
