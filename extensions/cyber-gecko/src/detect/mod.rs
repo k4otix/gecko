@@ -70,9 +70,10 @@
 //!   `blinded`.
 //! - `precision` counts the visible dispositions in a time window and computes
 //!   true-positive precision host-side.
-//! - `procedures` lists the stored procedures, or those of one technique, live or retired.
-//!   A technique's list says that its other ways are unknown: it holds what was written
-//!   down.
+//! - `procedures` lists the stored procedures, or those of one technique, live or retired,
+//!   each with the visible claims on it at a point; the procedures themselves are always as
+//!   currently synced. A technique's list also holds the claims on it that name no
+//!   procedure, and says that its other ways are unknown: it holds what was written down.
 //!
 //! [`GeckoExtension::call_import`]: gecko_extension_api::GeckoExtension::call_import
 
@@ -131,7 +132,7 @@ use gecko_extension_api::ledger::{
 };
 use gecko_extension_api::visibility::visible_to_actor;
 use gecko_extension_api::{
-    ActorId, BeliefEdge, BitemporalPoint, ExtensionCallback, GraphReader, GraphSnapshots,
+    ActorId, BeliefEdge, BitemporalPoint, DateTime, ExtensionCallback, GraphReader, GraphSnapshots,
     GraphValue, MemId, RunContext,
 };
 use serde_json::Value;
@@ -191,7 +192,12 @@ enum DetectCall {
     Blinded,
     RecommendSources,
     Precision(PrecisionRequest),
-    Procedures(ProceduresRequest),
+    /// The point is that of the call when neither time is given.
+    Procedures {
+        req: ProceduresRequest,
+        as_of: Option<DateTime>,
+        known_at: Option<DateTime>,
+    },
 }
 
 /// The argument names the detect function `func` accepts, or `None` for a function
@@ -227,7 +233,7 @@ pub fn detect_arg_names(func: &str) -> Option<&'static [&'static str]> {
             "reason",
         ],
         "precision" => &["logic_id", "window"],
-        "procedures" => &["technique"],
+        "procedures" => &["technique", "as_of", "known_at"],
         "coverage_gaps" | "blinded" | "recommend_sources" => &[],
         _ => return None,
     })
@@ -245,7 +251,11 @@ fn decode_detect_call(func: &str, args: &Value) -> Result<DetectCall, String> {
         "disposition" => DetectCall::Disposition(disposition_request(args)?),
         "revise_disposition" => DetectCall::ReviseDisposition(revise_disposition_request(args)?),
         "precision" => DetectCall::Precision(precision_request(args)?),
-        "procedures" => DetectCall::Procedures(procedures_request(args)?),
+        "procedures" => DetectCall::Procedures {
+            req: ProceduresRequest::new(opt_id(args, "technique")?).map_err(|e| e.to_string())?,
+            as_of: opt_time(args, "as_of")?,
+            known_at: opt_time(args, "known_at")?,
+        },
         "coverage_gaps" => DetectCall::CoverageGaps,
         "blinded" => DetectCall::Blinded,
         "recommend_sources" => DetectCall::RecommendSources,
@@ -323,9 +333,14 @@ async fn dispatch(
             let snap = snapshot(graph).await?;
             to_json(precision(snap.as_ref(), actor, now, req).await)
         }
-        DetectCall::Procedures(req) => {
+        DetectCall::Procedures {
+            req,
+            as_of,
+            known_at,
+        } => {
+            let point = BitemporalPoint::resolve(as_of, known_at, now);
             let snap = snapshot(graph).await?;
-            to_json(procedures(snap.as_ref(), &req).await)
+            to_json(procedures(snap.as_ref(), actor, &point, &req).await)
         }
     }
 }
@@ -343,12 +358,6 @@ async fn snapshot(graph: &dyn GraphSnapshots) -> Result<Box<dyn GraphReader + '_
 fn to_json<T: serde::Serialize>(result: Result<T, DetectError>) -> Result<Value, String> {
     let report = result.map_err(|e| e.to_string())?;
     serde_json::to_value(report).map_err(|e| format!("serializing a detect report: {e}"))
-}
-
-/// `procedures`' sandbox arguments; an absent or `null` `technique` lists every procedure.
-fn procedures_request(args: &Value) -> Result<ProceduresRequest, String> {
-    let technique = opt_id(args, "technique")?;
-    ProceduresRequest::new(technique).map_err(|e| e.to_string())
 }
 
 /// `claim`'s sandbox arguments.
@@ -1788,6 +1797,21 @@ fn opt_id(args: &Value, field: &str) -> Result<Option<String>, String> {
         .filter(|v| !v.is_null())
         .map(|_| req_id(args, field))
         .transpose()
+}
+
+/// The RFC 3339 time `field`; absent or `null` is none.
+fn opt_time(args: &Value, field: &str) -> Result<Option<DateTime>, String> {
+    let Some(value) = args.get(field).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    value
+        .as_str()
+        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+        .map(|t| Some(t.to_utc()))
+        .ok_or_else(|| {
+            let shown = gecko_extension_api::shown(value);
+            format!("argument '{field}' must be an RFC 3339 time, got {shown}")
+        })
 }
 
 fn req_f64(args: &Value, field: &str) -> Result<f64, String> {

@@ -647,7 +647,12 @@ mod writes {
         for technique in [None, Some("T1059.001".to_string())] {
             missing(
                 "cyber_procedures",
-                db.cyber_procedures(technique).await.map(drop),
+                db.cyber_procedures(gecko_runtime::ProceduresOpts {
+                    technique,
+                    ..Default::default()
+                })
+                .await
+                .map(drop),
             );
         }
         missing(

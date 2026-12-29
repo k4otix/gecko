@@ -179,7 +179,7 @@ impl GeckoExtension for CyberGecko {
             HostImportDef {
                 name: "procedures".to_string(),
                 description:
-                    "List the known procedures: observable ways to perform an ATT&CK technique"
+                    "List the known procedures, ways to perform an ATT&CK technique, with the detection claims on each that the run's actor may see"
                         .to_string(),
             },
         ]

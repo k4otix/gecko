@@ -6836,9 +6836,59 @@
         ],
         "type": "object"
       },
+      "ProcedureClaim": {
+        "description": "A detection claim on a procedure.",
+        "properties": {
+          "belief_id": {
+            "type": "string"
+          },
+          "confidence": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "definition_changed": {
+            "description": "Whether the procedure's definition changed since the claim named it.",
+            "type": "boolean"
+          },
+          "entrenchment": {
+            "enum": [
+              "llm",
+              "tool-derived",
+              "user-stated"
+            ],
+            "type": "string"
+          },
+          "logic_id": {
+            "type": "string"
+          },
+          "technique": {
+            "$ref": "#/components/schemas/TechniqueBrief",
+            "description": "The technique it claims, which the procedure's file may since have dropped."
+          }
+        },
+        "required": [
+          "belief_id",
+          "logic_id",
+          "entrenchment",
+          "confidence",
+          "technique",
+          "definition_changed"
+        ],
+        "type": "object"
+      },
       "ProcedureRow": {
         "description": "One stored procedure: an observable way to perform the techniques it names.",
         "properties": {
+          "claims": {
+            "description": "The visible claims holding at the point that name it, strongest first. A rule with two\nclaims is there twice.",
+            "items": {
+              "$ref": "#/components/schemas/ProcedureClaim"
+            },
+            "type": "array"
+          },
           "concept_id": {
             "type": "string"
           },
@@ -6854,6 +6904,10 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "retired": {
+            "description": "Whether its file is gone from its bundle. It is then listed only while a claim on it\nholds, without a title, a status, techniques, platforms or log sources.",
+            "type": "boolean"
           },
           "status": {
             "description": "Its lifecycle status as its file writes it; absent means stable.",
@@ -6880,17 +6934,62 @@
           "concept_id",
           "title",
           "status",
+          "retired",
           "techniques",
           "platforms",
-          "log_sources"
+          "log_sources",
+          "claims"
+        ],
+        "type": "object"
+      },
+      "ProceduresBasis": {
+        "description": "What each part of a list of procedures was read at: the claims move in time, while the\ndocuments and ATT&CK are always as currently synced.",
+        "properties": {
+          "attack": {
+            "$ref": "#/components/schemas/ReferenceBasis"
+          },
+          "claims": {
+            "$ref": "#/components/schemas/ClaimsBasis"
+          },
+          "documents": {
+            "$ref": "#/components/schemas/ReferenceBasis"
+          }
+        },
+        "required": [
+          "claims",
+          "documents",
+          "attack"
         ],
         "type": "object"
       },
       "ProceduresOutcome": {
-        "description": "The procedures of one database.",
+        "description": "The procedures of one database, with the claims the actor sees at the point.",
         "properties": {
+          "actor": {
+            "description": "The actor the read ran as.",
+            "type": "string"
+          },
+          "as_of": {
+            "description": "The world time asked for, if any.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "basis": {
+            "$ref": "#/components/schemas/ProceduresBasis"
+          },
           "database": {
             "type": "string"
+          },
+          "known_at": {
+            "description": "The recorded time asked for, if any.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "other_ways": {
             "$ref": "#/components/schemas/OtherWays",
@@ -6901,10 +7000,21 @@
               "$ref": "#/components/schemas/ProcedureRow"
             },
             "type": "array"
+          },
+          "unspecified_claims": {
+            "description": "The visible claims on the technique that name no procedure, strongest first: they do\nnot say which way of performing it the rule sees. Present when the list is of one\ntechnique.",
+            "items": {
+              "$ref": "#/components/schemas/ClaimCell"
+            },
+            "type": "array"
           }
         },
         "required": [
           "database",
+          "actor",
+          "as_of",
+          "known_at",
+          "basis",
           "procedures"
         ],
         "type": "object"
@@ -13702,6 +13812,15 @@
             "in": "path",
             "name": "db",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
             "schema": {
               "type": "string"
             }

@@ -777,18 +777,36 @@ pub struct TechniqueRef {
 }
 
 /// One stored procedure: an observable way to perform the techniques it names.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ProcedureRow {
     pub concept_id: String,
     pub title: Option<String>,
     /// Its lifecycle status as its file writes it; absent means stable.
     pub status: Option<String>,
+    /// Whether its file is gone from its bundle. It is then listed only while a claim on it
+    /// holds, without a title, a status, techniques, platforms or log sources.
+    pub retired: bool,
     /// Every technique it is a way to perform, by concept id.
     pub techniques: Vec<TechniqueRef>,
     pub platforms: Vec<String>,
     /// The log sources that can show it.
     pub log_sources: Vec<String>,
+    /// The visible claims holding at the point that name it, strongest first. A rule with two
+    /// claims is there twice.
+    pub claims: Vec<ProcedureClaim>,
+}
+
+/// A detection claim on a procedure.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ProcedureClaim {
+    #[serde(flatten)]
+    pub claim: ClaimCell,
+    /// The technique it claims, which the procedure's file may since have dropped.
+    pub technique: TechniqueBrief,
+    /// Whether the procedure's definition changed since the claim named it.
+    pub definition_changed: bool,
 }
 
 /// Whether a technique has ways to perform it beyond the procedures listed.
@@ -800,11 +818,27 @@ pub enum OtherWays {
     Unknown,
 }
 
-/// The stored procedures, by concept id.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// What each part of a list of procedures was read at: the claims move in time, while the
+/// documents and ATT&CK are always as currently synced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ProceduresBasis {
+    pub claims: ClaimsBasis,
+    pub documents: ReferenceBasis,
+    pub attack: ReferenceBasis,
+}
+
+/// The stored procedures, by concept id, with the claims on them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Procedures {
+    pub basis: ProceduresBasis,
     pub procedures: Vec<ProcedureRow>,
+    /// The visible claims on the technique that name no procedure, strongest first: they do
+    /// not say which way of performing it the rule sees. Present when the list is of one
+    /// technique.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unspecified_claims: Option<Vec<ClaimCell>>,
     /// Present when the list is of one technique.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub other_ways: Option<OtherWays>,

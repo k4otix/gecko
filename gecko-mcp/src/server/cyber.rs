@@ -3,7 +3,7 @@
 
 use gecko_runtime::{
     Audience, ClaimOpts, DetectionVerdict, DispositionOpts, MAX_WINDOW_SECONDS, PrecisionOpts,
-    PrecisionWindow, PromoteClaimOpts, ReviseDispositionOpts, RuntimeError,
+    PrecisionWindow, ProceduresOpts, PromoteClaimOpts, ReviseDispositionOpts, RuntimeError,
 };
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::handler::server::wrapper::Parameters;
@@ -270,7 +270,11 @@ impl GeckoMcp {
             Ok(input) => input,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
-        Ok(match self.db.cyber_procedures(input.technique).await {
+        let opts = ProceduresOpts {
+            technique: input.technique,
+            ..ProceduresOpts::default()
+        };
+        Ok(match self.db.cyber_procedures(opts).await {
             Ok(outcome) => report(&outcome, &PROCEDURE_LISTS),
             Err(e) => err_result(&e, vec![]),
         })

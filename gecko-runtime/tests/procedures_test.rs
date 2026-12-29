@@ -6,12 +6,13 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Utc};
 use common::{Cleanup, LIVE, conn, rows, unique};
 use gecko_runtime::config::ExtSel;
 use gecko_runtime::{
     Audience, ClaimOpts, Database, DetectionOpts, ErrorCode, ErrorEnvelope, GeckoConfig,
-    GeckoRuntime, MemSession, PromoteClaimOpts, QueryOpts, QueryPayload, RunOpts, RuntimeError,
-    SyncOkfOutcome,
+    GeckoRuntime, MatrixOpts, MemSession, ProceduresOpts, PromoteClaimOpts, QueryOpts,
+    QueryPayload, RunOpts, RuntimeError, SyncOkfOutcome,
 };
 use serde_json::{Value, json};
 
@@ -494,11 +495,40 @@ async fn cyber_turned_on_and_off_retypes_procedures() {
 
 /// The listed procedures of `technique`, as the JSON a client reads.
 async fn listed(db: &Database, technique: Option<&str>) -> Value {
-    let out = db
-        .cyber_procedures(technique.map(str::to_string))
-        .await
-        .expect("procedures");
+    listed_at(db, technique, None, None).await
+}
+
+async fn listed_at(
+    db: &Database,
+    technique: Option<&str>,
+    as_of: Option<DateTime<Utc>>,
+    known_at: Option<DateTime<Utc>>,
+) -> Value {
+    let opts = ProceduresOpts {
+        technique: technique.map(str::to_string),
+        as_of,
+        known_at,
+    };
+    let out = db.cyber_procedures(opts).await.expect("procedures");
     serde_json::to_value(out).expect("json")
+}
+
+/// The ids of the claims listed on the procedure `id`, which must be listed.
+fn claims_on<'a>(listed: &'a Value, id: &str) -> Vec<&'a str> {
+    let row = &listed["procedures"][position(listed, id)];
+    belief_ids(&row["claims"])
+}
+
+fn position(listed: &Value, id: &str) -> usize {
+    let at = ids(listed).iter().position(|p| *p == id);
+    at.unwrap_or_else(|| panic!("no procedure {id}: {listed}"))
+}
+
+fn belief_ids(claims: &Value) -> Vec<&str> {
+    let claims = claims.as_array().expect("a list").iter();
+    claims
+        .map(|c| c["belief_id"].as_str().expect("an id"))
+        .collect()
 }
 
 fn ids(listed: &Value) -> Vec<&str> {
@@ -571,17 +601,28 @@ async fn procedures_are_listed_whole_or_by_technique() {
         assert_eq!(t["replaced_by"].as_str(), by, "{t}");
     }
 
-    let unknown = db.cyber_procedures(Some("T0000".into())).await;
+    let unknown = db
+        .cyber_procedures(ProceduresOpts {
+            technique: Some("T0000".into()),
+            ..Default::default()
+        })
+        .await;
     let envelope = unknown.expect_err("no such technique").to_envelope();
     assert_eq!(envelope.code, ErrorCode::NotFound, "{envelope:?}");
     assert!(envelope.message.contains("T0000"), "{envelope:?}");
-    let blank = db.cyber_procedures(Some(" ".into())).await;
+    let blank = db
+        .cyber_procedures(ProceduresOpts {
+            technique: Some(" ".into()),
+            ..Default::default()
+        })
+        .await;
     let envelope = blank.expect_err("a blank id").to_envelope();
     assert_eq!(envelope.code, ErrorCode::InvalidInput, "{envelope:?}");
     assert_eq!(envelope.field.as_deref(), Some("technique"));
 }
 
-/// catches: the import missing from the bridge, or a misspelt filter that lists everything.
+/// catches: the import missing from the bridge, a misspelt filter that lists everything, and
+/// a time parsed and not passed on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_playbook_reads_procedures() {
     let (db, _cleanup) = seeded("gecko_procedures_playbook", &walkthrough::bundle()).await;
@@ -590,17 +631,28 @@ async fn a_playbook_reads_procedures() {
                     const list = (args) => gecko.callExtension(\"cyber-gecko\", \"procedures\", args);\n\
                     let refused = null;\n\
                     try { list({ techniqe: \"T1053.005\" }) } catch (e) { refused = String(e) }\n\
-                    ({ refused, ids: list({ technique: \"T1053.005\" }).procedures.map((p) => p.concept_id),\n\
+                    let time = null;\n\
+                    try { list({ as_of: \"yesterday\" }) } catch (e) { time = String(e) }\n\
+                    const claims = (args) => list(args).procedures.find((p) => p.concept_id === \"p\").claims.length;\n\
+                    ({ refused, time, now: claims({}), before: claims({ known_at: gecko.args.before }), ids: list({ technique: \"T1053.005\" }).procedures.map((p) => p.concept_id),\n\
                     all: list({ technique: null }).procedures.length })\n```\n";
     let files = [
         ("list.md", playbook.to_string()),
         ("p.md", on("[T1053.005]")),
         ("q.md", on("[T1059.001]")),
+        ("d.md", rule()),
     ];
     sync(&db, &files).await.expect("sync");
+    let before = Utc::now();
+    let mut through_p = claim_opts("d", "T1053.005", Some("p"));
+    through_p.visibility = Audience::Team;
+    let hunter = common::agent(&db, "hunter");
+    hunter.claim(through_p).await.expect("a claim through p");
 
+    let args = json!({ "before": before });
+    let args = args.as_object().cloned();
     let run = db
-        .run_playbook("list", RunOpts::cli(false))
+        .run_playbook("list", RunOpts::cli(false).with_args(args))
         .await
         .expect("run");
     let value = &run.execution.output;
@@ -608,6 +660,9 @@ async fn a_playbook_reads_procedures() {
     assert_eq!(value["all"], 2, "{value}");
     let refused = value["refused"].as_str().expect("refused");
     assert!(refused.contains("techniqe"), "{refused}");
+    let time = value["time"].as_str().expect("refused");
+    assert!(time.contains("'as_of'"), "{time}");
+    assert_eq!((&value["now"], &value["before"]), (&json!(1), &json!(0)));
 }
 
 /// catches: a sample that breaks its own rules, or ids that collide with the detections'.
@@ -924,4 +979,162 @@ async fn a_promotion_cannot_swap_or_add_a_bad_procedure() {
     refuses_procedure(&hunter, &through, "q", "names procedure 'p'").await;
     let plain = claimed(&hunter, None).await;
     refuses_procedure(&hunter, &plain, "r", "is a draft").await;
+}
+
+/// catches: a hidden claim shown, or given away by the row of a retired procedure, and a claim
+/// that names a procedure listed as naming none.
+#[tokio::test(flavor = "multi_thread")]
+async fn procedures_list_the_claims_a_reader_may_see() {
+    let (db, _cleanup) = seeded("gecko_procedures_visible", &walkthrough::bundle()).await;
+    let files = [
+        ("d.md", rule()),
+        ("q.md", on("[T1053.005]")),
+        ("p.md", on("[T1053.005]")),
+    ];
+    sync(&db, &files).await.expect("sync");
+    let ann = common::agent(&db, "ann");
+    let private = claimed(&ann, Some("p")).await;
+    let mut team = Vec::new();
+    for procedure in [Some("q"), None] {
+        let mut opts = claim_opts("d", "T1053.005", procedure);
+        opts.visibility = Audience::Team;
+        team.push(ann.claim(opts).await.expect("a team claim").reply.belief_id);
+    }
+
+    let bob = common::as_actor(&db, "bob");
+    let seen = listed(&bob, Some("T1053.005")).await;
+    assert_eq!(seen["actor"], "bob");
+    assert_eq!(claims_on(&seen, "p"), Vec::<&str>::new());
+    assert_eq!(claims_on(&seen, "q"), [&team[0]]);
+    let claim = &seen["procedures"][position(&seen, "q")]["claims"][0];
+    assert_eq!(claim["logic_id"], "d", "{claim}");
+    assert_eq!(claim["technique"]["attack_id"], "T1053.005", "{claim}");
+    assert_eq!(claim["definition_changed"], false, "{claim}");
+    assert_eq!(belief_ids(&seen["unspecified_claims"]), [&team[1]]);
+    let all = listed(&bob, None).await;
+    assert!(all.get("unspecified_claims").is_none(), "{all}");
+
+    sync(&db, &files[..2]).await.expect("sync without p");
+    let ann = listed(&common::as_actor(&db, "ann"), None).await;
+    assert_eq!(ids(&ann), ["p", "q"]);
+    assert_eq!(ann["procedures"][0]["retired"], true, "{ann}");
+    assert_eq!(ann["procedures"][0]["title"], Value::Null, "{ann}");
+    assert_eq!(claims_on(&ann, "p"), [&private]);
+    assert_eq!(ids(&listed(&bob, None).await), ["q"]);
+}
+
+/// catches: a claim whose procedure dropped the technique, or was retired, in neither list of
+/// the technique.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_stays_under_its_technique() {
+    let (db, _cleanup) = seeded("gecko_procedures_dropped", &walkthrough::bundle()).await;
+    let files = |technique: &str| [("d.md", rule()), ("p.md", on(technique))];
+    sync(&db, &files("[T1053.005]")).await.expect("sync");
+    let claim = claimed(&common::agent(&db, "hunter"), Some("p")).await;
+    let hunter = common::as_actor(&db, "hunter");
+
+    sync(&db, &files("[T1059.001]"))
+        .await
+        .expect("sync another technique");
+    let one = listed(&hunter, Some("T1053.005")).await;
+    assert_eq!(claims_on(&one, "p"), [&claim]);
+    let row = &one["procedures"][0];
+    assert_eq!(row["claims"][0]["definition_changed"], true, "{row}");
+    assert_eq!(row["techniques"].as_array().map(Vec::len), Some(1), "{row}");
+    assert_eq!(row["techniques"][0]["attack_id"], "T1059.001", "{row}");
+    assert_eq!(one["unspecified_claims"], json!([]));
+
+    sync(&db, &files("")[..1]).await.expect("sync without p");
+    let one = listed(&hunter, Some("T1053.005")).await;
+    assert_eq!(claims_on(&one, "p"), [&claim]);
+    assert_eq!(
+        ids(&listed(&hunter, Some("T1059.001")).await),
+        Vec::<&str>::new()
+    );
+}
+
+/// catches: a time parsed and not passed on, and documents passed off as those of the time
+/// asked for.
+#[tokio::test(flavor = "multi_thread")]
+async fn procedures_as_of_an_earlier_time() {
+    let (db, _cleanup) = seeded("gecko_procedures_as_of", &walkthrough::bundle()).await;
+    let files = [("d.md", rule()), ("p.md", on("[T1053.005]"))];
+    sync(&db, &files).await.expect("sync");
+    let session = common::agent(&db, "hunter");
+    let hunter = common::as_actor(&db, "hunter");
+    let before = Utc::now();
+    let claim = claimed(&session, Some("p")).await;
+    let between = Utc::now();
+    common::end(&session, &claim).await;
+
+    let none = Vec::<&str>::new();
+    for (as_of, known_at, basis, expected) in [
+        (None, None, "current", none.clone()),
+        (None, Some(between), "as-recorded", vec![claim.as_str()]),
+        (Some(before), None, "as-of", none),
+    ] {
+        let list = listed_at(&hunter, None, as_of, known_at).await;
+        assert_eq!(claims_on(&list, "p"), expected, "{basis}");
+        assert_eq!(list["basis"]["claims"], basis, "{list}");
+        assert_eq!(list["basis"]["documents"], "current", "{list}");
+        assert_eq!(list["known_at"], json!(known_at), "{list}");
+        assert_eq!(list["as_of"], json!(as_of), "{list}");
+    }
+}
+
+/// catches: an existing write or read broken on a database that was last synced by a version
+/// without `claim-procedure`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_without_claim_procedure_still_takes_claims() {
+    let (db, _cleanup) = seeded("gecko_procedures_earlier", &walkthrough::bundle()).await;
+    sync(&db, &[("d.md", rule()), ("p.md", on("[T1053.005]"))])
+        .await
+        .expect("sync");
+    let session = common::agent(&db, "hunter");
+    let hunter = common::as_actor(&db, "hunter");
+    let claim = claimed(&session, None).await;
+    let earlier = "undefine\n\
+                   plays claim-procedure:claimed-procedure from attack-procedure;\n\
+                   plays claim-procedure:procedure-claim from belief;\n\
+                   claim-procedure;\nprocedure-hash;";
+    let mut router = common::shared().router(db.name());
+    router
+        .apply_schema(earlier)
+        .await
+        .expect("the earlier schema");
+
+    let detail = || async {
+        let opts = DetectionOpts::default();
+        hunter.cyber_detection("d", opts).await.map(drop)
+    };
+    claimed(&session, None).await;
+    hunter.coverage_gaps().await.expect("coverage");
+    hunter
+        .cyber_matrix(MatrixOpts::default())
+        .await
+        .expect("the matrix");
+    let rules = hunter.cyber_detections(DetectionOpts::default()).await;
+    rules.expect("the rules");
+
+    let through = session.claim(claim_opts("d", "T1053.005", Some("p"))).await;
+    let promoted = session.promote_claim(promote_opts(&claim, None)).await;
+    let procedures = hunter.cyber_procedures(ProceduresOpts::default()).await;
+    for (what, result) in [
+        ("a claim through p", through.map(drop)),
+        ("a promotion", promoted.map(drop)),
+        ("the procedures", procedures.map(drop)),
+        ("a rule's detail", detail().await),
+    ] {
+        let envelope = result.expect_err(what).to_envelope();
+        assert_eq!(
+            envelope.code,
+            ErrorCode::SchemaMissing,
+            "{what}: {envelope:?}"
+        );
+    }
+
+    db.schema_init(None).await.expect("schema-init");
+    detail()
+        .await
+        .expect("a rule's detail, with the schema up to date");
 }

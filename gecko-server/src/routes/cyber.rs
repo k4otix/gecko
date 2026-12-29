@@ -13,7 +13,7 @@ use gecko_runtime::{
     DetectionOutcome, DetectionVerdict, DetectionsOutcome, DispositionOpts, DispositionOutcome,
     KebabAudience, KebabMethod, MatrixOpts, MatrixOutcome, Method, NavigatorLayer,
     NeighborhoodOpts, NeighborhoodOutcome, PrecisionOpts, PrecisionOutcome, PrecisionWindow,
-    ProceduresOutcome, PromoteClaimOpts, PromoteClaimOutcome, ProvenanceSource,
+    ProceduresOpts, ProceduresOutcome, PromoteClaimOpts, PromoteClaimOutcome, ProvenanceSource,
     ReviseDispositionOpts, ReviseDispositionOutcome, SensorsOutcome, SourceRecommendationOutcome,
     StixCatalogOpts, StixCatalogOutcome, TelemetryMapOpts, TelemetryMapOutcome, kebab,
 };
@@ -575,10 +575,16 @@ async fn sensors(_: CyberEnabled, PlainDb(db): PlainDb) -> ApiResult<SensorsOutc
 
 async fn procedures(
     _: CyberEnabled,
-    PlainDb(db): PlainDb,
+    ReadDb { db, .. }: ReadDb,
     ApiQuery(q): ApiQuery<ProceduresQuery>,
 ) -> ApiResult<ProceduresOutcome> {
-    Ok(ApiJson(db.cyber_procedures(q.technique).await?))
+    Ok(ApiJson(
+        db.cyber_procedures(ProceduresOpts {
+            technique: q.technique,
+            ..ProceduresOpts::default()
+        })
+        .await?,
+    ))
 }
 
 async fn matrix(

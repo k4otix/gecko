@@ -356,11 +356,28 @@ pub struct SensorsOutcome {
     pub sensors: Sensors,
 }
 
-/// The procedures of one database.
+/// The arguments of [`Database::cyber_procedures`].
+#[derive(Debug, Clone, Default)]
+pub struct ProceduresOpts {
+    /// An ATT&CK id, live or retired; every procedure when absent.
+    pub technique: Option<String>,
+    /// Reads the claims holding at this world time.
+    pub as_of: Option<DateTime<Utc>>,
+    /// Reads them as recorded at this time; alone, also the world time.
+    pub known_at: Option<DateTime<Utc>>,
+}
+
+/// The procedures of one database, with the claims the actor sees at the point.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ProceduresOutcome {
     pub database: String,
+    /// The actor the read ran as.
+    pub actor: String,
+    /// The world time asked for, if any.
+    pub as_of: Option<DateTime<Utc>>,
+    /// The recorded time asked for, if any.
+    pub known_at: Option<DateTime<Utc>>,
     #[serde(flatten)]
     pub procedures: Procedures,
 }
@@ -700,21 +717,28 @@ impl Database {
         })
     }
 
-    /// The stored procedures, or those of one `technique`, an ATT&CK id. A parent's id does
-    /// not select the procedures of its sub-techniques.
+    /// The stored procedures, or those of one technique, each with the claims on it that this
+    /// database's actor sees at the point. A parent's id does not select the procedures of its
+    /// sub-techniques. The procedures themselves are as currently synced, whatever the point.
     pub async fn cyber_procedures(
         &self,
-        technique: Option<String>,
+        opts: ProceduresOpts,
     ) -> Result<ProceduresOutcome, RuntimeError> {
         let doing = "reading procedures";
         require_cyber(&self.inner.extensions()?)?;
-        let req = ProceduresRequest::new(technique).map_err(|e| self.detect_error(e, doing))?;
+        let req =
+            ProceduresRequest::new(opts.technique).map_err(|e| self.detect_error(e, doing))?;
+        let point = BitemporalPoint::resolve(opts.as_of, opts.known_at, Utc::now());
+        let actor = ActorId::new(self.actor.as_str());
         let reader = self.snapshot(doing).await?;
-        let procedures = detect::procedures(&reader, &req)
+        let procedures = detect::procedures(&reader, &actor, &point, &req)
             .await
             .map_err(|e| self.detect_read_error(e, doing))?;
         Ok(ProceduresOutcome {
             database: self.name.clone(),
+            actor: self.actor.to_string(),
+            as_of: opts.as_of,
+            known_at: opts.known_at,
             procedures,
         })
     }

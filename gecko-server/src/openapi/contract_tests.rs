@@ -64,7 +64,9 @@ use gecko_runtime::{
 use gecko_runtime::{
     MapPlatform, MapRule, MapStart, MapTechnique, ReachCounts, TelemetryMap, TelemetryMapOutcome,
 };
-use gecko_runtime::{OtherWays, ProcedureRow, Procedures, ProceduresOutcome};
+use gecko_runtime::{
+    OtherWays, ProcedureClaim, ProcedureRow, Procedures, ProceduresBasis, ProceduresOutcome,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -2997,30 +2999,61 @@ fn fixtures() -> Vec<(&'static str, Value)> {
         retired_attack_id: Some("T1053".into()),
         replaced_by: Some("T1053.005".into()),
     };
+    let cell = ClaimCell {
+        belief_id: "mem/bel/1".into(),
+        logic_id: "detections/x".into(),
+        entrenchment: Tier::UserStated,
+        confidence: Some(0.8),
+    };
+    let on_procedure = ProcedureClaim {
+        claim: cell.clone(),
+        technique: TechniqueBrief {
+            concept_id: "attack-pattern--1".into(),
+            attack_id: Some("T1053.005".into()),
+        },
+        definition_changed: true,
+    };
+    add("ProcedureClaim", v(on_procedure.clone()));
     let procedure = ProcedureRow {
         concept_id: "procedures/schtasks-remote".into(),
         title: Some("Remote scheduled task".into()),
         status: Some("draft".into()),
+        retired: false,
         techniques: vec![procedure_technique],
         platforms: vec!["Windows".into()],
         log_sources: vec!["WinEventLog:Security".into()],
+        claims: vec![on_procedure.clone()],
     };
     add("ProcedureRow", v(procedure.clone()));
-    add(
-        "ProcedureRow",
-        v(ProcedureRow {
-            title: None,
-            status: None,
-            ..procedure.clone()
-        }),
-    );
+    let retired = ProcedureRow {
+        concept_id: "procedures/gone".into(),
+        title: None,
+        status: None,
+        retired: true,
+        techniques: vec![],
+        platforms: vec![],
+        log_sources: vec![],
+        claims: vec![on_procedure],
+    };
+    add("ProcedureRow", v(retired.clone()));
     add("OtherWays", v(OtherWays::Unknown));
+    let basis = ProceduresBasis {
+        claims: ClaimsBasis::AsRecorded,
+        documents: ReferenceBasis::Current,
+        attack: ReferenceBasis::Current,
+    };
+    add("ProceduresBasis", v(basis));
     add(
         "ProceduresOutcome",
         v(ProceduresOutcome {
             database: db(),
+            actor: actor(),
+            as_of: Some(at("2026-12-01T00:00:00Z")),
+            known_at: Some(at("2026-12-02T00:00:00Z")),
             procedures: Procedures {
-                procedures: vec![procedure.clone()],
+                basis,
+                procedures: vec![procedure, retired],
+                unspecified_claims: Some(vec![cell]),
                 other_ways: Some(OtherWays::Unknown),
             },
         }),
@@ -3029,8 +3062,16 @@ fn fixtures() -> Vec<(&'static str, Value)> {
         "ProceduresOutcome",
         v(ProceduresOutcome {
             database: db(),
+            actor: actor(),
+            as_of: None,
+            known_at: None,
             procedures: Procedures {
-                procedures: vec![procedure],
+                basis: ProceduresBasis {
+                    claims: ClaimsBasis::Current,
+                    ..basis
+                },
+                procedures: vec![],
+                unspecified_claims: None,
                 other_ways: None,
             },
         }),
