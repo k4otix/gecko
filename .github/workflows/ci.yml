@@ -198,6 +198,11 @@ jobs:
       - name: Clippy (gecko-server, alone)
         run: scripts/ci-checks.sh clippy-server-alone
 
+      # The workspace build unifies `logging` on through the other binaries; this builds
+      # gecko-bin alone, as `cargo install` does.
+      - name: Clippy (gecko-bin, alone)
+        run: scripts/ci-checks.sh clippy-bin-alone
+
       # The workspace build drops `stdio` with the default features, so these are the
       # only steps that lint the `gecko-mcp` binary and its subprocess test, and the
       # library built without it.
