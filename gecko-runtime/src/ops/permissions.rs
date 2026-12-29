@@ -47,7 +47,7 @@ pub struct PlaybookPermission {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Off {
     /// A person turned it off.
-    TurnedOff,
+    Revoked,
     /// It is a connection, and may not be used.
     Network(PermissionReason),
     /// It is a connection, and the run has a person's authority: an answer nobody has read
@@ -59,7 +59,7 @@ impl Off {
     /// What a playbook that calls `scope` anyway is told.
     pub(crate) fn refusal(self, scope: &str) -> String {
         match self {
-            Off::TurnedOff => format!("scope '{scope}' is turned off for this playbook"),
+            Off::Revoked => format!("scope '{scope}' is turned off for this playbook"),
             Off::Network(reason) => reason.refusal(scope),
             Off::AsHuman => format!(
                 "scope '{scope}' is off for this run: a playbook run as human uses no connection"
@@ -99,7 +99,7 @@ pub(crate) fn decide<'a>(
             }
             None => ScopeState {
                 scope,
-                off: revoked.contains(scope).then_some(Off::TurnedOff),
+                off: revoked.contains(scope).then_some(Off::Revoked),
                 connection: None,
             },
         })
@@ -289,7 +289,7 @@ impl Database {
                     description: descriptions.get(state.scope).cloned(),
                     reason: match state.off {
                         Some(Off::Network(reason)) => Some(reason),
-                        Some(Off::TurnedOff | Off::AsHuman) | None => None,
+                        Some(Off::Revoked | Off::AsHuman) | None => None,
                     },
                     connection: connection.map(ConnectionInfo::from),
                     review,
