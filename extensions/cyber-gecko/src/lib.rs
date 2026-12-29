@@ -160,6 +160,12 @@ impl GeckoExtension for CyberGecko {
                 name: "precision".to_string(),
                 description: "Calculate detection precision over a window".to_string(),
             },
+            HostImportDef {
+                name: "procedures".to_string(),
+                description:
+                    "List the known procedures: observable ways to perform an ATT&CK technique"
+                        .to_string(),
+            },
         ]
     }
 

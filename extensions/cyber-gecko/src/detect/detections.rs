@@ -800,13 +800,15 @@ fn ended_claim(row: &Value) -> Result<EndedClaim, DetectError> {
     })
 }
 
-fn technique(row: &Value) -> Result<TechniqueRef, DetectError> {
+/// The technique in a row that names its columns `technique_concept_id`, `attack_id`, `name`,
+/// `retired`, `revoked`, `deprecated` and `retired_at`; its replacement is left to fill in.
+pub(super) fn technique(row: &Value) -> Result<TechniqueRef, DetectError> {
     let flag = |name: &str| -> Result<bool, DetectError> {
         match row.get(name) {
             None | Some(Value::Null) => Ok(false),
             Some(Value::Bool(b)) => Ok(*b),
             Some(_) => Err(DetectError::Malformed(format!(
-                "a claim row has a wrongly typed `{name}`: {row}"
+                "a technique row has a wrongly typed `{name}`: {row}"
             ))),
         }
     };

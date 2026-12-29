@@ -61,7 +61,8 @@ pub use cyber_gecko::detect::{
 };
 #[cfg(feature = "cyber")]
 pub use cyber_gecko::detect::{
-    MapPlatform, MapRule, MapStart, MapTechnique, ReachCounts, TelemetryMap,
+    MapPlatform, MapRule, MapStart, MapTechnique, OtherWays, ProcedureRow, Procedures, ReachCounts,
+    TelemetryMap,
 };
 pub use error::{ErrorCode, ErrorEnvelope, RuntimeError};
 pub use gecko_engine::db::router::TlsMode;
@@ -106,9 +107,9 @@ pub use ops::cyber::{
     BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DetectionOpts, DetectionOutcome,
     DetectionRow, DetectionsOutcome, DispositionOpts, DispositionOutcome, MatrixOpts,
     MatrixOutcome, NeighborhoodOpts, NeighborhoodOutcome, PrecisionOpts, PrecisionOutcome,
-    PromoteClaimOpts, PromoteClaimOutcome, ReviseDispositionOpts, ReviseDispositionOutcome,
-    SensorsOutcome, SourceRecommendationOutcome, StixCatalogOpts, StixCatalogOutcome,
-    TelemetryMapOpts, TelemetryMapOutcome,
+    ProceduresOutcome, PromoteClaimOpts, PromoteClaimOutcome, ReviseDispositionOpts,
+    ReviseDispositionOutcome, SensorsOutcome, SourceRecommendationOutcome, StixCatalogOpts,
+    StixCatalogOutcome, TelemetryMapOpts, TelemetryMapOutcome,
 };
 pub use ops::embeddings::{RebuildOpts, RebuildOutcome};
 pub use ops::knowledge::{

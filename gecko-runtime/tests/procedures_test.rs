@@ -10,7 +10,7 @@ use common::{Cleanup, LIVE, conn, rows, unique};
 use gecko_runtime::config::ExtSel;
 use gecko_runtime::{
     Audience, ClaimOpts, Database, ErrorCode, ErrorEnvelope, GeckoConfig, GeckoRuntime, QueryOpts,
-    QueryPayload, RuntimeError, SyncOkfOutcome,
+    QueryPayload, RunOpts, RuntimeError, SyncOkfOutcome,
 };
 use serde_json::{Value, json};
 
@@ -377,4 +377,122 @@ async fn cyber_turned_on_and_off_retypes_procedures() {
     ] {
         assert!(refusal.message.contains(part), "{}", refusal.message);
     }
+}
+
+/// The listed procedures of `technique`, as the JSON a client reads.
+async fn listed(db: &Database, technique: Option<&str>) -> Value {
+    let out = db
+        .cyber_procedures(technique.map(str::to_string))
+        .await
+        .expect("procedures");
+    serde_json::to_value(out).expect("json")
+}
+
+fn ids(listed: &Value) -> Vec<&str> {
+    listed["procedures"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|p| p["concept_id"].as_str().expect("an id"))
+        .collect()
+}
+
+/// catches: a row that loses its other techniques to the filter, a typo read as "no
+/// procedures", and a list of one technique that reads as all its ways.
+#[tokio::test(flavor = "multi_thread")]
+async fn procedures_are_listed_whole_or_by_technique() {
+    let (db, _cleanup) = seeded("gecko_procedures_listed", &attack_with_retired()).await;
+    let two = procedure(
+        "[T1059.001, T1053.005]",
+        "[Windows, Linux]",
+        "[WinEventLog:Sysmon, WinEventLog:Security]",
+    );
+    let draft = on("[T1053.005]").replace("title: A way", "title: A way\nstatus: draft");
+    let files = [("c.md", on("[T9999]")), ("b.md", draft), ("a.md", two)];
+    sync(&db, &files).await.expect("sync");
+
+    let all = listed(&db, None).await;
+    assert_eq!(ids(&all), ["a", "b", "c"]);
+    assert_eq!(all["database"], db.name());
+    assert!(all.get("other_ways").is_none(), "{all}");
+    assert_eq!(all["procedures"][1]["status"], "draft");
+    let first = &all["procedures"][0];
+    assert_eq!(first["status"], Value::Null);
+    assert_eq!(first["title"], "A way");
+    assert_eq!(first["platforms"], json!(["Linux", "Windows"]));
+    assert_eq!(
+        first["log_sources"],
+        json!(["WinEventLog:Security", "WinEventLog:Sysmon"])
+    );
+
+    let one = listed(&db, Some("T1053.005")).await;
+    assert_eq!(ids(&one), ["a", "b"]);
+    assert_eq!(one["other_ways"], "unknown");
+    let mut techniques: Vec<_> = one["procedures"][0]["techniques"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|t| (t["attack_id"].as_str(), t["live"].as_bool()))
+        .collect();
+    techniques.sort();
+    assert_eq!(
+        techniques,
+        [
+            (Some("T1053.005"), Some(true)),
+            (Some("T1059.001"), Some(true))
+        ]
+    );
+
+    let parent = listed(&db, Some("T1053")).await;
+    assert_eq!(ids(&parent), Vec::<&str>::new());
+    assert_eq!(parent["other_ways"], "unknown");
+
+    let retired = listed(&db, Some("T9999")).await;
+    assert_eq!(ids(&retired), ["c"]);
+    let techniques = retired["procedures"][0]["techniques"].as_array().unwrap();
+    assert_eq!(techniques.len(), 2, "{techniques:?}");
+    for t in techniques {
+        assert_eq!(t["live"], false, "{t}");
+        assert_eq!(t["retired_attack_id"], "T9999", "{t}");
+        let by = (t["name"] == "Old PowerShell").then_some("T1059.001");
+        assert_eq!(t["replaced_by"].as_str(), by, "{t}");
+    }
+
+    let unknown = db.cyber_procedures(Some("T0000".into())).await;
+    let envelope = unknown.expect_err("no such technique").to_envelope();
+    assert_eq!(envelope.code, ErrorCode::NotFound, "{envelope:?}");
+    assert!(envelope.message.contains("T0000"), "{envelope:?}");
+    let blank = db.cyber_procedures(Some(" ".into())).await;
+    let envelope = blank.expect_err("a blank id").to_envelope();
+    assert_eq!(envelope.code, ErrorCode::InvalidInput, "{envelope:?}");
+    assert_eq!(envelope.field.as_deref(), Some("technique"));
+}
+
+/// catches: the import missing from the bridge, or a misspelt filter that lists everything.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_playbook_reads_procedures() {
+    let (db, _cleanup) = seeded("gecko_procedures_playbook", &walkthrough::bundle()).await;
+    let playbook = "---\ntype: playbook\ntitle: List\nengine: quickjs\n\
+                    scopes: [cyber-gecko:procedures]\n---\n```javascript\n\
+                    const list = (args) => gecko.callExtension(\"cyber-gecko\", \"procedures\", args);\n\
+                    let refused = null;\n\
+                    try { list({ techniqe: \"T1053.005\" }) } catch (e) { refused = String(e) }\n\
+                    ({ refused, ids: list({ technique: \"T1053.005\" }).procedures.map((p) => p.concept_id),\n\
+                    all: list({ technique: null }).procedures.length })\n```\n";
+    let files = [
+        ("list.md", playbook.to_string()),
+        ("p.md", on("[T1053.005]")),
+        ("q.md", on("[T1059.001]")),
+    ];
+    sync(&db, &files).await.expect("sync");
+
+    let run = db
+        .run_playbook("list", RunOpts::cli(false))
+        .await
+        .expect("run");
+    let value = &run.execution.output;
+    assert_eq!(value["ids"], json!(["p"]), "{:?}", run.execution);
+    assert_eq!(value["all"], 2, "{value}");
+    let refused = value["refused"].as_str().expect("refused");
+    assert!(refused.contains("techniqe"), "{refused}");
 }

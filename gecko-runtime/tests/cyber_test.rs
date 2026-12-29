@@ -642,6 +642,12 @@ mod writes {
             .map(drop),
         );
         missing("cyber_sensors", db.cyber_sensors().await.map(drop));
+        for technique in [None, Some("T1059.001".to_string())] {
+            missing(
+                "cyber_procedures",
+                db.cyber_procedures(technique).await.map(drop),
+            );
+        }
         missing(
             "cyber_matrix",
             db.cyber_matrix(MatrixOpts::default()).await.map(drop),
