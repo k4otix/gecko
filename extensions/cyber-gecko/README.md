@@ -161,6 +161,26 @@ not select its sub-techniques' procedures. An id ATT&CK does not have is `NOT_FO
 `technique`, `other_ways` is `unknown`: the list holds what was written down, not every way
 the technique can be performed.
 
+Each procedure lists the visible claims that name it, strongest first. A claim names a
+procedure with its `procedure_id`. With `technique`, the reply also has `unspecified_claims`:
+the visible claims on the technique that name no procedure. They do not say which way of
+performing it the rule sees.
+
+The reply is `{ "basis", "procedures", "unspecified_claims", "other_ways" }`. The last two are
+present only with `technique`. Each procedure has `concept_id`, `title`, `status`, `retired`,
+`techniques`, `platforms`, `log_sources` and `claims`. A procedure whose file is gone from its
+bundle is `retired`. It is listed only while a claim on it holds, with a null `title` and no
+status, techniques, platforms or log sources. Each claim has `definition_changed`, which is
+true when the procedure's title, techniques, platforms, log sources or body changed since the
+claim named it. A change of status does not set it.
+
+`as_of` and `known_at` read the claims as they held at a world time, and as they were
+recorded, as the telemetry map does. The procedures are always as currently synced, and
+`basis` says so.
+
+A claim cannot name a draft, a deprecated or a retired procedure. A claim that already names
+one can still be promoted without naming it again, and keeps it.
+
 ## Worked example
 
 The sample bundle [`sample-bundle/`](sample-bundle/) holds two detections and five playbooks
@@ -185,12 +205,13 @@ that take their inputs from `gecko run --args`. It runs against the ATT&CK datab
 The outputs below are from ATT&CK Enterprise **20.1**, shortened with `…`; keys print in sorted
 order. The counts differ on other releases.
 
-**1–3. Import ATT&CK, the sensors and the bundle.**
+**1–3. Import ATT&CK, the sensors, the bundle and the procedures.**
 
 ```bash
 gecko sync-stix enterprise-attack.json --database attack
 gecko sync-sensors extensions/cyber-gecko/sample-sensors.yaml --database attack
 gecko sync extensions/cyber-gecko/sample-bundle --database attack
+gecko sync extensions/cyber-gecko/sample-procedures --database attack
 ```
 
 **4. Claim both detections.** Each claim is a belief; keep both `belief_id`s. Steps 6 and 9 use
@@ -199,13 +220,16 @@ these claims cite no tool result and are recorded as `llm-synthesis`.
 
 ```bash
 gecko run playbooks/claim_detection --database attack --args '{"logic_id":"detections/encoded_powershell","technique_id":"T1059.001","confidence":0.8}'
-gecko run playbooks/claim_detection --database attack --args '{"logic_id":"detections/scheduled_task_persistence","technique_id":"T1053.005","confidence":0.8}'
+gecko run playbooks/claim_detection --database attack --args '{"logic_id":"detections/scheduled_task_persistence","technique_id":"T1053.005","procedure_id":"procedures/schtasks_create","confidence":0.8}'
 ```
 
 ```json
-{"belief_id":"mem/bel/01MASAYCF94NRRT2PTGB769K77","logic_id":"detections/encoded_powershell","technique_id":"T1059.001"}
-{"belief_id":"mem/bel/01MASAYCKWWNTS39C3CWFVSM1E","logic_id":"detections/scheduled_task_persistence","technique_id":"T1053.005"}
+{"belief_id":"mem/bel/01MASAYCF94NRRT2PTGB769K77","logic_id":"detections/encoded_powershell","procedure":null,"technique_id":"T1059.001"}
+{"belief_id":"mem/bel/01MASAYCKWWNTS39C3CWFVSM1E","logic_id":"detections/scheduled_task_persistence","procedure":{"concept_id":"procedures/schtasks_create","definition_changed":false,"retired":false,"title":"Scheduled task created with schtasks.exe"},"technique_id":"T1053.005"}
 ```
+
+A second claim, through `procedures/register_scheduled_task`, would be needed to say that the
+rule sees that way too.
 
 **5. Read the coverage.** Both techniques leave `undetected` (706 before the claims, 704
 after). The scheduled-task detection is blind, because its analytic reads the Security log
@@ -291,6 +315,7 @@ with `team` visibility, and the actor's own.
 | --- | --- | --- |
 | `logic_id` | string | The detection's concept id, such as `detections/encoded_powershell`. |
 | `technique_id` | string | An ATT&CK id such as `T1059.001`, not a concept id. |
+| `procedure_id` | string | Optional: the concept id of the procedure the detection sees, such as `procedures/schtasks_create`. Without it, the claim does not say which way of performing the technique it covers. |
 | `method` | string | How it is known: `human-assertion`, `external-tool` or `llm-synthesis`. A human's run must name it and an agent's must not: [who names the method](#who-names-the-method). |
 | `confidence` | number | In `[0.0, 1.0]`, and below `1.0` for `llm-synthesis`. |
 | `evidence` | string array | Optional memory ids that back the claim. |
@@ -299,8 +324,16 @@ with `team` visibility, and the actor's own.
 Any other argument is refused, naming it.
 
 Both `logic_id` and `technique_id` must already exist in the graph. A retired technique id is
-refused, naming its live replacement if it has one. The reply is
-`{ "belief_id", "logic_id", "technique_id" }`.
+refused, naming its live replacement if it has one.
+
+A `procedure_id` must name a procedure that is not retired, draft or deprecated, and whose
+`techniques` list `technique_id` itself. A parent or a sub-technique does not count. The
+technique is checked first. A procedure that is not in the graph is `NOT_FOUND`. Any other
+unusable procedure is `INVALID_INPUT` on `procedure_id`, and writes nothing.
+
+The reply is `{ "belief_id", "logic_id", "technique_id", "procedure" }`. `procedure` is `null`
+when the claim names none. Otherwise it is `{ "concept_id", "title", "retired",
+"definition_changed" }`, and `definition_changed` is `false` in this reply.
 
 To withdraw a claim, end its belief from a playbook granted `mem:end`:
 `mem.end(belief_id, null, { reason })`. The belief stays in the graph as `retracted`, and the
@@ -336,6 +369,7 @@ claim it replaced.
 | Argument | Type | |
 | --- | --- | --- |
 | `belief_id` | string | The current claim's memory id. |
+| `procedure_id` | string | Optional. Naming a procedure for a claim that has none adds it, which narrows the claim. Naming the one the claim has checks it against the present definition, as `claim` does, and clears `definition_changed`. Naming another one is refused. Absent keeps the claim's procedure, if it has one. |
 | `method` | string | As for `claim`. |
 | `confidence` | number | In `[0.0, 1.0]`, and below `1.0` for `llm-synthesis`. |
 | `evidence` | string array | Optional memory ids that back the revision. |
@@ -344,10 +378,17 @@ claim it replaced.
 
 Any other argument is refused, naming it.
 
-The reply is `{ "belief_id", "logic_id", "technique_id", "replaced", "edge_id" }`: the
-successor, the claim's logic and live ATT&CK id, the claim it replaced, and the ending. A
-revision cannot be withdrawn, since its successor carries the claim's edge: revise the
-successor instead.
+The reply is `{ "belief_id", "logic_id", "technique_id", "replaced", "edge_id", "procedure",
+"undermined", "undermined_more" }`: the successor, the claim's logic and live ATT&CK id, the
+claim it replaced, and the ending. `procedure` is the procedure the successor names, shaped as
+`claim`'s reply shapes it, or `null`. A revision cannot be withdrawn, since its successor
+carries the claim's edge: revise the successor instead.
+
+`undermined` lists the visible beliefs that rested on the claim and not on its successor, each
+as `{ "id", "undermined" }`. `undermined_more` is `true` when there are more than are listed.
+The list is `[]` unless the promotion added a procedure, which narrows the claim. If the read
+fails after the write, which still stands, `undermined` is `null` and `undermined_error` says
+why.
 
 - A belief that is absent, not visible to the caller, or not a detection claim is refused as
   not found.
