@@ -1784,6 +1784,13 @@
             ],
             "type": "string"
           },
+          "procedure_id": {
+            "description": "The concept id of the procedure the detection sees the technique through; without it, the claim does not say which way of performing the technique it covers.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "technique_id": {
             "description": "The ATT&CK id of the technique it detects.",
             "type": "string"
@@ -7047,6 +7054,13 @@
               "llm-synthesis"
             ],
             "type": "string"
+          },
+          "procedure_id": {
+            "description": "Adds a procedure to a claim that names none, which narrows it. Naming the one it has says that the claim was checked against the present definition; another one is refused.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "reason": {
             "description": "Why the claim is replaced; required and not blank.",
@@ -13826,6 +13840,26 @@
             }
           },
           {
+            "description": "Reads the claims holding at this world time; the procedures are always as currently synced.",
+            "in": "query",
+            "name": "as_of",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Reads them as recorded at this time; alone, also the world time.",
+            "in": "query",
+            "name": "known_at",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
             "description": "An ATT&CK id, live or retired: every procedure when absent, and a parent's id does not select its sub-techniques' procedures.",
             "in": "query",
             "name": "technique",
@@ -13937,7 +13971,7 @@
             "description": "TYPEDB_UNREACHABLE"
           }
         },
-        "summary": "The procedures the team has written down, each an observable way to perform an ATT&CK technique, or those of one technique",
+        "summary": "The procedures the team has written down, each an observable way to perform an ATT&CK technique, or those of one technique, with the claims on them at a point in time",
         "tags": [
           "cyber"
         ]
