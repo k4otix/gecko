@@ -293,7 +293,6 @@ impl Insert {
 const AP: &str = "attack-pattern";
 /// The definition hash of every procedure, and of every claim that names one.
 const PROCEDURE_HASH: &str = "oracle-definition";
-/// The definition hash of every procedure, and of every claim that names one. const PROCEDURE_HASH: &str = "oracle-definition";
 
 /// A relation of `relation` linking the cyber objects whose concept ids are given,
 /// by role; it must insert exactly one row.
