@@ -122,6 +122,87 @@ setups): GECKO never silently pulls the 1.3GB model. It is only ever fetched
 via the explicit `gecko model fetch` command, or (if you set `auto_fetch =
 true`) lazily on first embed — a choice you opt into, not a default.
 
+## 4. Connections for playbooks (optional)
+
+A playbook has no network unless you give it a **connection**: an address you name in
+`gecko.toml`, which a playbook reaches by name and never by address. A connection is off for
+every playbook until a person turns it on for that playbook (see below).
+
+```toml
+[connection.virustotal]
+description  = "File reputation"                 # optional; shown to whoever decides
+url          = "https://www.virustotal.com/api/v3"
+methods      = ["GET"]                           # "GET" (the default) and "POST"
+headers      = { x-tool = "gecko" }              # optional; added to every request
+evidence     = false                             # true: a 2xx answer may be cited as a fact
+timeout_secs = 30                                # 1 to 600 (the default is 30)
+# allow_http = false                             # true allows http to another computer
+```
+
+- **`url`** is `https`, or `http` to this computer (`localhost`, `127.0.0.1`, `[::1]`). `http` to
+  another computer needs `allow_http = true`, and then the key and the data cross the network
+  unencrypted. The URL has no user name, query or fragment. Every request stays under its path.
+- **`headers`** may not set a header that the client or the playbook sets, such as `host`,
+  `accept` or `content-type`.
+- **Names** are not empty and hold no `.`, `:` or space.
+- A table with a mistake is off by itself; the other connections still work.
+  `gecko doctor --check connections` says why.
+- Never point a connection at TypeDB or at gecko-server: a playbook that reached TypeDB could
+  write whatever it likes. A request to the `[typedb] endpoint`'s port on this computer is
+  refused, and so is one to gecko-server's port from a run that gecko-server started. Nothing
+  refuses TypeDB's HTTP port, or a TypeDB on another computer.
+- Treat a `gecko.toml` you did not write like a Makefile you did not write: it can name commands
+  (`[check.<name>]`).
+
+### Keys in `credentials.toml`
+
+A key never goes in `gecko.toml`. It goes in `credentials.toml`, in the config directory:
+
+```toml
+["api.example.com"]
+Authorization = "Bearer <key>"
+
+["http://model.lan:8080"]
+x-api-key = "<key>"
+```
+
+- **The config directory** is `GECKO_CONFIG_DIR` if it is set (it must be absolute), else
+  `$XDG_CONFIG_HOME/gecko`, else `~/.config/gecko`.
+- **Each entry is an origin**: a scheme, a host and a port. A bare host such as
+  `api.example.com` means `https` on port 443 only. Write `http://` or a port to name anything
+  else. A key is sent only to its own origin.
+- **Permissions** (Unix): the file must give no access to group or others (mode `0600`, or
+  `0400`), and the directory must not be writable by group or others. Otherwise the file is
+  refused, and every connection to another computer is off. A connection to this computer still works, without its key.
+- **Headers** in `credentials.toml` may not repeat a header that `gecko.toml` gives the same
+  connection.
+
+No restart is needed for connections, keys or approvals: each is read when a playbook uses it.
+Every other setting in `gecko.toml` still needs one.
+
+### Turning a connection on
+
+A playbook declares the scope `http:<name>` in its frontmatter. Until a person approves it, its
+runs refuse the connection. To approve it, use GECKO Studio, or send
+`POST /api/v1/db/{db}/playbook/permission?id=<concept id>` with
+`{"scope": "http:<name>", "allowed": true, "review": "<review>"}`. The `review` is the one that
+`GET /api/v1/db/{db}/playbook` shows for that scope under `permissions`. It stands for the
+playbook's program, its declared scopes, and the connection's `url`, `methods`, fixed `headers`
+and `evidence`.
+
+The approval turns off again when any of those changes, when a person turns it off, or when the
+approvals file cannot be read.
+
+- **Approvals** are kept in `approvals.json` in the config directory, on this computer. They are
+  kept per TypeDB server and per database. Every host that should see one approval (`gecko`,
+  `gecko-mcp`, `gecko-server`) must reach the same TypeDB address and use the same config
+  directory.
+- **Containers.** The shipped image runs as root, so a config directory bind-mounted from your own
+  user is refused, since it is not owned by root. Run the container with `--user` set to your user,
+  or keep the config directory in a volume the container owns.
+- **Check.** `gecko doctor --check connections` lists the connections that are ready and why any
+  is not.
+
 ## Reference: what's bundled vs. what's runtime
 
 | Artifact | In the release binary? | How it gets there |

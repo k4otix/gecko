@@ -296,7 +296,7 @@ Security and isolation are foundational to GECKO's execution model. Playbooks ru
 *   **Default-Deny Capability Scopes (S3)**: Every host call is gated on an `"ext:func"` scope the concept must grant in its frontmatter (`scopes: [mem:recall, mem:assert]`). Anything not granted is denied before the host callback ever runs. A person can also turn a declared scope off for one playbook in one database; a run then refuses that scope's calls, whatever the playbook declares.
 *   **Deterministic, Bounded Execution**: The sandbox enforces epoch timeouts and bounded memory to guarantee termination and prevent denial-of-service via infinite loops.
 *   **State Isolation**: Each playbook invocation gets an ephemeral, isolated execution context; there is no shared mutable state across parallel runs.
-*   **No Ambient Authority**: Playbooks cannot touch the host filesystem or network. Capabilities are supplied only through vetted extension host functions, across a single JSON-marshalled boundary.
+*   **No Ambient Authority**: Playbooks cannot touch the host filesystem. They have no network by default: a playbook reaches one only over a connection the owner names in `gecko.toml` and a person turns on for it. Capabilities are supplied only through vetted extension host functions, across a single JSON-marshalled boundary.
 
 ## Development
 
