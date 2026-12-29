@@ -74,7 +74,8 @@ pub use gecko_engine::sandbox::engine::FailureKind;
 pub use gecko_engine::sandbox::wasm_executor::MAX_RUN_ARGS_LEN;
 pub use gecko_engine::syncer::bundle::SyncResult;
 pub use gecko_extension_api::ledger::{
-    ActorClass, Audience, CallOutcome, Candidate, Message, Method, Tier, Undermined, WithdrawnKind,
+    ActorClass, Audience, CallOutcome, Candidate, Message, Method, Tier, UndermineRef, Undermined,
+    UnderminedList, WithdrawnKind,
 };
 pub use gecko_extension_api::{BeliefState, ClaimsBasis, ObservedCall, ProvenanceSource, shown};
 pub use gecko_ledger::reads::{
@@ -131,7 +132,7 @@ pub use ops::memory::{
     AssertOpts, AssertOutcome, BeliefDraft, CandidateResult, ContestOpts, ContestOutcome, EndOpts,
     EndOutcome, EndedSuccessor, IngestOpts, IngestOutcome, NearDuplicateRow, ObserveOpts,
     ObserveOutcome, RelatedBelief, Replaced, RestsOnEdge, RestsOnOpts, RestsOnOutcome,
-    RetractionView, SimilarBelief, UndermineRef, UnderminedList, WithdrawOpts, WithdrawOutcome,
+    RetractionView, SimilarBelief, WithdrawOpts, WithdrawOutcome,
 };
 pub use ops::observations::{
     DEFAULT_OBSERVATION_PAGE, MAX_OBSERVATION_PAGE, ObservationDetail, ObservationListOpts,
