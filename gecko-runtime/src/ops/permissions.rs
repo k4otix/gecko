@@ -153,7 +153,8 @@ impl Database {
     ///
     /// A database initialized before permissions refuses to turn one off, as
     /// [`RuntimeError::SchemaMissing`]. A change that keeps losing to others made at once is
-    /// [`RuntimeError::LedgerContended`]: nothing was written.
+    /// [`RuntimeError::LedgerContended`]: nothing was written. Any other error may come from
+    /// the read that follows the change, so the caller reads the permissions again.
     pub async fn set_playbook_permission(
         &self,
         concept_id: &str,

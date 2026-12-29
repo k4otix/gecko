@@ -77,7 +77,7 @@ async fn run_work(
         .await?;
     Ok(match exit {
         PlaybookRunExit::Completed(outcome) => {
-            JobExit::Done(Box::new(JobResult::PlaybookRun(*outcome)))
+            JobExit::Done(Box::new(JobResult::PlaybookRun(outcome)))
         }
         PlaybookRunExit::Cancelled => JobExit::Cancelled,
     })

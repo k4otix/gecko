@@ -12,18 +12,13 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::db::router::{DbError, TypeDbRouter};
-use crate::okf::types::OkfConcept;
 use crate::sandbox::engine::{ExecutionResult, ExtensionCallback, HostImports};
 use crate::sandbox::wasm_executor::SandboxRun;
 use crate::sandbox::wasm_pool::SandboxPool;
 use crate::state::registry::StateRegistry;
 
-/// A source-agnostic description of the program to execute.
-///
-/// Built either from a parsed [`OkfConcept`] (a bundle/in-memory run, via
-/// [`PlaybookRun::from_concept`]) or reconstructed from the knowledge graph (the
-/// `gecko run <concept-id>` path). Holding only the executable essentials keeps the
-/// pipeline independent of how the concept was obtained.
+/// The program to execute, and what it may call. The caller leaves out of `scopes` what a
+/// person turned off, since the pipeline does not read it.
 #[derive(Clone, Copy)]
 pub struct PlaybookRun<'a> {
     /// The concept's ID (for logging and the execution record).
@@ -62,24 +57,6 @@ impl std::fmt::Debug for PlaybookRun<'_> {
             .field("cancel", &self.cancel)
             .field("logs", &self.logs.is_some())
             .finish()
-    }
-}
-
-impl<'a> PlaybookRun<'a> {
-    /// Borrows the executable parts of a parsed concept. Returns `None` when the
-    /// concept has no program (it is documentation, not executable).
-    pub fn from_concept(concept: &'a OkfConcept) -> Option<Self> {
-        Some(Self {
-            concept_id: &concept.concept_id,
-            program: concept.program.as_deref()?,
-            scopes: &concept.scopes,
-            revoked: &[],
-            timeout_ms: concept.timeout_ms,
-            args: None,
-            stop: None,
-            cancel: None,
-            logs: None,
-        })
     }
 }
 

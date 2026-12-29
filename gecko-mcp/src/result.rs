@@ -2529,9 +2529,14 @@ mod prop_tests {
             #[test]
             fn playbook_result_fits_the_limit(unit in unit(), delta in delta()) {
                 let text = unit.repeat(count_near(escaped_len(&unit), delta));
+                let permissions = vec![gecko_runtime::PlaybookPermission {
+                    scope: "mem:assert".into(),
+                    allowed: false,
+                    description: Some("Write a new belief".into()),
+                }];
                 let detail = PlaybookDetail {
                     database: "db".into(),
-                    permissions: vec![],
+                    permissions: permissions.clone(),
                     playbook: PlaybookSummary {
                         concept_id: "playbooks/a".into(),
                         title: None,
@@ -2548,6 +2553,7 @@ mod prop_tests {
                 };
                 let r = playbook_result(detail);
                 let v = fitted(&r)?;
+                prop_assert_eq!(&v["permissions"], &json!(permissions));
                 let got = v["body"].as_str().unwrap();
                 prop_assert!(text.starts_with(got));
                 let cut = got.len() < text.len();

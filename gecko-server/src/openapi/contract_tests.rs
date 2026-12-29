@@ -3274,7 +3274,7 @@ fn job_fixtures() -> Vec<(&'static str, Value)> {
         JobResult::SyncOkf(okf),
         JobResult::SyncStix(stix),
         JobResult::SyncSensors(sensors),
-        JobResult::PlaybookRun(run),
+        JobResult::PlaybookRun(Box::new(run)),
         JobResult::Check(checks[0].clone()),
     ];
     for result in &results {

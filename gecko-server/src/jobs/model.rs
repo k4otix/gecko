@@ -273,7 +273,7 @@ pub enum JobResult {
     SyncOkf(SyncOkfOutcome),
     SyncStix(SyncStixOutcome),
     SyncSensors(SyncSensorsOutcome),
-    PlaybookRun(RunOutcome),
+    PlaybookRun(Box<RunOutcome>),
     /// A check's receipt, which holds nothing the command printed.
     Check(CheckOutcome),
 }
@@ -361,7 +361,7 @@ mod tests {
     }
 
     fn ran(run_id: &str) -> JobResult {
-        JobResult::PlaybookRun(RunOutcome {
+        JobResult::PlaybookRun(Box::new(RunOutcome {
             database: "db".into(),
             run_id: run_id.into(),
             actor: "alice".into(),
@@ -370,7 +370,7 @@ mod tests {
             execution: gecko_runtime::ExecutionOutcome::succeeded(json!(null), 1),
             lifecycle: None,
             revoked_scopes: vec![],
-        })
+        }))
     }
 
     #[test]

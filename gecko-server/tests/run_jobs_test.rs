@@ -90,7 +90,7 @@ fn run_outcome(record: JobRecord) -> gecko_runtime::RunOutcome {
         JobState::Succeeded {
             result: JobResult::PlaybookRun(outcome),
             ..
-        } => outcome,
+        } => *outcome,
         other => panic!("expected a succeeded run, got {other:?}"),
     }
 }
