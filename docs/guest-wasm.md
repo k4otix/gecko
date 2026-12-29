@@ -45,6 +45,7 @@ granted by a scope of its host name:
 |---|---|---|
 | `mem.observe(text, { eventTime })` | `mem:observe` | `{ id }` |
 | `mem.assert(text, evidence, { confidence, validFrom, validTo, visibility, proceed, replaces, method })` | `mem:assert` | `{ id }`, or `{ near_duplicates, near_duplicates_more }` when nothing was written; an entry whose `retracted` is not null is a belief that a person rejected |
+| `mem.ingest(messages, candidates, { visibility })` | `mem:ingest` | `{ uncited_messages, results }`, one result for each candidate, in order |
 | `mem.end(id, successor, { reason, effectiveAt, sameClaim })` | `mem:end` | `{ id, edge_id, successor, effective_at, undermined, undermined_more }` |
 | `mem.withdraw(id, reason)` | `mem:withdraw` | `{ edge_id, kind, restored, ended_successor, undermined, undermined_more }` |
 | `mem.contest(claims)` | `mem:contest` | `{ anomaly, edge_id }` |
@@ -52,8 +53,9 @@ granted by a scope of its host name:
 | `mem.recall(query, { maxChunks, asOf, knownAt, minTier, edgeKind, excludeContested })` | `mem:recall` | `[{ id, text, score, matched_identifiers }]` |
 | `mem.observations()` | `mem:observations` | `[{ id, extension, function, outcome }]` |
 
-- **Arguments.** Only the first one is needed, and `restsOn` needs both. `successor` is a new
-  belief, `{ text, evidence, confidence, validFrom, validTo, visibility, method }`, or `null`.
+- **Arguments.** Only the first one is needed, and `restsOn` and `ingest` need both.
+  `successor` is a new belief, `{ text, evidence, confidence, validFrom, validTo, visibility,
+  method }`, or `null`.
 - **Replies.** `undermined` is `[{ id, undermined }]`, the beliefs the write left without an
   intact support. It is `null`, with the reason in `undermined_error`, when it could not be
   read: the write is done all the same. With `replaces`, `assert` adds
@@ -62,6 +64,13 @@ granted by a scope of its host name:
   host's snake_case keys. The host checks everything else, because
   `gecko.callExtension("mem", …)` reaches it without the guest's checks. It refuses an
   unknown key, a blank text or id, and a value of the wrong type.
+- **Ingest.** `messages` are `{ text, author, at }` and `candidates` are `{ text, from,
+  confidence }`, where `from` lists the numbers, from 0, of the messages a candidate is drawn
+  from. The limits are 1 to 100 messages, 1 to 20 candidates, 1 to 20 messages for each, and a
+  confidence below 1 when given. A result is `written` (`id`, `sources`, `related`), `similar`
+  (`near_duplicates`, `near_duplicates_more`; nothing written), `failed` (`error`, a text; the
+  candidates after it are `not-tried`) or `not-tried`. A belief it writes is always
+  `llm-synthesis`, and it takes no `method`: the guest refuses one as an unknown key.
 - **Identity.** The run's id, actor, source and authority are the host's. A payload that names
   one is refused.
 - **Method.** A playbook runs as an agent, and an agent that passes `method` is refused: the
@@ -90,9 +99,11 @@ is always refused in a run with a human's authority.
   followed. Only the answer headers `content-type`, `link`, `location` and `retry-after` are
   given. The guest sets only `accept` and `content-type`; the connection's fixed headers and
   its key are added by the host.
-- **Sizes and encoding.** A request body is at most 1 MiB. `json` is serialized, and sets
-  `content-type` to `application/json` unless the guest gives one. An answer is at most 4 MiB
-  after decompression, and must be UTF-8 text. A GET has no body. Only the methods the
+- **Sizes and encoding.** A request body is at most 1 MiB. `json` is serialized with
+  the keys of its objects sorted, and sets `content-type` to `application/json` unless the guest
+  gives one. Where the order matters, as in a JSON schema that a model fills in, send
+  `JSON.stringify(…)` as `body`. An answer is at most 4 MiB after decompression, and must be UTF-8
+  text. A GET has no body. Only the methods the
   connection allows may be used (GET by default).
 - **Limits.** A run makes at most 100 calls, each counted whether it was answered or not. A call
   waits for the shorter of the connection's `timeout_secs` and the rest of the run.

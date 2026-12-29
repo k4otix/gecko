@@ -546,6 +546,22 @@ table leaves them off. The switch does not affect `run` (gated per playbook by i
   `gecko-mcp` waits up to five seconds for its reply and then shuts down without waiting for
   the run to finish: writes the run already committed stay in TypeDB.
 
+## Extracting beliefs with a playbook
+
+`sample-bundle/playbooks/extract_beliefs.md` writes its candidates with `mem.ingest`.
+
+- **A planted instruction can produce a false candidate.** The prompt tells the model that
+  messages are data. That makes it less likely, not impossible, so read the message beside the
+  candidate before promoting it.
+- **A candidate's text can itself be an instruction** to an agent that recalls it. `private`
+  limits who reads it, not what it says.
+- **`private` hides a candidate only from other actors.** Where an agent has the server's
+  `[identity] actor`, it recalls the candidate at once.
+- **A run that timed out or was cancelled may have written candidates.** The run in
+  GECKO Studio's Activity Log lists what was written.
+- **Beliefs that others write while the model answers are not compared.** A run judges by the
+  beliefs held when it started.
+
 ## Belief read views
 
 `Database::belief_list`, `belief_card`, `provenance` and `blast_radius_preview`, and the MCP
