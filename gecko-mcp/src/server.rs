@@ -871,13 +871,16 @@ impl GeckoMcp {
                  `cyber_precision` scores a detection by its verdicts over a window, split \
                  into human-verified, other and per-entrenchment-tier counts. \
                  `cyber_procedures` lists the procedures the team has written down, each one \
-                 observable way to perform a technique, not every way there is.",
+                 observable way to perform a technique, with the claims on it; with `technique` \
+                 also `unspecified_claims`, the claims that name no procedure. The list is never \
+                 every way there is.",
             );
         }
         if self.offered.contains(&CYBER_WRITE_TOOLS[0]) {
             text.push_str(
-                " `cyber_claim` records that a detection logic detects an ATT&CK technique; \
-                 `cyber_disposition` records a verdict on a detection. They write in this \
+                " `cyber_claim` records that a detection logic detects an ATT&CK technique, and \
+                 a claim without a procedure does not say which ways of performing it the rule \
+                 sees; `cyber_disposition` records a verdict on a detection. They write in this \
                  session's run, and a claim or verdict citing evidence this session recalled \
                  is linked to that recall. `cyber_promote_claim` and \
                  `cyber_revise_disposition` replace a claim or verdict in one write, keeping \

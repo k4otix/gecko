@@ -457,3 +457,60 @@ async fn an_agent_lists_procedures() {
     assert_eq!(none["procedures"], json!([]), "{none}");
     client.cancel().await.expect("client closes");
 }
+
+/// catches: `procedure_id` parsed and not passed on, by a claim or by a promotion, `known_at`
+/// likewise, and a tool that lets an agent name its method.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_claims_through_a_procedure() {
+    let (rig, db) = writes_rig("mcp_cyber_through").await;
+    rig.runtime()
+        .database(db.name.clone())
+        .sync_okf(&repo("extensions/cyber-gecko/sample-procedures"))
+        .await
+        .expect("sync the sample procedures");
+    let client = spawn_mcp(&rig, &db.name, &[]).await;
+    let before = chrono::Utc::now().to_rfc3339();
+    let way = "procedures/schtasks_create";
+    let task = json!({ "logic_id": "detections/scheduled_task_persistence",
+                       "technique_id": "T1053.005", "confidence": 0.8 });
+    let with = |base: &Value, field: &str, value: Value| {
+        let mut args = base.clone();
+        args[field] = value;
+        args
+    };
+
+    let through = with(&task, "procedure_id", json!(way));
+    let claim = success(&call(&client, "cyber_claim", through.clone()).await);
+    assert_eq!(claim["procedure"]["concept_id"], way, "{claim}");
+    let named = call(
+        &client,
+        "cyber_claim",
+        with(&through, "method", json!("human-assertion")),
+    );
+    let body = common::error_body(&named.await);
+    assert_eq!(body["error"]["code"], "INVALID_INPUT", "{body}");
+
+    let technique = json!({ "technique": "T1053.005" });
+    let claims = |list: &Value| {
+        let rows = list["procedures"].as_array().expect("procedures").iter();
+        let row = rows.clone().find(|p| p["concept_id"] == way);
+        let claims = row.expect("the procedure")["claims"].as_array().cloned();
+        claims.expect("claims").len()
+    };
+    let now = success(&call(&client, "cyber_procedures", technique.clone()).await);
+    assert_eq!(claims(&now), 1, "{now}");
+    for time in ["known_at", "as_of"] {
+        let args = with(&technique, time, json!(before));
+        let then = success(&call(&client, "cyber_procedures", args).await);
+        assert_eq!(claims(&then), 0, "{time}: {then}");
+    }
+
+    let plain = success(&call(&client, "cyber_claim", task).await);
+    assert_eq!(plain["procedure"], Value::Null, "{plain}");
+    let promotion = json!({ "belief_id": plain["belief_id"], "procedure_id": way,
+                            "confidence": 0.9, "reason": "a test run showed the way it sees" });
+    let promoted = success(&call(&client, "cyber_promote_claim", promotion).await);
+    assert_eq!(promoted["procedure"]["concept_id"], way, "{promoted}");
+    assert_eq!(promoted["undermined"], json!([]), "{promoted}");
+    client.cancel().await.expect("client closes");
+}
