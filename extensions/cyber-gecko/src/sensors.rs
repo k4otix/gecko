@@ -94,6 +94,15 @@ pub enum SensorError {
     MalformedRow(String),
 }
 
+impl From<SensorError> for EpistemicError {
+    fn from(err: SensorError) -> Self {
+        match err {
+            SensorError::GraphRead(e) => e,
+            other => EpistemicError::Storage(other.to_string()),
+        }
+    }
+}
+
 /// Parses and validates a sensor file, naming the first problem it finds.
 pub fn parse(yaml: &str) -> Result<SensorFile, ParseError> {
     parse_file(yaml).map_err(ParseError)
@@ -228,7 +237,7 @@ fn sensor(index: usize, value: &Value) -> Result<Sensor, String> {
     })
 }
 
-fn str_attr(name: &str, value: &str) -> TypedAttribute {
+pub(crate) fn str_attr(name: &str, value: &str) -> TypedAttribute {
     TypedAttribute {
         name: name.to_string(),
         value: TypedAttrValue::String(value.to_string()),
@@ -357,8 +366,8 @@ pub fn to_okf(file: &SensorFile, bundle_name: &str) -> OkfBundle {
 }
 
 /// Runs a parameterless read and returns each row's string field `field`.
-async fn read_strings(
-    graph: &Arc<dyn GraphReader>,
+pub(crate) async fn read_strings(
+    graph: &dyn GraphReader,
     query: &str,
     field: &str,
 ) -> Result<Vec<String>, SensorError> {
@@ -417,7 +426,7 @@ pub async fn check_bundle_name(
 /// schema does not define `strategy-detects` (TypeDB's unknown-label error).
 pub async fn check_attack(graph: &Arc<dyn GraphReader>) -> Result<(), SensorError> {
     let strategies = read_strings(
-        graph,
+        graph.as_ref(),
         "match $d isa strategy-detects, links (strategy: $s); $s has concept-id $id; \
          limit 1; fetch { \"id\": $id };",
         "id",
@@ -461,7 +470,9 @@ pub async fn check_against_graph(
 }
 
 /// The platforms live analytics run on, as ATT&CK spells them.
-async fn live_platforms(graph: &Arc<dyn GraphReader>) -> Result<BTreeSet<String>, SensorError> {
+pub(crate) async fn live_platforms(
+    graph: &dyn GraphReader,
+) -> Result<BTreeSet<String>, SensorError> {
     Ok(read_strings(
         graph,
         &format!("match {LIVE_ANALYTIC} $a has platform $p; fetch {{ \"platform\": $p }};"),
@@ -472,30 +483,34 @@ async fn live_platforms(graph: &Arc<dyn GraphReader>) -> Result<BTreeSet<String>
     .collect())
 }
 
+/// The error for a `platform` that equals one of `live` ignoring case but none exactly,
+/// naming ATT&CK's spelling.
+pub(crate) fn spelling_error(live: &BTreeSet<String>, platform: &str) -> Option<String> {
+    if live.contains(platform) {
+        return None;
+    }
+    let folded = platform.to_lowercase();
+    let matches: Vec<&str> = live
+        .iter()
+        .filter(|l| l.to_lowercase() == folded)
+        .map(String::as_str)
+        .collect();
+    (!matches.is_empty()).then(|| {
+        format!(
+            "platform '{platform}' should be spelled '{}'",
+            matches.join("' or '")
+        )
+    })
+}
+
 /// One error per declared platform that equals a live analytic's platform
 /// ignoring case but none exactly, naming ATT&CK's spelling.
 async fn misspelled_platforms(
     graph: &Arc<dyn GraphReader>,
     file: &SensorFile,
 ) -> Result<Vec<String>, SensorError> {
-    let live = live_platforms(graph).await?;
-    let spelling = |p: &str| -> Option<String> {
-        if live.contains(p) {
-            return None;
-        }
-        let folded = p.to_lowercase();
-        let matches: Vec<&str> = live
-            .iter()
-            .filter(|l| l.to_lowercase() == folded)
-            .map(String::as_str)
-            .collect();
-        (!matches.is_empty()).then(|| {
-            format!(
-                "platform '{p}' should be spelled '{}'",
-                matches.join("' or '")
-            )
-        })
-    };
+    let live = live_platforms(graph.as_ref()).await?;
+    let spelling = |p: &str| spelling_error(&live, p);
     let mut out: Vec<String> = file.platforms.iter().filter_map(|p| spelling(p)).collect();
     for s in &file.sensors {
         for p in &s.platforms {
@@ -554,14 +569,11 @@ async fn component_errors(
     Ok(bad)
 }
 
-/// What a sensor file declares that ATT&CK does not use: log sources no live
-/// analytic reads, sensor platforms outside the file's `platforms`, and declared
-/// platforms no live analytic runs on.
-pub async fn notices(
-    graph: &Arc<dyn GraphReader>,
-    file: &SensorFile,
-) -> Result<Vec<String>, SensorError> {
-    let used_keys: HashSet<String> = read_strings(
+/// The keys of the log sources that live analytics read through live data components.
+pub(crate) async fn analytic_log_source_keys(
+    graph: &dyn GraphReader,
+) -> Result<BTreeSet<String>, SensorError> {
+    Ok(read_strings(
         graph,
         &format!(
             "match {LIVE_ANALYTIC} \
@@ -576,8 +588,18 @@ pub async fn notices(
     )
     .await?
     .into_iter()
-    .collect();
-    let used_platforms = live_platforms(graph).await?;
+    .collect())
+}
+
+/// What a sensor file declares that ATT&CK does not use: log sources no live
+/// analytic reads, sensor platforms outside the file's `platforms`, and declared
+/// platforms no live analytic runs on.
+pub async fn notices(
+    graph: &Arc<dyn GraphReader>,
+    file: &SensorFile,
+) -> Result<Vec<String>, SensorError> {
+    let used_keys = analytic_log_source_keys(graph.as_ref()).await?;
+    let used_platforms = live_platforms(graph.as_ref()).await?;
 
     let mut out = Vec::new();
     for s in &file.sensors {

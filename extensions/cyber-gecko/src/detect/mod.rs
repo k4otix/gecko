@@ -940,7 +940,7 @@ pub(crate) fn parse_verdict(row: &Value) -> Result<DetectionVerdict, DetectError
 
 /// The pattern that skips `$var` when it has `retired-at`, `revoked true` or
 /// `deprecated true`. `var` is a variable name from this module, never a value.
-fn live(var: &str) -> String {
+pub(crate) fn live(var: &str) -> String {
     format!(
         "not {{ ${var} has revoked true; }}; \
          not {{ ${var} has deprecated true; }}; \
@@ -1876,7 +1876,7 @@ fn replacement_of(edges: &BTreeMap<String, String>, start: &str) -> Option<Strin
 /// keyed by the start's concept id. A replacement is the end of the start's
 /// `revoked-by` chain when that end is a live `kind` (a fixed schema label) and
 /// carries an attack-id.
-async fn live_replacements(
+pub(crate) async fn live_replacements(
     graph: &dyn GraphReader,
     starts: &BTreeSet<String>,
     kind: &str,

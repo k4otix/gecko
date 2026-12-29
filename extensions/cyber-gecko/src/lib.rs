@@ -5,14 +5,17 @@
 //! Provides domain-specific TypeDB schema types (indicators, assets, threat actors)
 //! and host-imported functions for security operations (e.g., host isolation).
 pub mod detect;
+pub mod procedures;
 #[cfg(test)]
 pub(crate) mod prop;
 pub mod sensors;
 pub mod stix;
 
 use gecko_extension_api::ledger::clauses;
+use gecko_extension_api::okf::{OkfBundle, OkfConcept};
 use gecko_extension_api::{
-    AttrDecl, AttrValueType, BeliefEdgeDecl, EdgeScope, GeckoExtension, HostImportDef, RoleDecl,
+    AttrDecl, AttrValueType, BeliefEdgeDecl, DocumentCheck, EdgeScope, EpistemicError,
+    GeckoExtension, GraphReader, HostImportDef, RoleDecl, SyncHook, TypedDocument,
 };
 
 /// The cyber-gecko TypeQL schema: cyber entities and relations subtyping the
@@ -89,6 +92,7 @@ pub fn extension() -> Box<dyn GeckoExtension> {
     Box::new(CyberGecko::new())
 }
 
+#[async_trait::async_trait]
 impl GeckoExtension for CyberGecko {
     fn name(&self) -> &'static str {
         "cyber-gecko"
@@ -100,6 +104,22 @@ impl GeckoExtension for CyberGecko {
 
     fn belief_edges(&self) -> &[BeliefEdgeDecl] {
         &CYBER_BELIEF_EDGES
+    }
+
+    fn document_type(&self, doc: &OkfConcept) -> Result<Option<TypedDocument>, String> {
+        procedures::document_type(doc)
+    }
+
+    async fn check_documents(
+        &self,
+        bundle: &OkfBundle,
+        graph: &dyn GraphReader,
+    ) -> Result<DocumentCheck, EpistemicError> {
+        procedures::check(bundle, graph).await
+    }
+
+    fn document_hook(&self, bundle: &OkfBundle) -> Option<Box<dyn SyncHook>> {
+        procedures::hook(bundle)
     }
 
     fn host_imports(&self) -> Vec<HostImportDef> {
