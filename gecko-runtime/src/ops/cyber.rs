@@ -32,6 +32,8 @@ pub struct ClaimOpts {
     pub logic_id: String,
     /// The ATT&CK id of the technique it detects.
     pub technique_id: String,
+    /// The concept id of the procedure it detects the technique through.
+    pub procedure_id: Option<String>,
     /// As in [`BeliefDraft`](crate::BeliefDraft).
     pub method: Option<Method>,
     /// In `[0.0, 1.0]`, below 1.0 for a probabilistic method.
@@ -149,6 +151,7 @@ impl MemSession {
             let req = ClaimRequest::new(
                 opts.logic_id,
                 opts.technique_id,
+                opts.procedure_id,
                 opts.method,
                 opts.confidence,
                 mem_ids(opts.evidence),
@@ -1093,6 +1096,7 @@ mod tests {
             .claim(ClaimOpts {
                 logic_id: "detections/d".into(),
                 technique_id: "T1059.001".into(),
+                procedure_id: None,
                 method: Some(Method::HumanAssertion),
                 confidence: 0.5,
                 evidence: vec![],

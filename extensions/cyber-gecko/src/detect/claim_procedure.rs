@@ -1,0 +1,122 @@
+//! The procedure a detection claim names: which one a claim may name, and the
+//! `claim-procedure` edge that holds it.
+
+use gecko_extension_api::{BeliefEdge, GraphReader, GraphValue};
+use serde_json::Value;
+
+use super::{ClaimProcedure, DetectError, field, opt_str, read};
+
+const PROCEDURE_ID: &str = "procedure_id";
+
+/// A procedure that a claim may name.
+pub(super) struct Claimable {
+    concept_id: String,
+    title: Option<String>,
+    definition_hash: String,
+}
+
+impl Claimable {
+    /// The edge that ties a claim to the procedure, as it is defined now.
+    pub(super) fn edge(&self) -> BeliefEdge {
+        BeliefEdge {
+            relation: "claim-procedure".into(),
+            players: vec![(
+                "claimed-procedure".into(),
+                GraphValue::from(self.concept_id.as_str()),
+            )],
+            attrs: vec![(
+                "procedure-hash".into(),
+                GraphValue::from(self.definition_hash.as_str()),
+            )],
+        }
+    }
+
+    /// The procedure as a claim that was just tied to it shows it.
+    pub(super) fn shown(&self) -> ClaimProcedure {
+        ClaimProcedure {
+            concept_id: self.concept_id.clone(),
+            title: self.title.clone(),
+            retired: false,
+            definition_changed: false,
+        }
+    }
+}
+
+/// The procedure `id`, for a claim on the live technique `technique_id` to name. Refuses one
+/// that is absent, retired, a draft or deprecated, and one whose file does not list the
+/// technique itself.
+pub(super) async fn claimable(
+    graph: &dyn GraphReader,
+    id: &str,
+    technique_id: &str,
+) -> Result<Claimable, DetectError> {
+    let rows = read(
+        graph,
+        "given $id: string; \
+         match $p isa attack-procedure, has concept-id $pid; $pid == $id; \
+         fetch { \
+           \"concept_id\": $pid, \"title\": $p.title, \"status\": $p.okf-status, \
+           \"definition_hash\": $p.definition-hash, \"retired_at\": $p.retired-at, \
+           \"techniques\": [ \
+             match $l isa procedure-of, links (procedure: $p, technique: $t); \
+                   $t has attack-id $a; \
+             fetch { \"attack_id\": $a }; \
+           ] \
+         };",
+        &["id"],
+        &[id],
+    )
+    .await?;
+    let Some(row) = rows.first() else {
+        return Err(DetectError::NotFound {
+            resource: "procedure".into(),
+            id: id.to_string(),
+            message: format!(
+                "no procedure '{id}' in the graph; a procedure is a document of type \
+                 attack-procedure, synced with cyber enabled"
+            ),
+        });
+    };
+    let refuse = |why: String| {
+        Err(DetectError::invalid(
+            PROCEDURE_ID,
+            format!("procedure '{id}' {why}"),
+        ))
+    };
+    if !row["retired_at"].is_null() {
+        return refuse("is retired: its file is gone from its bundle".into());
+    }
+    let status = opt_str(row, "status").unwrap_or_default();
+    match status.trim().to_ascii_lowercase().as_str() {
+        "draft" => return refuse("is a draft, which nobody has accepted yet".into()),
+        "deprecated" => {
+            return refuse("is deprecated; name the one that replaces it, if any".into());
+        }
+        _ => {}
+    }
+    let mut techniques = row["techniques"]
+        .as_array()
+        .ok_or_else(|| {
+            DetectError::Malformed(format!("a procedure row has no `techniques`: {row}"))
+        })?
+        .iter()
+        .map(|t: &Value| field(t, "attack_id"))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !techniques.iter().any(|t| t == technique_id) {
+        techniques.sort();
+        let linked = if techniques.is_empty() {
+            "none".to_string()
+        } else {
+            format!("'{}'", techniques.join("', '"))
+        };
+        return refuse(format!(
+            "is not linked to technique '{technique_id}'; it is linked to {linked}. If its file \
+             lists '{technique_id}', sync its bundle again"
+        ));
+    }
+    Ok(Claimable {
+        concept_id: field(row, "concept_id")?,
+        title: opt_str(row, "title"),
+        definition_hash: field(row, "definition_hash")?,
+    })
+}

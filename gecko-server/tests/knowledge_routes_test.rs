@@ -254,6 +254,7 @@ async fn a_cyber_claim_is_a_linked_belief_by_visibility() {
         .claim(ClaimOpts {
             logic_id: logic.into(),
             technique_id: "T1059".into(),
+            procedure_id: None,
             method: Some(BeliefMethod::ExternalTool),
             confidence: 0.8,
             evidence: vec![],

@@ -1845,6 +1845,17 @@
           "logic_id": {
             "type": "string"
           },
+          "procedure": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ClaimProcedure"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The procedure it names; null when it names none."
+          },
           "run_id": {
             "type": "string"
           },
@@ -1858,7 +1869,38 @@
           "run_id",
           "belief_id",
           "logic_id",
-          "technique_id"
+          "technique_id",
+          "procedure"
+        ],
+        "type": "object"
+      },
+      "ClaimProcedure": {
+        "description": "The procedure a detection claim names.",
+        "properties": {
+          "concept_id": {
+            "type": "string"
+          },
+          "definition_changed": {
+            "description": "Whether its definition changed since the claim named it.",
+            "type": "boolean"
+          },
+          "retired": {
+            "description": "Whether its file is gone from its bundle.",
+            "type": "boolean"
+          },
+          "title": {
+            "description": "Null when the procedure is retired.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "concept_id",
+          "title",
+          "retired",
+          "definition_changed"
         ],
         "type": "object"
       },

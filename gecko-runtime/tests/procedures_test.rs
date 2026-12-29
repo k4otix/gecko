@@ -153,20 +153,63 @@ fn linked(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
+fn claim_opts(logic: &str, technique: &str, procedure: Option<&str>) -> ClaimOpts {
+    ClaimOpts {
+        logic_id: logic.into(),
+        technique_id: technique.into(),
+        procedure_id: procedure.map(str::to_string),
+        method: None,
+        confidence: 0.8,
+        evidence: vec![],
+        visibility: Audience::Private,
+        source: common::tool("cyber_claim"),
+    }
+}
+
 /// Claims that the document `logic` detects `T1053.005`, so that a belief refers to it.
 async fn claim(db: &Database, logic: &str) {
     common::agent(db, "hunter")
-        .claim(ClaimOpts {
-            logic_id: logic.into(),
-            technique_id: "T1053.005".into(),
-            method: None,
-            confidence: 0.8,
-            evidence: vec![],
-            visibility: Audience::Private,
-            source: common::tool("cyber_claim"),
-        })
+        .claim(claim_opts(logic, "T1053.005", None))
         .await
         .expect("a claim on the procedure");
+}
+
+/// A detection rule's file.
+fn rule() -> String {
+    "---\ntype: concept\ntitle: A rule\ntags: [detection]\n---\nWhat it finds.\n".into()
+}
+
+/// Every belief's `claim-procedure`, as the belief, the procedure and the hash it holds.
+async fn named(db: &Database) -> Vec<Value> {
+    documents(
+        db,
+        "match $c isa claim-procedure, links (procedure-claim: $b, claimed-procedure: $p), \
+               has procedure-hash $h; \
+         fetch { \"claim\": $b.concept-id, \"procedure\": $p.concept-id, \"hash\": $h };",
+    )
+    .await
+}
+
+/// The present definition hash of the procedure `p`.
+async fn definition_of_p(db: &Database) -> Value {
+    documents(
+        db,
+        "match $p isa attack-procedure, has concept-id \"p\"; \
+         fetch { \"hash\": $p.definition-hash };",
+    )
+    .await[0]["hash"]
+        .clone()
+}
+
+/// The text of the belief `id`.
+async fn text_of(db: &Database, id: &str) -> Value {
+    let all = documents(
+        db,
+        "match $b isa belief; fetch { \"id\": $b.concept-id, \"text\": $b.title };",
+    )
+    .await;
+    let found = all.iter().find(|b| b["id"] == id);
+    found.unwrap_or_else(|| panic!("no belief {id}: {all:?}"))["text"].clone()
 }
 
 const ANY_PROCEDURE: &str = "match $p isa attack-procedure; select $p;";
@@ -546,4 +589,100 @@ async fn a_retired_procedure_keeps_only_its_definition_hash() {
 
     sync(&db, &both).await.expect("sync with p again");
     assert_eq!(ids(&listed(&db, Some("T1053.005")).await), ["p", "q"]);
+}
+
+/// catches: an argument parsed and not passed on, or an edge without the definition's hash.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_names_its_procedure() {
+    let (db, _cleanup) = seeded("gecko_procedures_claimed", &walkthrough::bundle()).await;
+    let files = [("d.md", rule()), ("p.md", on("[T1053.005]"))];
+    sync(&db, &files).await.expect("sync");
+    let hunter = common::agent(&db, "hunter");
+
+    let through = hunter
+        .claim(claim_opts("d", "T1053.005", Some("p")))
+        .await
+        .expect("a claim through p");
+    assert_eq!(
+        serde_json::to_value(&through).expect("json")["procedure"],
+        json!({ "concept_id": "p", "title": "A way", "retired": false, "definition_changed": false })
+    );
+    let claim_id = &through.reply.belief_id;
+    let hash = definition_of_p(&db).await;
+    let edge = json!({ "claim": claim_id, "procedure": "p", "hash": hash });
+    assert_eq!(named(&db).await, std::slice::from_ref(&edge));
+    assert_eq!(
+        text_of(&db, claim_id).await,
+        "detection 'd' detects technique 'T1053.005' through procedure 'p' (confidence 0.8)"
+    );
+
+    let plain = hunter
+        .claim(claim_opts("d", "T1053.005", None))
+        .await
+        .expect("a claim without one");
+    let reply = serde_json::to_value(&plain).expect("json");
+    assert_eq!(reply.get("procedure"), Some(&Value::Null), "{reply}");
+    assert_eq!(
+        text_of(&db, &plain.reply.belief_id).await,
+        "detection 'd' detects technique 'T1053.005' (confidence 0.8)"
+    );
+    assert_eq!(named(&db).await, [edge]);
+}
+
+/// catches: a claim on a procedure nobody accepted or whose file is gone, or on a technique
+/// that the procedure does not list itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_on_an_unusable_procedure_is_refused() {
+    let (db, _cleanup) = seeded("gecko_procedures_unusable", &walkthrough::bundle()).await;
+    let with_status = |status: &str| {
+        on("[T1053.005]").replace("title: A way", &format!("title: A way\nstatus: {status}"))
+    };
+    let files = [
+        ("d.md", rule()),
+        ("draft.md", with_status("Draft")),
+        ("old.md", with_status("DEPRECATED")),
+        ("other.md", on("[T1059.001]")),
+        ("parent.md", on("[T1053]")),
+        ("gone.md", on("[T1053.005]")),
+    ];
+    sync(&db, &files).await.expect("sync");
+    claim(&db, "gone").await;
+    sync(&db, &files[..5]).await.expect("sync without `gone`");
+
+    let hunter = common::agent(&db, "hunter");
+    let beliefs = rows(&db, "match $b isa belief; select $b;").await;
+    for (procedure, code, part) in [
+        ("absent", ErrorCode::NotFound, "no procedure 'absent'"),
+        ("d", ErrorCode::NotFound, "no procedure 'd'"),
+        ("draft", ErrorCode::InvalidInput, "is a draft"),
+        ("old", ErrorCode::InvalidInput, "is deprecated"),
+        (
+            "other",
+            ErrorCode::InvalidInput,
+            "it is linked to 'T1059.001'",
+        ),
+        ("other", ErrorCode::InvalidInput, "sync its bundle again"),
+        ("parent", ErrorCode::InvalidInput, "it is linked to 'T1053'"),
+        ("gone", ErrorCode::InvalidInput, "is retired"),
+        (" ", ErrorCode::InvalidInput, "must not be blank"),
+    ] {
+        let refused = hunter
+            .claim(claim_opts("d", "T1053.005", Some(procedure)))
+            .await
+            .map(|o| o.reply);
+        let Err(e) = refused else {
+            panic!("a claim through `{procedure}` was written: {refused:?}");
+        };
+        let envelope = e.to_envelope();
+        assert_eq!(envelope.code, code, "{procedure}: {envelope:?}");
+        assert!(envelope.message.contains(part), "{procedure}: {envelope:?}");
+        if code == ErrorCode::InvalidInput {
+            assert_eq!(
+                envelope.field.as_deref(),
+                Some("procedure_id"),
+                "{procedure}"
+            );
+        }
+    }
+    assert_eq!(rows(&db, "match $b isa belief; select $b;").await, beliefs);
 }

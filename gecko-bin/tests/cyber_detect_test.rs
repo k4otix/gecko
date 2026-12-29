@@ -2673,6 +2673,7 @@ fn claim_t1059(
             let req = ClaimRequest::new(
                 LOGIC_ID.to_string(),
                 attack::TECHNIQUE_ATTACK_ID.to_string(),
+                None,
                 Some(Method::ExternalTool),
                 0.9,
                 vec![],

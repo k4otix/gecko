@@ -675,6 +675,7 @@ async fn claim(
     let opts = ClaimOpts {
         logic_id: body.logic_id,
         technique_id: body.technique_id,
+        procedure_id: None,
         method: Some(body.method),
         confidence: body.confidence,
         evidence: body.evidence,

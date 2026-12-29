@@ -18,28 +18,28 @@ use gecko_runtime::{
     BeliefListOutcome, BeliefListRow, BeliefPage, BeliefRow, BeliefState, BlastDependent,
     BlastPreviewView, BlastRadiusPreview, BlastTarget, BlindAnalytic, Blinded, BlindedDetection,
     BlindedOutcome, BundleInfo, BundleKind, BundleListOutcome, BundleStatus, CallOutcome,
-    CandidateResult, CheckOutcome, Citation, CitationTarget, CitedMessage, ClaimOutcome, ClaimRef,
-    ClaimReply, ConceptDetail, ConceptLink, ConceptListOutcome, ConceptRow, ConceptValue,
-    ConnectionInfo, ContestOutcome, ContradictionView, CoverageGaps, CoverageGapsOutcome,
-    DatabasesOutcome, DerivationEdge, DetectionVerdict, DispositionOutcome, DispositionReply,
-    DomainEdge, DomainEdgePlayer, DownReport, DownStatus, DropOutcome, EndOutcome, EndedSuccessor,
-    EndingView, ErrorCode, ErrorEnvelope, ExecutionFailure, ExecutionOutcome, FailureKind,
-    HttpMethod, IngestOutcome, IntervalView, LinkedBelief, LogSourceToAdd, Method,
-    MissingLogSource, ModelFetchOutcome, ModelFetchStatus, NearDuplicateRow, NodeKind,
-    ObservationDetail, ObservationListOutcome, ObservationPage, ObservationSummary,
-    ObservationView, ObserveOutcome, Origin, OriginLink, PermissionReason, PlaybookDetail,
-    PlaybookLifecycle, PlaybookListOutcome, PlaybookPermission, PlaybookPermissions,
-    PlaybookSummary, PlaybookTimeout, Precision, PrecisionOutcome, PromoteClaimOutcome,
-    PromoteClaimReply, ProvNode, ProvenanceOutcome, ProvenanceView, QueryOutcome, QueryPayload,
-    RecallChunk, RecallOutcome, RecallRanking, RelatedBelief, Replaced, ReplacedView, RestsOnEdge,
-    RestsOnOutcome, RetiredTechnique, RetractionView, RetrievalView, ReviseDispositionOutcome,
-    ReviseDispositionReply, RunOutcome, RuntimeError, RuntimeEventView, SchemaInitOutcome,
-    SchemaOutcome, SensorRow, Sensors, SensorsOutcome, SimilarBelief, SourceRecommendation,
-    SourceRecommendationOutcome, SourceStep, StaleComponent, StatusOutcome, SubTechniqueCount,
-    SurfacedView, SyncOkfOutcome, SyncResult, SyncSensorsOutcome, SyncStixOutcome, TacticCoverage,
-    Tier, TypeCategory, UndermineRef, Undermined, UnderminedList, UndetectedTechnique,
-    UnfixableClaim, UnfixableReason, UpReport, UpStatus, Verification, Watermark, WithdrawOutcome,
-    WithdrawnKind,
+    CandidateResult, CheckOutcome, Citation, CitationTarget, CitedMessage, ClaimOutcome,
+    ClaimProcedure, ClaimRef, ClaimReply, ConceptDetail, ConceptLink, ConceptListOutcome,
+    ConceptRow, ConceptValue, ConnectionInfo, ContestOutcome, ContradictionView, CoverageGaps,
+    CoverageGapsOutcome, DatabasesOutcome, DerivationEdge, DetectionVerdict, DispositionOutcome,
+    DispositionReply, DomainEdge, DomainEdgePlayer, DownReport, DownStatus, DropOutcome,
+    EndOutcome, EndedSuccessor, EndingView, ErrorCode, ErrorEnvelope, ExecutionFailure,
+    ExecutionOutcome, FailureKind, HttpMethod, IngestOutcome, IntervalView, LinkedBelief,
+    LogSourceToAdd, Method, MissingLogSource, ModelFetchOutcome, ModelFetchStatus,
+    NearDuplicateRow, NodeKind, ObservationDetail, ObservationListOutcome, ObservationPage,
+    ObservationSummary, ObservationView, ObserveOutcome, Origin, OriginLink, PermissionReason,
+    PlaybookDetail, PlaybookLifecycle, PlaybookListOutcome, PlaybookPermission,
+    PlaybookPermissions, PlaybookSummary, PlaybookTimeout, Precision, PrecisionOutcome,
+    PromoteClaimOutcome, PromoteClaimReply, ProvNode, ProvenanceOutcome, ProvenanceView,
+    QueryOutcome, QueryPayload, RecallChunk, RecallOutcome, RecallRanking, RelatedBelief, Replaced,
+    ReplacedView, RestsOnEdge, RestsOnOutcome, RetiredTechnique, RetractionView, RetrievalView,
+    ReviseDispositionOutcome, ReviseDispositionReply, RunOutcome, RuntimeError, RuntimeEventView,
+    SchemaInitOutcome, SchemaOutcome, SensorRow, Sensors, SensorsOutcome, SimilarBelief,
+    SourceRecommendation, SourceRecommendationOutcome, SourceStep, StaleComponent, StatusOutcome,
+    SubTechniqueCount, SurfacedView, SyncOkfOutcome, SyncResult, SyncSensorsOutcome,
+    SyncStixOutcome, TacticCoverage, Tier, TypeCategory, UndermineRef, Undermined, UnderminedList,
+    UndetectedTechnique, UnfixableClaim, UnfixableReason, UpReport, UpStatus, Verification,
+    Watermark, WithdrawOutcome, WithdrawnKind,
 };
 use gecko_runtime::{
     AddedBelief, AddedCause, AnomalyListOutcome, AnomalyPage, AnomalyRow, AnomalyStatus,
@@ -3097,6 +3097,34 @@ fn fixtures() -> Vec<(&'static str, Value)> {
             },
         }),
     );
+    let current_procedure = ClaimProcedure {
+        concept_id: "procedures/schtasks-remote".into(),
+        title: Some("Remote scheduled task".into()),
+        retired: false,
+        definition_changed: false,
+    };
+    let retired_procedure = ClaimProcedure {
+        title: None,
+        retired: true,
+        definition_changed: true,
+        ..current_procedure.clone()
+    };
+    add("ClaimProcedure", v(current_procedure.clone()));
+    add("ClaimProcedure", v(retired_procedure.clone()));
+    add(
+        "ClaimOutcome",
+        v(ClaimOutcome {
+            database: db(),
+            actor: actor(),
+            run_id: run(),
+            reply: ClaimReply {
+                belief_id: "b-1".into(),
+                logic_id: "detections/x".into(),
+                technique_id: "T1053.005".into(),
+                procedure: Some(current_procedure.clone()),
+            },
+        }),
+    );
     add(
         "ClaimOutcome",
         v(ClaimOutcome {
@@ -3107,6 +3135,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
                 belief_id: "b-1".into(),
                 logic_id: "detections/x".into(),
                 technique_id: "T1059".into(),
+                procedure: None,
             },
         }),
     );

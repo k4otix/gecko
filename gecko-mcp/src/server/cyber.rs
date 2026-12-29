@@ -298,6 +298,7 @@ impl GeckoMcp {
         let opts = ClaimOpts {
             logic_id: input.logic_id,
             technique_id: input.technique_id,
+            procedure_id: None,
             method: None,
             confidence: input.confidence,
             evidence: input.evidence.unwrap_or_default(),

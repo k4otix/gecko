@@ -27,8 +27,9 @@ const CYBER_FUNCTIONS: &str = include_str!("../schema/cyber_functions.tql");
 const CLAIM_HOLDS: &str = "<holds: $b at $now>";
 
 /// The relations cyber-gecko writes alongside a belief: a detection claim linking
-/// detecting logic to an ATT&CK technique, and an analyst verdict on detecting logic.
-pub static CYBER_BELIEF_EDGES: [BeliefEdgeDecl; 2] = [
+/// detecting logic to an ATT&CK technique, the procedure such a claim names, and an analyst
+/// verdict on detecting logic.
+pub static CYBER_BELIEF_EDGES: [BeliefEdgeDecl; 3] = [
     BeliefEdgeDecl {
         relation: "technique-detection",
         belief_role: "detection-claim",
@@ -45,6 +46,21 @@ pub static CYBER_BELIEF_EDGES: [BeliefEdgeDecl; 2] = [
             },
         ],
         owned_attrs: &[],
+        scope: EdgeScope::EVERYWHERE,
+    },
+    BeliefEdgeDecl {
+        relation: "claim-procedure",
+        belief_role: "procedure-claim",
+        roles: &[RoleDecl {
+            role: "claimed-procedure",
+            player: "attack-procedure",
+            key: "concept-id",
+        }],
+        owned_attrs: &[AttrDecl {
+            attr: "procedure-hash",
+            value: AttrValueType::String,
+            required: true,
+        }],
         scope: EdgeScope::EVERYWHERE,
     },
     BeliefEdgeDecl {

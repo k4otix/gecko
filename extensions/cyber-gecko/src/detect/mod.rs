@@ -21,7 +21,9 @@
 //!
 //! - `claim` asserts a detection belief with a `technique-detection` edge to its
 //!   logic and technique. A claim on a retired technique is refused, naming the
-//!   live end of its `revoked-by` chain when it has one.
+//!   live end of its `revoked-by` chain when it has one. A claim may also name the
+//!   procedure through which the logic detects the technique, in a `claim-procedure`
+//!   edge that keeps the procedure's `definition-hash` of the time.
 //! - `promote_claim` revises a current claim the caller may see, at a new method,
 //!   confidence or visibility: it ends the claim with a successor on the claim's own
 //!   logic and technique, over the same window, which keeps its visible assumptions and
@@ -75,6 +77,7 @@
 //! [`GeckoExtension::call_import`]: gecko_extension_api::GeckoExtension::call_import
 
 mod catalog;
+mod claim_procedure;
 mod claims;
 mod detections;
 mod error;
@@ -94,6 +97,7 @@ mod telemetry_map;
 pub(crate) mod testing;
 
 pub use catalog::stix_catalog;
+use claim_procedure::Claimable;
 pub use detections::{MAX_DISPOSITIONS, MAX_ENDED_CLAIMS, detection, detections};
 pub use error::DetectError;
 pub use matrix::{MatrixRequest, matrix};
@@ -198,6 +202,7 @@ pub fn detect_arg_names(func: &str) -> Option<&'static [&'static str]> {
         "claim" => &[
             "logic_id",
             "technique_id",
+            "procedure_id",
             "method",
             "confidence",
             "evidence",
@@ -341,11 +346,7 @@ fn to_json<T: serde::Serialize>(result: Result<T, DetectError>) -> Result<Value,
 
 /// `procedures`' sandbox arguments; an absent or `null` `technique` lists every procedure.
 fn procedures_request(args: &Value) -> Result<ProceduresRequest, String> {
-    let technique = args
-        .get("technique")
-        .filter(|v| !v.is_null())
-        .map(|_| req_id(args, "technique"))
-        .transpose()?;
+    let technique = opt_id(args, "technique")?;
     ProceduresRequest::new(technique).map_err(|e| e.to_string())
 }
 
@@ -353,6 +354,7 @@ fn procedures_request(args: &Value) -> Result<ProceduresRequest, String> {
 fn claim_request(args: &Value) -> Result<ClaimRequest, String> {
     let logic_id = req_id(args, "logic_id")?;
     let technique_id = req_id(args, "technique_id")?;
+    let procedure_id = opt_id(args, "procedure_id")?;
     let method = opt_method(args)?;
     let confidence = req_f64(args, "confidence")?;
     // The confidence is judged before the evidence is read, as the arguments are
@@ -361,6 +363,7 @@ fn claim_request(args: &Value) -> Result<ClaimRequest, String> {
     ClaimRequest::new(
         logic_id,
         technique_id,
+        procedure_id,
         method,
         confidence,
         mem_ids(args, "evidence")?,
@@ -506,19 +509,24 @@ fn drafted_method(
 }
 
 /// The belief and `technique-detection` edge that claim that the detection `logic_id`
-/// detects `technique_id`. The belief plays detection-claim, and the logic and the
-/// technique are matched by key.
+/// detects `technique_id`, its text naming the procedure `procedure_id` when there is one.
+/// The belief plays detection-claim, and the logic and the technique are matched by key.
 fn claim_belief(
     logic_id: &str,
     technique_id: &str,
+    procedure_id: Option<&str>,
     method: Option<Method>,
     confidence: f64,
     evidence: Vec<MemId>,
     visibility: Option<Audience>,
 ) -> (Draft, BeliefEdge) {
+    let through = procedure_id
+        .map(|id| format!(" through procedure '{id}'"))
+        .unwrap_or_default();
     let belief = Draft {
         text: format!(
-            "detection '{logic_id}' detects technique '{technique_id}' (confidence {confidence})"
+            "detection '{logic_id}' detects technique '{technique_id}'{through} \
+             (confidence {confidence})"
         ),
         method,
         confidence: Some(confidence),
@@ -575,8 +583,10 @@ fn successor_of(ended: &Ended) -> Result<String, DetectError> {
 }
 
 /// Asserts "logic detects technique" as a belief committed with its
-/// `technique-detection` edge. Refuses (never fabricates) when the logic or the
-/// technique is absent from the graph, or the technique is retired.
+/// `technique-detection` edge, and with a `claim-procedure` edge when the request names the
+/// procedure it detects the technique through. Refuses (never fabricates) when the logic or
+/// the technique is absent from the graph, or the technique is retired, and then a procedure
+/// that a claim on the technique may not name.
 pub async fn claim(
     graph: &dyn GraphReader,
     edges: &dyn LedgerEdgeWriter,
@@ -586,6 +596,7 @@ pub async fn claim(
     let ClaimRequest {
         logic_id,
         technique_id,
+        procedure_id,
         method,
         confidence,
         evidence,
@@ -593,20 +604,28 @@ pub async fn claim(
     } = req;
     let method = drafted_method(ctx, method, None)?;
     ensure_logic_and_technique(graph, &logic_id, &technique_id).await?;
+    let procedure = match &procedure_id {
+        Some(id) => Some(claim_procedure::claimable(graph, id, &technique_id).await?),
+        None => None,
+    };
 
     let (belief, edge) = claim_belief(
         &logic_id,
         &technique_id,
+        procedure_id.as_deref(),
         method,
         confidence,
         evidence,
         Some(visibility),
     );
-    let belief_id = edges.assert_with_edges(ctx, belief, &[edge]).await?;
+    let mut written = vec![edge];
+    written.extend(procedure.as_ref().map(Claimable::edge));
+    let belief_id = edges.assert_with_edges(ctx, belief, &written).await?;
     Ok(ClaimReply {
         belief_id: belief_id.0,
         logic_id,
         technique_id,
+        procedure: procedure.as_ref().map(Claimable::shown),
     })
 }
 
@@ -664,6 +683,7 @@ pub async fn promote_claim(
     let (belief, edge) = claim_belief(
         &logic_id,
         &technique_id,
+        None,
         method,
         confidence,
         evidence,
@@ -1727,6 +1747,14 @@ fn req_id(args: &Value, field: &str) -> Result<String, String> {
     let id = req_str(args, field)?;
     request::non_blank(field, &id).map_err(|e| e.to_string())?;
     Ok(id)
+}
+
+/// The non-blank string `field`; absent or `null` is none.
+fn opt_id(args: &Value, field: &str) -> Result<Option<String>, String> {
+    args.get(field)
+        .filter(|v| !v.is_null())
+        .map(|_| req_id(args, field))
+        .transpose()
 }
 
 fn req_f64(args: &Value, field: &str) -> Result<f64, String> {

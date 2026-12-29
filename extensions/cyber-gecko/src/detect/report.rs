@@ -15,6 +15,21 @@ pub struct ClaimReply {
     pub belief_id: String,
     pub logic_id: String,
     pub technique_id: String,
+    /// The procedure it names; null when it names none.
+    pub procedure: Option<ClaimProcedure>,
+}
+
+/// The procedure a detection claim names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ClaimProcedure {
+    pub concept_id: String,
+    /// Null when the procedure is retired.
+    pub title: Option<String>,
+    /// Whether its file is gone from its bundle.
+    pub retired: bool,
+    /// Whether its definition changed since the claim named it.
+    pub definition_changed: bool,
 }
 
 /// A revised detection claim: the successor belief and the claim it replaced.

@@ -290,6 +290,7 @@ mod writes {
         ClaimOpts {
             logic_id: logic.into(),
             technique_id: technique.into(),
+            procedure_id: None,
             method: Some(Method::LlmSynthesis),
             confidence: 0.8,
             evidence,
@@ -1100,6 +1101,7 @@ mod matrix_reads {
         ClaimOpts {
             logic_id: logic.into(),
             technique_id: technique.into(),
+            procedure_id: None,
             method: Some(Method::LlmSynthesis),
             confidence: 0.8,
             evidence: vec![],
@@ -1700,6 +1702,7 @@ mod detection_reads {
             .claim(ClaimOpts {
                 logic_id: logic.into(),
                 technique_id: "T1059.001".into(),
+                procedure_id: None,
                 method: Some(Method::LlmSynthesis),
                 confidence: 0.8,
                 evidence: vec![],
@@ -2582,6 +2585,7 @@ mod stix_reads {
             .claim(ClaimOpts {
                 logic_id: logic.into(),
                 technique_id: technique.into(),
+                procedure_id: None,
                 method: Some(Method::LlmSynthesis),
                 confidence: 0.8,
                 evidence: vec![],
@@ -2916,6 +2920,7 @@ mod revisions {
             .claim(ClaimOpts {
                 logic_id: logic.into(),
                 technique_id: technique.into(),
+                procedure_id: None,
                 method: Some(Method::LlmSynthesis),
                 confidence: 0.8,
                 evidence: vec![],
@@ -3491,6 +3496,7 @@ mod telemetry_map_reads {
             .claim(ClaimOpts {
                 logic_id: logic.into(),
                 technique_id: technique.into(),
+                procedure_id: None,
                 method: Some(method),
                 confidence,
                 evidence: vec![],
