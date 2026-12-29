@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use gecko_extension_api::ledger::{Audience, Method, Tier};
+use gecko_extension_api::ledger::{Audience, Method, Tier, UnderminedList};
 use gecko_extension_api::{ClaimsBasis, DateTime};
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +45,12 @@ pub struct PromoteClaimReply {
     pub logic_id: String,
     /// The technique's live ATT&CK id.
     pub technique_id: String,
+    /// The procedure the successor names; null when it names none.
+    pub procedure: Option<ClaimProcedure>,
+    /// The beliefs that rested on the claim and not on its successor: none unless the
+    /// promotion added a procedure, which narrows the claim.
+    #[serde(flatten)]
+    pub undermined: UnderminedList,
 }
 
 /// A committed verdict on a detection.

@@ -6983,6 +6983,17 @@
           "logic_id": {
             "type": "string"
           },
+          "procedure": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ClaimProcedure"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The procedure the successor names; null when it names none."
+          },
           "replaced": {
             "description": "The replaced claim.",
             "type": "string"
@@ -6993,6 +7004,24 @@
           "technique_id": {
             "description": "The technique's live ATT&CK id.",
             "type": "string"
+          },
+          "undermined": {
+            "description": "The visible beliefs that directly cite or assume what ended; `null` when they could\nnot be read.",
+            "items": {
+              "$ref": "#/components/schemas/UndermineRef"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "undermined_error": {
+            "description": "Why they could not be read.",
+            "type": "string"
+          },
+          "undermined_more": {
+            "description": "Whether there are more than the ones listed.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -7003,7 +7032,10 @@
           "replaced",
           "edge_id",
           "logic_id",
-          "technique_id"
+          "technique_id",
+          "procedure",
+          "undermined",
+          "undermined_more"
         ],
         "type": "object"
       },

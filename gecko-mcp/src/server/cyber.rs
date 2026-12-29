@@ -366,6 +366,7 @@ impl GeckoMcp {
         };
         let opts = PromoteClaimOpts {
             belief_id: input.belief_id,
+            procedure_id: None,
             method: None,
             confidence: input.confidence,
             evidence: input.evidence.unwrap_or_default(),

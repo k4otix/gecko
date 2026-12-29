@@ -598,6 +598,7 @@ mod writes {
             "promote_claim",
             s.promote_claim(PromoteClaimOpts {
                 belief_id: "mem/bel/x".into(),
+                procedure_id: None,
                 method: Some(Method::LlmSynthesis),
                 confidence: 0.8,
                 evidence: vec![],
@@ -2002,6 +2003,7 @@ mod detection_reads {
         let promoted = session(&db)
             .promote_claim(PromoteClaimOpts {
                 belief_id: belief.clone(),
+                procedure_id: None,
                 method: Some(Method::HumanAssertion),
                 confidence: 0.9,
                 evidence: vec![],
@@ -2936,6 +2938,7 @@ mod revisions {
     fn promote(belief_id: &str) -> PromoteClaimOpts {
         PromoteClaimOpts {
             belief_id: belief_id.into(),
+            procedure_id: None,
             method: Some(Method::HumanAssertion),
             confidence: 0.9,
             evidence: vec![],

@@ -10,7 +10,8 @@ use common::{Cleanup, LIVE, conn, rows, unique};
 use gecko_runtime::config::ExtSel;
 use gecko_runtime::{
     Audience, ClaimOpts, Database, DetectionOpts, ErrorCode, ErrorEnvelope, GeckoConfig,
-    GeckoRuntime, QueryOpts, QueryPayload, RunOpts, RuntimeError, SyncOkfOutcome,
+    GeckoRuntime, MemSession, PromoteClaimOpts, QueryOpts, QueryPayload, RunOpts, RuntimeError,
+    SyncOkfOutcome,
 };
 use serde_json::{Value, json};
 
@@ -166,6 +167,19 @@ fn claim_opts(logic: &str, technique: &str, procedure: Option<&str>) -> ClaimOpt
     }
 }
 
+fn promote_opts(belief_id: &str, procedure: Option<&str>) -> PromoteClaimOpts {
+    PromoteClaimOpts {
+        belief_id: belief_id.into(),
+        procedure_id: procedure.map(str::to_string),
+        method: None,
+        confidence: 0.9,
+        evidence: vec![],
+        visibility: None,
+        reason: "read again".into(),
+        source: common::tool("cyber_promote_claim"),
+    }
+}
+
 /// Claims that the document `logic` detects `T1053.005`, so that a belief refers to it.
 async fn claim(db: &Database, logic: &str) {
     common::agent(db, "hunter")
@@ -218,6 +232,37 @@ async fn shown(db: &Database, logic: &str, list: &str) -> Vec<Value> {
     claims
         .map(|c| c.get("procedure").expect("procedure").clone())
         .collect()
+}
+
+/// The rule `d` claimed on `T1053.005` through `procedure`.
+async fn claimed(s: &MemSession, procedure: Option<&str>) -> String {
+    let outcome = s.claim(claim_opts("d", "T1053.005", procedure)).await;
+    outcome.expect("a claim").reply.belief_id
+}
+
+/// The reply of promoting `belief_id`, as the JSON a client reads.
+async fn promoted(s: &MemSession, belief_id: &str, procedure: Option<&str>) -> Value {
+    let outcome = s.promote_claim(promote_opts(belief_id, procedure)).await;
+    serde_json::to_value(outcome.expect("promoted")).expect("json")
+}
+
+/// A promotion refused on `procedure_id`, which leaves the claim holding.
+async fn refuses_procedure(s: &MemSession, belief_id: &str, procedure: &str, part: &str) {
+    let refused = s
+        .promote_claim(promote_opts(belief_id, Some(procedure)))
+        .await
+        .map(|o| o.reply);
+    let envelope = refused.expect_err(part).to_envelope();
+    assert_eq!(envelope.code, ErrorCode::InvalidInput, "{envelope:?}");
+    assert_eq!(envelope.field.as_deref(), Some("procedure_id"));
+    assert!(envelope.message.contains(part), "{envelope:?}");
+    assert!(common::holds(s, belief_id).await, "{part}");
+}
+
+/// The hash that the belief `id` holds of the procedure it names.
+async fn hash_of(db: &Database, id: &str) -> Vec<Value> {
+    let edges = named(db).await.into_iter().filter(|e| e["claim"] == id);
+    edges.map(|e| e["hash"].clone()).collect()
 }
 
 /// The text of the belief `id`.
@@ -749,4 +794,134 @@ async fn a_claim_says_when_its_procedure_changed() {
             assert_eq!(shown(&db, "d", list).await, expected, "{what}: {list}");
         }
     }
+}
+
+/// catches: a promotion that the ledger refuses for the edge it would lose, that drops the
+/// procedure or takes its present hash unasked, or that a change to the procedure stops.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_promoted_claim_keeps_its_procedure() {
+    let (db, _cleanup) = seeded("gecko_procedures_kept", &walkthrough::bundle()).await;
+    let first = on("[T1053.005]");
+    let files = |p: &str| [("d.md", rule()), ("p.md", p.to_string())];
+    sync(&db, &files(&first)).await.expect("sync");
+    let hunter = common::agent(&db, "hunter");
+    let claim = claimed(&hunter, Some("p")).await;
+    let hash = definition_of_p(&db).await;
+    let resting = common::assert(&hunter, "The alert was real", &[]).await;
+    common::rests_on(&hunter, &resting, &claim).await;
+
+    let changed = first
+        .replace("What it does.", "What it does now.")
+        .replace("title: A way", "title: A way\nstatus: deprecated");
+    sync(&db, &files(&changed)).await.expect("sync a change");
+    let kept = promoted(&hunter, &claim, None).await;
+    assert_eq!(
+        kept["procedure"],
+        json!({ "concept_id": "p", "title": "A way", "retired": false, "definition_changed": true })
+    );
+    assert_eq!(kept["undermined"], json!([]), "{kept}");
+    let kept_id = kept["belief_id"].as_str().expect("an id");
+    assert_eq!(hash_of(&db, kept_id).await, std::slice::from_ref(&hash));
+    let text = text_of(&db, kept_id).await;
+    let text = text.as_str().expect("text");
+    assert!(text.contains(" through procedure 'p' "), "{text}");
+
+    sync(&db, &files(&first)[..1])
+        .await
+        .expect("sync without p");
+    let retired = promoted(&hunter, kept_id, None).await;
+    assert_eq!(
+        retired["procedure"],
+        json!({ "concept_id": "p", "title": null, "retired": true, "definition_changed": true })
+    );
+    let last = retired["belief_id"].as_str().expect("an id");
+    assert_eq!(hash_of(&db, last).await, [hash]);
+}
+
+/// catches: a flag that nobody can clear, an edge both copied and written, and a definition
+/// confirmed that nobody can read or has accepted.
+#[tokio::test(flavor = "multi_thread")]
+async fn naming_its_own_procedure_records_the_present_definition() {
+    let (db, _cleanup) = seeded("gecko_procedures_checked", &walkthrough::bundle()).await;
+    let first = on("[T1053.005]");
+    let changed = first.replace("What it does.", "What it does now.");
+    let draft = changed.replace("title: A way", "title: A way\nstatus: draft");
+    let files = |p: &str| [("d.md", rule()), ("p.md", p.to_string())];
+    sync(&db, &files(&first)).await.expect("sync");
+    let hunter = common::agent(&db, "hunter");
+    let claim = claimed(&hunter, Some("p")).await;
+    let resting = common::assert(&hunter, "The alert was real", &[]).await;
+    common::rests_on(&hunter, &resting, &claim).await;
+
+    sync(&db, &files(&changed)).await.expect("sync a change");
+    let checked = promoted(&hunter, &claim, Some("p")).await;
+    let current = json!({ "concept_id": "p", "title": "A way", "retired": false, "definition_changed": false });
+    assert_eq!(checked["procedure"], current);
+    assert_eq!(checked["undermined"], json!([]), "{checked}");
+    assert_eq!(shown(&db, "d", "claims").await, [current]);
+    let id = checked["belief_id"].as_str().expect("an id");
+    assert_eq!(hash_of(&db, id).await, [definition_of_p(&db).await]);
+
+    sync(&db, &files(&draft)).await.expect("sync a draft");
+    refuses_procedure(&hunter, id, "p", "is a draft").await;
+    sync(&db, &files(&first)[..1])
+        .await
+        .expect("sync without p");
+    refuses_procedure(&hunter, id, "p", "is retired").await;
+}
+
+/// catches: a narrowed claim passed off as the same one, and a promotion that does not say
+/// what rested on the claim as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn adding_a_procedure_narrows_the_claim() {
+    let (db, _cleanup) = seeded("gecko_procedures_added", &walkthrough::bundle()).await;
+    let files = [("d.md", rule()), ("p.md", on("[T1053.005]"))];
+    sync(&db, &files).await.expect("sync");
+    let hunter = common::agent(&db, "hunter");
+    let claim = claimed(&hunter, None).await;
+    let assumed = common::assert(&hunter, "Auditing is on", &[]).await;
+    common::rests_on(&hunter, &claim, &assumed).await;
+    let resting = common::assert(&hunter, "The alert was real", &[]).await;
+    common::rests_on(&hunter, &resting, &claim).await;
+
+    let narrowed = promoted(&hunter, &claim, Some("p")).await;
+    assert_eq!(narrowed["procedure"]["concept_id"], "p", "{narrowed}");
+    assert_eq!(
+        narrowed["undermined"],
+        json!([{ "id": resting, "undermined": "refuted" }]),
+        "{narrowed}"
+    );
+    let id = narrowed["belief_id"].as_str().expect("an id");
+    assert_eq!(hash_of(&db, id).await, [definition_of_p(&db).await]);
+    let kept = "match $r isa rests-on, links (resting: $b, assumption: $a); \
+                fetch { \"resting\": $b.concept-id, \"on\": $a.concept-id };";
+    let kept = documents(&db, kept).await;
+    assert!(
+        kept.contains(&json!({ "resting": id, "on": assumed })),
+        "{kept:?}"
+    );
+    assert_eq!(
+        rows(&db, "match $e isa ending, has same-claim true;").await,
+        0
+    );
+}
+
+/// catches: a claim moved from one procedure to another, or onto one nobody accepted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_promotion_cannot_swap_or_add_a_bad_procedure() {
+    let (db, _cleanup) = seeded("gecko_procedures_swapped", &walkthrough::bundle()).await;
+    let way = on("[T1053.005]");
+    let draft = way.replace("title: A way", "title: A way\nstatus: draft");
+    let files = [
+        ("d.md", rule()),
+        ("p.md", way.clone()),
+        ("q.md", way),
+        ("r.md", draft),
+    ];
+    sync(&db, &files).await.expect("sync");
+    let hunter = common::agent(&db, "hunter");
+    let through = claimed(&hunter, Some("p")).await;
+    refuses_procedure(&hunter, &through, "q", "names procedure 'p'").await;
+    let plain = claimed(&hunter, None).await;
+    refuses_procedure(&hunter, &plain, "r", "is a draft").await;
 }

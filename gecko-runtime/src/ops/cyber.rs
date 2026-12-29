@@ -87,6 +87,9 @@ pub struct DispositionOutcome {
 pub struct PromoteClaimOpts {
     /// The current detection claim to revise.
     pub belief_id: String,
+    /// The procedure the revised claim names, which a claim without one gains. The one the
+    /// claim has says that it was checked against the present definition. `None` keeps it.
+    pub procedure_id: Option<String>,
     /// As in [`BeliefDraft`](crate::BeliefDraft).
     pub method: Option<Method>,
     /// In `[0.0, 1.0]`, below 1.0 for a probabilistic method.
@@ -222,6 +225,7 @@ impl MemSession {
             require_cyber(&db.inner.extensions()?)?;
             let req = PromoteClaimRequest::new(
                 opts.belief_id,
+                opts.procedure_id,
                 opts.method,
                 opts.confidence,
                 mem_ids(opts.evidence),

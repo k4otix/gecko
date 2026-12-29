@@ -714,6 +714,7 @@ async fn promote_claim(
     let guard = hold(&state, &db)?;
     let opts = PromoteClaimOpts {
         belief_id: body.belief_id,
+        procedure_id: None,
         method: Some(body.method),
         confidence: body.confidence,
         evidence: body.evidence,

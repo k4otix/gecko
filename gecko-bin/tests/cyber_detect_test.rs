@@ -3146,6 +3146,7 @@ async fn a_promotion_and_a_revision_name_the_ending_and_keep_the_assumptions() {
     let req = PromoteClaimRequest::new(
         promoted["belief_id"].as_str().unwrap().into(),
         None,
+        None,
         0.5,
         vec![],
         None,
@@ -3183,9 +3184,16 @@ async fn a_revision_finds_only_a_visible_target_and_is_refused_by_its_ending() {
 
     let method = Some(Method::HumanAssertion);
     let promote = async |ctx: &RunContext| {
-        let req =
-            PromoteClaimRequest::new(claim.0.clone(), method, 1.0, vec![], None, "tested".into())
-                .expect("a request");
+        let req = PromoteClaimRequest::new(
+            claim.0.clone(),
+            None,
+            method,
+            1.0,
+            vec![],
+            None,
+            "tested".into(),
+        )
+        .expect("a request");
         detect::promote_claim(&*store, &*edges, ctx, req).await
     };
     let revise = async |ctx: &RunContext| {

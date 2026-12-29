@@ -74,6 +74,18 @@ pub(super) fn claim_procedure(row: &Value) -> Result<Option<ClaimProcedure>, Det
     }))
 }
 
+/// The refusal to make the claim `belief_id`, which names `current`, name another procedure.
+pub(super) fn swap_refusal(belief_id: &str, current: &ClaimProcedure) -> DetectError {
+    DetectError::invalid(
+        PROCEDURE_ID,
+        format!(
+            "claim '{belief_id}' names procedure '{}', and a revision cannot change it; end \
+             this claim and make a new one",
+            current.concept_id
+        ),
+    )
+}
+
 /// The procedure `id`, for a claim on the live technique `technique_id` to name. Refuses one
 /// that is absent, retired, a draft or deprecated, and one whose file does not list the
 /// technique itself.

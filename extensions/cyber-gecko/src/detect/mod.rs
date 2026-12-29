@@ -26,9 +26,9 @@
 //!   edge that keeps the procedure's `definition-hash` of the time.
 //! - `promote_claim` revises a current claim the caller may see, at a new method,
 //!   confidence or visibility: it ends the claim with a successor on the claim's own
-//!   logic and technique, over the same window, which keeps its visible assumptions and
-//!   what depends on it. A
-//!   claim whose technique is no longer live is refused, naming the technique's live
+//!   logic and technique, over the same window, which keeps its visible assumptions, the
+//!   procedure it names and what depends on it. It can also name a procedure for a claim
+//!   without one, or confirm the claim's own as it is now defined. A claim whose technique is no longer live is refused, naming the technique's live
 //!   replacements; it is never moved onto another technique.
 //! - `disposition` records an analyst verdict as a belief with an
 //!   `alert-disposition` edge carrying the verdict, so `precision` can count it.
@@ -97,7 +97,7 @@ mod telemetry_map;
 pub(crate) mod testing;
 
 pub use catalog::stix_catalog;
-use claim_procedure::Claimable;
+use claim_procedure::{Claimable, PROCEDURE_FETCH};
 pub use detections::{MAX_DISPOSITIONS, MAX_ENDED_CLAIMS, detection, detections};
 pub use error::DetectError;
 pub use matrix::{MatrixRequest, matrix};
@@ -210,6 +210,7 @@ pub fn detect_arg_names(func: &str) -> Option<&'static [&'static str]> {
         ],
         "promote_claim" => &[
             "belief_id",
+            "procedure_id",
             "method",
             "confidence",
             "evidence",
@@ -383,6 +384,7 @@ fn promote_claim_request(args: &Value) -> Result<PromoteClaimRequest, String> {
     request::checked_confidence(confidence, method).map_err(|e| e.to_string())?;
     PromoteClaimRequest::new(
         belief_id,
+        opt_id(args, "procedure_id")?,
         method,
         confidence,
         mem_ids(args, "evidence")?,
@@ -545,13 +547,13 @@ fn claim_belief(
     (belief, edge)
 }
 
-/// The request that ends `belief_id` with the successor `belief`, which carries `edge` and
-/// takes over the visible assumptions and the window. `same_claim` says that the successor
-/// restates the claim, so that what depended on the old belief depends on it.
+/// The request that ends `belief_id` with the successor `belief`, which carries the edges
+/// `written`, and takes over the visible assumptions and the window. `same_claim` says that the successor restates the claim, so that what
+/// depended on the old belief depends on it.
 fn revision(
     belief_id: &str,
     belief: Draft,
-    edge: BeliefEdge,
+    written: Vec<BeliefEdge>,
     same_claim: bool,
     reason: String,
 ) -> EdgedEnd {
@@ -564,7 +566,7 @@ fn revision(
             reason: Some(reason),
             max_tier: None,
         },
-        written: vec![edge],
+        written,
         dropped: vec![],
         keep_others: false,
         keep_assumptions: true,
@@ -632,10 +634,18 @@ pub async fn claim(
 /// Revises the detection claim `belief_id` that the caller may see: ends it with
 /// a successor on the claim's own logic and technique, at the request's method,
 /// confidence and visibility. The successor keeps the claim's visible assumptions and
-/// restates the same claim, so ending it reports what depends on the claim. Refuses when
-/// the belief is absent, hidden from the caller, or not a claim; when its technique is no
-/// longer live, since a retired one is never swapped for another with its id; and then, by
-/// the ledger, when it has an ending in force, also one still to come.
+/// restates the same claim, so ending it reports what depends on the claim.
+///
+/// The successor names the procedure the claim named, with the definition hash it kept,
+/// whatever became of the procedure. A request that names that procedure says that the claim
+/// was checked against the present definition, and takes its hash. One that names a procedure
+/// for a claim without one narrows the claim: it is then not the same claim, and the reply
+/// says what rested on the old one.
+///
+/// Refuses when the belief is absent, hidden from the caller, or not a claim; when its
+/// technique is no longer live, since a retired one is never swapped for another with its id;
+/// when the request names another procedure than the claim's, or one that a new claim could
+/// not name; and then, by the ledger, when it has an ending in force, also one still to come.
 pub async fn promote_claim(
     graph: &dyn GraphReader,
     edges: &dyn LedgerEdgeWriter,
@@ -644,6 +654,7 @@ pub async fn promote_claim(
 ) -> Result<PromoteClaimReply, DetectError> {
     let PromoteClaimRequest {
         belief_id,
+        procedure_id,
         method,
         confidence,
         evidence,
@@ -651,7 +662,7 @@ pub async fn promote_claim(
         reason,
     } = req;
     let method = drafted_method(ctx, method, None)?;
-    let (key, facts) = claim_edge(graph, &ctx.actor, &belief_id).await?;
+    let (key, facts, current) = claim_edge(graph, &ctx.actor, &belief_id).await?;
     let technique_id = match (facts.live, facts.technique) {
         (true, Some(attack_id)) => attack_id,
         _ => {
@@ -679,25 +690,43 @@ pub async fn promote_claim(
         }
     };
     let logic_id = key.concept_id;
+    let same_claim = procedure_id.is_none() || current.is_some();
+    let (named, procedure) = match procedure_id {
+        None => (None, current),
+        Some(id) => {
+            if let Some(current) = current.filter(|c| c.concept_id != id) {
+                return Err(claim_procedure::swap_refusal(&belief_id, &current));
+            }
+            let checked = claim_procedure::claimable(graph, &id, &technique_id).await?;
+            (Some(checked.edge()), Some(checked.shown()))
+        }
+    };
 
     let (belief, edge) = claim_belief(
         &logic_id,
         &technique_id,
-        None,
+        procedure.as_ref().map(|p| p.concept_id.as_str()),
         method,
         confidence,
         evidence,
         visibility,
     );
-    let ended = edges
-        .end_with_edges(ctx, revision(&belief_id, belief, edge, true, reason))
-        .await?;
+    let mut written = vec![edge];
+    written.extend(named);
+    // Without one written, the ledger copies the old claim's `claim-procedure` with its hash.
+    let end = EdgedEnd {
+        keep_others: true,
+        ..revision(&belief_id, belief, written, same_claim, reason)
+    };
+    let ended = edges.end_with_edges(ctx, end).await?;
     Ok(PromoteClaimReply {
         belief_id: successor_of(&ended)?,
         replaced: belief_id,
         edge_id: ended.edge.0,
         logic_id,
         technique_id,
+        procedure,
+        undermined: ended.undermined.into(),
     })
 }
 
@@ -785,7 +814,7 @@ pub async fn revise_disposition(
 
     let (belief, edge) = disposition_belief(&logic_id, verdict, method, evidence, visibility);
     let ended = edges
-        .end_with_edges(ctx, revision(&belief_id, belief, edge, false, reason))
+        .end_with_edges(ctx, revision(&belief_id, belief, vec![edge], false, reason))
         .await?;
     Ok(ReviseDispositionReply {
         belief_id: successor_of(&ended)?,
@@ -1069,13 +1098,13 @@ fn claim_facts(row: &Value) -> ClaimFacts {
 }
 
 /// The `technique-detection` edge of the claim `belief_id` that `actor` may see, whether or
-/// not it has an ending, which is the ledger's to refuse: its logic and technique, and the technique's facts. No edge is
-/// `NotFound`; more than one is `Malformed`, since `claim` writes exactly one.
+/// not it has an ending, which is the ledger's to refuse: its logic and technique, the
+/// technique's facts, and the procedure the claim names. No edge is `NotFound`; more than one is `Malformed`, since `claim` writes exactly one.
 async fn claim_edge(
     graph: &dyn GraphReader,
     actor: &ActorId,
     belief_id: &str,
-) -> Result<(ClaimKey, ClaimFacts), DetectError> {
+) -> Result<(ClaimKey, ClaimFacts, Option<ClaimProcedure>), DetectError> {
     let rows = graph
         .read(
             &format!(
@@ -1087,7 +1116,7 @@ async fn claim_edge(
                  fetch {{ \"concept_id\": $d.concept-id, \"technique_concept_id\": $t.concept-id, \
                          \"technique\": $t.attack-id, \"retired\": $t.retired-attack-id, \
                          \"revoked\": $t.revoked, \"deprecated\": $t.deprecated, \
-                         \"retired_at\": $t.retired-at }};",
+                         \"retired_at\": $t.retired-at, {PROCEDURE_FETCH} }};",
                 visible_to_actor("$b", "c", "actor")
             ),
             &["bid".into(), "actor".into()],
@@ -1109,7 +1138,11 @@ async fn claim_edge(
         concept_id: field(row, "concept_id")?,
         technique_concept_id: field(row, "technique_concept_id")?,
     };
-    Ok((key, claim_facts(row)))
+    Ok((
+        key,
+        claim_facts(row),
+        claim_procedure::claim_procedure(row)?,
+    ))
 }
 
 /// The one row of an edge read for the belief `belief_id`. No row is `NotFound` on
@@ -2973,6 +3006,7 @@ mod tests {
     fn promote_request(visibility: Option<Audience>) -> PromoteClaimRequest {
         PromoteClaimRequest::new(
             "mem/belief/old".into(),
+            None,
             Some(Method::HumanAssertion),
             0.9,
             vec![MemId::new("mem/ep/1")],
@@ -2995,6 +3029,7 @@ mod tests {
         let new = |belief_id: &str, reason: &str| {
             PromoteClaimRequest::new(
                 belief_id.into(),
+                None,
                 Some(Method::HumanAssertion),
                 0.9,
                 vec![],
@@ -3010,6 +3045,7 @@ mod tests {
         }
         match PromoteClaimRequest::new(
             "mem/b".into(),
+            None,
             Some(Method::HumanAssertion),
             1.5,
             vec![],
@@ -3024,6 +3060,7 @@ mod tests {
         let dup = vec![MemId::new("mem/ep/1"), MemId::new("mem/ep/1")];
         match PromoteClaimRequest::new(
             "mem/b".into(),
+            None,
             Some(Method::HumanAssertion),
             0.9,
             dup,
@@ -3057,6 +3094,8 @@ mod tests {
                 edge_id: RecordingEdges::EDGE.into(),
                 logic_id: "detections/d".into(),
                 technique_id: "T1059".into(),
+                procedure: None,
+                undermined: Ok(Default::default()).into(),
             }
         );
         let (query, bound) = &graph.calls()[0];

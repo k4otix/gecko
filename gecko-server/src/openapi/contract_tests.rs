@@ -3149,21 +3149,26 @@ fn fixtures() -> Vec<(&'static str, Value)> {
             },
         }),
     );
-    add(
-        "PromoteClaimOutcome",
-        v(PromoteClaimOutcome {
-            database: db(),
-            actor: actor(),
-            run_id: run(),
-            reply: PromoteClaimReply {
-                belief_id: "b-2".into(),
-                replaced: "b-1".into(),
-                edge_id: "mem/edge/1".into(),
-                logic_id: "detections/x".into(),
-                technique_id: "T1059".into(),
-            },
-        }),
-    );
+    let procedures = [None, Some(current_procedure())];
+    for (procedure, undermined) in procedures.into_iter().zip(undermined_lists()) {
+        add(
+            "PromoteClaimOutcome",
+            v(PromoteClaimOutcome {
+                database: db(),
+                actor: actor(),
+                run_id: run(),
+                reply: PromoteClaimReply {
+                    belief_id: "b-2".into(),
+                    replaced: "b-1".into(),
+                    edge_id: "mem/edge/1".into(),
+                    logic_id: "detections/x".into(),
+                    technique_id: "T1059".into(),
+                    procedure,
+                    undermined,
+                },
+            }),
+        );
+    }
     add(
         "ReviseDispositionOutcome",
         v(ReviseDispositionOutcome {
