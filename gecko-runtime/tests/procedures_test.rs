@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use common::{Cleanup, LIVE, conn, rows, unique};
 use gecko_runtime::config::ExtSel;
 use gecko_runtime::{
-    Database, ErrorCode, ErrorEnvelope, GeckoConfig, GeckoRuntime, QueryOpts, QueryPayload,
-    RuntimeError, SyncOkfOutcome,
+    Audience, ClaimOpts, Database, ErrorCode, ErrorEnvelope, GeckoConfig, GeckoRuntime, QueryOpts,
+    QueryPayload, RuntimeError, SyncOkfOutcome,
 };
 use serde_json::{Value, json};
 
@@ -338,7 +338,8 @@ async fn a_lost_link_comes_back() {
     assert_eq!(links(&db).await, linked(&[("q", "PowerShell")]));
 }
 
-/// catches: a file skipped by its hash when its type is new.
+/// catches: a file skipped by its hash when its type is new, and a refusal that does not say
+/// what to do.
 #[tokio::test(flavor = "multi_thread")]
 async fn cyber_turned_on_and_off_retypes_procedures() {
     let (db, _cleanup) = seeded("gecko_procedures_toggled", &walkthrough::bundle()).await;
@@ -351,4 +352,29 @@ async fn cyber_turned_on_and_off_retypes_procedures() {
     assert_eq!(links(&db).await, linked(&[("p", "Scheduled Task")]));
     sync(&plain, &files).await.expect("sync without it again");
     assert_eq!(rows(&db, ANY_PROCEDURE).await, 0);
+
+    sync(&db, &files).await.expect("sync with cyber again");
+    common::agent(&db, "hunter")
+        .claim(ClaimOpts {
+            logic_id: "p".into(),
+            technique_id: "T1053.005".into(),
+            method: None,
+            confidence: 0.8,
+            evidence: vec![],
+            visibility: Audience::Private,
+            source: common::tool("cyber_claim"),
+        })
+        .await
+        .expect("a claim on the procedure");
+    let refusal = sync(&plain, &files)
+        .await
+        .expect_err("a belief refers to it")
+        .to_envelope();
+    assert_eq!(refusal.code, ErrorCode::TypeChangeReferenced);
+    for part in [
+        "Failed to sync bundle",
+        "add \"cyber\" to [extensions] enabled",
+    ] {
+        assert!(refusal.message.contains(part), "{}", refusal.message);
+    }
 }

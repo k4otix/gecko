@@ -86,6 +86,9 @@ impl Default for CyberGecko {
     }
 }
 
+/// The entity types that cyber gives OKF documents.
+pub const DOCUMENT_TYPES: &[&str] = &[procedures::PROCEDURE_TYPE];
+
 /// Construct the cyber-gecko extension as a boxed [`GeckoExtension`], ready for
 /// the Assembler to register.
 pub fn extension() -> Box<dyn GeckoExtension> {

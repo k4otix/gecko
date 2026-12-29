@@ -92,6 +92,36 @@ pub(crate) fn stix_collision_guidance(err: RuntimeError) -> RuntimeError {
     }
 }
 
+/// Adds to the refusal of a sync that would retype documents cyber typed, when cyber is not
+/// among `extensions`, how to enable it. Any other error passes through unchanged.
+#[cfg(feature = "cyber")]
+fn name_disabled_cyber(err: RuntimeError, extensions: &Extensions) -> RuntimeError {
+    match err {
+        RuntimeError::TypeChangeReferenced {
+            ids,
+            context,
+            source,
+        } if require_cyber(extensions).is_err()
+            && ids
+                .iter()
+                .any(|(_, stored, _)| cyber_gecko::DOCUMENT_TYPES.contains(&stored.as_str())) =>
+        {
+            let hint = "these documents were typed by the cyber extension, which is not enabled: \
+                        add \"cyber\" to [extensions] enabled";
+            let context = match context {
+                Some(context) => format!("{context}; {hint}"),
+                None => hint.to_string(),
+            };
+            RuntimeError::TypeChangeReferenced {
+                ids,
+                context: Some(context),
+                source,
+            }
+        }
+        other => other,
+    }
+}
+
 /// A parsed OKF bundle ready to sync, so a caller can name the target database
 /// after the bundle without reading it twice. It syncs only into a database of the
 /// runtime that prepared it, whose extensions it carries.
@@ -247,7 +277,10 @@ impl Database {
         let hooks = documents::DocumentHooks::of(&manifest, &extensions);
         let result = sync_bundle_applied(&mut db, &manifest, &[], Some(&hooks))
             .await
-            .map_err(|e| self.inner.with_mode(e))?;
+            .map_err(|e| self.inner.with_mode(e));
+        #[cfg(feature = "cyber")]
+        let result = result.map_err(|e| name_disabled_cyber(e, &extensions));
+        let result = result?;
         self.observer.event(RuntimeEvent::SyncCompleted {
             result: result.clone(),
         });
