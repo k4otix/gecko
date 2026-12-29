@@ -1059,6 +1059,15 @@ mod tests {
         }
     }
 
+    /// catches: an extension whose scopes read as connections, which a person's approval of
+    /// an address would then turn on.
+    #[test]
+    fn an_extension_cannot_take_the_connections_name() {
+        let (custom, _) = registered("x", "http");
+        let message = config_error(build_extensions(&cfg_with(&["x"]), &[custom]));
+        assert!(message.contains("which is the connections'"), "{message}");
+    }
+
     #[test]
     fn a_host_import_name_that_cannot_be_scoped_is_refused() {
         for import in ["do:it", "do it", "", "do\tit"] {

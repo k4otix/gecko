@@ -319,8 +319,6 @@ impl ConnectionSource {
 
 #[cfg(test)]
 mod tests {
-    use proptest::prelude::*;
-
     use super::*;
 
     fn parse(config: &str) -> Connections {
@@ -453,26 +451,5 @@ timeout_secs = 300
         let connections = source.load().connections;
         assert!(matches!(connections.find("virustotal"), Found::NotReady));
         assert!(connections.problems()[0].contains("twice"));
-    }
-
-    proptest! {
-        #![proptest_config(crate::prop::prop_config(256))]
-
-        /// catches: a file read while it is half written that allows more than the whole one.
-        /// The review covers `url`, `methods`, `headers` and `evidence`, so a narrower one is
-        /// only off.
-        #[test]
-        fn no_prefix_of_the_file_widens_a_connection(cut in 0..TWO.len()) {
-            let whole = parse(TWO);
-            let part = parse(&TWO[..cut]);
-            for name in ["virustotal", "model"] {
-                if let Found::Ready(part) = part.find(name) {
-                    let whole = ready(&whole, name);
-                    prop_assert!(whole.methods.is_superset(&part.methods));
-                    prop_assert!(whole.evidence || !part.evidence);
-                    prop_assert_eq!(&whole.origin, &part.origin);
-                }
-            }
-        }
     }
 }

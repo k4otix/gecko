@@ -82,10 +82,10 @@ is always refused in a run with a human's authority.
 | `http.post(connection, path?, { query, headers, body, json }?)` | `{ status, headers, body }` |
 | `http.request(connection, { method, path, query, headers, body, json }?)` | `{ status, headers, body }` |
 
-- **Path.** `path` is relative to the connection's `url`, and is cut at each `/`. Or give an
-  array of parts, where a part may hold a `/`; each part is encoded. A text path may not start
-  with `/`, or hold `\`, `?` or `#`, and no part may be `.` or `..`. `query` values are text,
-  numbers, booleans or lists of these.
+- **Path.** `path` is relative to the connection's `url`, and is cut at each `/`;
+  each part is encoded, a `%` too. It may not start with `/`, or hold `\`, `?`, `#` or a control
+  character, and no part may be `.` or `..`. `query` values are text, numbers, booleans or lists
+  of these.
 - **Answers.** Any status is an answer: a 404 does not throw. Redirects are returned, not
   followed. Only the answer headers `content-type`, `link`, `location` and `retry-after` are
   given. The guest sets only `accept` and `content-type`; the connection's fixed headers and
@@ -96,9 +96,10 @@ is always refused in a run with a human's authority.
   connection allows may be used (GET by default).
 - **Limits.** A run makes at most 100 calls, each counted whether it was answered or not. A call
   waits for the shorter of the connection's `timeout_secs` and the rest of the run.
-- **Errors.** A failed call throws. Its message says either that the request was not sent, or
-  that it may have been carried out. The host never sends a request again, so a playbook that
-  retries after the second must expect the effect to have happened already.
+- **Errors.** A failed call throws. Its message says that the request may have been carried out
+  whenever that is so; after any other message, nothing was. The host never sends a request
+  again, so a playbook that retries after that message must expect the effect to have happened
+  already.
 - **Evidence.** An answer is kept as an observation that a belief can cite as a tool's fact only
   when the connection has `evidence = true` and the status is 2xx. Otherwise no belief can cite
   it that way. Set `evidence` only for a service that reports facts: a local model's reply is

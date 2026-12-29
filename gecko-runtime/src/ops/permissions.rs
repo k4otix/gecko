@@ -319,24 +319,27 @@ impl Database {
         review: Option<&str>,
     ) -> Result<PlaybookPermissions, RuntimeError> {
         non_blank("scope", scope)?;
+        let connection = connection_of(scope).is_some();
+        if connection && !allowed {
+            // Before the playbook is looked at: one that is retired, or no longer declares it,
+            // would be approved again once a sync brings the old program back.
+            self.write_approval(concept_id, scope, None).await?;
+        }
         let detail = self.playbook(concept_id).await?;
         let text = detail.program.unwrap_or_default();
         let scopes = detail.playbook.scopes;
-        if !scopes.iter().any(|declared| declared == scope) {
+        let mut permissions = detail.permissions.into_iter();
+        let Some(shown) = permissions.find(|p| p.scope == scope) else {
             return Err(RuntimeError::InvalidInput {
                 field: "scope".to_string(),
                 message: format!("`{concept_id}` does not declare the scope `{scope}`"),
             });
-        }
-        if connection_of(scope).is_some() {
-            let shown = detail.permissions.into_iter().find(|p| p.scope == scope);
-            let approve = match shown.filter(|_| allowed) {
-                Some(shown) => Some(approvable(shown, review)?),
-                None => None,
-            };
-            self.write_approval(concept_id, scope, approve).await?;
-        } else {
+        };
+        if !connection {
             self.write_permission(concept_id, scope, allowed).await?;
+        } else if allowed {
+            let review = approvable(shown, review)?;
+            self.write_approval(concept_id, scope, Some(review)).await?;
         }
         Ok(PlaybookPermissions {
             database: self.name.clone(),

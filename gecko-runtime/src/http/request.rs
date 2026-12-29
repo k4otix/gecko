@@ -18,7 +18,7 @@ struct Call {
     #[serde(default)]
     method: Option<HttpMethod>,
     #[serde(default)]
-    path: Option<PathArg>,
+    path: Option<String>,
     #[serde(default)]
     query: Map<String, Value>,
     #[serde(default)]
@@ -27,14 +27,6 @@ struct Call {
     body: Option<String>,
     #[serde(default)]
     json: Option<Value>,
-}
-
-/// A path as text, cut at each `/`, or as its parts, which may hold a `/` themselves.
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum PathArg {
-    Text(String),
-    Parts(Vec<String>),
 }
 
 /// A request that is ready to send.
@@ -112,34 +104,27 @@ fn guest_headers(headers: &Map<String, Value>) -> Result<Vec<(HeaderName, Header
 /// as text, a path such as `@evil.example/x` would name another host.
 fn address(
     connection: &Connection,
-    path: Option<PathArg>,
+    path: Option<String>,
     query: &Map<String, Value>,
 ) -> Result<Uri, String> {
-    let parts: Vec<String> = match path {
-        None => Vec::new(),
-        Some(PathArg::Text(text)) => {
-            if text.starts_with('/') || text.contains(['\\', '?', '#']) {
-                return Err(
-                    "`path` is relative to the connection's address: no leading `/`, and no \
-                     `\\`, `?` or `#` (give `query` apart)"
-                        .to_string(),
-                );
-            }
-            text.split('/').map(str::to_string).collect()
-        }
-        Some(PathArg::Parts(parts)) => parts,
-    };
-    // A server may decode a part once more than it should, so a `..` inside one counts.
-    let climbs = |part: &str| part.split(['/', '\\']).any(|p| p == ".." || p == ".");
-    if parts.iter().any(|part| climbs(part)) {
+    let path = path.unwrap_or_default();
+    // The url parser drops a tab and a line's end, which would make `..` of `.<tab>.`.
+    if path.starts_with('/') || path.contains(['\\', '?', '#']) || path.contains(char::is_control) {
+        return Err(
+            "`path` is relative to the connection's address: no leading `/`, and no `\\`, `?`, \
+             `#` or control character (give `query` apart)"
+                .to_string(),
+        );
+    }
+    if path.split('/').any(|part| part == ".." || part == ".") {
         return Err("`path` holds a `.` or `..` part".to_string());
     }
     let mut url = connection.url.clone();
-    if parts.iter().any(|part| !part.is_empty()) {
+    if !path.is_empty() {
         url.path_segments_mut()
             .map_err(|()| "the connection's address has no path".to_string())?
             .pop_if_empty()
-            .extend(&parts);
+            .extend(path.split('/'));
     }
     for (key, value) in query {
         let values = match value {
@@ -220,11 +205,6 @@ mod tests {
                 "https://a.com/a%20b/%C3%BC%25",
             ),
             (
-                "https://a.com/v4",
-                json!({ "path": ["projects", "me/repo", "x?y#z"] }),
-                "https://a.com/v4/projects/me%2Frepo/x%3Fy%23z",
-            ),
-            (
                 "https://a.com",
                 json!({ "path": "s", "query": { "q": "a&b=c", "n": 2, "t": ["x", true] } }),
                 "https://a.com/s?q=a%26b%3Dc&n=2&t=x&t=true",
@@ -255,16 +235,14 @@ mod tests {
             "a\\..\\x",
             "x?key=1",
             "x#y",
+            // The url parser drops a tab or a line's end: `..` would be left.
+            "a/.\t./x",
+            "a/.\n",
+            "a\r/x",
         ] {
             assert!(
                 url("https://a.com/v1", json!({ "path": path })).is_err(),
                 "{path}"
-            );
-        }
-        for parts in [json!([".."]), json!(["a/../.."]), json!(["..\\x"])] {
-            assert!(
-                url("https://a.com/v1", json!({ "path": parts })).is_err(),
-                "{parts}"
             );
         }
         // Harmless as a part of the path, though it looks like a host.
@@ -327,14 +305,11 @@ mod tests {
                 "https://api.example.com", "https://api.example.com/", "https://a.com:8443/v1",
                 "https://a.com/v1/", "http://127.0.0.1:11434/a/b", "https://[2001:db8::1]/x",
             ]),
-            text in "[a-z@:/.%\\\\?#&= \\-\u{ff0f}\u{2025}0-9]{0,24}",
-            parts in prop::collection::vec("[a-z@:/.%\\\\?#2eEfF ]{0,8}", 0..4),
-            as_parts in any::<bool>(),
+            text in "[a-z@:/.%\\\\?#&= \t\r\n\\-\u{ff0f}\u{2025}0-9]{0,24}",
             query in "\\PC{0,12}",
         ) {
             let connection = connection(base, "");
-            let path = if as_parts { json!(parts) } else { json!(text) };
-            let args = json!({ "path": path, "query": { query.clone(): query } });
+            let args = json!({ "path": text, "query": { query.clone(): query } });
             if let Ok(prepared) = prepare(&connection, &args) {
                 prop_assert!(stays(&connection, &prepared.uri), "{}", prepared.uri);
                 // And as a server that reads it once more would.
@@ -343,6 +318,12 @@ mod tests {
                 prop_assert!(sent.path().starts_with(connection.url.path()), "{}", sent);
                 let decoded = sent.path().replace("%2F", "/").replace("%2E", ".").replace("%5C", "/");
                 prop_assert!(!decoded.split('/').any(|p| p == ".."), "{}", sent);
+                let under = |path: &str| path.trim_end_matches('/').matches('/').count();
+                prop_assert_eq!(
+                    under(sent.path()),
+                    under(&format!("{}/{}", connection.url.path().trim_end_matches('/'), text)),
+                    "a part was lost: {}", sent
+                );
             }
         }
     }

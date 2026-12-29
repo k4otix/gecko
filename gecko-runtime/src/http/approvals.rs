@@ -151,7 +151,8 @@ mod tests {
     #[test]
     fn an_approval_is_for_one_subject_and_the_last_one_counts() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("gecko");
+        // As `~/.config/gecko` for somebody who has no `~/.config` yet.
+        let dir = tmp.path().join("config/gecko");
         let a = subject("http:a");
         assert_eq!(Approvals::read(&dir).unwrap().review(&a), None);
         assert!(!dir.exists(), "a read makes nothing");

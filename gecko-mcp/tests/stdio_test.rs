@@ -885,14 +885,21 @@ async fn a_running_process_sees_a_new_connection_and_never_tells_its_key() {
     assert_eq!(requests.len(), 4, "{requests:?}");
     assert!(requests.iter().all(|r| r.contains(KEY)), "{requests:?}");
     let log = std::fs::read_to_string(&log).expect("the log");
-    assert!(log.contains("http.call"), "the calls are logged");
+    let call = log.lines().find(|line| line.contains("http.call"));
+    let call = call.expect("the calls are logged");
+    assert!(call.contains("\"concept_id\""), "with the playbook: {call}");
     assert!(log.contains("\"TRACE\""), "at the level that was asked for");
     for (place, text) in [
         ("log", log),
         ("answer", run.to_string()),
         ("page", shown.to_string()),
     ] {
-        assert!(!text.contains(KEY), "the key is in the {place}");
+        // A dump of what was sent comes in rows, none of which has the whole key.
+        let mut pieces = (0..=KEY.len() - 8).map(|at| &KEY[at..at + 8]);
+        assert!(
+            !pieces.any(|piece| text.contains(piece)),
+            "the key is in the {place}"
+        );
         let asked = place != "page" && text.contains("what-was-asked");
         assert!(!asked, "the request's address is in the {place}");
     }

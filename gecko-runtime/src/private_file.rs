@@ -16,7 +16,7 @@ pub enum PrivateFileError {
     Io(#[from] std::io::Error),
 }
 
-/// Checks a directory that holds private files, creating it `0o700` when missing: absolute,
+/// Checks a directory that holds private files, creating it and its parents `0o700` when missing: absolute,
 /// no `..`, not a symlink, a directory, owned by the effective user and writable by no one
 /// else. Each reason is a fixed phrase.
 pub fn check_private_dir(dir: &Path) -> Result<(), &'static str> {
@@ -30,18 +30,13 @@ pub fn check_private_dir(dir: &Path) -> Result<(), &'static str> {
         Ok(_) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => {
             let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt;
                 builder.mode(0o700);
             }
-            builder
-                .create(dir)
-                .or_else(|e| match e.kind() {
-                    ErrorKind::AlreadyExists => Ok(()),
-                    _ => Err(e),
-                })
-                .map_err(|_| "it cannot be created")?;
+            builder.create(dir).map_err(|_| "it cannot be created")?;
         }
         Err(_) => return Err("it cannot be read"),
     }

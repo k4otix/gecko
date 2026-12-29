@@ -1349,22 +1349,26 @@ struct Desk {
 impl Desk {
     fn new(name: &str) -> Desk {
         let dir = tempfile::tempdir().unwrap();
-        let source = gecko_runtime::ConnectionSource::Files {
-            config: dir.path().join("gecko.toml"),
-            dir: Ok(dir.path().join("own")),
-        };
         let db = GeckoRuntime::builder(GeckoConfig::default(), conn_opts())
-            .with_connections(source)
+            .with_connections(Self::files(&dir))
             .build()
             .database(name);
         Desk { dir, db }
     }
 
+    fn files(dir: &tempfile::TempDir) -> gecko_runtime::ConnectionSource {
+        gecko_runtime::ConnectionSource::Files {
+            config: dir.path().join("gecko.toml"),
+            dir: Ok(dir.path().join("own")),
+        }
+    }
+
     fn connect(&self, web: &Web, table: &str) {
-        let config = format!(
-            "[connection.web]\nurl = \"http://127.0.0.1:{}/v1\"\n{table}\n",
-            web.port
-        );
+        self.connect_to(web.port, table);
+    }
+
+    fn connect_to(&self, port: u16, table: &str) {
+        let config = format!("[connection.web]\nurl = \"http://127.0.0.1:{port}/v1\"\n{table}\n");
         std::fs::write(self.dir.path().join("gecko.toml"), config).unwrap();
     }
 
@@ -1503,7 +1507,52 @@ async fn a_connection_is_used_only_as_a_person_approved_it() {
     desk.turn(false, None).await.expect("turn off");
     sync(SCOPES, CALLS_WEB).await;
     assert_eq!(desk.permission().await.reason, Some(NotApproved));
+
+    // And *off* counts though the playbook no longer declares the connection.
+    desk.turn(true, Some(&first)).await.expect("turn on");
+    sync("scopes: [mem:recall]\n", CALLS_WEB).await;
+    let undeclared = desk.turn(false, None).await;
+    assert!(
+        matches!(&undeclared, Err(RuntimeError::InvalidInput { field, .. }) if field == "scope"),
+        "{undeclared:?}"
+    );
+    sync(SCOPES, CALLS_WEB).await;
+    assert_eq!(desk.permission().await.reason, Some(NotApproved));
     assert_eq!(web.requests().len(), 2, "one for each run that was allowed");
+}
+
+/// catches: a run that does not tell the address rule which ports are TypeDB's and the
+/// host's own: a playbook could write to the database behind gecko's back.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_connection_reaches_typedb_or_the_host_itself() {
+    let tmp = tempfile::tempdir().unwrap();
+    let name = unique("gecko_pb_http_own");
+    let _cleanup = Cleanup(name.clone());
+    let web = Web::start(200);
+    let mut desk = Desk::new(&name);
+    desk.db = GeckoRuntime::builder(GeckoConfig::default(), conn_opts())
+        .with_connections(Desk::files(&desk.dir))
+        .with_own_port(web.port)
+        .build()
+        .database(&name);
+    let bundle = write_bundle(
+        tmp.path(),
+        "rig",
+        &[("p", "scopes: [http:web]\n", CALLS_WEB)],
+    );
+    desk.db.sync_okf(&bundle).await.expect("sync");
+    let typedb = conn_opts().address.expect("TypeDB's address");
+    let typedb = typedb.rsplit_once(':').unwrap().1.parse().unwrap();
+    for port in [typedb, web.port] {
+        desk.connect_to(port, "");
+        let review = desk.permission().await.review.expect("a review");
+        desk.turn(true, Some(&review)).await.expect("turn on");
+        let run = desk.db.run_playbook("playbooks/p", agents()).await;
+        let output = run.expect("run").execution.output;
+        let error = output["error"].as_str().expect("an error");
+        assert!(error.contains("the port of TypeDB"), "{port}: {error}");
+    }
+    assert_eq!(web.requests().len(), 0);
 }
 
 /// catches: a model's answer written with a person's authority, which no agent can end; an

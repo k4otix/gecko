@@ -705,6 +705,7 @@ impl Database {
         } else {
             let run = HttpRun {
                 database: self.name.clone(),
+                concept_id: concept_id.to_string(),
                 connections,
                 own_ports: self.inner.own_ports(),
                 control: Arc::clone(cancel),

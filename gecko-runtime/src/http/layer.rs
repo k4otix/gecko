@@ -30,6 +30,7 @@ const CANCEL_POLL: Duration = Duration::from_millis(20);
 /// What one run may use of the network, fixed when it starts.
 pub(crate) struct HttpRun {
     pub(crate) database: String,
+    pub(crate) concept_id: String,
     /// The connections a person approved for this program, by name.
     pub(crate) connections: BTreeMap<String, Connection>,
     /// The ports of TypeDB and gecko-server on this computer.
@@ -82,6 +83,7 @@ pub(crate) fn http_layer(run: HttpRun, next: ExtensionCallback) -> ExtensionCall
         });
         info!(
             database = run.database,
+            concept_id = run.concept_id,
             actor = %run.ctx.actor,
             run_id = %run.ctx.run_id,
             connection = connection.name,
@@ -207,6 +209,7 @@ mod tests {
         let layer = http_layer(
             HttpRun {
                 database: "db".to_string(),
+                concept_id: "p".to_string(),
                 connections: BTreeMap::from([("c".to_string(), c)]),
                 own_ports: vec![],
                 control: Arc::clone(&control),

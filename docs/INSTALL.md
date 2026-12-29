@@ -171,9 +171,10 @@ x-api-key = "<key>"
 - **Each entry is an origin**: a scheme, a host and a port. A bare host such as
   `api.example.com` means `https` on port 443 only. Write `http://` or a port to name anything
   else. A key is sent only to its own origin.
-- **Permissions** (Unix): the file must give no access to group or others (mode `0600`, or
-  `0400`), and the directory must not be writable by group or others. Otherwise the file is
-  refused, and every connection to another computer is off. A connection to this computer still works, without its key.
+- **Permissions** (Unix): the file must be yours and give no access to group or others (mode
+  `0600`, or `0400`). Otherwise it is refused, and every connection to another computer is off;
+  one to this computer still works, without its key. The directory must be yours too, and not
+  writable by group or others. Otherwise every connection is off.
 - **Headers** in `credentials.toml` may not repeat a header that `gecko.toml` gives the same
   connection.
 
