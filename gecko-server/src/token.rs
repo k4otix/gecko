@@ -1,11 +1,14 @@
 //! The bearer token every `/api/v1` request presents, and where it comes from.
 
 use std::fmt::Write as _;
-use std::io::{ErrorKind, Read, Write};
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use gecko_runtime::RuntimeError;
 use gecko_runtime::policy::absolute_required;
+use gecko_runtime::private_file::{
+    PrivateFileError, check_private_dir, create_private_file, read_private_file,
+};
 use subtle::ConstantTimeEq;
 
 use crate::config::ServerConfig;
@@ -90,7 +93,7 @@ pub fn resolve_token(
         )
     })?;
     let dir = root.join("server");
-    check_server_dir(&dir).map_err(|why| {
+    check_private_dir(&dir).map_err(|why| {
         RuntimeError::config_message(
             Some(CACHE_FIELD),
             format!("the token directory `{}` is refused: {why}", dir.display()),
@@ -155,86 +158,7 @@ fn generate() -> Result<BearerToken, RuntimeError> {
     Ok(BearerToken(hex))
 }
 
-/// Checks the token directory by the rules the guest compile cache uses, creating
-/// it `0o700` when missing: absolute, no `..`, not a symlink, a directory, owned by
-/// the effective user and writable by no one else. Each reason is a fixed phrase.
-fn check_server_dir(dir: &Path) -> Result<(), &'static str> {
-    if !dir.is_absolute() {
-        return Err("the path is not absolute");
-    }
-    if dir.components().any(|c| c == Component::ParentDir) {
-        return Err("the path contains `..`");
-    }
-    match std::fs::symlink_metadata(dir) {
-        Ok(_) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            let mut builder = std::fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder
-                .create(dir)
-                .or_else(|e| match e.kind() {
-                    ErrorKind::AlreadyExists => Ok(()),
-                    _ => Err(e),
-                })
-                .map_err(|_| "it cannot be created")?;
-        }
-        Err(_) => return Err("it cannot be read"),
-    }
-    let meta = std::fs::symlink_metadata(dir).map_err(|_| "it cannot be read")?;
-    if meta.file_type().is_symlink() {
-        return Err("it is a symlink");
-    }
-    if !meta.is_dir() {
-        return Err("it is not a directory");
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.uid() != effective_uid() {
-            return Err("it is not owned by the effective user");
-        }
-        if meta.mode() & 0o022 != 0 {
-            return Err("it is writable by group or others");
-        }
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn effective_uid() -> u32 {
-    // SAFETY: `geteuid` takes no arguments, cannot fail, and touches no memory.
-    unsafe { libc::geteuid() }
-}
-
-/// Why a token file's metadata is refused: it must be a regular file, not a symlink,
-/// owned by the effective user and open to no one else.
-fn token_file_refusal(meta: &std::fs::Metadata) -> Option<&'static str> {
-    if meta.file_type().is_symlink() {
-        return Some("it is a symlink");
-    }
-    if !meta.is_file() {
-        return Some("it is not a regular file");
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.uid() != effective_uid() {
-            return Some("it is not owned by the effective user");
-        }
-        if meta.mode() & 0o077 != 0 {
-            return Some("it is readable or writable by group or others");
-        }
-    }
-    None
-}
-
-/// Reads the token in `path`, or `None` when no file is there. The file is checked
-/// before it is opened, opened without following a symlink, and checked again
-/// through the open handle.
+/// Reads the token in the private file `path`, or `None` when no file is there.
 fn read_private_token(path: &Path, field: &str) -> Result<Option<BearerToken>, RuntimeError> {
     let refused = |why: &str| {
         RuntimeError::config_message(
@@ -242,10 +166,12 @@ fn read_private_token(path: &Path, field: &str) -> Result<Option<BearerToken>, R
             format!("the token file `{}` is refused: {why}", path.display()),
         )
     };
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
+    let bytes = match read_private_file(path, MAX_TOKEN_FILE_LEN) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(None),
+        Err(PrivateFileError::Refused(why)) => return Err(refused(why)),
+        Err(PrivateFileError::TooLong) => return Err(refused("it is too long to hold a token")),
+        Err(PrivateFileError::Io(e)) => {
             return Err(RuntimeError::config(
                 Some(field),
                 &format!("the token file `{}` cannot be read", path.display()),
@@ -253,35 +179,6 @@ fn read_private_token(path: &Path, field: &str) -> Result<Option<BearerToken>, R
             ));
         }
     };
-    if let Some(why) = token_file_refusal(&meta) {
-        return Err(refused(why));
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let open_failed = |e: std::io::Error| {
-        RuntimeError::config(
-            Some(field),
-            &format!("the token file `{}` cannot be read", path.display()),
-            e,
-        )
-    };
-    let file = options.open(path).map_err(open_failed)?;
-    let meta = file.metadata().map_err(open_failed)?;
-    if let Some(why) = token_file_refusal(&meta) {
-        return Err(refused(why));
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_TOKEN_FILE_LEN + 1)
-        .read_to_end(&mut bytes)
-        .map_err(open_failed)?;
-    if bytes.len() as u64 > MAX_TOKEN_FILE_LEN {
-        return Err(refused("it is too long to hold a token"));
-    }
     let text = std::str::from_utf8(&bytes).map_err(|_| refused("it is not UTF-8 text"))?;
     checked_token(text).map(Some).map_err(refused)
 }
@@ -299,17 +196,7 @@ fn create_token_file(dir: &Path, file: &Path) -> Result<BearerToken, RuntimeErro
             e,
         )
     };
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let written = options.open(&temp).and_then(|mut f| {
-        f.write_all(token.0.as_bytes())?;
-        f.sync_all()
-    });
+    let written = create_private_file(&temp, token.0.as_bytes());
     let linked = written.and_then(|()| std::fs::hard_link(&temp, file));
     if let Err(e) = std::fs::remove_file(&temp)
         && e.kind() != ErrorKind::NotFound
@@ -444,7 +331,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("server");
-        check_server_dir(&dir).unwrap();
+        check_private_dir(&dir).unwrap();
         let file = dir.join("7429.token");
         let barrier = Arc::new(Barrier::new(2));
         let racers: Vec<_> = (0..2)
