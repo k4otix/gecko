@@ -846,7 +846,7 @@ mod tests {
             &detail(Some("# A")),
             json!({
                 "database": "db", "concept_id": "playbooks/a", "superseded_by": [],
-                "is_stale": false, "bundles": [], "scopes": [],
+                "is_stale": false, "bundles": [], "scopes": [], "permissions": [],
                 "body": "# A"
             }),
         );
@@ -854,7 +854,7 @@ mod tests {
             &detail(None),
             json!({
                 "database": "db", "concept_id": "playbooks/a", "superseded_by": [],
-                "is_stale": false, "bundles": [], "scopes": []
+                "is_stale": false, "bundles": [], "scopes": [], "permissions": []
             }),
         );
         let timed = |timeout| PlaybookDetail {
@@ -868,7 +868,7 @@ mod tests {
             &timed(PlaybookTimeout::Valid(500)),
             json!({
                 "database": "db", "concept_id": "playbooks/a", "superseded_by": [],
-                "is_stale": false, "bundles": [], "scopes": [],
+                "is_stale": false, "bundles": [], "scopes": [], "permissions": [],
                 "timeout_ms": 500
             }),
         );
@@ -876,7 +876,7 @@ mod tests {
             &timed(PlaybookTimeout::Invalid("bad".into())),
             json!({
                 "database": "db", "concept_id": "playbooks/a", "superseded_by": [],
-                "is_stale": false, "bundles": [], "scopes": [],
+                "is_stale": false, "bundles": [], "scopes": [], "permissions": [],
                 "timeout_error": "bad"
             }),
         );
