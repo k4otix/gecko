@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use gecko_engine::db::RouterGraphStore;
 use gecko_engine::okf::parser::parse_bundle;
 use gecko_engine::okf::types::OkfBundle;
 use gecko_engine::syncer::bundle::SyncResult;
@@ -15,8 +16,8 @@ use crate::error::RuntimeError;
 use crate::observer::{BundleKind, Observer, RuntimeEvent};
 use crate::ops::lifecycle::parse_error;
 #[cfg(feature = "cyber")]
-use crate::ops::sync_bundle_applied;
-use crate::ops::{blocking, sync_manifest};
+use crate::ops::sync_manifest;
+use crate::ops::{apply_all_schemas, blocking, documents, sync_bundle_applied};
 use crate::policy::CheckedDir;
 use crate::{Database, Extensions, GeckoRuntime, RuntimeInner};
 
@@ -178,14 +179,17 @@ impl Database {
     }
 
     /// Syncs a bundle [`GeckoRuntime::prepare_okf_sync`] parsed, ensuring the
-    /// schema first. The parser's warnings are reported before anything touches the
-    /// database. A bundle another runtime prepared is refused.
+    /// schema first. The loaded extensions type the documents they define before anything
+    /// touches the database, check them against the graph once the schema is applied, and
+    /// link them in the sync's transaction. The parser's warnings and the typing's are
+    /// reported before anything touches the database. A bundle another runtime prepared is
+    /// refused.
     pub async fn sync_prepared(
         &self,
         prepared: PreparedOkfSync,
     ) -> Result<SyncOkfOutcome, RuntimeError> {
         let PreparedOkfSync {
-            manifest,
+            mut manifest,
             extensions,
             origin,
         } = prepared;
@@ -205,14 +209,43 @@ impl Database {
             bundle_name: manifest.bundle_name.clone(),
             database: self.name.clone(),
         });
-        for warning in &manifest.warnings {
-            self.observer.event(RuntimeEvent::BundleWarning {
-                message: warning.clone(),
-            });
-        }
+        self.report_warnings(&manifest.warnings);
+        let typing = {
+            let extensions = Arc::clone(&extensions);
+            blocking("document typing", move || {
+                documents::type_documents(&mut manifest, &extensions).map(|w| (manifest, w))
+            })
+            .await?
+        };
+        let (mut manifest, typed) = typing?;
+        self.report_warnings(&typed);
+        manifest.warnings.extend(typed);
 
         let mut db = self.inner.router(&self.name);
-        let result = sync_manifest(&mut db, &extensions, &manifest, &[], None)
+        apply_all_schemas(&mut db, &extensions, None)
+            .await
+            .map_err(|e| {
+                self.inner
+                    .with_mode(e.context("Failed to ensure database schema"))
+            })?;
+
+        let graph = RouterGraphStore::from_handle(
+            db.graph_handle()
+                .await
+                .map_err(|e| self.inner.db_error(e, None))?,
+        );
+        let check = documents::check_documents(&manifest, &extensions, &graph)
+            .await
+            .map_err(|e| {
+                self.inner
+                    .graph_error(e, &self.name, "checking the bundle's documents")
+            })?;
+        self.report_warnings(&check.warnings);
+        documents::refuse(check.refusals)?;
+        manifest.warnings.extend(check.warnings);
+
+        let hooks = documents::DocumentHooks::of(&manifest, &extensions);
+        let result = sync_bundle_applied(&mut db, &manifest, &[], Some(&hooks))
             .await
             .map_err(|e| self.inner.with_mode(e))?;
         self.observer.event(RuntimeEvent::SyncCompleted {
@@ -225,6 +258,15 @@ impl Database {
             warnings: manifest.warnings,
             result,
         })
+    }
+
+    /// Tells the observer of each of a bundle's `warnings`.
+    fn report_warnings(&self, warnings: &[String]) {
+        for message in warnings {
+            self.observer.event(RuntimeEvent::BundleWarning {
+                message: message.clone(),
+            });
+        }
     }
 
     /// Converts the STIX 2.1 bundle at `bundle_path` and syncs it with its typed
@@ -314,7 +356,6 @@ impl Database {
     ) -> Result<SyncSensorsOutcome, RuntimeError> {
         let source = source.into();
         use cyber_gecko::sensors;
-        use gecko_engine::db::RouterGraphStore;
         use gecko_extension_api::GraphReader;
 
         let extensions = self.inner.extensions()?;

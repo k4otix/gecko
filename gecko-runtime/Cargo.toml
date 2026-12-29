@@ -32,6 +32,7 @@ schema = [
 logging = ["dep:tracing-subscriber"]
 
 [dependencies]
+async-trait = "0.1"
 gecko-engine = { path = "../core/gecko-engine" }
 gecko-extension-api = { path = "../core/gecko-extension-api" }
 gecko-ledger = { path = "../core/gecko-ledger" }
@@ -64,6 +65,5 @@ zip = { version = "9", default-features = false, features = ["deflate"], optiona
 libc = "0.2"
 
 [dev-dependencies]
-async-trait = "0.1"
 tempfile = "3.27.0"
 proptest.workspace = true

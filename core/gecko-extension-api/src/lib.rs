@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 pub mod belief_edge;
 pub mod bitemporal;
 pub mod clock;
+pub mod document;
 pub mod epistemic;
 pub mod error;
 pub mod graph;
@@ -48,6 +49,7 @@ pub mod visibility;
 pub use belief_edge::{AttrDecl, AttrValueType, BeliefEdge, BeliefEdgeDecl, EdgeScope, RoleDecl};
 pub use bitemporal::{BitemporalPoint, ClaimsBasis};
 pub use clock::{FixedClock, StepClock, SystemClock, WriteClock};
+pub use document::{DocumentCheck, TypedDocument};
 pub use epistemic::{Chunk, DerivationMethod};
 pub use error::{EndedBelief, EndedState, EpistemicError, MissingIds};
 pub use graph::{
@@ -92,6 +94,7 @@ pub type ExtensionCallback = std::sync::Arc<
 /// If a feature feels like it belongs in the core but requires knowledge of
 /// an IP address, an asset, or a SIEM, the interface is abstracted here,
 /// and the logic is implemented in the extension.
+#[async_trait::async_trait]
 pub trait GeckoExtension: Send + Sync {
     /// Extension name (e.g., "cyber-gecko").
     fn name(&self) -> &str;
@@ -127,6 +130,35 @@ pub trait GeckoExtension: Send + Sync {
         _args: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         Err(format!("Import '{name}' not implemented"))
+    }
+
+    /// The type this extension gives an OKF document, or `None` when it is not one of its
+    /// own. Called for each file before the database is touched, so it judges the file
+    /// alone. An `Err` refuses the bundle; it says what is wrong with the file, whose name
+    /// the host adds.
+    fn document_type(&self, _doc: &okf::OkfConcept) -> Result<Option<TypedDocument>, String> {
+        Ok(None)
+    }
+
+    /// Checks the bundle's documents against the graph, before the sync's transaction and
+    /// after the schemas are applied. It reads only.
+    ///
+    /// `graph` is as it was before this sync: it lacks a document the bundle adds, holds
+    /// one under the type it had, and still holds one whose file is gone. So an id is
+    /// looked up in `bundle` first, and in the graph only when the bundle does not have it.
+    async fn check_documents(
+        &self,
+        _bundle: &okf::OkfBundle,
+        _graph: &dyn GraphReader,
+    ) -> Result<DocumentCheck, EpistemicError> {
+        Ok(DocumentCheck::default())
+    }
+
+    /// The hook that writes the relations the bundle's documents need, in the sync's
+    /// transaction, or `None` when they need none. It runs at every sync, for unchanged
+    /// files too, and tolerates a node that vanished since [`Self::check_documents`].
+    fn document_hook(&self, _bundle: &okf::OkfBundle) -> Option<Box<dyn SyncHook>> {
+        None
     }
 
     /// A few typed facts about one call of `function` that a playbook made and the host

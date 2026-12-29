@@ -29,6 +29,7 @@ constructor the Assembler can register:
 | `host_imports()` | Declares the callable host functions (`HostImportDef { name, description }`). |
 | `call_import(name, args)` | **Synchronous** dispatch for host imports that need nothing but their arguments. |
 | `observation_summary(function, result)` | Optional: a few typed facts about a call, stored with its observation. Whoever can see a belief citing the call reads them, so keep out anything raw or secret; the host drops a summary over 4 KiB. |
+| `document_type(doc)`, `check_documents(bundle, graph)`, `document_hook(bundle)` | Optional: the extension's own types of OKF document. See [Document types](#document-types). |
 
 Register it in the Assembler (`build_extensions` in `gecko-runtime/src/config.rs`), and
 build the extension only inside the CLI arms that use it — a typo in
@@ -93,6 +94,27 @@ an extension's schema declares. That writer carries the run's write policy: in a
 server starts, as in any run that is not a person's own, a belief names no method and
 an `end` of a belief above `tool-derived` is refused with an `EntrenchmentViolation`
 before anything is written, so a layer reports it to the playbook as the call's error.
+
+## Document types
+
+An extension can give an OKF file a type of its own, by the file's `type`. `gecko sync` and
+every other OKF sync call three methods, in this order:
+
+1. **`document_type(doc)`**, for each file, before the database is touched. `None` leaves the
+   file a plain `concept`. A `TypedDocument` names the `concept` subtype it is stored as and
+   its typed attributes, and nothing else of the file can be changed. An `Err` says what is
+   wrong with the file.
+2. The schemas are applied, and then **`check_documents(bundle, graph)`** reads the graph and
+   returns refusals and warnings, each naming its file. The graph is as it was before this
+   sync: look an id up in the bundle first.
+3. **`document_hook(bundle)`** returns a `SyncHook` whose writes join the sync's
+   transaction. It runs at every sync, for unchanged files too, so it is the place to
+   reconcile the relations of the bundle's documents.
+
+Each step reports every problem it finds in one `INVALID_INPUT`, and nothing is written. The
+host adds the file's name to what `document_type` says. A document that two loaded extensions
+claim is refused. A file typed while an extension was loaded becomes a plain `concept` at the
+next sync without it, and typed again at the next one with it.
 
 ## The schema fragment
 
