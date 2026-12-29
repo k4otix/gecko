@@ -9,7 +9,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use common::*;
-use gecko_extension_api::{Embedder, EpistemicError};
 use gecko_runtime::{
     AssertOpts, AssertOutcome, Audience, BeliefDraft, BeliefListOpts, BeliefState, CallOutcome,
     CandidateResult, CheckExit, CheckReport, Database, EndOpts, ErrorCode, GeckoConfig,
@@ -159,27 +158,6 @@ async fn withdrawing_a_replacement_ends_the_successor() {
         (ErrorCode::InvalidInput, Some("id"))
     );
     assert_eq!(env.details.unwrap()["edge_id"], gone.edge_id.as_str());
-}
-
-/// The stub, taken at its word: the same text is as similar as can be to itself.
-struct Meaning(StubEmbedder);
-
-impl Embedder for Meaning {
-    fn model_id(&self) -> &str {
-        "meaning"
-    }
-
-    fn dim(&self) -> usize {
-        self.0.dim()
-    }
-
-    fn embed_query(&self, text: &str) -> Result<Vec<f32>, EpistemicError> {
-        self.0.embed_query(text)
-    }
-
-    fn embed_document(&self, text: &str) -> Result<Vec<f32>, EpistemicError> {
-        self.0.embed_document(text)
-    }
 }
 
 /// catches: a near duplicate written silently, or reported without the belief it repeats.
