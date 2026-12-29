@@ -193,6 +193,8 @@ and `evidence`.
 The approval turns off again when any of those changes, when a person turns it off, or when the
 approvals file cannot be read.
 
+- **A run as human** (`gecko run --as-human`, or **Run as human** in GECKO Studio) uses no
+  connection, even one that is on.
 - **Approvals** are kept in `approvals.json` in the config directory, on this computer. They are
   kept per TypeDB server and per database. Every host that should see one approval (`gecko`,
   `gecko-mcp`, `gecko-server`) must reach the same TypeDB address and use the same config

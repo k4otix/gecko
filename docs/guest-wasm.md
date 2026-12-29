@@ -73,7 +73,8 @@ granted by a scope of its host name:
 `http` calls a connection that the owner named in `gecko.toml` (see the connections
 section of [INSTALL.md](INSTALL.md)). Each function is a host call to the extension `http`,
 granted by the scope `http:<connection>`. The playbook declares that scope in its
-frontmatter, and a person must turn it on for the playbook; otherwise the call is refused.
+frontmatter, and a person must turn it on for the playbook; otherwise the call is refused. It
+is always refused in a run with a human's authority.
 
 | Guest | Returns |
 |---|---|

@@ -50,6 +50,9 @@ pub(crate) enum Off {
     TurnedOff,
     /// It is a connection, and may not be used.
     Network(PermissionReason),
+    /// It is a connection, and the run has a person's authority: an answer nobody has read
+    /// would be written as what that person says, which no agent can end.
+    AsHuman,
 }
 
 impl Off {
@@ -58,6 +61,9 @@ impl Off {
         match self {
             Off::TurnedOff => format!("scope '{scope}' is turned off for this playbook"),
             Off::Network(reason) => reason.refusal(scope),
+            Off::AsHuman => format!(
+                "scope '{scope}' is off for this run: a playbook run as human uses no connection"
+            ),
         }
     }
 }
@@ -283,7 +289,7 @@ impl Database {
                     description: descriptions.get(state.scope).cloned(),
                     reason: match state.off {
                         Some(Off::Network(reason)) => Some(reason),
-                        Some(Off::TurnedOff) | None => None,
+                        Some(Off::TurnedOff | Off::AsHuman) | None => None,
                     },
                     connection: connection.map(ConnectionInfo::from),
                     review,

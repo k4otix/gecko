@@ -1383,9 +1383,13 @@ impl Desk {
 
     /// Runs the playbook; the status its call got, or what it was refused with.
     async fn call(&self) -> Result<u64, String> {
+        self.call_as(agents()).await
+    }
+
+    async fn call_as(&self, opts: gecko_runtime::RunOpts) -> Result<u64, String> {
         let run = self
             .db
-            .run_playbook("playbooks/p", agents())
+            .run_playbook("playbooks/p", opts)
             .await
             .expect("run");
         assert!(run.execution.success(), "{run:?}");
@@ -1500,6 +1504,37 @@ async fn a_connection_is_used_only_as_a_person_approved_it() {
     sync(SCOPES, CALLS_WEB).await;
     assert_eq!(desk.permission().await.reason, Some(NotApproved));
     assert_eq!(web.requests().len(), 2, "one for each run that was allowed");
+}
+
+/// catches: a model's answer written with a person's authority, which no agent can end; an
+/// approval lost, or runs as an agent refused, because of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_with_a_persons_authority_uses_no_connection() {
+    use gecko_runtime::RunOpts;
+    let tmp = tempfile::tempdir().unwrap();
+    let name = unique("gecko_pb_http_human");
+    let _cleanup = Cleanup(name.clone());
+    let web = Web::start(200);
+    let desk = Desk::new(&name);
+    desk.connect(&web, "");
+    let bundle = write_bundle(
+        tmp.path(),
+        "rig",
+        &[("p", "scopes: [http:web]\n", CALLS_WEB)],
+    );
+    desk.db.sync_okf(&bundle).await.expect("sync");
+    let review = desk.permission().await.review.expect("a review");
+    desk.turn(true, Some(&review)).await.expect("turn on");
+
+    for human in [RunOpts::cli(true), RunOpts::http(true)] {
+        let refusal = desk.call_as(human).await.unwrap_err();
+        assert!(refusal.contains("run as human"), "{refusal}");
+    }
+    assert_eq!(web.requests().len(), 0);
+    assert!(desk.permission().await.allowed);
+    for agent in [RunOpts::cli(false), RunOpts::http(false), RunOpts::mcp()] {
+        assert_eq!(desk.call_as(agent).await, Ok(200));
+    }
 }
 
 /// catches: a guess of a model, a redirect or an error page that becomes a tool's fact, by

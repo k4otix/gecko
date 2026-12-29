@@ -34,6 +34,9 @@ Short, load-bearing caveats, so that nothing is taken as doing more than it does
   run on Unix only. On Windows the credentials and approvals files are used if they are regular
   files, and the config directory if it is a directory and not a symlink, whoever else can read
   or write them.
+- **A run as human uses no connection** (`gecko run --as-human`, `"as_human": true` over HTTP),
+  approved or not: an answer that nobody has read would be written with that person's authority.
+  Run the playbook without it, and promote what you agree with.
 - **An approval is per computer.** `approvals.json` is in this computer's config directory, not
   in the database. A person must approve a connection on each computer where its playbook runs.
 

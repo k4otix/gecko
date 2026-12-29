@@ -22,7 +22,7 @@ use crate::http::layer::{HttpRun, http_layer};
 use crate::observer::{Observer, RuntimeEvent};
 use crate::ops::build_host_bridge;
 use crate::ops::knowledge::{datetime, optional_str};
-use crate::ops::permissions::{decide, revoked_scopes};
+use crate::ops::permissions::{Off, decide, revoked_scopes};
 use crate::ops::playbooks::{PlaybookLifecycle, check_retired, first_program, sorted_list};
 use crate::{Database, RuntimeInner};
 use gecko_engine::sandbox::{LogSink, RunControl};
@@ -260,7 +260,8 @@ pub struct RunOutcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<PlaybookLifecycle>,
     /// The scopes the playbook declares that were off when the run started, turned off by a
-    /// person or, for a connection, not turned on for this program, by scope. Its calls to them were refused.
+    /// person or, for a connection, not turned on for this program or not for a run with a
+    /// person's authority, by scope. Its calls to them were refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revoked_scopes: Vec<String>,
 }
@@ -674,7 +675,9 @@ impl Database {
         let mut connections = BTreeMap::new();
         for state in decide(&program, &off, &network) {
             let scope = state.scope.to_string();
-            match (state.off, state.connection) {
+            let as_human = opts.class == ActorClass::Human && state.connection.is_some();
+            let off = state.off.or(as_human.then_some(Off::AsHuman));
+            match (off, state.connection) {
                 (Some(off), _) => refused.push(RefusedScope {
                     refusal: off.refusal(&scope),
                     scope,

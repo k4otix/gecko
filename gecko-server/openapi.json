@@ -8083,7 +8083,7 @@
             ]
           },
           "as_human": {
-            "description": "Gives the playbook's memory writes the caller's authority as a person. False when\nabsent: they are then an agent's, which cannot name a method, or end a belief\nabove `tool-derived`.",
+            "description": "Gives the playbook's memory writes the caller's authority as a person. False when\nabsent: they are then an agent's, which cannot name a method, or end a belief\nabove `tool-derived`. A run with that authority uses no connection, `http:<name>`.",
             "type": "boolean"
           }
         },
@@ -8436,7 +8436,7 @@
             "description": "The playbook's OKF lifecycle, when it is not stable, is replaced, or is stale.\nThe run is never refused for it."
           },
           "revoked_scopes": {
-            "description": "The scopes the playbook declares that were off when the run started, turned off by a\nperson or, for a connection, not turned on for this program, by scope. Its calls to them were refused.",
+            "description": "The scopes the playbook declares that were off when the run started, turned off by a\nperson or, for a connection, not turned on for this program or not for a run with a\nperson's authority, by scope. Its calls to them were refused.",
             "items": {
               "type": "string"
             },

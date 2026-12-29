@@ -169,7 +169,8 @@ enum Commands {
         #[arg(long)]
         args: Option<String>,
         /// Run it with your own authority: what it asserts is yours, and it may end what a
-        /// person stated. Without this a playbook runs as an agent, whoever starts it.
+        /// person stated. It then uses no connection of the network. Without this a playbook
+        /// runs as an agent, whoever starts it.
         #[arg(long)]
         as_human: bool,
     },
