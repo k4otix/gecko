@@ -496,3 +496,21 @@ async fn a_playbook_reads_procedures() {
     let refused = value["refused"].as_str().expect("refused");
     assert!(refused.contains("techniqe"), "{refused}");
 }
+
+/// catches: a sample that breaks its own rules, or ids that collide with the detections'.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sample_procedures_sync_beside_the_sample_detections() {
+    let (db, _cleanup) = seeded("gecko_procedures_samples", &walkthrough::bundle()).await;
+    for bundle in ["sample-bundle", "sample-procedures"] {
+        let path = repo("extensions/cyber-gecko").join(bundle);
+        let outcome = db.sync_okf(&path).await.expect(bundle);
+        assert_eq!(outcome.warnings, Vec::<String>::new(), "{bundle}");
+    }
+    assert_eq!(
+        ids(&listed(&db, Some("T1053.005")).await),
+        [
+            "procedures/register_scheduled_task",
+            "procedures/schtasks_create"
+        ]
+    );
+}
