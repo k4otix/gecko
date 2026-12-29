@@ -13,7 +13,7 @@ use gecko_runtime::{
     DetectionOutcome, DetectionVerdict, DetectionsOutcome, DispositionOpts, DispositionOutcome,
     KebabAudience, KebabMethod, MatrixOpts, MatrixOutcome, Method, NavigatorLayer,
     NeighborhoodOpts, NeighborhoodOutcome, PrecisionOpts, PrecisionOutcome, PrecisionWindow,
-    ProceduresOutcome, PromoteClaimOpts, PromoteClaimOutcome, ProvenanceSource,
+    ProceduresOpts, ProceduresOutcome, PromoteClaimOpts, PromoteClaimOutcome, ProvenanceSource,
     ReviseDispositionOpts, ReviseDispositionOutcome, SensorsOutcome, SourceRecommendationOutcome,
     StixCatalogOpts, StixCatalogOutcome, TelemetryMapOpts, TelemetryMapOutcome, kebab,
 };
@@ -137,11 +137,26 @@ impl From<TelemetryMapQuery> for TelemetryMapOpts {
     }
 }
 
-/// The technique whose procedures are read, or every procedure when none is named.
+/// The technique whose procedures are read, or every procedure when none is named, and the
+/// point the claims on them are read at.
 #[derive(Deserialize, JsonSchema)]
 pub struct ProceduresQuery {
     /// An ATT&CK id, live or retired: every procedure when absent, and a parent's id does not select its sub-techniques' procedures.
     pub technique: Option<String>,
+    /// Reads the claims holding at this world time; the procedures are always as currently synced.
+    pub as_of: Option<DateTime<Utc>>,
+    /// Reads them as recorded at this time; alone, also the world time.
+    pub known_at: Option<DateTime<Utc>>,
+}
+
+impl From<ProceduresQuery> for ProceduresOpts {
+    fn from(q: ProceduresQuery) -> Self {
+        ProceduresOpts {
+            technique: q.technique,
+            as_of: q.as_of,
+            known_at: q.known_at,
+        }
+    }
 }
 
 /// What the STIX catalog lists: the filters, the page size and the page to resume at.
@@ -252,6 +267,8 @@ pub struct ClaimBody {
     pub logic_id: String,
     /// The ATT&CK id of the technique it detects.
     pub technique_id: String,
+    /// The concept id of the procedure the detection sees the technique through; without it, the claim does not say which way of performing the technique it covers.
+    pub procedure_id: Option<String>,
     /// How the claim was established.
     #[serde(with = "kebab")]
     #[schemars(with = "KebabMethod")]
@@ -294,6 +311,8 @@ pub struct DispositionBody {
 pub struct PromoteClaimBody {
     /// The current claim to replace.
     pub belief_id: String,
+    /// Adds a procedure to a claim that names none, which narrows it. Naming the one it has says that the claim was checked against the present definition; another one is refused.
+    pub procedure_id: Option<String>,
     /// How the revised claim was established.
     #[serde(with = "kebab")]
     #[schemars(with = "KebabMethod")]
@@ -390,7 +409,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         "/api/v1/db/{db}/cyber/procedures",
         Op {
             id: "cyberProcedures",
-            summary: "The procedures the team has written down, each an observable way to perform an ATT&CK technique, or those of one technique",
+            summary: "The procedures the team has written down, each an observable way to perform an ATT&CK technique, or those of one technique, with the claims on them at a point in time",
             tag: TAG,
             errors: &JUDGED_READ_ERRORS,
         },
@@ -575,10 +594,10 @@ async fn sensors(_: CyberEnabled, PlainDb(db): PlainDb) -> ApiResult<SensorsOutc
 
 async fn procedures(
     _: CyberEnabled,
-    PlainDb(db): PlainDb,
+    ReadDb { db, .. }: ReadDb,
     ApiQuery(q): ApiQuery<ProceduresQuery>,
 ) -> ApiResult<ProceduresOutcome> {
-    Ok(ApiJson(db.cyber_procedures(q.technique).await?))
+    Ok(ApiJson(db.cyber_procedures(q.into()).await?))
 }
 
 async fn matrix(
@@ -675,6 +694,7 @@ async fn claim(
     let opts = ClaimOpts {
         logic_id: body.logic_id,
         technique_id: body.technique_id,
+        procedure_id: body.procedure_id,
         method: Some(body.method),
         confidence: body.confidence,
         evidence: body.evidence,
@@ -713,6 +733,7 @@ async fn promote_claim(
     let guard = hold(&state, &db)?;
     let opts = PromoteClaimOpts {
         belief_id: body.belief_id,
+        procedure_id: body.procedure_id,
         method: Some(body.method),
         confidence: body.confidence,
         evidence: body.evidence,

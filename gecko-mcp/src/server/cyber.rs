@@ -3,7 +3,7 @@
 
 use gecko_runtime::{
     Audience, ClaimOpts, DetectionVerdict, DispositionOpts, MAX_WINDOW_SECONDS, PrecisionOpts,
-    PrecisionWindow, PromoteClaimOpts, ReviseDispositionOpts, RuntimeError,
+    PrecisionWindow, ProceduresOpts, PromoteClaimOpts, ReviseDispositionOpts, RuntimeError,
 };
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::handler::server::wrapper::Parameters;
@@ -13,7 +13,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{GeckoMcp, mcp_visibility, parse_input};
-use crate::result::{err_result, listed_result, ok_result};
+use crate::result::{err_result, listed_result, ok_result, written_result};
 
 /// The lists `cyber_coverage_gaps` cuts to the result limit, main list first.
 const COVERAGE_LISTS: [&str; 2] = ["undetected_techniques", "by_tactic"];
@@ -22,7 +22,7 @@ const BLINDED_LISTS: [&str; 2] = ["blinded_detections", "stale_sensor_components
 /// The lists `cyber_recommend_sources` cuts to the result limit, main list first.
 const RECOMMENDATION_LISTS: [&str; 2] = ["steps", "unfixable"];
 /// The lists `cyber_procedures` cuts to the result limit, main list first.
-const PROCEDURE_LISTS: [&str; 1] = ["procedures"];
+const PROCEDURE_LISTS: [&str; 2] = ["procedures", "unspecified_claims"];
 
 /// The arguments of the cyber reports that take none.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -37,6 +37,10 @@ pub(crate) struct CyberClaimInput {
     pub(crate) logic_id: String,
     /// The ATT&CK id of the technique it detects (e.g. `T1059.001`).
     pub(crate) technique_id: String,
+    /// The procedure it detects the technique through, a concept id from `cyber_procedures`;
+    /// leave it out when the rule is not tied to one.
+    #[serde(default)]
+    pub(crate) procedure_id: Option<String>,
     /// How sure, in [0, 1]; below 1 unless the evidence cites a successful call.
     pub(crate) confidence: f64,
     /// Memory ids the claim is derived from, each named once. Ids recalled earlier in this
@@ -79,6 +83,10 @@ fn visibility(raw: Option<String>) -> Result<Audience, RuntimeError> {
 pub(crate) struct CyberPromoteClaimInput {
     /// The current detection claim to replace.
     pub(crate) belief_id: String,
+    /// Adds a procedure to a claim that has none, which narrows it. Naming the one it has
+    /// says that you checked the claim against the present definition. Another one is refused.
+    #[serde(default)]
+    pub(crate) procedure_id: Option<String>,
     /// How sure, in [0, 1]; below 1 unless the evidence cites a successful call.
     pub(crate) confidence: f64,
     /// Memory ids the revised claim is derived from, each named once.
@@ -133,6 +141,13 @@ pub(crate) struct CyberProceduresInput {
     /// procedure when absent. A parent's id does not select its sub-techniques'.
     #[serde(default)]
     pub(crate) technique: Option<String>,
+    /// RFC 3339: reads the claims holding at this world time; the procedures are always as
+    /// currently synced.
+    #[serde(default)]
+    pub(crate) as_of: Option<String>,
+    /// RFC 3339: reads them as recorded at this time; alone, also the world time.
+    #[serde(default)]
+    pub(crate) known_at: Option<String>,
 }
 
 /// The verdict an agent names, refused by name when unknown.
@@ -256,8 +271,9 @@ impl GeckoMcp {
 
     /// Lists the procedures the team has written down: each is one observable way to
     /// perform an ATT&CK technique, with the platforms it runs on and the log sources
-    /// that can show it. With `technique`, only that technique's, and `other_ways` is
-    /// `unknown`: the list is never every way to perform it.
+    /// that can show it, with the detection claims on it that you may see. With
+    /// `technique`, only that technique's, with `unspecified_claims`, the claims that name
+    /// no procedure, and `other_ways` is `unknown`: the list is never every way to perform it.
     #[tool(
         input_schema = schema_for_type::<CyberProceduresInput>(),
         annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
@@ -270,7 +286,18 @@ impl GeckoMcp {
             Ok(input) => input,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
-        Ok(match self.db.cyber_procedures(input.technique).await {
+        let parsed = super::rfc3339("as_of", input.as_of)
+            .and_then(|as_of| Ok((as_of, super::rfc3339("known_at", input.known_at)?)));
+        let (as_of, known_at) = match parsed {
+            Ok(parsed) => parsed,
+            Err(e) => return Ok(err_result(&e, vec![])),
+        };
+        let opts = ProceduresOpts {
+            technique: input.technique,
+            as_of,
+            known_at,
+        };
+        Ok(match self.db.cyber_procedures(opts).await {
             Ok(outcome) => report(&outcome, &PROCEDURE_LISTS),
             Err(e) => err_result(&e, vec![]),
         })
@@ -278,7 +305,8 @@ impl GeckoMcp {
 
     /// Records that a detection logic detects an ATT&CK technique, as a belief in
     /// this session's run. A technique ATT&CK has retired is refused, naming its
-    /// replacement.
+    /// replacement. A claim without a procedure does not say which ways of performing
+    /// the technique the rule sees.
     #[tool(
         input_schema = schema_for_type::<CyberClaimInput>(),
         annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = false)
@@ -298,6 +326,7 @@ impl GeckoMcp {
         let opts = ClaimOpts {
             logic_id: input.logic_id,
             technique_id: input.technique_id,
+            procedure_id: input.procedure_id,
             method: None,
             confidence: input.confidence,
             evidence: input.evidence.unwrap_or_default(),
@@ -346,7 +375,8 @@ impl GeckoMcp {
 
     /// Replaces a detection claim by a revised one in one write, keeping its
     /// lineage, the assumptions you can see and what depends on it; `end` with a
-    /// successor refuses a claim. The replacement cannot be withdrawn.
+    /// successor refuses a claim. The replacement cannot be withdrawn. When an added
+    /// procedure narrows the claim, `undermined` lists what rested on the old one.
     #[tool(
         input_schema = schema_for_type::<CyberPromoteClaimInput>(),
         annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = false)
@@ -365,6 +395,7 @@ impl GeckoMcp {
         };
         let opts = PromoteClaimOpts {
             belief_id: input.belief_id,
+            procedure_id: input.procedure_id,
             method: None,
             confidence: input.confidence,
             evidence: input.evidence.unwrap_or_default(),
@@ -373,7 +404,7 @@ impl GeckoMcp {
             source: super::tool("cyber_promote_claim"),
         };
         Ok(match self.session.promote_claim(opts).await {
-            Ok(outcome) => ok_result(&outcome),
+            Ok(outcome) => written_result(&outcome),
             Err(e) => err_result(&e, vec![]),
         })
     }

@@ -189,6 +189,7 @@ pub fn hand_graph() -> graph::GenGraph {
                 writer: i % 2,
                 logic: i % 2,
                 technique: i % 2,
+                procedure: None,
                 visibility: [A::Private, A::Team, A::Team][i % 3],
                 state,
             })

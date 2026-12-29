@@ -256,6 +256,57 @@ pub struct UnderminedBeliefs {
     pub more: bool,
 }
 
+/// A belief that a write left without intact support.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct UndermineRef {
+    pub id: String,
+    /// What became of its support.
+    #[serde(with = "crate::kebab")]
+    #[cfg_attr(feature = "schema", schemars(with = "crate::kebab::KebabUndermined"))]
+    pub undermined: Undermined,
+}
+
+/// What a committed write undermined. It is read after the commit, so a failure of that
+/// read is told here and never as a failure of the write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct UnderminedList {
+    /// The visible beliefs that directly cite or assume what ended; `null` when they could
+    /// not be read.
+    pub undermined: Option<Vec<UndermineRef>>,
+    /// Whether there are more than the ones listed.
+    pub undermined_more: bool,
+    /// Why they could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undermined_error: Option<String>,
+}
+
+impl From<std::result::Result<UnderminedBeliefs, String>> for UnderminedList {
+    fn from(read: std::result::Result<UnderminedBeliefs, String>) -> Self {
+        match read {
+            Ok(UnderminedBeliefs { beliefs, more }) => Self {
+                undermined: Some(
+                    beliefs
+                        .into_iter()
+                        .map(|(id, undermined)| UndermineRef {
+                            id: id.0,
+                            undermined,
+                        })
+                        .collect(),
+                ),
+                undermined_more: more,
+                undermined_error: None,
+            },
+            Err(error) => Self {
+                undermined: None,
+                undermined_more: false,
+                undermined_error: Some(error),
+            },
+        }
+    }
+}
+
 /// What [`LedgerWriter::end`] wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ended {

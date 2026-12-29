@@ -18,28 +18,28 @@ use gecko_runtime::{
     BeliefListOutcome, BeliefListRow, BeliefPage, BeliefRow, BeliefState, BlastDependent,
     BlastPreviewView, BlastRadiusPreview, BlastTarget, BlindAnalytic, Blinded, BlindedDetection,
     BlindedOutcome, BundleInfo, BundleKind, BundleListOutcome, BundleStatus, CallOutcome,
-    CandidateResult, CheckOutcome, Citation, CitationTarget, CitedMessage, ClaimOutcome, ClaimRef,
-    ClaimReply, ConceptDetail, ConceptLink, ConceptListOutcome, ConceptRow, ConceptValue,
-    ConnectionInfo, ContestOutcome, ContradictionView, CoverageGaps, CoverageGapsOutcome,
-    DatabasesOutcome, DerivationEdge, DetectionVerdict, DispositionOutcome, DispositionReply,
-    DomainEdge, DomainEdgePlayer, DownReport, DownStatus, DropOutcome, EndOutcome, EndedSuccessor,
-    EndingView, ErrorCode, ErrorEnvelope, ExecutionFailure, ExecutionOutcome, FailureKind,
-    HttpMethod, IngestOutcome, IntervalView, LinkedBelief, LogSourceToAdd, Method,
-    MissingLogSource, ModelFetchOutcome, ModelFetchStatus, NearDuplicateRow, NodeKind,
-    ObservationDetail, ObservationListOutcome, ObservationPage, ObservationSummary,
-    ObservationView, ObserveOutcome, Origin, OriginLink, PermissionReason, PlaybookDetail,
-    PlaybookLifecycle, PlaybookListOutcome, PlaybookPermission, PlaybookPermissions,
-    PlaybookSummary, PlaybookTimeout, Precision, PrecisionOutcome, PromoteClaimOutcome,
-    PromoteClaimReply, ProvNode, ProvenanceOutcome, ProvenanceView, QueryOutcome, QueryPayload,
-    RecallChunk, RecallOutcome, RecallRanking, RelatedBelief, Replaced, ReplacedView, RestsOnEdge,
-    RestsOnOutcome, RetiredTechnique, RetractionView, RetrievalView, ReviseDispositionOutcome,
-    ReviseDispositionReply, RunOutcome, RuntimeError, RuntimeEventView, SchemaInitOutcome,
-    SchemaOutcome, SensorRow, Sensors, SensorsOutcome, SimilarBelief, SourceRecommendation,
-    SourceRecommendationOutcome, SourceStep, StaleComponent, StatusOutcome, SubTechniqueCount,
-    SurfacedView, SyncOkfOutcome, SyncResult, SyncSensorsOutcome, SyncStixOutcome, TacticCoverage,
-    Tier, TypeCategory, UndermineRef, Undermined, UnderminedList, UndetectedTechnique,
-    UnfixableClaim, UnfixableReason, UpReport, UpStatus, Verification, Watermark, WithdrawOutcome,
-    WithdrawnKind,
+    CandidateResult, CheckOutcome, Citation, CitationTarget, CitedMessage, ClaimOutcome,
+    ClaimProcedure, ClaimRef, ClaimReply, ConceptDetail, ConceptLink, ConceptListOutcome,
+    ConceptRow, ConceptValue, ConnectionInfo, ContestOutcome, ContradictionView, CoverageGaps,
+    CoverageGapsOutcome, DatabasesOutcome, DerivationEdge, DetectionVerdict, DispositionOutcome,
+    DispositionReply, DomainEdge, DomainEdgePlayer, DownReport, DownStatus, DropOutcome,
+    EndOutcome, EndedSuccessor, EndingView, ErrorCode, ErrorEnvelope, ExecutionFailure,
+    ExecutionOutcome, FailureKind, HttpMethod, IngestOutcome, IntervalView, LinkedBelief,
+    LogSourceToAdd, Method, MissingLogSource, ModelFetchOutcome, ModelFetchStatus,
+    NearDuplicateRow, NodeKind, ObservationDetail, ObservationListOutcome, ObservationPage,
+    ObservationSummary, ObservationView, ObserveOutcome, Origin, OriginLink, PermissionReason,
+    PlaybookDetail, PlaybookLifecycle, PlaybookListOutcome, PlaybookPermission,
+    PlaybookPermissions, PlaybookSummary, PlaybookTimeout, Precision, PrecisionOutcome,
+    PromoteClaimOutcome, PromoteClaimReply, ProvNode, ProvenanceOutcome, ProvenanceView,
+    QueryOutcome, QueryPayload, RecallChunk, RecallOutcome, RecallRanking, RelatedBelief, Replaced,
+    ReplacedView, RestsOnEdge, RestsOnOutcome, RetiredTechnique, RetractionView, RetrievalView,
+    ReviseDispositionOutcome, ReviseDispositionReply, RunOutcome, RuntimeError, RuntimeEventView,
+    SchemaInitOutcome, SchemaOutcome, SensorRow, Sensors, SensorsOutcome, SimilarBelief,
+    SourceRecommendation, SourceRecommendationOutcome, SourceStep, StaleComponent, StatusOutcome,
+    SubTechniqueCount, SurfacedView, SyncOkfOutcome, SyncResult, SyncSensorsOutcome,
+    SyncStixOutcome, TacticCoverage, Tier, TypeCategory, UndermineRef, Undermined, UnderminedList,
+    UndetectedTechnique, UnfixableClaim, UnfixableReason, UpReport, UpStatus, Verification,
+    Watermark, WithdrawOutcome, WithdrawnKind,
 };
 use gecko_runtime::{
     AddedBelief, AddedCause, AnomalyListOutcome, AnomalyPage, AnomalyRow, AnomalyStatus,
@@ -64,7 +64,9 @@ use gecko_runtime::{
 use gecko_runtime::{
     MapPlatform, MapRule, MapStart, MapTechnique, ReachCounts, TelemetryMap, TelemetryMapOutcome,
 };
-use gecko_runtime::{OtherWays, ProcedureRow, Procedures, ProceduresOutcome};
+use gecko_runtime::{
+    OtherWays, ProcedureClaim, ProcedureRow, Procedures, ProceduresBasis, ProceduresOutcome,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -771,6 +773,24 @@ fn observations() -> Vec<ObservationSummary> {
         .collect()
 }
 
+fn current_procedure() -> ClaimProcedure {
+    ClaimProcedure {
+        concept_id: "procedures/schtasks-remote".into(),
+        title: Some("Remote scheduled task".into()),
+        retired: false,
+        definition_changed: false,
+    }
+}
+
+fn retired_procedure() -> ClaimProcedure {
+    ClaimProcedure {
+        title: None,
+        retired: true,
+        definition_changed: true,
+        ..current_procedure()
+    }
+}
+
 /// What an ending undermined: listed, more than listed, and unread.
 fn undermined_lists() -> Vec<UnderminedList> {
     vec![
@@ -1333,9 +1353,12 @@ fn detections_fixtures(add: &mut impl FnMut(&'static str, Value)) {
         effective_at: at("2027-01-01T00:00:00Z"),
     };
     add("ScheduledEnding", v(ending.clone()));
+    add("ClaimProcedure", v(current_procedure()));
+    add("ClaimProcedure", v(retired_procedure()));
     let active = ActiveClaim {
         belief_id: "mem/bel/1".into(),
         technique: technique.clone(),
+        procedure: Some(current_procedure()),
         entrenchment: Tier::UserStated,
         confidence: Some(0.9),
         visibility: Audience::Team,
@@ -1347,6 +1370,7 @@ fn detections_fixtures(add: &mut impl FnMut(&'static str, Value)) {
     };
     add("ActiveClaim", v(active.clone()));
     let bare_active = ActiveClaim {
+        procedure: None,
         ending: None,
         confidence: None,
         visibility: Audience::Private,
@@ -1358,6 +1382,7 @@ fn detections_fixtures(add: &mut impl FnMut(&'static str, Value)) {
     let ended = EndedClaim {
         belief_id: "mem/bel/2".into(),
         technique: technique.clone(),
+        procedure: Some(retired_procedure()),
         entrenchment: Tier::Llm,
         confidence: Some(0.5),
         visibility: Audience::Team,
@@ -1371,6 +1396,7 @@ fn detections_fixtures(add: &mut impl FnMut(&'static str, Value)) {
     };
     add("EndedClaim", v(ended.clone()));
     let expired = EndedClaim {
+        procedure: None,
         confidence: None,
         run_id: None,
         valid_to: None,
@@ -2973,30 +2999,61 @@ fn fixtures() -> Vec<(&'static str, Value)> {
         retired_attack_id: Some("T1053".into()),
         replaced_by: Some("T1053.005".into()),
     };
+    let cell = ClaimCell {
+        belief_id: "mem/bel/1".into(),
+        logic_id: "detections/x".into(),
+        entrenchment: Tier::UserStated,
+        confidence: Some(0.8),
+    };
+    let on_procedure = ProcedureClaim {
+        claim: cell.clone(),
+        technique: TechniqueBrief {
+            concept_id: "attack-pattern--1".into(),
+            attack_id: Some("T1053.005".into()),
+        },
+        definition_changed: true,
+    };
+    add("ProcedureClaim", v(on_procedure.clone()));
     let procedure = ProcedureRow {
         concept_id: "procedures/schtasks-remote".into(),
         title: Some("Remote scheduled task".into()),
         status: Some("draft".into()),
+        retired: false,
         techniques: vec![procedure_technique],
         platforms: vec!["Windows".into()],
         log_sources: vec!["WinEventLog:Security".into()],
+        claims: vec![on_procedure.clone()],
     };
     add("ProcedureRow", v(procedure.clone()));
-    add(
-        "ProcedureRow",
-        v(ProcedureRow {
-            title: None,
-            status: None,
-            ..procedure.clone()
-        }),
-    );
+    let retired = ProcedureRow {
+        concept_id: "procedures/gone".into(),
+        title: None,
+        status: None,
+        retired: true,
+        techniques: vec![],
+        platforms: vec![],
+        log_sources: vec![],
+        claims: vec![on_procedure],
+    };
+    add("ProcedureRow", v(retired.clone()));
     add("OtherWays", v(OtherWays::Unknown));
+    let basis = ProceduresBasis {
+        claims: ClaimsBasis::AsRecorded,
+        documents: ReferenceBasis::Current,
+        attack: ReferenceBasis::Current,
+    };
+    add("ProceduresBasis", v(basis));
     add(
         "ProceduresOutcome",
         v(ProceduresOutcome {
             database: db(),
+            actor: actor(),
+            as_of: Some(at("2026-12-01T00:00:00Z")),
+            known_at: Some(at("2026-12-02T00:00:00Z")),
             procedures: Procedures {
-                procedures: vec![procedure.clone()],
+                basis,
+                procedures: vec![procedure, retired],
+                unspecified_claims: Some(vec![cell]),
                 other_ways: Some(OtherWays::Unknown),
             },
         }),
@@ -3005,8 +3062,16 @@ fn fixtures() -> Vec<(&'static str, Value)> {
         "ProceduresOutcome",
         v(ProceduresOutcome {
             database: db(),
+            actor: actor(),
+            as_of: None,
+            known_at: None,
             procedures: Procedures {
-                procedures: vec![procedure],
+                basis: ProceduresBasis {
+                    claims: ClaimsBasis::Current,
+                    ..basis
+                },
+                procedures: vec![],
+                unspecified_claims: None,
                 other_ways: None,
             },
         }),
@@ -3106,25 +3171,45 @@ fn fixtures() -> Vec<(&'static str, Value)> {
             reply: ClaimReply {
                 belief_id: "b-1".into(),
                 logic_id: "detections/x".into(),
-                technique_id: "T1059".into(),
+                technique_id: "T1053.005".into(),
+                procedure: Some(current_procedure()),
             },
         }),
     );
     add(
-        "PromoteClaimOutcome",
-        v(PromoteClaimOutcome {
+        "ClaimOutcome",
+        v(ClaimOutcome {
             database: db(),
             actor: actor(),
             run_id: run(),
-            reply: PromoteClaimReply {
-                belief_id: "b-2".into(),
-                replaced: "b-1".into(),
-                edge_id: "mem/edge/1".into(),
+            reply: ClaimReply {
+                belief_id: "b-1".into(),
                 logic_id: "detections/x".into(),
                 technique_id: "T1059".into(),
+                procedure: None,
             },
         }),
     );
+    let procedures = [None, Some(current_procedure())];
+    for (procedure, undermined) in procedures.into_iter().zip(undermined_lists()) {
+        add(
+            "PromoteClaimOutcome",
+            v(PromoteClaimOutcome {
+                database: db(),
+                actor: actor(),
+                run_id: run(),
+                reply: PromoteClaimReply {
+                    belief_id: "b-2".into(),
+                    replaced: "b-1".into(),
+                    edge_id: "mem/edge/1".into(),
+                    logic_id: "detections/x".into(),
+                    technique_id: "T1059".into(),
+                    procedure,
+                    undermined,
+                },
+            }),
+        );
+    }
     add(
         "ReviseDispositionOutcome",
         v(ReviseDispositionOutcome {

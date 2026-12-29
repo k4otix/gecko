@@ -44,6 +44,7 @@ use common::TestDb;
 
 const MEM_PLAYBOOK: &str = "playbooks/rig_mem";
 const CYBER_PLAYBOOK: &str = "playbooks/rig_cyber";
+const PROCEDURE: &str = "procedures/rig_way";
 
 /// The episode `rig_mem` observes. Recall returns beliefs only, so it never
 /// surfaces this.
@@ -229,25 +230,39 @@ scopes: [cyber-gecko:claim, cyber-gecko:disposition, mem:observations, mem:asser
 # Rig cyber
 
 ```javascript
-const c = gecko.callExtension("cyber-gecko", "claim", {{ logic_id: {logic}, technique_id: "T1059", confidence: 0.9 }});
+const c = gecko.callExtension("cyber-gecko", "claim", {{ logic_id: {logic}, technique_id: "T1059", procedure_id: {procedure}, confidence: 0.9 }});
 const d = gecko.callExtension("cyber-gecko", "disposition", {{ logic_id: {logic}, verdict: "true-positive" }});
 const o = mem.assert({cites}, [mem.observations()[0].id]);
 ({{ claim: c.belief_id, disposition: d.belief_id, cites: o.id }})
 ```
 "#,
         logic = js(CYBER_PLAYBOOK),
+        procedure = js(PROCEDURE),
         cites = js(T_C),
     )
 }
 
+/// The procedure `rig_cyber` claims its technique through.
+const PROCEDURE_FILE: &str = "---
+type: attack-procedure
+title: Rig way
+techniques: [T1059]
+platforms: [Windows]
+visible_in: [WinEventLog:Security]
+---
+A way to run a script.
+";
+
 /// The rig's working directory: the config, cache, OKF bundle and STIX bundle the
-/// binary is driven with, and a copy of the OKF bundle without `rig_cyber`.
+/// binary is driven with, a copy of the OKF bundle without `rig_cyber`, and a bundle of one
+/// procedure, which only a database that holds ATT&CK takes.
 struct Rig {
     _tmp: tempfile::TempDir,
     config: PathBuf,
     cache: PathBuf,
     okf_dir: PathBuf,
     okf_dir_without_cyber: PathBuf,
+    procedures_dir: PathBuf,
     stix: PathBuf,
 }
 
@@ -282,6 +297,19 @@ impl Rig {
         std::fs::write(okf_dir.join("playbooks/rig_cyber.md"), cyber_playbook())
             .expect("write rig_cyber");
 
+        let procedures_dir = root.join("procedures-bundle");
+        std::fs::create_dir_all(procedures_dir.join("procedures")).expect("procedures dir");
+        std::fs::write(
+            procedures_dir.join("bundle.json"),
+            serde_json::json!({ "name": "rig-procedures" }).to_string(),
+        )
+        .expect("write bundle.json");
+        std::fs::write(
+            procedures_dir.join(format!("{PROCEDURE}.md")),
+            PROCEDURE_FILE,
+        )
+        .expect("write rig_way");
+
         let stix = root.join("stix.json");
         std::fs::write(&stix, STIX_BUNDLE).expect("write stix.json");
 
@@ -291,6 +319,7 @@ impl Rig {
             cache,
             okf_dir,
             okf_dir_without_cyber,
+            procedures_dir,
             stix,
         }
     }
@@ -363,6 +392,7 @@ async fn setup(rig: &Rig, db: &TestDb) {
     gecko(rig, db, &["schema-init"]).await;
     gecko(rig, db, &["sync", path_str(&rig.okf_dir)]).await;
     gecko(rig, db, &["sync-stix", path_str(&rig.stix)]).await;
+    gecko(rig, db, &["sync", path_str(&rig.procedures_dir)]).await;
 }
 
 /// The belief-tier fingerprint of `db`, over its live surface.
@@ -625,7 +655,13 @@ async fn the_ledger_is_the_sole_belief_tier_writer() {
     // Steps 2-4: syncs never change the belief tier.
     let steps: [(&str, &[&[&str]]); 3] = [
         ("step 2 sync", &[&["sync", path_str(&rig.okf_dir)]]),
-        ("step 3 sync-stix", &[&["sync-stix", path_str(&rig.stix)]]),
+        (
+            "step 3 sync-stix",
+            &[
+                &["sync-stix", path_str(&rig.stix)],
+                &["sync", path_str(&rig.procedures_dir)],
+            ],
+        ),
         (
             "step 4 re-sync",
             &[
@@ -748,19 +784,28 @@ async fn the_ledger_is_the_sole_belief_tier_writer() {
     let cyber_edges = ref_ledger
         .edge_writer_for("cyber-gecko")
         .expect("cyber-gecko edge writer");
-    let claim = format!("detection '{CYBER_PLAYBOOK}' detects technique 'T1059' (confidence 0.9)");
+    let claim = format!(
+        "detection '{CYBER_PLAYBOOK}' detects technique 'T1059' through procedure '{PROCEDURE}' (confidence 0.9)"
+    );
     cyber_edges
         .assert_with_edges(
             &cyber_ctx,
             guest_draft(&claim, Some(0.9), &[]),
-            &[BeliefEdge {
-                relation: "technique-detection".into(),
-                players: vec![
-                    ("detecting-logic".into(), GraphValue::from(CYBER_PLAYBOOK)),
-                    ("detected-technique".into(), GraphValue::from("T1059")),
-                ],
-                attrs: vec![],
-            }],
+            &[
+                BeliefEdge {
+                    relation: "technique-detection".into(),
+                    players: vec![
+                        ("detecting-logic".into(), GraphValue::from(CYBER_PLAYBOOK)),
+                        ("detected-technique".into(), GraphValue::from("T1059")),
+                    ],
+                    attrs: vec![],
+                },
+                BeliefEdge {
+                    relation: "claim-procedure".into(),
+                    players: vec![("claimed-procedure".into(), GraphValue::from(PROCEDURE))],
+                    attrs: vec![("procedure-hash".into(), GraphValue::from("sha256:way"))],
+                },
+            ],
         )
         .await
         .expect("ref claim");

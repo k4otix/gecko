@@ -229,8 +229,18 @@ define
       owns log-source-name @card(0..),
       owns log-source-key @card(0..),
       owns definition-hash @card(1),
-      plays procedure-of:procedure;
+      plays procedure-of:procedure,
+      plays claim-procedure:claimed-procedure;
 
   relation procedure-of @doc("Ties a procedure to an ATT&CK technique it is a way to perform."),
       relates procedure @card(1) @doc("The procedure."),
       relates technique @card(1) @doc("The technique it performs.");
+
+  # A copy of the procedure's definition-hash, taken when the claim named the procedure.
+  attribute procedure-hash value string;
+
+  relation claim-procedure @doc("Ties a detection claim to the procedure through which the logic detects the technique, with the procedure's definition hash of that time."),
+      owns procedure-hash @card(1),
+      relates procedure-claim @card(1) @doc("The belief carrying the detection claim."),
+      relates claimed-procedure @card(1) @doc("The procedure the claim names.");
+  belief plays claim-procedure:procedure-claim;

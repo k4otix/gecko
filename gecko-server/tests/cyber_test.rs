@@ -1387,6 +1387,72 @@ async fn procedures_over_http() {
     assert_eq!(body["error"]["field"], "technique");
 }
 
+/// catches: `procedure_id` parsed and not passed on, by a claim or by a promotion; `known_at`
+/// or `as_of` likewise; and a private claim listed to another reader.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claims_procedure_over_http() {
+    let db = seeded().await;
+    cyber_runtime()
+        .database(db.0.clone())
+        .sync_okf(&repo("extensions/cyber-gecko/sample-procedures"))
+        .await
+        .expect("sync the sample procedures");
+    let before = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.6fZ");
+    let way = "procedures/schtasks_create";
+    let task = |procedure: Option<&str>| {
+        let mut body = claim_body(None);
+        body["logic_id"] = json!("detections/scheduled_task_persistence");
+        body["technique_id"] = json!("T1053.005");
+        if let Some(id) = procedure {
+            body["procedure_id"] = json!(id);
+        }
+        body
+    };
+
+    let (status, through) = cyber(Method::POST, &db.0, "claim", Some(task(Some(way)))).await;
+    assert_eq!(status, 200, "{through}");
+    assert_eq!(through["procedure"]["concept_id"], way, "{through}");
+
+    let read = async |query: &str| {
+        let tail = format!("procedures?technique=T1053.005{query}");
+        let (status, body) = cyber(Method::GET, &db.0, &tail, None).await;
+        assert_eq!(status, 200, "{body}");
+        body
+    };
+    let claims = |list: &Value| -> Vec<String> {
+        let rows = list["procedures"].as_array().expect("procedures").iter();
+        rows.flat_map(|p| p["claims"].as_array().expect("claims").clone())
+            .map(|c| c["belief_id"].as_str().expect("an id").to_string())
+            .collect()
+    };
+    let listed = read("").await;
+    assert_eq!(
+        claims(&listed),
+        [through["belief_id"].as_str().expect("an id")]
+    );
+    for query in [
+        "&view_as=nobody".to_string(),
+        format!("&known_at={before}"),
+        format!("&as_of={before}"),
+    ] {
+        let listed = read(&query).await;
+        assert_eq!(claims(&listed), Vec::<String>::new(), "{query}: {listed}");
+    }
+
+    let (status, plain) = cyber(Method::POST, &db.0, "claim", Some(task(None))).await;
+    assert_eq!(status, 200, "{plain}");
+    assert_eq!(plain["procedure"], Value::Null, "{plain}");
+    let mut promotion = json!({
+        "belief_id": plain["belief_id"], "method": "external-tool", "confidence": 0.9,
+        "reason": "a test run showed the way it sees",
+    });
+    promotion["procedure_id"] = json!(way);
+    let (status, promoted) = cyber(Method::POST, &db.0, "claim/promote", Some(promotion)).await;
+    assert_eq!(status, 200, "{promoted}");
+    assert_eq!(promoted["procedure"]["concept_id"], way, "{promoted}");
+    assert_eq!(promoted["undermined"], json!([]), "{promoted}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_procedure_fails_its_sync_job() {
     let db = seeded().await;

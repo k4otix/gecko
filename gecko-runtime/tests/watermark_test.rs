@@ -121,6 +121,7 @@ async fn every_knowledge_change_moves_the_watermark_and_a_recall_does_not() {
         s.claim(gecko_runtime::ClaimOpts {
             logic_id: "detections/encoded_powershell".into(),
             technique_id: "T1059.001".into(),
+            procedure_id: None,
             method: Some(Method::LlmSynthesis),
             confidence: 0.8,
             evidence: vec![a.clone()],

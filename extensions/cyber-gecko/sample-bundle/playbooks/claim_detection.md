@@ -17,16 +17,20 @@ technique `technique_id` (an ATT&CK id such as `T1059.001`, not a concept id).
   `external-tool` when its evidence cites a successful tool call, `llm-synthesis` otherwise.
 - `confidence` is in `[0.0, 1.0]`, and below `1.0` for `llm-synthesis`.
 - `evidence`, optional, lists memory ids that back the claim.
+- `procedure_id`, optional, is the concept id of the procedure the detection sees, such as
+  `procedures/schtasks_create`. Without it, the claim does not say which way of performing the
+  technique it covers.
 - `visibility`, optional, says who may see the claim: `private` (the default) or `team`.
   Coverage and blindness count only the claims the reader may see.
 
 The reply's `belief_id` is what `playbooks/withdraw_claim` takes to withdraw the claim.
 
 ```javascript
-const { logic_id, technique_id, method, confidence, evidence, visibility } = gecko.args;
+const { logic_id, technique_id, procedure_id, method, confidence, evidence, visibility } = gecko.args;
 gecko.callExtension("cyber-gecko", "claim", {
     logic_id,
     technique_id,
+    procedure_id,
     method,
     confidence,
     evidence,

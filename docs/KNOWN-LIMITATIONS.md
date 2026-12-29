@@ -666,6 +666,8 @@ run's actor, MCP as the configured actor, and the server as the configured actor
   `reason` is required; an absent `visibility` inherits the old belief's. **The ending they
   write can never be withdrawn,** since its successor carries an edge. A claim or verdict
   with an ending in force, also one still to come, is refused, naming the ending.
+- A promotion that adds a procedure is not the same claim: what rested on the old one is
+  reported as undermined.
 - **A revision keeps only the assumptions its reviser can see.** One it cannot see is left
   out without a notice.
 - **A promoted claim keeps its links, but its dependents still name the old claim.**
@@ -709,7 +711,8 @@ when its evidence cites a successful observation and `llm` otherwise.
   that fit, with `<list>_truncated`, `<list>_total` and a note, and cut the second list
   the same way if that is not enough. When the second list alone is over the limit it is
   cut first, so a short main list stays whole. `cyber_procedures` is cut the same way,
-  along its `procedures` list. Enterprise ATT&CK fits well under the limit.
+  along both its lists, `procedures` and `unspecified_claims`. Enterprise ATT&CK fits well
+  under the limit.
 - **The sample playbooks run over MCP are an agent's.** They name no `method`; a playbook
   that does fails in an agent's run. An agent cannot withdraw a claim or verdict above
   `tool-derived`.
@@ -1017,6 +1020,14 @@ settings parses `gecko.toml`, or its own file, itself.
   even after the claim is ended, unless its file is renamed.
 - `procedures` lists what the team has written down. It cannot say how many other ways there
   are.
+- `definition_changed` compares the whole definition, so a corrected typo in the body sets it.
+  It says that the definition changed since the claim was made, not that the claim is wrong.
+  Promoting the claim with its own `procedure_id` records the present definition and clears
+  it; promoting without one keeps it.
+- Coverage is judged by technique. A claim through one procedure covers its technique in the
+  matrix and the gaps as any claim does.
+- A database last synced by an earlier version lacks `claim-procedure`: a rule's detail, the
+  procedures and promoting a claim answer `SCHEMA_MISSING` until `gecko schema-init` or a sync.
 
 ## cyber-gecko telemetry map
 
