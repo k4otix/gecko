@@ -168,9 +168,10 @@ enum CallGate {
 
 /// Checks a host call's names, then its scope (S3), then the run's cancel, so an
 /// ungranted call is refused as ungranted whatever the cancel says.
+/// `revoked` only words the refusal: what may be called is what `scopes` holds.
 fn call_gate(
     scopes: &[Scope],
-    _revoked: &[String],
+    revoked: &[String],
     ext: &str,
     func: &str,
     cancel: Option<&RunCancel>,
@@ -186,7 +187,12 @@ fn call_gate(
     // S3: default-deny, checked before the args are read, so an ungranted call
     // learns nothing about its payload.
     if !scopes.iter().any(|s| s.grants(ext, func)) {
-        return CallGate::Refuse(format!("scope '{ext}:{func}' not granted to this concept"));
+        let scope = format!("{ext}:{func}");
+        return CallGate::Refuse(if revoked.contains(&scope) {
+            format!("scope '{scope}' is turned off for this playbook")
+        } else {
+            format!("scope '{scope}' not granted to this concept")
+        });
     }
     if cancel.is_some_and(RunCancel::is_requested) {
         return CallGate::Cancelled;
@@ -1169,6 +1175,27 @@ gecko.callExtension("t", "f", {});
         assert_eq!(call_gate(&scopes, &[], "ext", "a", None), CallGate::Proceed);
         assert_eq!(
             call_gate(&scopes, &[], "ext", "a", Some(&RunCancel::default())),
+            CallGate::Proceed
+        );
+    }
+
+    /// catches: a scope a person turned off worded as one the playbook never declared, or
+    /// the other way round.
+    #[test]
+    fn call_gate_words_a_revoked_scope_apart() {
+        let scopes = [Scope::parse("ext:a").unwrap()];
+        let revoked = ["ext:b".to_string()];
+        let refused = |text: &str| CallGate::Refuse(text.to_string());
+        assert_eq!(
+            call_gate(&scopes, &revoked, "ext", "b", None),
+            refused("scope 'ext:b' is turned off for this playbook")
+        );
+        assert_eq!(
+            call_gate(&scopes, &revoked, "ext", "c", None),
+            refused("scope 'ext:c' not granted to this concept")
+        );
+        assert_eq!(
+            call_gate(&scopes, &revoked, "ext", "a", None),
             CallGate::Proceed
         );
     }
