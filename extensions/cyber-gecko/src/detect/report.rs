@@ -820,6 +820,8 @@ pub struct ScheduledEnding {
 pub struct ActiveClaim {
     pub belief_id: String,
     pub technique: TechniqueRef,
+    /// The procedure it names, as it is now; null when it names none.
+    pub procedure: Option<ClaimProcedure>,
     #[serde(with = "gecko_extension_api::kebab")]
     #[cfg_attr(
         feature = "schema",
@@ -855,6 +857,8 @@ pub struct ActiveClaim {
 pub struct EndedClaim {
     pub belief_id: String,
     pub technique: TechniqueRef,
+    /// The procedure it names, as it is now; null when it names none.
+    pub procedure: Option<ClaimProcedure>,
     #[serde(with = "gecko_extension_api::kebab")]
     #[cfg_attr(
         feature = "schema",

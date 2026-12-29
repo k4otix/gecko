@@ -11,6 +11,7 @@ use gecko_extension_api::visibility::visible_to_actor;
 use gecko_extension_api::{ActorId, BitemporalPoint, DateTime, GraphReader, GraphValue};
 use serde_json::Value;
 
+use super::claim_procedure::{PROCEDURE_FETCH, claim_procedure};
 use super::matrix::{NO_SENSOR_FILE, roll_up, strongest_first};
 use super::point::{exists, holds, in_force};
 use super::telemetry::{self, AnalyticCheck, PairTelemetry, PlatformStatus, RequirementStatus};
@@ -277,12 +278,13 @@ pub async fn detection(
             &format!(
                 "{on_logic} {} {} \
                  fetch {{ \"belief_id\": $b.concept-id, \"valid_from\": $b.valid-from, {}, \
-                         \"confidence\": $b.confidence, {}, {} }};",
+                         \"confidence\": $b.confidence, {}, {}, {} }};",
                 holds(point, "$b", "h"),
                 visible_to_actor("$b", "c", "actor"),
                 TECHNIQUE_FETCH,
                 BELIEF_FETCH,
-                endings_fetch(point)
+                endings_fetch(point),
+                PROCEDURE_FETCH
             ),
         )
         .await?;
@@ -293,13 +295,14 @@ pub async fn detection(
                 "{on_logic} {} not {{ {} }}; {} \
                  fetch {{ \"belief_id\": $b.concept-id, {}, \
                          \"confidence\": $b.confidence, {}, \
-                         \"valid_from\": $b.valid-from, \"valid_to\": $b.valid-to, {} }};",
+                         \"valid_from\": $b.valid-from, \"valid_to\": $b.valid-to, {}, {} }};",
                 exists(point, "$b", "e"),
                 holds(point, "$b", "h"),
                 visible_to_actor("$b", "c", "actor"),
                 TECHNIQUE_FETCH,
                 BELIEF_FETCH,
-                endings_fetch(point)
+                endings_fetch(point),
+                PROCEDURE_FETCH
             ),
         )
         .await?;
@@ -736,6 +739,7 @@ fn active_claim(row: &Value) -> Result<ActiveClaim, DetectError> {
     Ok(ActiveClaim {
         belief_id: field(row, "belief_id")?,
         technique: technique(row)?,
+        procedure: claim_procedure(row)?,
         entrenchment: method.tier(),
         confidence: opt_f64(row, "confidence")?,
         visibility: visibility(row)?,
@@ -787,6 +791,7 @@ fn ended_claim(row: &Value) -> Result<EndedClaim, DetectError> {
     Ok(EndedClaim {
         belief_id: field(row, "belief_id")?,
         technique: technique(row)?,
+        procedure: claim_procedure(row)?,
         entrenchment: method(row)?.tier(),
         confidence: opt_f64(row, "confidence")?,
         visibility: visibility(row)?,
@@ -833,7 +838,7 @@ fn opt_f64(row: &Value, name: &str) -> Result<Option<f64>, DetectError> {
 }
 
 /// The documents in the list `key` of `row`; an absent list is malformed.
-fn list<'a>(row: &'a Value, key: &str) -> Result<&'a [Value], DetectError> {
+pub(super) fn list<'a>(row: &'a Value, key: &str) -> Result<&'a [Value], DetectError> {
     row.get(key)
         .and_then(Value::as_array)
         .map(Vec::as_slice)

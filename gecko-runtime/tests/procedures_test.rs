@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use common::{Cleanup, LIVE, conn, rows, unique};
 use gecko_runtime::config::ExtSel;
 use gecko_runtime::{
-    Audience, ClaimOpts, Database, ErrorCode, ErrorEnvelope, GeckoConfig, GeckoRuntime, QueryOpts,
-    QueryPayload, RunOpts, RuntimeError, SyncOkfOutcome,
+    Audience, ClaimOpts, Database, DetectionOpts, ErrorCode, ErrorEnvelope, GeckoConfig,
+    GeckoRuntime, QueryOpts, QueryPayload, RunOpts, RuntimeError, SyncOkfOutcome,
 };
 use serde_json::{Value, json};
 
@@ -199,6 +199,25 @@ async fn definition_of_p(db: &Database) -> Value {
     )
     .await[0]["hash"]
         .clone()
+}
+
+/// The procedures that the claims in `list` of the rule `logic` show.
+async fn shown(db: &Database, logic: &str, list: &str) -> Vec<Value> {
+    let opts = DetectionOpts {
+        window: None,
+        as_of: None,
+        known_at: None,
+    };
+    let db = common::as_actor(db, "hunter");
+    let detail = db
+        .cyber_detection(logic, opts)
+        .await
+        .expect("a rule's detail");
+    let detail = serde_json::to_value(detail).expect("json");
+    let claims = detail[list].as_array().expect("a list").iter();
+    claims
+        .map(|c| c.get("procedure").expect("procedure").clone())
+        .collect()
 }
 
 /// The text of the belief `id`.
@@ -685,4 +704,49 @@ async fn a_claim_on_an_unusable_procedure_is_refused() {
         }
     }
     assert_eq!(rows(&db, "match $b isa belief; select $b;").await, beliefs);
+}
+
+/// catches: `definition_changed` set by a change of status, a procedure shown on holding
+/// claims only, and a retired one shown as if its file were there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_says_when_its_procedure_changed() {
+    let (db, _cleanup) = seeded("gecko_procedures_changed", &walkthrough::bundle()).await;
+    let first = on("[T1053.005]");
+    let deprecated = first.replace("title: A way", "title: A way\nstatus: deprecated");
+    let other = first.replace("What it does.", "What it does now.");
+    let files = |p: Option<&String>| {
+        let mut files = vec![("d.md", rule()), ("e.md", rule())];
+        files.extend(p.map(|text| ("p.md", text.clone())));
+        files
+    };
+    sync(&db, &files(Some(&first))).await.expect("sync");
+    let hunter = common::agent(&db, "hunter");
+    for logic in ["d", "d", "e"] {
+        let through = (logic == "d").then_some("p");
+        let claimed = hunter.claim(claim_opts(logic, "T1053.005", through)).await;
+        let id = claimed.expect("a claim").reply.belief_id;
+        if logic == "d" && shown(&db, "d", "ended_claims").await.is_empty() {
+            common::end(&hunter, &id).await;
+        }
+    }
+    assert_eq!(shown(&db, "e", "claims").await, [Value::Null]);
+
+    for (what, file, changed, retired) in [
+        ("as claimed", Some(&first), false, false),
+        ("deprecated", Some(&deprecated), false, false),
+        ("another body", Some(&other), true, false),
+        ("gone", None, true, true),
+        ("back as claimed", Some(&first), false, false),
+        ("gone again", None, false, true),
+        ("back with another body", Some(&other), true, false),
+    ] {
+        sync(&db, &files(file)).await.expect(what);
+        let title = (!retired).then_some("A way");
+        let expected = [json!({
+            "concept_id": "p", "title": title, "retired": retired, "definition_changed": changed
+        })];
+        for list in ["claims", "ended_claims"] {
+            assert_eq!(shown(&db, "d", list).await, expected, "{what}: {list}");
+        }
+    }
 }

@@ -771,6 +771,24 @@ fn observations() -> Vec<ObservationSummary> {
         .collect()
 }
 
+fn current_procedure() -> ClaimProcedure {
+    ClaimProcedure {
+        concept_id: "procedures/schtasks-remote".into(),
+        title: Some("Remote scheduled task".into()),
+        retired: false,
+        definition_changed: false,
+    }
+}
+
+fn retired_procedure() -> ClaimProcedure {
+    ClaimProcedure {
+        title: None,
+        retired: true,
+        definition_changed: true,
+        ..current_procedure()
+    }
+}
+
 /// What an ending undermined: listed, more than listed, and unread.
 fn undermined_lists() -> Vec<UnderminedList> {
     vec![
@@ -1333,9 +1351,12 @@ fn detections_fixtures(add: &mut impl FnMut(&'static str, Value)) {
         effective_at: at("2027-01-01T00:00:00Z"),
     };
     add("ScheduledEnding", v(ending.clone()));
+    add("ClaimProcedure", v(current_procedure()));
+    add("ClaimProcedure", v(retired_procedure()));
     let active = ActiveClaim {
         belief_id: "mem/bel/1".into(),
         technique: technique.clone(),
+        procedure: Some(current_procedure()),
         entrenchment: Tier::UserStated,
         confidence: Some(0.9),
         visibility: Audience::Team,
@@ -1347,6 +1368,7 @@ fn detections_fixtures(add: &mut impl FnMut(&'static str, Value)) {
     };
     add("ActiveClaim", v(active.clone()));
     let bare_active = ActiveClaim {
+        procedure: None,
         ending: None,
         confidence: None,
         visibility: Audience::Private,
@@ -1358,6 +1380,7 @@ fn detections_fixtures(add: &mut impl FnMut(&'static str, Value)) {
     let ended = EndedClaim {
         belief_id: "mem/bel/2".into(),
         technique: technique.clone(),
+        procedure: Some(retired_procedure()),
         entrenchment: Tier::Llm,
         confidence: Some(0.5),
         visibility: Audience::Team,
@@ -1371,6 +1394,7 @@ fn detections_fixtures(add: &mut impl FnMut(&'static str, Value)) {
     };
     add("EndedClaim", v(ended.clone()));
     let expired = EndedClaim {
+        procedure: None,
         confidence: None,
         run_id: None,
         valid_to: None,
@@ -3097,20 +3121,6 @@ fn fixtures() -> Vec<(&'static str, Value)> {
             },
         }),
     );
-    let current_procedure = ClaimProcedure {
-        concept_id: "procedures/schtasks-remote".into(),
-        title: Some("Remote scheduled task".into()),
-        retired: false,
-        definition_changed: false,
-    };
-    let retired_procedure = ClaimProcedure {
-        title: None,
-        retired: true,
-        definition_changed: true,
-        ..current_procedure.clone()
-    };
-    add("ClaimProcedure", v(current_procedure.clone()));
-    add("ClaimProcedure", v(retired_procedure.clone()));
     add(
         "ClaimOutcome",
         v(ClaimOutcome {
@@ -3121,7 +3131,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
                 belief_id: "b-1".into(),
                 logic_id: "detections/x".into(),
                 technique_id: "T1053.005".into(),
-                procedure: Some(current_procedure.clone()),
+                procedure: Some(current_procedure()),
             },
         }),
     );

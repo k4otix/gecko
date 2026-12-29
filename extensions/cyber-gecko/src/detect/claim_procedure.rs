@@ -4,6 +4,7 @@
 use gecko_extension_api::{BeliefEdge, GraphReader, GraphValue};
 use serde_json::Value;
 
+use super::detections::list;
 use super::{ClaimProcedure, DetectError, field, opt_str, read};
 
 const PROCEDURE_ID: &str = "procedure_id";
@@ -40,6 +41,37 @@ impl Claimable {
             definition_changed: false,
         }
     }
+}
+
+/// The fetch entry of the procedure that belief `$b` names, as the procedure is now.
+pub(super) const PROCEDURE_FETCH: &str = "\"procedures\": [ \
+       match $cp isa claim-procedure, links (procedure-claim: $b, claimed-procedure: $p), \
+             has procedure-hash $ph; \
+       fetch { \"concept_id\": $p.concept-id, \"title\": $p.title, \
+               \"retired_at\": $p.retired-at, \"claimed_hash\": $ph, \
+               \"definition_hash\": $p.definition-hash }; ]";
+
+/// The procedure in a claim's `row`, fetched with [`PROCEDURE_FETCH`]. More than one is
+/// `Malformed`, since a claim names at most one.
+pub(super) fn claim_procedure(row: &Value) -> Result<Option<ClaimProcedure>, DetectError> {
+    let procedure = match list(row, "procedures")? {
+        [] => return Ok(None),
+        [procedure] => procedure,
+        several => {
+            return Err(DetectError::Malformed(format!(
+                "a claim names {} procedures, not one: {row}",
+                several.len()
+            )));
+        }
+    };
+    let retired = !procedure["retired_at"].is_null();
+    Ok(Some(ClaimProcedure {
+        concept_id: field(procedure, "concept_id")?,
+        title: opt_str(procedure, "title").filter(|_| !retired),
+        retired,
+        definition_changed: field(procedure, "claimed_hash")?
+            != field(procedure, "definition_hash")?,
+    }))
 }
 
 /// The procedure `id`, for a claim on the live technique `technique_id` to name. Refuses one
@@ -94,13 +126,9 @@ pub(super) async fn claimable(
         }
         _ => {}
     }
-    let mut techniques = row["techniques"]
-        .as_array()
-        .ok_or_else(|| {
-            DetectError::Malformed(format!("a procedure row has no `techniques`: {row}"))
-        })?
+    let mut techniques = list(row, "techniques")?
         .iter()
-        .map(|t: &Value| field(t, "attack_id"))
+        .map(|t| field(t, "attack_id"))
         .collect::<Result<Vec<_>, _>>()?;
     if !techniques.iter().any(|t| t == technique_id) {
         techniques.sort();
