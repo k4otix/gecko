@@ -360,6 +360,8 @@ async fn a_bad_fact_is_left_out_alone() {
         text(json!("  ")),
         text(json!("two\nlines")),
         text(json!("two\u{2028}lines")),
+        text(json!("reads \u{202e}backwards")),
+        text(json!("hides \u{200b}a space")),
         text(json!("x".repeat(301))),
         json!({ "text": "bad" }),
         from(json!([])),
@@ -411,7 +413,7 @@ async fn a_bad_fact_is_left_out_alone() {
 async fn a_conversation_that_cannot_be_used_is_not_sent() {
     let rig = Rig::new("gecko_extract_refused", false).await;
     let one = |message: Value| json!({ "messages": [{ "text": "ok" }, message] });
-    // `[{"n":0,"text":"…"}]` is 19 characters longer than the text.
+    // A lowercase letter counts 1 and the rest of the conversation around the text 61.
     let long = |text: String| json!({ "messages": [{ "text": text }] });
     for (args, cause) in [
         (json!({}), "no messages"),
@@ -434,9 +436,24 @@ async fn a_conversation_that_cannot_be_used_is_not_sent() {
             one(json!({ "text": "m", "at": "2026-13-01T00:00:00Z" })),
             "messages[1].at",
         ),
+        (
+            one(json!({ "text": "m", "at": "2026-02-29T00:00:00Z" })),
+            "messages[1].at",
+        ),
+        (
+            one(json!({ "text": "m", "at": "2026-12-01T24:00:00Z" })),
+            "messages[1].at",
+        ),
+        (
+            one(json!({ "text": "m", "at": ["2026-12-01T00:00:00Z"] })),
+            "messages[1].at",
+        ),
+        (one(json!({ "text": "\u{85}" })), "messages[1].text"),
         (one(json!({ "text": "m", "role": "user" })), "messages[1]"),
-        (long("x".repeat(2_482)), "2501"),
-        (long("é".repeat(621)), "2503"),
+        (long("x".repeat(4_940)), "5001"),
+        (long("7".repeat(1_235)), "5001"),
+        (long("é".repeat(1_235)), "5001"),
+        (long("🦎".repeat(618)), "5005"),
     ] {
         let run = rig.run(args, []).await;
         let error = error_of(&run);
@@ -444,11 +461,25 @@ async fn a_conversation_that_cannot_be_used_is_not_sent() {
         assert!(!error.contains("giraffe"), "{error}");
         assert_eq!(rig.model.asked().len(), 0, "{cause}");
     }
-    let longest = json!([{ "text": "x".repeat(2_481) }]);
+    let times = [
+        "2024-02-29T23:59:59.123456Z",
+        "2026-12-01T10:00:00.5+05:30",
+        "2026-12-31t10:00:00z",
+    ];
+    let timed: Value = times
+        .map(|at| json!({ "text": "m", "at": at }))
+        .into_iter()
+        .collect();
+    let output = rig
+        .drawn(timed, json!([{ "text": "f", "from": [0, 1, 2] }]))
+        .await;
+    assert_eq!(outcomes(&output), [("f", "written")]);
+    let longest = json!([{ "text": "x".repeat(4_939) }]);
     rig.drawn(longest, json!([])).await;
 }
 
-/// catches: a correction that is dropped without a word, since it reads like what is held.
+/// catches: a correction that is dropped without a word, since it reads like what is held; and
+/// a reply that names things otherwise than MCP and HTTP do.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_candidate_like_a_held_belief_is_shown_beside_it() {
     let rig = Rig::new("gecko_extract_similar", true).await;
@@ -470,4 +501,20 @@ async fn a_candidate_like_a_held_belief_is_shown_beside_it() {
         (&output["written"], &output["similar"]),
         (&json!(1), &json!(1))
     );
+
+    // The same operation as every other surface has, so the same reply but for the candidate.
+    let session = agent(&rig.db, "human:owner");
+    for (text, shown) in [("backups run daily", 0), ("the door is open", 1)] {
+        let direct = session.ingest(ingest_opts(text, None)).await.unwrap();
+        let direct = serde_json::to_value(&direct.results[0]).unwrap();
+        let mut keys: Vec<&String> = direct.as_object().unwrap().keys().collect();
+        let (own, given) = (
+            ["from", "text"].map(String::from),
+            &output["results"][shown],
+        );
+        keys.extend(&own);
+        keys.sort();
+        assert_eq!(given["outcome"], direct["outcome"]);
+        assert_eq!(given.as_object().unwrap().keys().collect::<Vec<_>>(), keys);
+    }
 }

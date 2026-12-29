@@ -337,8 +337,10 @@ async fn a_playbook_ingests_candidates_that_stay_llm() {
             let result = &drawn["results"][0];
             assert_eq!(result["outcome"], "written", "{drawn}");
             assert_eq!(result["sources"].as_array().unwrap().len(), 1, "{drawn}");
-            for written in [&result["id"], &out["again"]["id"]] {
-                assert_eq!(db.method(&id(written)).await, Method::LlmSynthesis);
+            assert_eq!(db.method(&id(&result["id"])).await, Method::LlmSynthesis);
+            if method.is_empty() {
+                let again = id(&out["again"]["id"]);
+                assert_eq!(db.method(&again).await, Method::LlmSynthesis);
             }
             let items = db.counts().await.items - before;
             assert_eq!(items, 3, "two beliefs, and the one message that is cited");

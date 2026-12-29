@@ -222,7 +222,7 @@ timeout_secs = 300
 - Leave `evidence` off: what a model says is not evidence.
 - Ollama silently drops the start of a prompt that is longer than the model's context window,
   and answers all the same. Raise the window with `OLLAMA_CONTEXT_LENGTH` before you raise
-  `MAX_LENGTH` in the playbook.
+  `MAX_SIZE` in the playbook.
 - Give each agent an `[identity] actor` of its own, other than the server's, so that private
   candidates stay out of its recall.
 
