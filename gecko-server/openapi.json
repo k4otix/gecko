@@ -6170,6 +6170,16 @@
         ],
         "type": "object"
       },
+      "OtherWays": {
+        "description": "Whether a technique has ways to perform it beyond the procedures listed.",
+        "oneOf": [
+          {
+            "const": "unknown",
+            "description": "Nobody can tell: the list holds the procedures that were written down.",
+            "type": "string"
+          }
+        ]
+      },
       "OverlayCounts": {
         "description": "Marked cells by status, each cell counted once.",
         "properties": {
@@ -6659,6 +6669,79 @@
           "human_verified",
           "not_human_verified",
           "by_entrenchment"
+        ],
+        "type": "object"
+      },
+      "ProcedureRow": {
+        "description": "One stored procedure: an observable way to perform the techniques it names.",
+        "properties": {
+          "concept_id": {
+            "type": "string"
+          },
+          "log_sources": {
+            "description": "The log sources that can show it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "platforms": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "status": {
+            "description": "Its lifecycle status as its file writes it; absent means stable.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "techniques": {
+            "description": "Every technique it is a way to perform, by concept id.",
+            "items": {
+              "$ref": "#/components/schemas/TechniqueRef"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "concept_id",
+          "title",
+          "status",
+          "techniques",
+          "platforms",
+          "log_sources"
+        ],
+        "type": "object"
+      },
+      "ProceduresOutcome": {
+        "description": "The procedures of one database.",
+        "properties": {
+          "database": {
+            "type": "string"
+          },
+          "other_ways": {
+            "$ref": "#/components/schemas/OtherWays",
+            "description": "Present when the list is of one technique."
+          },
+          "procedures": {
+            "items": {
+              "$ref": "#/components/schemas/ProcedureRow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "database",
+          "procedures"
         ],
         "type": "object"
       },
@@ -13410,6 +13493,136 @@
           }
         },
         "summary": "A detection's true-positive precision over a trailing window, from the verdicts visible to the reader, split by entrenchment tier",
+        "tags": [
+          "cyber"
+        ]
+      }
+    },
+    "/api/v1/db/{db}/cyber/procedures": {
+      "get": {
+        "operationId": "cyberProcedures",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "An ATT&CK id, live or retired: every procedure when absent, and a parent's id does not select its sub-techniques' procedures.",
+            "in": "query",
+            "name": "technique",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProceduresOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "The procedures the team has written down, each an observable way to perform an ATT&CK technique, or those of one technique",
         "tags": [
           "cyber"
         ]

@@ -8,10 +8,14 @@ mod walkthrough;
 use std::path::{Path, PathBuf};
 
 use axum::http::Method;
-use common::{Throwaway, conn, created, send, state, state_with, throwaway_name};
+use common::{
+    Throwaway, accepted, conn, created, finished, send, state, state_with, throwaway_name,
+};
 use gecko_runtime::config::ExtSel;
-use gecko_runtime::{GeckoConfig, GeckoRuntime};
+use gecko_runtime::policy::AllowedRoots;
+use gecko_runtime::{ErrorCode, GeckoConfig, GeckoRuntime};
 use gecko_server::config::ServerConfig;
+use gecko_server::jobs::JobState;
 use gecko_server::locks::{HoldKind, Holder};
 use serde_json::{Value, json};
 
@@ -1346,4 +1350,69 @@ async fn cyber_writes_name_unusable_evidence() {
             "{route}"
         );
     }
+}
+
+/// catches: a parameter parsed and not passed on, or a refused bundle whose job ends well.
+#[tokio::test(flavor = "multi_thread")]
+async fn procedures_over_http() {
+    let db = seeded().await;
+    cyber_runtime()
+        .database(db.0.clone())
+        .sync_okf(&repo("extensions/cyber-gecko/sample-procedures"))
+        .await
+        .expect("sync the sample procedures");
+
+    let (status, all) = cyber(Method::GET, &db.0, "procedures", None).await;
+    assert_eq!(status, 200, "{all}");
+    assert_eq!(all["database"], db.0.as_str());
+    assert_eq!(all["procedures"].as_array().map(Vec::len), Some(2), "{all}");
+    assert!(all.get("other_ways").is_none(), "{all}");
+
+    let one = "procedures?technique=T1053.005";
+    let (status, listed) = cyber(Method::GET, &db.0, one, None).await;
+    assert_eq!(status, 200, "{listed}");
+    assert_eq!(listed["procedures"], all["procedures"]);
+    assert_eq!(listed["other_ways"], "unknown");
+
+    let other = "procedures?technique=T1059.001";
+    let (status, none) = cyber(Method::GET, &db.0, other, None).await;
+    assert_eq!(status, 200, "{none}");
+    assert_eq!(none["procedures"], json!([]));
+
+    let (status, body) = cyber(Method::GET, &db.0, "procedures?technique=T9999", None).await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["error"]["code"], "NOT_FOUND");
+    let (status, body) = cyber(Method::GET, &db.0, "procedures?technique=%20", None).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["field"], "technique");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_procedure_fails_its_sync_job() {
+    let db = seeded().await;
+    let root = tempfile::tempdir().expect("tempdir");
+    std::fs::write(root.path().join("bundle.json"), r#"{"name":"ways"}"#).expect("write");
+    std::fs::write(
+        root.path().join("p.md"),
+        "---\ntype: attack-procedure\ntechniques: [T9999]\nplatforms: [Windows]\n\
+         visible_in: [WinEventLog:Security]\n---\nA way.\n",
+    )
+    .expect("write");
+    let roots = AllowedRoots::new("allowed_roots", &[root.path().to_path_buf()]).expect("roots");
+    let state = state_with(cyber_runtime(), ServerConfig::default()).with_roots(roots);
+
+    let (status, body) = send(
+        state.clone(),
+        Method::POST,
+        "/api/v1/sync/okf",
+        Some(json!({ "path": root.path(), "database": db.0 })),
+    )
+    .await;
+    let record = finished(&state, accepted(status, &body, "sync_okf")).await;
+    let JobState::Failed { error, .. } = record.state else {
+        panic!("expected a failed job, got {:?}", record.state);
+    };
+    assert_eq!(error.code, ErrorCode::InvalidInput, "{error:?}");
+    assert!(error.message.contains("p.md"), "{error:?}");
+    assert!(error.message.contains("'T9999'"), "{error:?}");
 }
