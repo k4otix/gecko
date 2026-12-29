@@ -313,11 +313,14 @@ fn mem_observations(
     call_mem("observations", Payload::new(), context)
 }
 
-/// A function of the `mem` object.
+/// A function of the `mem` or the `http` object.
 type GuestFn = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
 
+/// An object's function: its name, and its number of parameters last.
+type Named = (&'static str, GuestFn, usize);
+
 /// The functions of the `mem` object, each with its name and its number of parameters.
-const MEM_FUNCTIONS: [(&str, GuestFn, usize); 8] = [
+const MEM_FUNCTIONS: [Named; 8] = [
     ("observe", mem_observe, 2),
     ("assert", mem_assert, 3),
     ("end", mem_end, 3),
@@ -326,6 +329,76 @@ const MEM_FUNCTIONS: [(&str, GuestFn, usize); 8] = [
     ("restsOn", mem_rests_on, 2),
     ("recall", mem_recall, 2),
     ("observations", mem_observations, 0),
+];
+
+// ── http.* namespace ─────────────────────────────────────────────────────────
+//
+// Each method checks argument shape and forwards every value unconverted: the host decides
+// what a request may hold, and where it goes. A connection is a function of the extension
+// `http`, so the scope that lets a playbook use one names it.
+
+/// Sends the request `payload` over the connection `args[0]` and returns its answer.
+fn call_http(args: &[JsValue], payload: Payload, context: &mut Context) -> JsResult<JsValue> {
+    let connection = args
+        .first()
+        .and_then(JsValue::as_string)
+        .map(|s| s.to_std_string_escaped())
+        .ok_or_else(|| type_error("http: 'connection' must be a string".to_string()))?;
+    let reply = host_call("http", &connection, &Value::Object(payload))?;
+    JsValue::from_json(&reply, context)
+}
+
+/// A `method` request to `args[1]`, a path, with the options `allowed` at `args[2]`.
+fn http_with(
+    method: &str,
+    allowed: &[(&str, &str)],
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let mut payload = Payload::from_iter([("method".to_string(), json!(method))]);
+    add_arg(&mut payload, args, 1, "path", context)?;
+    payload.extend(read_bag(args, 2, "opts", allowed, context)?.unwrap_or_default());
+    call_http(args, payload, context)
+}
+
+/// `http.get(connection, path?, { query, headers }?)` → `{ status, headers, body }`.
+fn http_get(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let allowed = [("query", "query"), ("headers", "headers")];
+    http_with("GET", &allowed, args, context)
+}
+
+/// `http.post(connection, path?, { query, headers, body, json }?)` →
+/// `{ status, headers, body }`.
+fn http_post(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let allowed = [
+        ("query", "query"),
+        ("headers", "headers"),
+        ("body", "body"),
+        ("json", "json"),
+    ];
+    http_with("POST", &allowed, args, context)
+}
+
+/// `http.request(connection, { method, path, query, headers, body, json }?)` →
+/// `{ status, headers, body }`.
+fn http_request(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let allowed = [
+        ("method", "method"),
+        ("path", "path"),
+        ("query", "query"),
+        ("headers", "headers"),
+        ("body", "body"),
+        ("json", "json"),
+    ];
+    let payload = read_bag(args, 1, "request", &allowed, context)?.unwrap_or_default();
+    call_http(args, payload, context)
+}
+
+/// The functions of the `http` object, each with its name and its number of parameters.
+const HTTP_FUNCTIONS: [Named; 3] = [
+    ("get", http_get, 3),
+    ("post", http_post, 3),
+    ("request", http_request, 2),
 ];
 
 /// `gecko.callExtension(ext, func, args?)` — the generic host-call surface. `ext`
@@ -466,20 +539,22 @@ fn main() {
         .register_global_property(js_string!("gecko"), gecko, Attribute::all())
         .expect("Failed to register gecko");
 
-    // Register the `mem` global: the run's memory.
-    let mut mem = ObjectInitializer::new(&mut context);
-    for (name, function, parameters) in MEM_FUNCTIONS {
-        mem.function(
-            NativeFunction::from_fn_ptr(function),
-            js_string!(name),
-            parameters,
-        );
+    // Register the `mem` global, the run's memory, and `http`, the connections it may use.
+    let namespaces: [(&str, &[Named]); 2] = [("mem", &MEM_FUNCTIONS), ("http", &HTTP_FUNCTIONS)];
+    for (namespace, functions) in namespaces {
+        let mut object = ObjectInitializer::new(&mut context);
+        for &(name, function, parameters) in functions {
+            object.function(
+                NativeFunction::from_fn_ptr(function),
+                js_string!(name),
+                parameters,
+            );
+        }
+        let object = object.build();
+        context
+            .register_global_property(js_string!(namespace), object, Attribute::all())
+            .expect("Failed to register a namespace");
     }
-    let mem = mem.build();
-
-    context
-        .register_global_property(js_string!("mem"), mem, Attribute::all())
-        .expect("Failed to register mem");
 
     // Evaluate the code
     let source = Source::from_bytes(code.as_bytes());

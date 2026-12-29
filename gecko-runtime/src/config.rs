@@ -495,6 +495,18 @@ mode = "orchestrated"
 # allow_query = false        # true serves the admin TypeQL route
 # allowed_roots = []         # absolute folders; non-empty serves the sync routes for bundle directories inside one
 # max_concurrent_runs = 4    # playbook runs beyond this wait for a permit
+
+# A connection is an address a playbook may call over the network, by its name. None is
+# reachable by default: a person turns each on for one playbook. A key goes in
+# credentials.toml in the config directory, never here. Read each time it is used, so no restart.
+# [connection.virustotal]
+# description = "File reputation"                # optional; shown to whoever decides
+# url = "https://www.virustotal.com/api/v3"      # https; http only to this computer, or with allow_http
+# methods = ["GET"]                              # "GET" (the default) and "POST"
+# headers = { x-tool = "gecko" }                 # optional; a header the client sets is refused
+# evidence = false                               # true: a 2xx answer may be cited as a tool's fact
+# timeout_secs = 30                              # 1 to 600
+# allow_http = false                             # true allows http to another computer, unencrypted
 "#
 }
 
@@ -569,6 +581,12 @@ pub(crate) fn build_extensions(
 
     let mut named: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
     for (extension, key) in extensions.iter().zip(&keys) {
+        if extension.name() == crate::http::layer::HTTP {
+            return Err(RuntimeError::config_message(
+                Some("extensions.enabled"),
+                format!("extension '{key}' has the name `http`, which is the connections'"),
+            ));
+        }
         if let Some(first) = named.insert(extension.name(), key) {
             let name = extension.name();
             let message = if first == "mem" {
@@ -1039,6 +1057,15 @@ mod tests {
             let message = config_error(build_extensions(&cfg_with(&["x"]), &[custom]));
             assert!(message.contains("cannot be granted"), "{name:?}: {message}");
         }
+    }
+
+    /// catches: an extension whose scopes read as connections, which a person's approval of
+    /// an address would then turn on.
+    #[test]
+    fn an_extension_cannot_take_the_connections_name() {
+        let (custom, _) = registered("x", "http");
+        let message = config_error(build_extensions(&cfg_with(&["x"]), &[custom]));
+        assert!(message.contains("which is the connections'"), "{message}");
     }
 
     #[test]

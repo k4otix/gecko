@@ -1,5 +1,6 @@
 //! Playbook runs: their arguments, the concept they run, and the sandbox verdict.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures_util::StreamExt;
@@ -7,7 +8,7 @@ use gecko_engine::db::RouterGraphStore;
 use gecko_engine::db::router::TypeDbRouter;
 use gecko_engine::pipeline::{self, PlaybookRun};
 use gecko_engine::sandbox::engine::{ExecutionResult, FailureKind, HostImports};
-use gecko_engine::sandbox::wasm_executor::{MAX_RUN_ARGS_LEN, MAX_TIMEOUT_MS};
+use gecko_engine::sandbox::wasm_executor::{MAX_RUN_ARGS_LEN, MAX_TIMEOUT_MS, RefusedScope};
 use gecko_extension_api::ledger::ActorClass;
 use gecko_extension_api::{ActorId, ConceptId, ProvenanceSource, RunContext};
 use serde::{Deserialize, Serialize};
@@ -16,13 +17,15 @@ use typedb_driver::concept::Value;
 use typedb_driver::given::{GivenRowEntry, GivenRows};
 
 use crate::error::RuntimeError;
+use crate::http::decision::server_name;
+use crate::http::layer::{HttpRun, http_layer};
 use crate::observer::{Observer, RuntimeEvent};
 use crate::ops::build_host_bridge;
 use crate::ops::knowledge::{datetime, optional_str};
-use crate::ops::permissions::revoked_scopes;
+use crate::ops::permissions::{Off, decide, revoked_scopes};
 use crate::ops::playbooks::{PlaybookLifecycle, check_retired, first_program, sorted_list};
 use crate::{Database, RuntimeInner};
-use gecko_engine::sandbox::{LogSink, RunCancel};
+use gecko_engine::sandbox::{LogSink, RunControl};
 
 /// How a cancellable playbook run ended.
 #[derive(Debug)]
@@ -256,8 +259,9 @@ pub struct RunOutcome {
     /// The run is never refused for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<PlaybookLifecycle>,
-    /// The scopes the playbook declares that a person had turned off when the run started,
-    /// by scope. Its calls to them were refused.
+    /// The scopes the playbook declares that were off when the run started, turned off by a
+    /// person or, for a connection, not turned on for this program or not for a run with a
+    /// person's authority, by scope. Its calls to them were refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revoked_scopes: Vec<String>,
 }
@@ -592,7 +596,7 @@ impl Database {
         concept_id: &str,
         opts: RunOpts,
     ) -> Result<RunOutcome, RuntimeError> {
-        let never = Arc::new(RunCancel::default());
+        let never = Arc::new(RunControl::default());
         match self
             .run_playbook_cancellable(concept_id, opts, &never)
             .await?
@@ -616,7 +620,7 @@ impl Database {
         &self,
         concept_id: &str,
         opts: RunOpts,
-        cancel: &Arc<RunCancel>,
+        cancel: &Arc<RunControl>,
     ) -> Result<PlaybookRunExit, RuntimeError> {
         if let Some(args) = &opts.args {
             check_run_args(args)?;
@@ -663,10 +667,29 @@ impl Database {
         let off = revoked_scopes(&*store, concept_id)
             .await
             .map_err(|e| self.read_error(e, "reading a playbook's permissions"))?;
-        let (mut revoked, allowed): (Vec<String>, Vec<String>) = playbook
-            .scopes
-            .into_iter()
-            .partition(|scope| off.contains(scope));
+        let network = self.inner.network(&playbook.scopes).await?;
+        let server = server_name(&self.inner.address);
+        let program = self.program(&server, concept_id, &playbook.code_block, &playbook.scopes);
+        let mut allowed = Vec::new();
+        let mut refused = Vec::new();
+        let mut connections = BTreeMap::new();
+        for state in decide(&program, &off, &network) {
+            let scope = state.scope.to_string();
+            let as_human = opts.class == ActorClass::Human && state.connection.is_some();
+            let off = state.off.or(as_human.then_some(Off::AsHuman));
+            match (off, state.connection) {
+                (Some(off), _) => refused.push(RefusedScope {
+                    refusal: off.refusal(&scope),
+                    scope,
+                }),
+                (None, Some((connection, _))) => {
+                    connections.insert(connection.name.clone(), connection.clone());
+                    allowed.push(scope);
+                }
+                (None, None) => allowed.push(scope),
+            }
+        }
+        let mut revoked: Vec<String> = refused.iter().map(|r| r.scope.clone()).collect();
         revoked.sort();
         let ext_cb = build_host_bridge(
             &run_ctx,
@@ -677,6 +700,19 @@ impl Database {
         )
         .await
         .map_err(|e| self.inner.with_mode(e))?;
+        let ext_cb = if connections.is_empty() {
+            ext_cb
+        } else {
+            let run = HttpRun {
+                database: self.name.clone(),
+                concept_id: concept_id.to_string(),
+                connections,
+                own_ports: self.inner.own_ports(),
+                control: Arc::clone(cancel),
+                ctx: run_ctx.clone(),
+            };
+            http_layer(run, ext_cb)
+        };
         if cancel.is_requested() {
             return Ok(PlaybookRunExit::Cancelled);
         }
@@ -692,7 +728,7 @@ impl Database {
             concept_id,
             program: &playbook.code_block,
             scopes: &allowed,
-            revoked: &revoked,
+            refused: &refused,
             timeout_ms: playbook.timeout_ms,
             args: opts.args.as_ref(),
             stop: Some(store.stop_flag()),

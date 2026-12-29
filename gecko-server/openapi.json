@@ -2633,6 +2633,47 @@
         ],
         "type": "object"
       },
+      "ConnectionInfo": {
+        "description": "Where a connection leads, for a person who decides on it. No key is shown.",
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "evidence": {
+            "description": "Whether a belief may cite an answer as a tool's fact.",
+            "type": "boolean"
+          },
+          "headers": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "The headers that `gecko.toml` adds to each request, by name.",
+            "type": "object"
+          },
+          "key": {
+            "description": "Whether a key is set for this address, which every request then carries.",
+            "type": "boolean"
+          },
+          "methods": {
+            "items": {
+              "$ref": "#/components/schemas/HttpMethod"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "url": {
+            "description": "The address that every request stays under.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "methods",
+          "evidence",
+          "key"
+        ],
+        "type": "object"
+      },
       "ContestOutcome": {
         "description": "What a `contest` wrote.",
         "properties": {
@@ -3823,6 +3864,7 @@
           "BELIEF_TIER_WRITE",
           "ENTRENCHMENT_VIOLATION",
           "LEDGER_CONTENDED",
+          "PERMISSION_STALE",
           "TYPE_CHANGE_REFERENCED",
           "TYPE_CHANGE_SHARED",
           "INVALID_TIMEOUT",
@@ -4223,6 +4265,14 @@
           "allowed_roots"
         ],
         "type": "object"
+      },
+      "HttpMethod": {
+        "description": "A method a connection can allow.",
+        "enum": [
+          "GET",
+          "POST"
+        ],
+        "type": "string"
       },
       "IngestBody": {
         "additionalProperties": false,
@@ -6292,6 +6342,13 @@
             "description": "Whether the playbook's runs may use it from now on.",
             "type": "boolean"
           },
+          "review": {
+            "description": "To turn a connection on, `http:<name>`: the `review` that `GET` gave with it, which\nstands for the program, the scopes and the connection that a person looked at.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "scope": {
             "description": "The scope to change, one that the playbook declares, as in `mem:assert`.",
             "type": "string"
@@ -6302,6 +6359,31 @@
           "allowed"
         ],
         "type": "object"
+      },
+      "PermissionReason": {
+        "description": "Why a playbook may not use a connection it declares.",
+        "oneOf": [
+          {
+            "const": "not-approved",
+            "description": "Nobody turned it on on this computer.",
+            "type": "string"
+          },
+          {
+            "const": "changed",
+            "description": "It was turned on for another program, other scopes or another form of the connection.",
+            "type": "string"
+          },
+          {
+            "const": "no-connection",
+            "description": "`gecko.toml` has no such connection.",
+            "type": "string"
+          },
+          {
+            "const": "not-ready",
+            "description": "The connection, or the approvals, cannot be read or are refused. The host's log and\n`gecko doctor` say why.",
+            "type": "string"
+          }
+        ]
       },
       "PlatformCell": {
         "description": "A claimed cell's status on one evaluation platform.",
@@ -6387,6 +6469,10 @@
               "$ref": "#/components/schemas/PlaybookPermission"
             },
             "type": "array"
+          },
+          "program": {
+            "description": "The very text that a run executes, which `body` need not show as it is. An MCP\nanswer leaves it out.",
+            "type": "string"
           },
           "scopes": {
             "description": "The host-capability scopes it grants, sorted.",
@@ -6495,11 +6581,23 @@
         "description": "One scope a playbook declares, and whether its runs may use it.",
         "properties": {
           "allowed": {
-            "description": "Whether a run may make the call. False when a person turned it off.",
+            "description": "Whether a run may make the call. False when a person turned it off, or, for a\nconnection, `http:<name>`, when nobody turned it on.",
             "type": "boolean"
+          },
+          "connection": {
+            "$ref": "#/components/schemas/ConnectionInfo",
+            "description": "Where a connection leads, when `gecko.toml` has a valid one."
           },
           "description": {
             "description": "What the call does, when a loaded extension says.",
+            "type": "string"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/PermissionReason",
+            "description": "Why a connection is not allowed."
+          },
+          "review": {
+            "description": "Stands for all that turning a connection on approves: the program, its scopes and\nthe connection. The request that turns it on repeats it.",
             "type": "string"
           },
           "scope": {
@@ -8068,7 +8166,7 @@
             ]
           },
           "as_human": {
-            "description": "Gives the playbook's memory writes the caller's authority as a person. False when\nabsent: they are then an agent's, which cannot name a method, or end a belief\nabove `tool-derived`.",
+            "description": "Gives the playbook's memory writes the caller's authority as a person. False when\nabsent: they are then an agent's, which cannot name a method, or end a belief\nabove `tool-derived`. A run with that authority uses no connection, `http:<name>`.",
             "type": "boolean"
           }
         },
@@ -8421,7 +8519,7 @@
             "description": "The playbook's OKF lifecycle, when it is not stable, is replaced, or is stale.\nThe run is never refused for it."
           },
           "revoked_scopes": {
-            "description": "The scopes the playbook declares that a person had turned off when the run started,\nby scope. Its calls to them were refused.",
+            "description": "The scopes the playbook declares that were off when the run started, turned off by a\nperson or, for a connection, not turned on for this program or not for a run with a\nperson's authority, by scope. Its calls to them were refused.",
             "items": {
               "type": "string"
             },
@@ -17495,7 +17593,7 @@
                 }
               }
             },
-            "description": "CONCEPT_RETIRED, CONFLICT, LEDGER_CONTENDED, SCHEMA_MISSING"
+            "description": "CONCEPT_RETIRED, CONFLICT, LEDGER_CONTENDED, PERMISSION_STALE, SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -17525,7 +17623,7 @@
                 }
               }
             },
-            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
           },
           "502": {
             "content": {

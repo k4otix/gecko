@@ -104,7 +104,7 @@ async fn evaluate(scopes: &[&str], code: &str, callback: ExtensionCallback) -> E
             SandboxRun {
                 code,
                 scopes: &scopes,
-                revoked: &[],
+                refused: &[],
                 timeout_ms: Some(30_000),
                 args: None,
                 stop: None,

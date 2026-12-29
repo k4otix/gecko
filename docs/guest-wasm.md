@@ -68,10 +68,53 @@ granted by a scope of its host name:
   host decides from the evidence how a belief came about. In a run with a human's authority
   `method` is required, and is `human-assertion`, `external-tool` or `llm-synthesis`.
 
+## The `http` object
+
+`http` calls a connection that the owner named in `gecko.toml` (see the connections
+section of [INSTALL.md](INSTALL.md)). Each function is a host call to the extension `http`,
+granted by the scope `http:<connection>`. The playbook declares that scope in its
+frontmatter, and a person must turn it on for the playbook; otherwise the call is refused. It
+is always refused in a run with a human's authority.
+
+| Guest | Returns |
+|---|---|
+| `http.get(connection, path?, { query, headers }?)` | `{ status, headers, body }` |
+| `http.post(connection, path?, { query, headers, body, json }?)` | `{ status, headers, body }` |
+| `http.request(connection, { method, path, query, headers, body, json }?)` | `{ status, headers, body }` |
+
+- **Path.** `path` is relative to the connection's `url`, and is cut at each `/`;
+  each part is encoded, a `%` too. It may not start with `/`, or hold `\`, `?`, `#` or a control
+  character, and no part may be `.` or `..`. `query` values are text, numbers, booleans or lists
+  of these.
+- **Answers.** Any status is an answer: a 404 does not throw. Redirects are returned, not
+  followed. Only the answer headers `content-type`, `link`, `location` and `retry-after` are
+  given. The guest sets only `accept` and `content-type`; the connection's fixed headers and
+  its key are added by the host.
+- **Sizes and encoding.** A request body is at most 1 MiB. `json` is serialized, and sets
+  `content-type` to `application/json` unless the guest gives one. An answer is at most 4 MiB
+  after decompression, and must be UTF-8 text. A GET has no body. Only the methods the
+  connection allows may be used (GET by default).
+- **Limits.** A run makes at most 100 calls, each counted whether it was answered or not. A call
+  waits for the shorter of the connection's `timeout_secs` and the rest of the run.
+- **Errors.** A failed call throws. Its message says that the request may have been carried out
+  whenever that is so; after any other message, nothing was. The host never sends a request
+  again, so a playbook that retries after that message must expect the effect to have happened
+  already.
+- **Evidence.** An answer is kept as an observation that a belief can cite as a tool's fact only
+  when the connection has `evidence = true` and the status is 2xx. Otherwise no belief can cite
+  it that way. Set `evidence` only for a service that reports facts: a local model's reply is
+  a guess, and must not become `tool-derived`.
+
+```js
+const r = http.get("virustotal", ["files", gecko.args.sha256]);
+({ status: r.status, body: r.status === 200 ? JSON.parse(r.body) : null });
+```
+
 ## Observations
 
 The host records each call that an extension other than `mem` serviced, whether it
-succeeded or failed: the extension and function, the outcome, the SHA-256 digest of the
+succeeded or failed, except an `http` call, which is recorded only as [the `http` object](#the-http-object)
+says: the extension and function, the outcome, the SHA-256 digest of the
 arguments, the digest and size of the reply, and a small summary if the extension supplies
 one. The digests are of the JSON text that crossed the boundary, or of an error's text. A
 reply over 16 MiB is recorded as the success it was, though the guest gets an error for it. A

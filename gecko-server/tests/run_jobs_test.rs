@@ -198,6 +198,54 @@ async fn a_scope_is_turned_off_over_http() {
     assert_eq!(answer["error"]["code"], "NOT_FOUND", "{answer}");
 }
 
+/// catches: a review that is not passed on, so that nothing can be turned on or anything is;
+/// a stale one that answers as a broken request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_is_turned_on_with_the_review_that_was_shown() {
+    let db = synced().await;
+    let dir = tempfile::tempdir().unwrap();
+    let okf = dir.path().join("web");
+    std::fs::create_dir_all(okf.join("playbooks")).unwrap();
+    std::fs::write(okf.join("bundle.json"), r#"{ "name": "web" }"#).unwrap();
+    std::fs::write(
+        okf.join("playbooks/web.md"),
+        ECHO.replace("engine: quickjs", "engine: quickjs\nscopes: [http:web]"),
+    )
+    .unwrap();
+    let config = dir.path().join("gecko.toml");
+    std::fs::write(&config, "[connection.web]\nurl = \"https://a.example/\"\n").unwrap();
+    let source = gecko_runtime::ConnectionSource::Files {
+        config,
+        dir: Ok(dir.path().join("own")),
+    };
+    let rt = gecko_runtime::GeckoRuntime::builder(Default::default(), common::conn())
+        .with_connections(source)
+        .build();
+    rt.database(db.0.clone())
+        .sync_okf(&okf)
+        .await
+        .expect("sync");
+    let state = common::state_with(rt, ServerConfig::default());
+    let set = async |body: Value| {
+        let path = format!("/api/v1/db/{}/playbook/permission?id=playbooks/web", db.0);
+        send(state.clone(), Method::POST, &path, Some(body)).await
+    };
+
+    let path = format!("/api/v1/db/{}/playbook?id=playbooks/web", db.0);
+    let (_, detail) = send(state.clone(), Method::GET, &path, None).await;
+    let shown = &detail["permissions"][0];
+    assert_eq!(detail["program"], "({ echoed: gecko.args.k })", "{detail}");
+    assert_eq!(shown["connection"]["url"], "https://a.example/", "{detail}");
+
+    let on = |review: &Value| json!({ "scope": "http:web", "allowed": true, "review": review });
+    let (status, answer) = set(on(&json!("sha256:0"))).await;
+    assert_eq!(status, 409, "{answer}");
+    assert_eq!(answer["error"]["code"], "PERMISSION_STALE", "{answer}");
+    let (status, answer) = set(on(&shown["review"])).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["permissions"][0]["allowed"], true, "{answer}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn oversized_args_are_refused_before_a_job_exists() {
     let db = synced().await;

@@ -26,10 +26,10 @@ use gecko_engine::db::router::{DbConfig, DbError, TlsMode, TypeDbRouter};
 #[cfg(feature = "real-embedder")]
 use gecko_semantic_index::fetch;
 
-use crate::ConnectionOpts;
-use crate::config::{self, GeckoConfig, TypedbMode};
+use crate::config::{self, GeckoConfig, PathEnv, TypedbMode};
 use crate::ops::blocking;
 use crate::orchestrator::PINNED_TYPEDB;
+use crate::{ConnectionOpts, ConnectionSource};
 
 /// The precondition checks `gecko doctor` can run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +40,7 @@ pub enum DoctorCheck {
     Model,
     Index,
     Embedder,
+    Connections,
 }
 
 impl DoctorCheck {
@@ -52,6 +53,7 @@ impl DoctorCheck {
             DoctorCheck::Model => "model",
             DoctorCheck::Index => "index",
             DoctorCheck::Embedder => "embedder",
+            DoctorCheck::Connections => "connections",
         }
     }
 }
@@ -683,6 +685,45 @@ fn check_embedder() -> CheckResult {
     }
 }
 
+/// `connections`: WARN when a connection that `gecko.toml` names, the credentials or the
+/// approvals cannot be used. Names each connection, its address and whether a key is set,
+/// and never a key. Never FAILs: nothing but a playbook that uses one stops.
+fn check_connections(config: &Path, env: &PathEnv) -> CheckResult {
+    const NAME: &str = "connections";
+    let source = match ConnectionSource::files(config, env) {
+        Ok(source) => source,
+        Err(e) => return CheckResult::warn(NAME, format!("no path to gecko.toml: {e}"), None),
+    };
+    let network = source.load();
+    let ready: Vec<String> = network
+        .connections
+        .ready()
+        .map(|c| {
+            let key = if c.has_key { "a key is set" } else { "no key" };
+            format!("{} ({}, {key})", c.name, c.url)
+        })
+        .collect();
+    let mut detail = match env.config_dir() {
+        Ok(dir) => format!("config directory {}", dir.display()),
+        Err(why) => why,
+    };
+    let ready = match ready.as_slice() {
+        [] => "no connection is ready".to_string(),
+        ready => format!("ready: {}", ready.join(", ")),
+    };
+    detail = format!("{detail}; {ready}");
+    match network.problems().as_slice() {
+        [] => CheckResult::ok(NAME, detail),
+        problems => CheckResult::warn(
+            NAME,
+            format!("{detail}; {}", problems.join("; ")),
+            Some(
+                "correct [connection.<name>] in gecko.toml, or the file named, which only you may read",
+            ),
+        ),
+    }
+}
+
 // ── driver ──────────────────────────────────────────────────────────────────
 
 /// Runs the filesystem-touching check `name` off the async runtime; a panic in it
@@ -755,6 +796,11 @@ pub async fn run(opts: &DoctorOpts) -> DoctorReport {
     if want("embedder") {
         checks.push(check_embedder());
     }
+    if want("connections") {
+        let path = opts.config_path.clone();
+        let check = move || check_connections(&path, &PathEnv::from_process());
+        checks.push(off_thread("connections", check).await);
+    }
 
     DoctorReport::from_checks(checks)
 }
@@ -773,6 +819,43 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or_default();
         (nanos ^ u128::from(std::process::id())).to_string()
+    }
+
+    /// catches: a key in the report; a mistake that is not reported, or that fails the setup.
+    #[test]
+    fn connections_are_reported_without_their_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("gecko.toml");
+        let env = PathEnv {
+            gecko_config_dir: Some(dir.path().join("own").display().to_string()),
+            ..PathEnv::default()
+        };
+        let good = "[connection.a]\nurl = \"https://a.com/v1\"\n";
+        std::fs::write(&config, good).unwrap();
+        let report = check_connections(&config, &env);
+        assert_eq!(report.status, Status::Ok, "{report:?}");
+        assert!(
+            report.detail.contains("a (https://a.com/v1/, no key)"),
+            "{report:?}"
+        );
+        assert!(!dir.path().join("own").exists(), "doctor creates nothing");
+
+        crate::private_file::check_private_dir(&dir.path().join("own")).unwrap();
+        crate::private_file::create_private_file(
+            &dir.path().join("own/credentials.toml"),
+            b"[\"a.com\"]\nx-key = \"SECRET\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &config,
+            format!("{good}[connection.b]\nurl = \"nowhere\"\n"),
+        )
+        .unwrap();
+        let report = check_connections(&config, &env);
+        assert_eq!(report.status, Status::Warn, "{report:?}");
+        assert!(report.detail.contains("a key is set"), "{report:?}");
+        assert!(report.detail.contains("connection `b`"), "{report:?}");
+        assert!(!format!("{report:?}").contains("SECRET"), "{report:?}");
     }
 
     #[test]

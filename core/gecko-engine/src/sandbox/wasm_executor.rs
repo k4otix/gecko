@@ -31,7 +31,7 @@ use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
 use wasmtime_wasi::{WasiCtxBuilder, p1::WasiP1Ctx};
 
 use super::cache_dir::check_cache_dir;
-use super::cancel::RunCancel;
+use super::cancel::RunControl;
 use super::engine::{ExecutionResult, ExtensionCallback, FailureKind, HostImports};
 use super::log_pipe::{CappedLogPipe, LogSink, MAX_LOG_LEN, MAX_LOG_LINES};
 
@@ -80,6 +80,15 @@ const EMPTY_ERROR: &str = "the extension call failed with an empty error";
 /// Largest serialized run-arguments object (`GECKO_ARGS`) the guest is given, in bytes.
 pub const MAX_RUN_ARGS_LEN: usize = 1024 * 1024;
 
+/// A declared scope that a run may not use, and what a call to it is told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedScope {
+    /// The scope, as `ext:func`.
+    pub scope: String,
+    /// The refusal the guest gets.
+    pub refusal: String,
+}
+
 /// One program to evaluate, with what the sandbox grants it.
 #[derive(Clone, Copy)]
 pub struct SandboxRun<'a> {
@@ -88,9 +97,9 @@ pub struct SandboxRun<'a> {
     /// The granted capability scopes; a `callExtension(ext, func)` is permitted only if
     /// `"ext:func"` is present (S3, default-deny).
     pub scopes: &'a [String],
-    /// The declared scopes that a person turned off, which `scopes` leaves out. They only
+    /// The declared scopes that this run may not use, which `scopes` leaves out. They only
     /// word the refusal of a call.
-    pub revoked: &'a [String],
+    pub refused: &'a [RefusedScope],
     /// Execution timeout in `1..=MAX_TIMEOUT_MS` milliseconds; defaults to
     /// [`DEFAULT_TIMEOUT_MS`].
     pub timeout_ms: Option<u64>,
@@ -101,7 +110,7 @@ pub struct SandboxRun<'a> {
     pub stop: Option<&'a Arc<AtomicBool>>,
     /// When requested, the run stops at its next checkpoint: at entry, at an epoch
     /// tick, or before or after a host call.
-    pub cancel: Option<&'a Arc<RunCancel>>,
+    pub cancel: Option<&'a Arc<RunControl>>,
     /// Hears each log line while the guest runs: a line at its `\n`, an
     /// unterminated last line once the guest exits, and the cut notice once a cap
     /// makes the cut final.
@@ -113,7 +122,7 @@ impl std::fmt::Debug for SandboxRun<'_> {
         f.debug_struct("SandboxRun")
             .field("code", &self.code)
             .field("scopes", &self.scopes)
-            .field("revoked", &self.revoked)
+            .field("refused", &self.refused)
             .field("timeout_ms", &self.timeout_ms)
             .field("args", &self.args)
             .field("stop", &self.stop)
@@ -146,10 +155,14 @@ enum Tick {
 
 /// The tick's decision: a run past its deadline is a timeout even when a cancel is
 /// requested too.
-fn tick(now: std::time::Instant, deadline: std::time::Instant, cancel: Option<&RunCancel>) -> Tick {
+fn tick(
+    now: std::time::Instant,
+    deadline: std::time::Instant,
+    cancel: Option<&RunControl>,
+) -> Tick {
     if now >= deadline {
         Tick::Timeout
-    } else if cancel.is_some_and(RunCancel::is_requested) {
+    } else if cancel.is_some_and(RunControl::is_requested) {
         Tick::Cancel
     } else {
         Tick::Yield
@@ -168,13 +181,13 @@ enum CallGate {
 
 /// Checks a host call's names, then its scope (S3), then the run's cancel, so an
 /// ungranted call is refused as ungranted whatever the cancel says.
-/// `revoked` only words the refusal: what may be called is what `scopes` holds.
+/// `refused` only words the refusal: what may be called is what `scopes` holds.
 fn call_gate(
     scopes: &[Scope],
-    revoked: &[String],
+    refused: &[RefusedScope],
     ext: &str,
     func: &str,
-    cancel: Option<&RunCancel>,
+    cancel: Option<&RunControl>,
 ) -> CallGate {
     // A name that could never be a scope half is refused first, so no two calls can
     // share one scope.
@@ -188,13 +201,12 @@ fn call_gate(
     // learns nothing about its payload.
     if !scopes.iter().any(|s| s.grants(ext, func)) {
         let scope = format!("{ext}:{func}");
-        return CallGate::Refuse(if revoked.contains(&scope) {
-            format!("scope '{scope}' is turned off for this playbook")
-        } else {
-            format!("scope '{scope}' not granted to this concept")
+        return CallGate::Refuse(match refused.iter().find(|r| r.scope == scope) {
+            Some(refused) => refused.refusal.clone(),
+            None => format!("scope '{scope}' not granted to this concept"),
         });
     }
-    if cancel.is_some_and(RunCancel::is_requested) {
+    if cancel.is_some_and(RunControl::is_requested) {
         return CallGate::Cancelled;
     }
     CallGate::Proceed
@@ -402,8 +414,8 @@ struct ExecutorCtx {
     wasi: WasiP1Ctx,
     limits: StoreLimits,
     allowed_scopes: Vec<Scope>,
-    /// The declared scopes a person turned off, as `ext:func`.
-    revoked: Vec<String>,
+    /// The declared scopes this run may not use.
+    refused: Vec<RefusedScope>,
     extension_callback: Option<ExtensionCallback>,
     /// The outcome of the last `host_call_extension`, until `host_read_reply` takes it.
     pending_reply: Option<Vec<u8>>,
@@ -411,7 +423,7 @@ struct ExecutorCtx {
     /// extension callback.
     stop: Option<Arc<AtomicBool>>,
     /// The run's cancel, checked before and after every host call that passes S3.
-    cancel: Option<Arc<RunCancel>>,
+    cancel: Option<Arc<RunControl>>,
 }
 
 /// The environment variable naming a directory for the guest's compile cache. It
@@ -568,7 +580,7 @@ impl WasmExecutor {
         let SandboxRun {
             code,
             scopes,
-            revoked,
+            refused,
             timeout_ms,
             args,
             stop,
@@ -663,7 +675,7 @@ impl WasmExecutor {
                 .trap_on_grow_failure(true)
                 .build(),
             allowed_scopes,
-            revoked: revoked.to_vec(),
+            refused: refused.to_vec(),
             extension_callback,
             pending_reply: None,
             stop: stop.cloned(),
@@ -678,6 +690,9 @@ impl WasmExecutor {
         // included). Tokio's `yield_now` lets ready tasks and the I/O and timer
         // drivers run before the guest resumes.
         let deadline = start_time + Duration::from_millis(timeout_ms);
+        if let Some(control) = cancel {
+            control.set_deadline(deadline);
+        }
         store.set_epoch_deadline(1);
         store.epoch_deadline_callback(move |ctx| {
             match tick(
@@ -736,7 +751,7 @@ impl WasmExecutor {
                         let data = caller.data();
                         match call_gate(
                             &data.allowed_scopes,
-                            &data.revoked,
+                            &data.refused,
                             ext_name,
                             func_name,
                             data.cancel.as_deref(),
@@ -779,7 +794,7 @@ impl WasmExecutor {
                             .data()
                             .cancel
                             .as_deref()
-                            .is_some_and(RunCancel::is_requested)
+                            .is_some_and(RunControl::is_requested)
                     {
                         return Err(wasmtime::Error::new(RunCancelled));
                     }
@@ -890,7 +905,7 @@ mod tests {
                 SandboxRun {
                     code,
                     scopes: &[],
-                    revoked: &[],
+                    refused: &[],
                     timeout_ms,
                     args: None,
                     stop: None,
@@ -986,7 +1001,7 @@ mod tests {
                 SandboxRun {
                     code: r#"console.log("before"); gecko.callExtension("t", "f", {})"#,
                     scopes: &["t:f".to_string()],
-                    revoked: &[],
+                    refused: &[],
                     timeout_ms: None,
                     args: None,
                     stop: Some(&stop),
@@ -1106,7 +1121,7 @@ gecko.callExtension("t", "f", {});
                 SandboxRun {
                     code: CATCH_AND_RETRY,
                     scopes: &["t:f".to_string()],
-                    revoked: &[],
+                    refused: &[],
                     timeout_ms: None,
                     args: None,
                     stop: Some(stop),
@@ -1142,20 +1157,20 @@ gecko.callExtension("t", "f", {});
     #[test]
     fn tick_checks_the_timeout_before_the_cancel() {
         let now = std::time::Instant::now();
-        let raised = RunCancel::default();
+        let raised = RunControl::default();
         raised.request();
         let earlier = now - Duration::from_millis(1);
         let later = now + Duration::from_secs(1);
         assert_eq!(tick(now, earlier, Some(&raised)), Tick::Timeout);
         assert_eq!(tick(now, later, Some(&raised)), Tick::Cancel);
-        assert_eq!(tick(now, later, Some(&RunCancel::default())), Tick::Yield);
+        assert_eq!(tick(now, later, Some(&RunControl::default())), Tick::Yield);
         assert_eq!(tick(now, later, None), Tick::Yield);
     }
 
     #[test]
     fn call_gate_refuses_an_ungranted_call_before_checking_cancel() {
         let scopes = [Scope::parse("ext:a").unwrap()];
-        let raised = RunCancel::default();
+        let raised = RunControl::default();
         raised.request();
         assert_eq!(
             call_gate(&scopes, &[], "ext", "b", Some(&raised)),
@@ -1174,37 +1189,64 @@ gecko.callExtension("t", "f", {});
         );
         assert_eq!(call_gate(&scopes, &[], "ext", "a", None), CallGate::Proceed);
         assert_eq!(
-            call_gate(&scopes, &[], "ext", "a", Some(&RunCancel::default())),
+            call_gate(&scopes, &[], "ext", "a", Some(&RunControl::default())),
             CallGate::Proceed
         );
     }
 
-    /// catches: a scope a person turned off worded as one the playbook never declared, or
-    /// the other way round.
+    /// catches: a declared scope that may not be used worded as one the playbook never
+    /// declared, or the other way round.
     #[test]
-    fn call_gate_words_a_revoked_scope_apart() {
+    fn call_gate_words_a_refused_scope_apart() {
         let scopes = [Scope::parse("ext:a").unwrap()];
-        let revoked = ["ext:b".to_string()];
+        let off = [RefusedScope {
+            scope: "ext:b".to_string(),
+            refusal: "scope 'ext:b' is turned off for this playbook".to_string(),
+        }];
         let refused = |text: &str| CallGate::Refuse(text.to_string());
         assert_eq!(
-            call_gate(&scopes, &revoked, "ext", "b", None),
+            call_gate(&scopes, &off, "ext", "b", None),
             refused("scope 'ext:b' is turned off for this playbook")
         );
         assert_eq!(
-            call_gate(&scopes, &revoked, "ext", "c", None),
+            call_gate(&scopes, &off, "ext", "c", None),
             refused("scope 'ext:c' not granted to this concept")
         );
         assert_eq!(
-            call_gate(&scopes, &revoked, "ext", "a", None),
+            call_gate(&scopes, &off, "ext", "a", None),
             CallGate::Proceed
         );
+    }
+
+    /// catches: a host call that waits past the end of its run, having no deadline or a wrong
+    /// one to go by.
+    #[tokio::test]
+    async fn a_host_call_can_read_when_its_run_ends() {
+        let control = Arc::new(RunControl::default());
+        assert_eq!(control.deadline(), None, "no run has started");
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let cb: ExtensionCallback = {
+            let (control, seen) = (Arc::clone(&control), Arc::clone(&seen));
+            Arc::new(move |_, _, _| {
+                *seen.lock().unwrap() = control.deadline();
+                Ok(serde_json::json!(null))
+            })
+        };
+        const CALL: &str = r#"gecko.callExtension("t", "f", {})"#;
+        let timeout = Duration::from_secs(20);
+        let before = std::time::Instant::now();
+        let result = evaluate_cancellable(CALL, Some(20_000), &control, None, Some(cb)).await;
+        let after = std::time::Instant::now();
+        assert!(result.success(), "{:?}", result.error());
+        let deadline = seen.lock().unwrap().expect("a deadline during the run");
+        assert!((before + timeout..=after + timeout).contains(&deadline));
     }
 
     /// Runs `code` with scope `t:f` granted, `cancel`, `stop` and `cb`.
     async fn evaluate_cancellable(
         code: &str,
         timeout_ms: Option<u64>,
-        cancel: &Arc<RunCancel>,
+        cancel: &Arc<RunControl>,
         stop: Option<&Arc<AtomicBool>>,
         cb: Option<ExtensionCallback>,
     ) -> ExecutionResult {
@@ -1214,7 +1256,7 @@ gecko.callExtension("t", "f", {});
                 SandboxRun {
                     code,
                     scopes: &["t:f".to_string()],
-                    revoked: &[],
+                    refused: &[],
                     timeout_ms,
                     args: None,
                     stop,
@@ -1230,7 +1272,7 @@ gecko.callExtension("t", "f", {});
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_raised_cancel_stops_a_spinning_guest() {
-        let cancel = Arc::new(RunCancel::default());
+        let cancel = Arc::new(RunControl::default());
         // The guest's one host call marks it running; the cancel is raised after
         // that, so it lands on an epoch tick and not on the entry checkpoint.
         let started = Arc::new(tokio::sync::Notify::new());
@@ -1262,7 +1304,7 @@ gecko.callExtension("t", "f", {});
 
     #[tokio::test]
     async fn a_cancel_raised_before_the_run_stops_it_at_entry() {
-        let cancel = Arc::new(RunCancel::default());
+        let cancel = Arc::new(RunControl::default());
         cancel.request();
         let r =
             evaluate_cancellable(r#"console.log("ran"); ({})"#, None, &cancel, None, None).await;
@@ -1274,7 +1316,7 @@ gecko.callExtension("t", "f", {});
 
     #[tokio::test]
     async fn a_cancel_raised_during_a_host_call_stops_after_it() {
-        let cancel = Arc::new(RunCancel::default());
+        let cancel = Arc::new(RunControl::default());
         let calls = Arc::new(AtomicUsize::new(0));
         let (seen, raiser) = (Arc::clone(&calls), Arc::clone(&cancel));
         let cb: ExtensionCallback = Arc::new(move |_, _, _| {
@@ -1298,7 +1340,7 @@ gecko.callExtension("t", "f", {});
 
     #[tokio::test]
     async fn a_lost_server_wins_over_a_cancel_at_the_same_call() {
-        let cancel = Arc::new(RunCancel::default());
+        let cancel = Arc::new(RunControl::default());
         let stop = Arc::new(AtomicBool::new(false));
         let (raiser, flag) = (Arc::clone(&cancel), Arc::clone(&stop));
         let cb: ExtensionCallback = Arc::new(move |_, _, _| {
@@ -1320,7 +1362,7 @@ gecko.callExtension("t", "f", {});
 
     #[tokio::test]
     async fn a_cancel_never_raised_changes_nothing() {
-        let cancel = Arc::new(RunCancel::default());
+        let cancel = Arc::new(RunControl::default());
         let r = evaluate_cancellable("({ result: 1 })", None, &cancel, None, None).await;
         assert!(r.success(), "{:?}", r.error());
         assert!(!cancel.stopped());
@@ -1520,7 +1562,7 @@ gecko.callExtension("t", "f", {});
                     SandboxRun {
                         code: r#"gecko.callExtension("t", "f", {}); while (true) {}"#,
                         scopes: &["t:f".to_string()],
-                        revoked: &[],
+                        refused: &[],
                         timeout_ms: Some(500),
                         args: None,
                         stop: None,

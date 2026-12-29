@@ -33,7 +33,7 @@ futures-util = "0.3"
 tokio-util = "0.7"
 clap = { workspace = true, features = ["derive", "env"] }
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
 
 [dev-dependencies]

@@ -8,11 +8,11 @@ use gecko_extension_api::{ExtensionCallback, GeckoExtension, GraphReader, RunCon
 
 use crate::config::GeckoConfig;
 use crate::error::RuntimeError;
-use crate::{ConnectionOpts, GeckoRuntime};
+use crate::{ConnectionOpts, ConnectionSource, GeckoRuntime};
 
 /// The extension keys this crate resolves itself; a registered extension cannot
 /// take one, whatever features are compiled.
-const RESERVED_EXTENSION_KEYS: &[&str] = &["mem", "cyber"];
+const RESERVED_EXTENSION_KEYS: &[&str] = &["mem", "cyber", "http"];
 
 /// Builds a registered extension each time the extensions are assembled.
 pub(crate) type ExtensionFactory = Arc<dyn Fn() -> Box<dyn GeckoExtension> + Send + Sync>;
@@ -64,6 +64,8 @@ pub struct GeckoRuntimeBuilder {
     conn: ConnectionOpts,
     extensions: Vec<(String, ExtensionFactory)>,
     layers: Vec<BridgeLayer>,
+    connections: ConnectionSource,
+    own_port: Option<u16>,
 }
 
 impl GeckoRuntimeBuilder {
@@ -73,6 +75,8 @@ impl GeckoRuntimeBuilder {
             conn,
             extensions: Vec::new(),
             layers: Vec::new(),
+            connections: ConnectionSource::None,
+            own_port: None,
         }
     }
 
@@ -82,7 +86,7 @@ impl GeckoRuntimeBuilder {
     ///
     /// # Panics
     ///
-    /// When `name` is `mem` or `cyber`, is empty or padded with whitespace, or is
+    /// When `name` is `mem`, `cyber` or `http`, is empty or padded with whitespace, or is
     /// already registered.
     pub fn with_extension(
         mut self,
@@ -146,9 +150,30 @@ impl GeckoRuntimeBuilder {
         self
     }
 
+    /// Lets playbooks use the connections of `source`, each off for a playbook until a
+    /// person turns it on. Without a source there are none. The files are read each time
+    /// they are needed, so a change needs no restart.
+    pub fn with_connections(mut self, source: ConnectionSource) -> Self {
+        self.connections = source;
+        self
+    }
+
+    /// The port this process serves on. No playbook reaches it on this computer.
+    pub fn with_own_port(mut self, port: u16) -> Self {
+        self.own_port = Some(port);
+        self
+    }
+
     /// The runtime, reporting to a [`NoopObserver`](crate::NoopObserver).
     pub fn build(self) -> GeckoRuntime {
-        GeckoRuntime::assemble(self.cfg, self.conn, self.extensions, self.layers)
+        GeckoRuntime::assemble(
+            self.cfg,
+            self.conn,
+            self.extensions,
+            self.layers,
+            self.connections,
+            self.own_port,
+        )
     }
 }
 
@@ -180,7 +205,7 @@ mod tests {
 
     #[test]
     fn registering_a_reserved_name_panics() {
-        for name in ["mem", "cyber"] {
+        for name in ["mem", "cyber", "http"] {
             assert!(
                 panics(|| builder().with_extension(name, substrate)),
                 "{name} is reserved"

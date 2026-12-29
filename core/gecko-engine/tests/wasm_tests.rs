@@ -2,7 +2,7 @@ use gecko_engine::sandbox::engine::{ExecutionResult, ExtensionCallback, FailureK
 use gecko_engine::sandbox::wasm_executor::{
     MAX_RUN_ARGS_LEN, MAX_TIMEOUT_MS, SandboxRun, WasmExecutor,
 };
-use gecko_engine::sandbox::{LogSink, RunCancel};
+use gecko_engine::sandbox::{LogSink, RunControl};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
@@ -17,7 +17,7 @@ async fn test_wasm_simple_execution() {
             SandboxRun {
                 code,
                 scopes: &[],
-                revoked: &[],
+                refused: &[],
                 timeout_ms: None,
                 args: None,
                 stop: None,
@@ -57,7 +57,7 @@ async fn test_wasm_host_bindings() {
             SandboxRun {
                 code,
                 scopes: &["test-ext:echo".to_string()],
-                revoked: &[],
+                refused: &[],
                 timeout_ms: None,
                 args: None,
                 stop: None,
@@ -90,7 +90,7 @@ async fn test_wasm_scope_denied() {
             SandboxRun {
                 code,
                 scopes: &[], // no scopes granted
-                revoked: &[],
+                refused: &[],
                 timeout_ms: None,
                 args: None,
                 stop: None,
@@ -122,7 +122,7 @@ async fn test_wasm_epoch_timeout() {
             SandboxRun {
                 code,
                 scopes: &[],
-                revoked: &[],
+                refused: &[],
                 timeout_ms: Some(50),
                 args: None,
                 stop: None,
@@ -157,7 +157,7 @@ async fn eval_with_timeout(code: &str, timeout_ms: Option<u64>) -> (ExecutionRes
             SandboxRun {
                 code,
                 scopes: &["t:hit".to_string()],
-                revoked: &[],
+                refused: &[],
                 timeout_ms,
                 args: None,
                 stop: None,
@@ -243,7 +243,7 @@ async fn run(code: &str, scopes: &[&str], cb: ExtensionCallback) -> (bool, Value
             SandboxRun {
                 code,
                 scopes: &scopes,
-                revoked: &[],
+                refused: &[],
                 timeout_ms: Some(30_000),
                 args: None,
                 stop: None,
@@ -665,7 +665,7 @@ async fn eval_with_args(code: &str, args: Option<&serde_json::Value>) -> Executi
             SandboxRun {
                 code,
                 scopes: &[],
-                revoked: &[],
+                refused: &[],
                 timeout_ms: None,
                 args: args.map(|a| a.as_object().expect("an object")),
                 stop: None,
@@ -765,7 +765,7 @@ async fn oversized_run_args_are_refused() {
             SandboxRun {
                 code: r#"gecko.callExtension("t", "hit", {}); 1"#,
                 scopes: &["t:hit".to_string()],
-                revoked: &[],
+                refused: &[],
                 timeout_ms: None,
                 args: args.as_object(),
                 stop: None,
@@ -878,7 +878,7 @@ async fn output_over_the_cap_names_the_cap() {
             SandboxRun {
                 code: "'x'.repeat(11 * 1024 * 1024)",
                 scopes: &[],
-                revoked: &[],
+                refused: &[],
                 timeout_ms: None,
                 args: None,
                 stop: None,
@@ -907,7 +907,7 @@ async fn run_result(code: &str, scopes: &[&str], cb: ExtensionCallback) -> Execu
             SandboxRun {
                 code,
                 scopes: &scopes,
-                revoked: &[],
+                refused: &[],
                 timeout_ms: Some(30_000),
                 args: None,
                 stop: None,
@@ -1002,7 +1002,7 @@ async fn a_bad_call_name_with_oversized_args_reports_the_name() {
 struct Watch {
     lines: std::sync::Mutex<Vec<String>>,
     cut: AtomicBool,
-    cancel: Arc<RunCancel>,
+    cancel: Arc<RunControl>,
     on_line: bool,
 }
 
@@ -1011,7 +1011,7 @@ impl Watch {
         Arc::new(Self {
             lines: std::sync::Mutex::new(Vec::new()),
             cut: AtomicBool::new(false),
-            cancel: Arc::new(RunCancel::default()),
+            cancel: Arc::new(RunControl::default()),
             on_line,
         })
     }
@@ -1046,7 +1046,7 @@ async fn eval_watched(code: &str, watch: &Arc<Watch>) -> ExecutionResult {
             SandboxRun {
                 code,
                 scopes: &[],
-                revoked: &[],
+                refused: &[],
                 timeout_ms: Some(30_000),
                 args: None,
                 stop: None,
@@ -1093,7 +1093,7 @@ async fn a_real_runs_streamed_lines_equal_its_logs() {
     let watch = Watch {
         lines: std::sync::Mutex::new(Vec::new()),
         cut: AtomicBool::new(false),
-        cancel: Arc::new(RunCancel::default()),
+        cancel: Arc::new(RunControl::default()),
         on_line: false,
     };
     let watch = Arc::new(watch);
@@ -1104,4 +1104,65 @@ async fn a_real_runs_streamed_lines_equal_its_logs() {
     assert_eq!(watch.lines(), expected);
     assert_eq!(result.logs, expected);
     assert!(!watch.cut.load(Ordering::SeqCst));
+}
+
+/// catches: a guest function that sends its arguments in the wrong place, or under a name
+/// the host does not read.
+#[tokio::test]
+async fn http_functions_send_what_they_are_given() {
+    for (code, want) in [
+        (r#"http.get("c")"#, json!({ "method": "GET" })),
+        (
+            r#"http.get("c", "files/x", { query: { a: 1 }, headers: { accept: "t" } })"#,
+            json!({ "method": "GET", "path": "files/x", "query": { "a": 1 },
+                    "headers": { "accept": "t" } }),
+        ),
+        (
+            r#"http.post("c", ["a/b", "c"], { json: { q: ["x"] } })"#,
+            json!({ "method": "POST", "path": ["a/b", "c"], "json": { "q": ["x"] } }),
+        ),
+        (
+            r#"http.post("c", undefined, { body: "text" })"#,
+            json!({ "method": "POST", "body": "text" }),
+        ),
+        (
+            r#"http.request("c", { method: "POST", path: "p", json: 1 })"#,
+            json!({ "method": "POST", "path": "p", "json": 1 }),
+        ),
+        (r#"http.request("c")"#, json!({})),
+    ] {
+        let (cb, calls) = recording(|_| Ok(json!({ "status": 404, "headers": {}, "body": "b" })));
+        let (ok, out, err) = run(code, &["http:c"], cb).await;
+        assert!(ok, "{code}: {err}");
+        assert_eq!(out["status"], 404, "{code}");
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "{code}");
+        assert_eq!((calls[0].0.as_str(), calls[0].1.as_str()), ("http", "c"));
+        assert_eq!(calls[0].2, want, "{code}");
+    }
+}
+
+/// catches: a mistake in a request that is sent without what it says.
+#[tokio::test]
+async fn http_functions_refuse_what_they_do_not_know() {
+    for (code, needle) in [
+        ("http.get()", "connection"),
+        (r#"http.get("c", "p", { params: {} })"#, "params"),
+        (r#"http.get("c", "p", { json: {} })"#, "json"),
+        (r#"http.post("c", "p", { path: "q" })"#, "path"),
+        (
+            r#"http.request("c", { url: "https://evil.example" })"#,
+            "url",
+        ),
+        (r#"http.request("c", "p")"#, "request"),
+    ] {
+        let (cb, count) = counting(Ok(json!({})));
+        let (ok, _, err) = run(code, &["http:c"], cb).await;
+        assert!(!ok, "{code}");
+        assert!(
+            err.contains("TypeError") && err.contains(needle),
+            "{code}: {err}"
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 0, "{code}: no host call");
+    }
 }

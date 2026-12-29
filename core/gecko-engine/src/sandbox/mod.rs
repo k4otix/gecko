@@ -13,5 +13,5 @@ pub mod observe;
 pub mod wasm_executor;
 pub mod wasm_pool;
 
-pub use cancel::RunCancel;
+pub use cancel::RunControl;
 pub use log_pipe::{LogSink, MAX_LOG_LEN, MAX_LOG_LINES};

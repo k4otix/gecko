@@ -2,14 +2,14 @@
 
 use std::sync::Arc;
 
-use gecko_runtime::RunCancel;
+use gecko_runtime::RunControl;
 use tokio_util::sync::CancellationToken;
 
 /// A running job's cancel, in the two forms work stops by: a flag that a sandbox polls,
 /// and a future to wait on. Clones share the request.
 #[derive(Clone, Debug, Default)]
 pub struct JobCancel {
-    flag: Arc<RunCancel>,
+    flag: Arc<RunControl>,
     requested: CancellationToken,
 }
 
@@ -26,7 +26,7 @@ impl JobCancel {
     }
 
     /// The flag a playbook run polls.
-    pub fn flag(&self) -> &Arc<RunCancel> {
+    pub fn flag(&self) -> &Arc<RunControl> {
         &self.flag
     }
 

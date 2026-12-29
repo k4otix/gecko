@@ -104,7 +104,7 @@ mod tests {
         SandboxRun {
             code,
             scopes: &[],
-            revoked: &[],
+            refused: &[],
             timeout_ms: None,
             args: None,
             stop: None,

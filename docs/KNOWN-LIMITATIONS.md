@@ -20,6 +20,26 @@ Short, load-bearing caveats, so that nothing is taken as doing more than it does
 - **A playbook fails only by throwing.** Whatever it returns, `{"success": false}` included,
   is its output: the guest wraps it as `{"ok": …}`.
 
+## Connections
+
+- **Keys are plain text to every program running as you.** `credentials.toml` is only
+  readable by its owner, but any program that runs as the same user can read it.
+- **Behind an HTTP proxy the proxy resolves the names.** When the environment sets a proxy, the
+  proxy looks up the target, so the address rule never sees the target's addresses, and a
+  name can lead to an address on the proxy's own network.
+- **Only Mozilla's certificate roots.** TLS trusts the root set compiled into GECKO, not the
+  operating system's store. A server whose certificate a company CA signed is refused, and so
+  is one behind a TLS-inspecting proxy.
+- **Windows has no owner or mode check on the private files.** The owner and permission checks
+  run on Unix only. On Windows the credentials and approvals files are used if they are regular
+  files, and the config directory if it is a directory and not a symlink, whoever else can read
+  or write them.
+- **A run as human uses no connection** (`gecko run --as-human`, `"as_human": true` over HTTP),
+  approved or not: an answer that nobody has read would be written with that person's authority.
+  Run the playbook without it, and promote what you agree with.
+- **An approval is per computer.** `approvals.json` is in this computer's config directory, not
+  in the database. A person must approve a connection on each computer where its playbook runs.
+
 ## Sync guard
 
 - **Same-count residual.** `sync_bundle` fingerprints the belief tier (instance,

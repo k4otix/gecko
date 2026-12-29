@@ -130,7 +130,7 @@ const y = 2;
             SandboxRun {
                 code: &code_block,
                 scopes: &[],
-                revoked: &[],
+                refused: &[],
                 timeout_ms: None,
                 args: None,
                 stop: None,
