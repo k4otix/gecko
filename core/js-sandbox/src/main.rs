@@ -316,8 +316,11 @@ fn mem_observations(
 /// A function of the `mem` or the `http` object.
 type GuestFn = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
 
+/// An object's function: its name, and its number of parameters last.
+type Named = (&'static str, GuestFn, usize);
+
 /// The functions of the `mem` object, each with its name and its number of parameters.
-const MEM_FUNCTIONS: [(&str, GuestFn, usize); 8] = [
+const MEM_FUNCTIONS: [Named; 8] = [
     ("observe", mem_observe, 2),
     ("assert", mem_assert, 3),
     ("end", mem_end, 3),
@@ -392,7 +395,7 @@ fn http_request(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
 }
 
 /// The functions of the `http` object, each with its name and its number of parameters.
-const HTTP_FUNCTIONS: [(&str, GuestFn, usize); 3] = [
+const HTTP_FUNCTIONS: [Named; 3] = [
     ("get", http_get, 3),
     ("post", http_post, 3),
     ("request", http_request, 2),
@@ -537,8 +540,7 @@ fn main() {
         .expect("Failed to register gecko");
 
     // Register the `mem` global, the run's memory, and `http`, the connections it may use.
-    let namespaces: [(&str, &[(&str, GuestFn, usize)]); 2] =
-        [("mem", &MEM_FUNCTIONS), ("http", &HTTP_FUNCTIONS)];
+    let namespaces: [(&str, &[Named]); 2] = [("mem", &MEM_FUNCTIONS), ("http", &HTTP_FUNCTIONS)];
     for (namespace, functions) in namespaces {
         let mut object = ObjectInitializer::new(&mut context);
         for &(name, function, parameters) in functions {
