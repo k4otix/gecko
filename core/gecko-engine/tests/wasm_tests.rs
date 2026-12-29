@@ -259,7 +259,7 @@ async fn run(code: &str, scopes: &[&str], cb: ExtensionCallback) -> (bool, Value
     (result.success(), result.output, error)
 }
 
-const MEM_SCOPES: [&str; 8] = [
+const MEM_SCOPES: [&str; 9] = [
     "mem:observe",
     "mem:assert",
     "mem:end",
@@ -268,6 +268,7 @@ const MEM_SCOPES: [&str; 8] = [
     "mem:rests_on",
     "mem:recall",
     "mem:observations",
+    "mem:ingest",
 ];
 
 /// A mem callback's canned reply: `{ chunks: [] }` for recall, `{ id }` otherwise.
@@ -387,6 +388,7 @@ async fn mem_bags_must_be_objects() {
     assert_type_error(&[r#"mem.recall("q", 5)"#], "budget").await;
     assert_type_error(&[r#"mem.assert("t", [], "opts")"#], "opts").await;
     assert_type_error(&[r#"mem.observe("t", [1])"#], "opts").await;
+    assert_type_error(&[r#"mem.ingest([], [], "team")"#], "opts").await;
     assert_type_error(
         &[r#"mem.end("b", "t")"#, r#"mem.end("b", ["t"])"#],
         "successor",
@@ -405,6 +407,7 @@ async fn mem_bags_refuse_unknown_keys() {
     )
     .await;
     assert_type_error(&[r#"mem.recall("q", { 0: 5 })"#], "0").await;
+    assert_type_error(&[r#"mem.ingest([], [], { method: "m" })"#], "method").await;
     assert_type_error(
         &[
             r#"mem.end("b", { text: "t", reason: "r" })"#,
@@ -538,6 +541,15 @@ async fn mem_functions_send_what_they_are_given() {
             json!({ "text": "q", "max_chunks": 3 }),
         ),
         ("mem.observations()".into(), "observations", json!({})),
+        (
+            r#"mem.ingest([{ text: "m", at: "a", who: 1 }], [{ from: [0.5] }], { visibility: "team" })"#.into(),
+            "ingest",
+            json!({
+                "messages": [{ "text": "m", "at": "a", "who": 1 }],
+                "candidates": [{ "from": [0.5] }], "visibility": "team",
+            }),
+        ),
+        ("mem.ingest()".into(), "ingest", json!({})),
     ];
     for (code, function, payload) in cases {
         let (cb, calls) = recording(mem_reply);
@@ -562,6 +574,7 @@ async fn mem_functions_return_the_hosts_reply() {
         r#"mem.contest(["a", "b"])"#,
         r#"mem.restsOn("r", ["a"])"#,
         "mem.observations()",
+        "mem.ingest([], [])",
     ] {
         let reply = json!([{ "edge_id": "e", "undermined": null, "more": [true] }]);
         let (cb, _) = counting(Ok(reply.clone()));
@@ -583,6 +596,7 @@ async fn mem_has_these_functions_and_no_other() {
             "assert",
             "contest",
             "end",
+            "ingest",
             "observations",
             "observe",
             "recall",
@@ -604,6 +618,7 @@ async fn each_mem_function_needs_its_own_scope() {
         (r#"mem.restsOn("r", ["a"])"#, "mem:rests_on"),
         (r#"mem.recall("q")"#, "mem:recall"),
         ("mem.observations()", "mem:observations"),
+        ("mem.ingest([], [])", "mem:ingest"),
     ] {
         let others: Vec<&str> = MEM_SCOPES.into_iter().filter(|s| *s != scope).collect();
         let (cb, calls) = recording(mem_reply);

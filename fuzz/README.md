@@ -34,7 +34,7 @@ source's directory segments unchecked, trusting `file_to_concept_id`.
   helper, and one with an indicator and an SCO.
 - `mem_guest_args`: one payload per `mem.*` function that takes one, in the shapes of
   `mem_host`'s tests, plus one that names what the host stamps. Byte 0 is the raw
-  `MemHostFn::ALL` index (`\x00`–`\x07`) for an agent's run, and that plus 8 for a
+  `MemHostFn::ALL` index (`\x00`–`\x08`) for an agent's run, and that plus 9 for a
   human's.
 - `cyber_guest_args`: one call per detect function, in the shapes of
   `gecko-bin/tests/cyber_detect_test.rs` and the sample playbooks, plus a misspelt

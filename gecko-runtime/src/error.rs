@@ -884,15 +884,6 @@ impl RuntimeError {
     }
 }
 
-impl From<gecko_extension_api::ledger::FieldRefusal> for RuntimeError {
-    fn from(e: gecko_extension_api::ledger::FieldRefusal) -> Self {
-        RuntimeError::InvalidInput {
-            field: e.field,
-            message: e.message,
-        }
-    }
-}
-
 impl From<gecko_engine::sandbox::mem_host::request::MemInputError> for RuntimeError {
     fn from(e: gecko_engine::sandbox::mem_host::request::MemInputError) -> Self {
         RuntimeError::InvalidInput {

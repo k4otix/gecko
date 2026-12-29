@@ -1,16 +1,17 @@
 //! A [`MemSession`]'s direct memory writes: `observe`, `ingest`, `assert`, `end`, `withdraw`,
-//! `contest` and `rests_on`, stamped with the caller's source. All but `ingest`, which no
-//! playbook can call, are validated by the sandbox's own rules
-//! (`gecko_engine::sandbox::mem_host::request`).
+//! `contest` and `rests_on`, stamped with the caller's source. They are validated by the
+//! sandbox's own rules (`gecko_engine::sandbox::mem_host::request`).
 
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use gecko_engine::sandbox::mem_host::request::{Assert, Contest, End, Observe, RestsOn, Withdraw};
+use gecko_engine::sandbox::mem_host::request::{
+    Assert, Contest, End, Ingest, Observe, RestsOn, Withdraw,
+};
 use gecko_extension_api::ledger::{
     AssertRequest, Asserted, Audience, Candidate, CandidateOutcome, Draft, EndRequest, Ended,
-    IngestRequest, Message, Method, NearDuplicate, Related, Retraction, Tier, Undermined,
-    UnderminedBeliefs, Withdrawn, WithdrawnKind,
+    Message, Method, NearDuplicate, Related, Retraction, Tier, Undermined, UnderminedBeliefs,
+    Withdrawn, WithdrawnKind,
 };
 use gecko_extension_api::{ActorId, EdgeId, EpistemicError, MemId, ProvenanceSource, kebab};
 use gecko_ledger::reads::{self, BeliefRow, ReadScope};
@@ -569,11 +570,11 @@ impl MemSession {
     pub async fn ingest(&self, opts: IngestOpts) -> Result<IngestOutcome, RuntimeError> {
         let doing = "ingesting";
         self.logged("ingest", self.run_id(), async {
-            let req = IngestRequest::new(opts.messages, opts.candidates, opts.visibility)?;
+            let ingest = Ingest::new(opts.messages, opts.candidates, opts.visibility)?;
             let ledger = self.embedding_ledger(doing).await?;
             let ctx = self.context(opts.source);
-            let ingested = ledger
-                .ingest(&ctx, req)
+            let ingested = ingest
+                .run(&*ledger, &ctx)
                 .await
                 .map_err(|e| self.epistemic(e, doing))?;
             let (database, actor, run_id) = self.stamp();
