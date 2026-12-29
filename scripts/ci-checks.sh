@@ -36,6 +36,11 @@ clippy-runtime-no-orchestrate() {
 clippy-server-alone() {
   cargo clippy -p gecko-server --no-default-features --all-targets --locked -- -D warnings
 }
+# gecko-bin alone, as `cargo install --path gecko-bin` builds it, so a feature missing
+# on its gecko-runtime dependency fails.
+clippy-bin-alone() {
+  cargo clippy -p gecko-bin --no-default-features --all-targets --locked -- -D warnings
+}
 # The workspace build drops `stdio`; these lint the gecko-mcp binary and its
 # subprocess test, and the library built without it.
 clippy-mcp-stdio() {
@@ -80,7 +85,7 @@ audit() { cargo audit; }
 deny() { cargo deny check licenses bans sources; }
 
 STATIC=(fmt clippy-workspace clippy-workspace-cyber clippy-guest clippy-runtime-no-orchestrate
-  clippy-server-alone clippy-mcp-stdio clippy-mcp-lib model-pin-decls guest-stamp test-guest-stamp
+  clippy-server-alone clippy-bin-alone clippy-mcp-stdio clippy-mcp-lib model-pin-decls guest-stamp test-guest-stamp
   extension-deps no-candle)
 SERVICELESS=("${STATIC[@]}" test-runtime-no-orchestrate test-openapi-contract test-serviceless)
 TYPEDB=(test-mcp-stdio test-workspace)
