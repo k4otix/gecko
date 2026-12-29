@@ -923,7 +923,7 @@ mod tests {
             "revoked": false, "deprecated": false, "retired_at": null,
             "method": method, "confidence": 0.9,
             "valid_from": ts(0), "owners": [{ "a": "alice" }], "vis": [{ "v": "team" }],
-            "runs": [], "valid_to": null, "endings": []
+            "runs": [], "valid_to": null, "endings": [], "procedures": []
         })
     }
 
