@@ -23,6 +23,7 @@ use tokio::sync::Mutex;
 const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
 const SENSORS: &str = "extensions/cyber-gecko/sample-sensors.yaml";
 const BUNDLE: &str = "extensions/cyber-gecko/sample-bundle";
+const PROCEDURES: &str = "extensions/cyber-gecko/sample-procedures";
 
 /// One `gecko run` line from the README.
 struct RunCommand {
@@ -247,6 +248,10 @@ async fn the_readme_walkthrough_runs() {
         section.contains(&format!("gecko sync {BUNDLE} --database attack")),
         "the README syncs {BUNDLE}"
     );
+    assert!(
+        section.contains(&format!("gecko sync {PROCEDURES} --database attack")),
+        "the README syncs {PROCEDURES}"
+    );
     let commands = run_commands(&section);
     let names: Vec<&str> = commands.iter().map(|c| c.concept_id.as_str()).collect();
     assert_eq!(
@@ -270,6 +275,7 @@ async fn the_readme_walkthrough_runs() {
     cli.ok(&["sync-stix", stix.to_str().unwrap()]).await;
     cli.ok(&["sync-sensors", SENSORS]).await;
     cli.ok(&["sync", BUNDLE]).await;
+    cli.ok(&["sync", PROCEDURES]).await;
 
     let report = cli.run("playbooks/coverage_report", None).await;
     assert_eq!(
@@ -280,9 +286,16 @@ async fn the_readme_walkthrough_runs() {
 
     let powershell = cli.start(&commands[0]).await;
     assert!(powershell["belief_id"].is_string(), "{powershell}");
-    assert_eq!(keys(&powershell), ["belief_id", "logic_id", "technique_id"]);
+    assert_eq!(
+        keys(&powershell),
+        ["belief_id", "logic_id", "procedure", "technique_id"]
+    );
     let powershell_belief = powershell["belief_id"].as_str().unwrap().to_string();
     let task = cli.start(&commands[1]).await;
+    assert_eq!(
+        task["procedure"]["concept_id"], "procedures/schtasks_create",
+        "{task}"
+    );
     let task_belief = task["belief_id"].as_str().expect("a belief id").to_string();
 
     let report = cli.start(&commands[2]).await;

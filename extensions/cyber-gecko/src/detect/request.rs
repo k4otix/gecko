@@ -119,6 +119,8 @@ pub(crate) fn window_refusal(shown: impl std::fmt::Display) -> String {
 pub struct ClaimRequest {
     pub(crate) logic_id: String,
     pub(crate) technique_id: String,
+    /// The procedure it detects the technique through.
+    pub(crate) procedure_id: Option<String>,
     /// How it came about; only a human's run may name it.
     pub(crate) method: Option<Method>,
     pub(crate) confidence: f64,
@@ -133,6 +135,7 @@ impl ClaimRequest {
     pub fn new(
         logic_id: String,
         technique_id: String,
+        procedure_id: Option<String>,
         method: Option<Method>,
         confidence: f64,
         evidence: Vec<MemId>,
@@ -140,11 +143,15 @@ impl ClaimRequest {
     ) -> Result<ClaimRequest, DetectError> {
         non_blank("logic_id", &logic_id)?;
         non_blank("technique_id", &technique_id)?;
+        if let Some(id) = &procedure_id {
+            non_blank("procedure_id", id)?;
+        }
         checked_confidence(confidence, method)?;
         checked_evidence(&evidence, "claim")?;
         Ok(ClaimRequest {
             logic_id,
             technique_id,
+            procedure_id,
             method,
             confidence,
             evidence,
@@ -158,6 +165,8 @@ impl ClaimRequest {
 #[derive(Debug, Clone)]
 pub struct PromoteClaimRequest {
     pub(crate) belief_id: String,
+    /// The procedure the revised claim names; `None` keeps the one it has, if any.
+    pub(crate) procedure_id: Option<String>,
     /// How it came about; only a human's run may name it.
     pub(crate) method: Option<Method>,
     pub(crate) confidence: f64,
@@ -169,10 +178,11 @@ pub struct PromoteClaimRequest {
 }
 
 impl PromoteClaimRequest {
-    /// A revision, refused on a blank `belief_id` or `reason`, a confidence `method`
+    /// A revision, refused on a blank `belief_id`, `procedure_id` or `reason`, a confidence `method`
     /// cannot carry, or a blank or repeated evidence id.
     pub fn new(
         belief_id: String,
+        procedure_id: Option<String>,
         method: Option<Method>,
         confidence: f64,
         evidence: Vec<MemId>,
@@ -180,11 +190,15 @@ impl PromoteClaimRequest {
         reason: String,
     ) -> Result<PromoteClaimRequest, DetectError> {
         non_blank("belief_id", &belief_id)?;
+        if let Some(id) = &procedure_id {
+            non_blank("procedure_id", id)?;
+        }
         non_blank("reason", &reason)?;
         checked_confidence(confidence, method)?;
         checked_evidence(&evidence, "promote_claim")?;
         Ok(PromoteClaimRequest {
             belief_id,
+            procedure_id,
             method,
             confidence,
             evidence,
@@ -884,6 +898,7 @@ mod tests {
         ClaimRequest::new(
             logic.into(),
             technique.into(),
+            None,
             Some(Method::HumanAssertion),
             confidence,
             ids(evidence),
@@ -966,6 +981,7 @@ mod tests {
         let err = ClaimRequest::new(
             "detections/x".into(),
             "T1059".into(),
+            None,
             Some(Method::LlmSynthesis),
             1.0,
             vec![],
@@ -999,6 +1015,7 @@ mod tests {
         let req = ClaimRequest::new(
             "detections/x".into(),
             "T1059".into(),
+            None,
             Some(Method::HumanAssertion),
             1.0,
             ids(&["ev1"]),

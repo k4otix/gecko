@@ -43,11 +43,11 @@ pub use cyber_gecko::detect::{
 };
 #[cfg(feature = "cyber")]
 pub use cyber_gecko::detect::{
-    BlindAnalytic, Blinded, BlindedDetection, ClaimRef, ClaimReply, CoverageGaps, DetectionVerdict,
-    DispositionReply, LogSourceToAdd, MAX_WINDOW_SECONDS, MissingLogSource, Precision,
-    PrecisionWindow, PromoteClaimReply, RetiredTechnique, ReviseDispositionReply, SensorRow,
-    Sensors, SourceRecommendation, SourceStep, StaleComponent, SubTechniqueCount, TacticCoverage,
-    UndetectedTechnique, UnfixableClaim, UnfixableReason,
+    BlindAnalytic, Blinded, BlindedDetection, ClaimProcedure, ClaimRef, ClaimReply, CoverageGaps,
+    DetectionVerdict, DispositionReply, LogSourceToAdd, MAX_WINDOW_SECONDS, MissingLogSource,
+    Precision, PrecisionWindow, PromoteClaimReply, RetiredTechnique, ReviseDispositionReply,
+    SensorRow, Sensors, SourceRecommendation, SourceStep, StaleComponent, SubTechniqueCount,
+    TacticCoverage, UndetectedTechnique, UnfixableClaim, UnfixableReason,
 };
 #[cfg(feature = "cyber")]
 pub use cyber_gecko::detect::{
@@ -63,8 +63,8 @@ pub use cyber_gecko::detect::{
 };
 #[cfg(feature = "cyber")]
 pub use cyber_gecko::detect::{
-    MapPlatform, MapRule, MapStart, MapTechnique, OtherWays, ProcedureRow, Procedures, ReachCounts,
-    TelemetryMap,
+    MapPlatform, MapRule, MapStart, MapTechnique, OtherWays, ProcedureClaim, ProcedureRow,
+    Procedures, ProceduresBasis, ReachCounts, TelemetryMap,
 };
 pub use error::{ErrorCode, ErrorEnvelope, RuntimeError};
 pub use gecko_engine::db::router::TlsMode;
@@ -74,7 +74,8 @@ pub use gecko_engine::sandbox::engine::FailureKind;
 pub use gecko_engine::sandbox::wasm_executor::MAX_RUN_ARGS_LEN;
 pub use gecko_engine::syncer::bundle::SyncResult;
 pub use gecko_extension_api::ledger::{
-    ActorClass, Audience, CallOutcome, Candidate, Message, Method, Tier, Undermined, WithdrawnKind,
+    ActorClass, Audience, CallOutcome, Candidate, Message, Method, Tier, UndermineRef, Undermined,
+    UnderminedList, WithdrawnKind,
 };
 pub use gecko_extension_api::{BeliefState, ClaimsBasis, ObservedCall, ProvenanceSource, shown};
 pub use gecko_ledger::reads::{
@@ -111,9 +112,9 @@ pub use ops::cyber::{
     BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DetectionOpts, DetectionOutcome,
     DetectionRow, DetectionsOutcome, DispositionOpts, DispositionOutcome, MatrixOpts,
     MatrixOutcome, NeighborhoodOpts, NeighborhoodOutcome, PrecisionOpts, PrecisionOutcome,
-    ProceduresOutcome, PromoteClaimOpts, PromoteClaimOutcome, ReviseDispositionOpts,
-    ReviseDispositionOutcome, SensorsOutcome, SourceRecommendationOutcome, StixCatalogOpts,
-    StixCatalogOutcome, TelemetryMapOpts, TelemetryMapOutcome,
+    ProceduresOpts, ProceduresOutcome, PromoteClaimOpts, PromoteClaimOutcome,
+    ReviseDispositionOpts, ReviseDispositionOutcome, SensorsOutcome, SourceRecommendationOutcome,
+    StixCatalogOpts, StixCatalogOutcome, TelemetryMapOpts, TelemetryMapOutcome,
 };
 pub use ops::embeddings::{RebuildOpts, RebuildOutcome};
 pub use ops::knowledge::{
@@ -131,7 +132,7 @@ pub use ops::memory::{
     AssertOpts, AssertOutcome, BeliefDraft, CandidateResult, ContestOpts, ContestOutcome, EndOpts,
     EndOutcome, EndedSuccessor, IngestOpts, IngestOutcome, NearDuplicateRow, ObserveOpts,
     ObserveOutcome, RelatedBelief, Replaced, RestsOnEdge, RestsOnOpts, RestsOnOutcome,
-    RetractionView, SimilarBelief, UndermineRef, UnderminedList, WithdrawOpts, WithdrawOutcome,
+    RetractionView, SimilarBelief, WithdrawOpts, WithdrawOutcome,
 };
 pub use ops::observations::{
     DEFAULT_OBSERVATION_PAGE, MAX_OBSERVATION_PAGE, ObservationDetail, ObservationListOpts,

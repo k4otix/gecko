@@ -21,12 +21,14 @@
 //!
 //! - `claim` asserts a detection belief with a `technique-detection` edge to its
 //!   logic and technique. A claim on a retired technique is refused, naming the
-//!   live end of its `revoked-by` chain when it has one.
+//!   live end of its `revoked-by` chain when it has one. A claim may also name the
+//!   procedure through which the logic detects the technique, in a `claim-procedure`
+//!   edge that keeps the procedure's `definition-hash` of the time.
 //! - `promote_claim` revises a current claim the caller may see, at a new method,
 //!   confidence or visibility: it ends the claim with a successor on the claim's own
-//!   logic and technique, over the same window, which keeps its visible assumptions and
-//!   what depends on it. A
-//!   claim whose technique is no longer live is refused, naming the technique's live
+//!   logic and technique, over the same window, which keeps its visible assumptions, the
+//!   procedure it names and what depends on it. It can also name a procedure for a claim
+//!   without one, or confirm the claim's own as it is now defined. A claim whose technique is no longer live is refused, naming the technique's live
 //!   replacements; it is never moved onto another technique.
 //! - `disposition` records an analyst verdict as a belief with an
 //!   `alert-disposition` edge carrying the verdict, so `precision` can count it.
@@ -68,13 +70,15 @@
 //!   `blinded`.
 //! - `precision` counts the visible dispositions in a time window and computes
 //!   true-positive precision host-side.
-//! - `procedures` lists the stored procedures, or those of one technique, live or retired.
-//!   A technique's list says that its other ways are unknown: it holds what was written
-//!   down.
+//! - `procedures` lists the stored procedures, or those of one technique, live or retired,
+//!   each with the visible claims on it at a point; the procedures themselves are always as
+//!   currently synced. A technique's list also holds the claims on it that name no
+//!   procedure, and says that its other ways are unknown: it holds what was written down.
 //!
 //! [`GeckoExtension::call_import`]: gecko_extension_api::GeckoExtension::call_import
 
 mod catalog;
+mod claim_procedure;
 mod claims;
 mod detections;
 mod error;
@@ -94,6 +98,7 @@ mod telemetry_map;
 pub(crate) mod testing;
 
 pub use catalog::stix_catalog;
+use claim_procedure::{Claimable, PROCEDURE_FETCH};
 pub use detections::{MAX_DISPOSITIONS, MAX_ENDED_CLAIMS, detection, detections};
 pub use error::DetectError;
 pub use matrix::{MatrixRequest, matrix};
@@ -127,7 +132,7 @@ use gecko_extension_api::ledger::{
 };
 use gecko_extension_api::visibility::visible_to_actor;
 use gecko_extension_api::{
-    ActorId, BeliefEdge, BitemporalPoint, ExtensionCallback, GraphReader, GraphSnapshots,
+    ActorId, BeliefEdge, BitemporalPoint, DateTime, ExtensionCallback, GraphReader, GraphSnapshots,
     GraphValue, MemId, RunContext,
 };
 use serde_json::Value;
@@ -187,7 +192,12 @@ enum DetectCall {
     Blinded,
     RecommendSources,
     Precision(PrecisionRequest),
-    Procedures(ProceduresRequest),
+    /// The point is that of the call when neither time is given.
+    Procedures {
+        req: ProceduresRequest,
+        as_of: Option<DateTime>,
+        known_at: Option<DateTime>,
+    },
 }
 
 /// The argument names the detect function `func` accepts, or `None` for a function
@@ -198,6 +208,7 @@ pub fn detect_arg_names(func: &str) -> Option<&'static [&'static str]> {
         "claim" => &[
             "logic_id",
             "technique_id",
+            "procedure_id",
             "method",
             "confidence",
             "evidence",
@@ -205,6 +216,7 @@ pub fn detect_arg_names(func: &str) -> Option<&'static [&'static str]> {
         ],
         "promote_claim" => &[
             "belief_id",
+            "procedure_id",
             "method",
             "confidence",
             "evidence",
@@ -221,7 +233,7 @@ pub fn detect_arg_names(func: &str) -> Option<&'static [&'static str]> {
             "reason",
         ],
         "precision" => &["logic_id", "window"],
-        "procedures" => &["technique"],
+        "procedures" => &["technique", "as_of", "known_at"],
         "coverage_gaps" | "blinded" | "recommend_sources" => &[],
         _ => return None,
     })
@@ -239,7 +251,11 @@ fn decode_detect_call(func: &str, args: &Value) -> Result<DetectCall, String> {
         "disposition" => DetectCall::Disposition(disposition_request(args)?),
         "revise_disposition" => DetectCall::ReviseDisposition(revise_disposition_request(args)?),
         "precision" => DetectCall::Precision(precision_request(args)?),
-        "procedures" => DetectCall::Procedures(procedures_request(args)?),
+        "procedures" => DetectCall::Procedures {
+            req: ProceduresRequest::new(opt_id(args, "technique")?).map_err(|e| e.to_string())?,
+            as_of: opt_time(args, "as_of")?,
+            known_at: opt_time(args, "known_at")?,
+        },
         "coverage_gaps" => DetectCall::CoverageGaps,
         "blinded" => DetectCall::Blinded,
         "recommend_sources" => DetectCall::RecommendSources,
@@ -317,9 +333,14 @@ async fn dispatch(
             let snap = snapshot(graph).await?;
             to_json(precision(snap.as_ref(), actor, now, req).await)
         }
-        DetectCall::Procedures(req) => {
+        DetectCall::Procedures {
+            req,
+            as_of,
+            known_at,
+        } => {
+            let point = BitemporalPoint::resolve(as_of, known_at, now);
             let snap = snapshot(graph).await?;
-            to_json(procedures(snap.as_ref(), &req).await)
+            to_json(procedures(snap.as_ref(), actor, &point, &req).await)
         }
     }
 }
@@ -339,20 +360,11 @@ fn to_json<T: serde::Serialize>(result: Result<T, DetectError>) -> Result<Value,
     serde_json::to_value(report).map_err(|e| format!("serializing a detect report: {e}"))
 }
 
-/// `procedures`' sandbox arguments; an absent or `null` `technique` lists every procedure.
-fn procedures_request(args: &Value) -> Result<ProceduresRequest, String> {
-    let technique = args
-        .get("technique")
-        .filter(|v| !v.is_null())
-        .map(|_| req_id(args, "technique"))
-        .transpose()?;
-    ProceduresRequest::new(technique).map_err(|e| e.to_string())
-}
-
 /// `claim`'s sandbox arguments.
 fn claim_request(args: &Value) -> Result<ClaimRequest, String> {
     let logic_id = req_id(args, "logic_id")?;
     let technique_id = req_id(args, "technique_id")?;
+    let procedure_id = opt_id(args, "procedure_id")?;
     let method = opt_method(args)?;
     let confidence = req_f64(args, "confidence")?;
     // The confidence is judged before the evidence is read, as the arguments are
@@ -361,6 +373,7 @@ fn claim_request(args: &Value) -> Result<ClaimRequest, String> {
     ClaimRequest::new(
         logic_id,
         technique_id,
+        procedure_id,
         method,
         confidence,
         mem_ids(args, "evidence")?,
@@ -380,6 +393,7 @@ fn promote_claim_request(args: &Value) -> Result<PromoteClaimRequest, String> {
     request::checked_confidence(confidence, method).map_err(|e| e.to_string())?;
     PromoteClaimRequest::new(
         belief_id,
+        opt_id(args, "procedure_id")?,
         method,
         confidence,
         mem_ids(args, "evidence")?,
@@ -506,19 +520,24 @@ fn drafted_method(
 }
 
 /// The belief and `technique-detection` edge that claim that the detection `logic_id`
-/// detects `technique_id`. The belief plays detection-claim, and the logic and the
-/// technique are matched by key.
+/// detects `technique_id`, its text naming the procedure `procedure_id` when there is one.
+/// The belief plays detection-claim, and the logic and the technique are matched by key.
 fn claim_belief(
     logic_id: &str,
     technique_id: &str,
+    procedure_id: Option<&str>,
     method: Option<Method>,
     confidence: f64,
     evidence: Vec<MemId>,
     visibility: Option<Audience>,
 ) -> (Draft, BeliefEdge) {
+    let through = procedure_id
+        .map(|id| format!(" through procedure '{id}'"))
+        .unwrap_or_default();
     let belief = Draft {
         text: format!(
-            "detection '{logic_id}' detects technique '{technique_id}' (confidence {confidence})"
+            "detection '{logic_id}' detects technique '{technique_id}'{through} \
+             (confidence {confidence})"
         ),
         method,
         confidence: Some(confidence),
@@ -537,13 +556,13 @@ fn claim_belief(
     (belief, edge)
 }
 
-/// The request that ends `belief_id` with the successor `belief`, which carries `edge` and
-/// takes over the visible assumptions and the window. `same_claim` says that the successor
-/// restates the claim, so that what depended on the old belief depends on it.
+/// The request that ends `belief_id` with the successor `belief`, which carries the edges
+/// `written`, and takes over the visible assumptions and the window. `same_claim` says that the successor restates the claim, so that what
+/// depended on the old belief depends on it.
 fn revision(
     belief_id: &str,
     belief: Draft,
-    edge: BeliefEdge,
+    written: Vec<BeliefEdge>,
     same_claim: bool,
     reason: String,
 ) -> EdgedEnd {
@@ -556,7 +575,7 @@ fn revision(
             reason: Some(reason),
             max_tier: None,
         },
-        written: vec![edge],
+        written,
         dropped: vec![],
         keep_others: false,
         keep_assumptions: true,
@@ -575,8 +594,10 @@ fn successor_of(ended: &Ended) -> Result<String, DetectError> {
 }
 
 /// Asserts "logic detects technique" as a belief committed with its
-/// `technique-detection` edge. Refuses (never fabricates) when the logic or the
-/// technique is absent from the graph, or the technique is retired.
+/// `technique-detection` edge, and with a `claim-procedure` edge when the request names the
+/// procedure it detects the technique through. Refuses (never fabricates) when the logic or
+/// the technique is absent from the graph, or the technique is retired, and then a procedure
+/// that a claim on the technique may not name.
 pub async fn claim(
     graph: &dyn GraphReader,
     edges: &dyn LedgerEdgeWriter,
@@ -586,6 +607,7 @@ pub async fn claim(
     let ClaimRequest {
         logic_id,
         technique_id,
+        procedure_id,
         method,
         confidence,
         evidence,
@@ -593,30 +615,46 @@ pub async fn claim(
     } = req;
     let method = drafted_method(ctx, method, None)?;
     ensure_logic_and_technique(graph, &logic_id, &technique_id).await?;
+    let procedure = match &procedure_id {
+        Some(id) => Some(claim_procedure::claimable(graph, id, &technique_id).await?),
+        None => None,
+    };
 
     let (belief, edge) = claim_belief(
         &logic_id,
         &technique_id,
+        procedure_id.as_deref(),
         method,
         confidence,
         evidence,
         Some(visibility),
     );
-    let belief_id = edges.assert_with_edges(ctx, belief, &[edge]).await?;
+    let mut written = vec![edge];
+    written.extend(procedure.as_ref().map(Claimable::edge));
+    let belief_id = edges.assert_with_edges(ctx, belief, &written).await?;
     Ok(ClaimReply {
         belief_id: belief_id.0,
         logic_id,
         technique_id,
+        procedure: procedure.as_ref().map(Claimable::shown),
     })
 }
 
 /// Revises the detection claim `belief_id` that the caller may see: ends it with
 /// a successor on the claim's own logic and technique, at the request's method,
 /// confidence and visibility. The successor keeps the claim's visible assumptions and
-/// restates the same claim, so ending it reports what depends on the claim. Refuses when
-/// the belief is absent, hidden from the caller, or not a claim; when its technique is no
-/// longer live, since a retired one is never swapped for another with its id; and then, by
-/// the ledger, when it has an ending in force, also one still to come.
+/// restates the same claim, so ending it reports what depends on the claim.
+///
+/// The successor names the procedure the claim named, with the definition hash it kept,
+/// whatever became of the procedure. A request that names that procedure says that the claim
+/// was checked against the present definition, and takes its hash. One that names a procedure
+/// for a claim without one narrows the claim: it is then not the same claim, and the reply
+/// says what rested on the old one.
+///
+/// Refuses when the belief is absent, hidden from the caller, or not a claim; when its
+/// technique is no longer live, since a retired one is never swapped for another with its id;
+/// when the request names another procedure than the claim's, or one that a new claim could
+/// not name; and then, by the ledger, when it has an ending in force, also one still to come.
 pub async fn promote_claim(
     graph: &dyn GraphReader,
     edges: &dyn LedgerEdgeWriter,
@@ -625,6 +663,7 @@ pub async fn promote_claim(
 ) -> Result<PromoteClaimReply, DetectError> {
     let PromoteClaimRequest {
         belief_id,
+        procedure_id,
         method,
         confidence,
         evidence,
@@ -632,7 +671,7 @@ pub async fn promote_claim(
         reason,
     } = req;
     let method = drafted_method(ctx, method, None)?;
-    let (key, facts) = claim_edge(graph, &ctx.actor, &belief_id).await?;
+    let (key, facts, current) = claim_edge(graph, &ctx.actor, &belief_id).await?;
     let technique_id = match (facts.live, facts.technique) {
         (true, Some(attack_id)) => attack_id,
         _ => {
@@ -660,24 +699,43 @@ pub async fn promote_claim(
         }
     };
     let logic_id = key.concept_id;
+    let same_claim = procedure_id.is_none() || current.is_some();
+    let (named, procedure) = match procedure_id {
+        None => (None, current),
+        Some(id) => {
+            if let Some(current) = current.filter(|c| c.concept_id != id) {
+                return Err(claim_procedure::swap_refusal(&belief_id, &current));
+            }
+            let checked = claim_procedure::claimable(graph, &id, &technique_id).await?;
+            (Some(checked.edge()), Some(checked.shown()))
+        }
+    };
 
     let (belief, edge) = claim_belief(
         &logic_id,
         &technique_id,
+        procedure.as_ref().map(|p| p.concept_id.as_str()),
         method,
         confidence,
         evidence,
         visibility,
     );
-    let ended = edges
-        .end_with_edges(ctx, revision(&belief_id, belief, edge, true, reason))
-        .await?;
+    let mut written = vec![edge];
+    written.extend(named);
+    // Without one written, the ledger copies the old claim's `claim-procedure` with its hash.
+    let end = EdgedEnd {
+        keep_others: true,
+        ..revision(&belief_id, belief, written, same_claim, reason)
+    };
+    let ended = edges.end_with_edges(ctx, end).await?;
     Ok(PromoteClaimReply {
         belief_id: successor_of(&ended)?,
         replaced: belief_id,
         edge_id: ended.edge.0,
         logic_id,
         technique_id,
+        procedure,
+        undermined: ended.undermined.into(),
     })
 }
 
@@ -765,7 +823,7 @@ pub async fn revise_disposition(
 
     let (belief, edge) = disposition_belief(&logic_id, verdict, method, evidence, visibility);
     let ended = edges
-        .end_with_edges(ctx, revision(&belief_id, belief, edge, false, reason))
+        .end_with_edges(ctx, revision(&belief_id, belief, vec![edge], false, reason))
         .await?;
     Ok(ReviseDispositionReply {
         belief_id: successor_of(&ended)?,
@@ -1049,13 +1107,13 @@ fn claim_facts(row: &Value) -> ClaimFacts {
 }
 
 /// The `technique-detection` edge of the claim `belief_id` that `actor` may see, whether or
-/// not it has an ending, which is the ledger's to refuse: its logic and technique, and the technique's facts. No edge is
-/// `NotFound`; more than one is `Malformed`, since `claim` writes exactly one.
+/// not it has an ending, which is the ledger's to refuse: its logic and technique, the
+/// technique's facts, and the procedure the claim names. No edge is `NotFound`; more than one is `Malformed`, since `claim` writes exactly one.
 async fn claim_edge(
     graph: &dyn GraphReader,
     actor: &ActorId,
     belief_id: &str,
-) -> Result<(ClaimKey, ClaimFacts), DetectError> {
+) -> Result<(ClaimKey, ClaimFacts, Option<ClaimProcedure>), DetectError> {
     let rows = graph
         .read(
             &format!(
@@ -1067,7 +1125,7 @@ async fn claim_edge(
                  fetch {{ \"concept_id\": $d.concept-id, \"technique_concept_id\": $t.concept-id, \
                          \"technique\": $t.attack-id, \"retired\": $t.retired-attack-id, \
                          \"revoked\": $t.revoked, \"deprecated\": $t.deprecated, \
-                         \"retired_at\": $t.retired-at }};",
+                         \"retired_at\": $t.retired-at, {PROCEDURE_FETCH} }};",
                 visible_to_actor("$b", "c", "actor")
             ),
             &["bid".into(), "actor".into()],
@@ -1089,7 +1147,11 @@ async fn claim_edge(
         concept_id: field(row, "concept_id")?,
         technique_concept_id: field(row, "technique_concept_id")?,
     };
-    Ok((key, claim_facts(row)))
+    Ok((
+        key,
+        claim_facts(row),
+        claim_procedure::claim_procedure(row)?,
+    ))
 }
 
 /// The one row of an edge read for the belief `belief_id`. No row is `NotFound` on
@@ -1727,6 +1789,29 @@ fn req_id(args: &Value, field: &str) -> Result<String, String> {
     let id = req_str(args, field)?;
     request::non_blank(field, &id).map_err(|e| e.to_string())?;
     Ok(id)
+}
+
+/// The non-blank string `field`; absent or `null` is none.
+fn opt_id(args: &Value, field: &str) -> Result<Option<String>, String> {
+    args.get(field)
+        .filter(|v| !v.is_null())
+        .map(|_| req_id(args, field))
+        .transpose()
+}
+
+/// The RFC 3339 time `field`; absent or `null` is none.
+fn opt_time(args: &Value, field: &str) -> Result<Option<DateTime>, String> {
+    let Some(value) = args.get(field).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    value
+        .as_str()
+        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+        .map(|t| Some(t.to_utc()))
+        .ok_or_else(|| {
+            let shown = gecko_extension_api::shown(value);
+            format!("argument '{field}' must be an RFC 3339 time, got {shown}")
+        })
 }
 
 fn req_f64(args: &Value, field: &str) -> Result<f64, String> {
@@ -2945,6 +3030,7 @@ mod tests {
     fn promote_request(visibility: Option<Audience>) -> PromoteClaimRequest {
         PromoteClaimRequest::new(
             "mem/belief/old".into(),
+            None,
             Some(Method::HumanAssertion),
             0.9,
             vec![MemId::new("mem/ep/1")],
@@ -2959,7 +3045,7 @@ mod tests {
     fn live_claim_row() -> Value {
         json!({ "concept_id": "detections/d", "technique_concept_id": "c/t1",
                 "technique": "T1059", "retired": null, "revoked": null,
-                "deprecated": null, "retired_at": null })
+                "deprecated": null, "retired_at": null, "procedures": [] })
     }
 
     #[test]
@@ -2967,6 +3053,7 @@ mod tests {
         let new = |belief_id: &str, reason: &str| {
             PromoteClaimRequest::new(
                 belief_id.into(),
+                None,
                 Some(Method::HumanAssertion),
                 0.9,
                 vec![],
@@ -2982,6 +3069,7 @@ mod tests {
         }
         match PromoteClaimRequest::new(
             "mem/b".into(),
+            None,
             Some(Method::HumanAssertion),
             1.5,
             vec![],
@@ -2996,6 +3084,7 @@ mod tests {
         let dup = vec![MemId::new("mem/ep/1"), MemId::new("mem/ep/1")];
         match PromoteClaimRequest::new(
             "mem/b".into(),
+            None,
             Some(Method::HumanAssertion),
             0.9,
             dup,
@@ -3029,6 +3118,8 @@ mod tests {
                 edge_id: RecordingEdges::EDGE.into(),
                 logic_id: "detections/d".into(),
                 technique_id: "T1059".into(),
+                procedure: None,
+                undermined: Ok(Default::default()).into(),
             }
         );
         let (query, bound) = &graph.calls()[0];
@@ -3135,7 +3226,7 @@ mod tests {
         let graph = ScriptedReader::new(vec![
             vec![
                 json!({ "concept_id": "detections/d", "technique_concept_id": "c/t-old",
-                         "retired": "T9999", "revoked": true }),
+                         "retired": "T9999", "revoked": true, "procedures": [] }),
             ],
             vec![json!({ "revoked": "c/t-old", "replacement": "c/t-new" })],
             vec![json!({ "concept_id": "c/t-new", "attack_id": "T1001" })],
@@ -3175,7 +3266,9 @@ mod tests {
     #[tokio::test]
     async fn promote_refuses_a_technique_without_an_attack_id_by_concept_id() {
         let graph = ScriptedReader::new(vec![
-            vec![json!({ "concept_id": "detections/d", "technique_concept_id": "c/t-old" })],
+            vec![
+                json!({ "concept_id": "detections/d", "technique_concept_id": "c/t-old", "procedures": [] }),
+            ],
             vec![],
             vec![],
         ]);
@@ -3260,7 +3353,9 @@ mod tests {
         .expect_err("refused");
         assert!(err.contains("\"reasons\""), "{err}");
         assert!(
-            err.contains("belief_id, method, confidence, evidence, visibility, reason"),
+            err.contains(
+                "belief_id, procedure_id, method, confidence, evidence, visibility, reason"
+            ),
             "{err}"
         );
         decode_detect_args("promote_claim", &promote_args()).expect("accepted");
@@ -3380,8 +3475,8 @@ mod tests {
         assert_eq!(kept, [(true, false, false)]);
     }
 
-    /// catches: a promotion that loses the assumptions or the mark, or that silently keeps an
-    /// edge of the claim it does not write.
+    /// catches: a promotion that loses the assumptions, the mark, or an edge the claim has
+    /// beside its technique.
     #[tokio::test]
     async fn a_promotion_carries_assumptions_and_the_mark() {
         let edges = RecordingEdges::default();
@@ -3399,7 +3494,7 @@ mod tests {
             .iter()
             .map(|c| (c.keep_assumptions, c.keep_others, c.end.same_claim))
             .collect();
-        assert_eq!(kept, [(true, false, true)]);
+        assert_eq!(kept, [(true, true, true)]);
     }
 
     #[tokio::test]

@@ -255,7 +255,7 @@ async fn a_schema_apply_stores_the_scope_of_every_extension_edge() {
     let mut cfg = config(None);
     cfg.extensions.enabled = vec!["cyber".into()];
     let (db, _cleanup) = fresh(&runtime_of(cfg), "gecko_si_scopes").await;
-    assert_eq!(rows(&db, "match $s isa edge-scope;").await, 2);
+    assert_eq!(rows(&db, "match $s isa edge-scope;").await, 3);
 }
 
 /// catches: an operation that reads the memory of an earlier version as an empty ledger, or
