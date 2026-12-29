@@ -2987,7 +2987,7 @@ mod tests {
     fn live_claim_row() -> Value {
         json!({ "concept_id": "detections/d", "technique_concept_id": "c/t1",
                 "technique": "T1059", "retired": null, "revoked": null,
-                "deprecated": null, "retired_at": null })
+                "deprecated": null, "retired_at": null, "procedures": [] })
     }
 
     #[test]
@@ -3163,7 +3163,7 @@ mod tests {
         let graph = ScriptedReader::new(vec![
             vec![
                 json!({ "concept_id": "detections/d", "technique_concept_id": "c/t-old",
-                         "retired": "T9999", "revoked": true }),
+                         "retired": "T9999", "revoked": true, "procedures": [] }),
             ],
             vec![json!({ "revoked": "c/t-old", "replacement": "c/t-new" })],
             vec![json!({ "concept_id": "c/t-new", "attack_id": "T1001" })],
@@ -3203,7 +3203,9 @@ mod tests {
     #[tokio::test]
     async fn promote_refuses_a_technique_without_an_attack_id_by_concept_id() {
         let graph = ScriptedReader::new(vec![
-            vec![json!({ "concept_id": "detections/d", "technique_concept_id": "c/t-old" })],
+            vec![
+                json!({ "concept_id": "detections/d", "technique_concept_id": "c/t-old", "procedures": [] }),
+            ],
             vec![],
             vec![],
         ]);
