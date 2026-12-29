@@ -56,16 +56,17 @@ impl Drop for Cleanup {
     }
 }
 
+fn conn_opts() -> ConnectionOpts {
+    ConnectionOpts {
+        address: Some(LIVE.to_string()),
+        username: "admin".into(),
+        password: "password".into(),
+        tls: TlsMode::Disabled,
+    }
+}
+
 fn runtime() -> GeckoRuntime {
-    GeckoRuntime::new(
-        GeckoConfig::default(),
-        ConnectionOpts {
-            address: Some(LIVE.to_string()),
-            username: "admin".into(),
-            password: "password".into(),
-            tls: TlsMode::Disabled,
-        },
-    )
+    GeckoRuntime::new(GeckoConfig::default(), conn_opts())
 }
 
 /// One playbook file: its file stem, extra frontmatter lines, and its program.
@@ -1094,7 +1095,7 @@ async fn a_scope_turned_off_stops_its_calls_and_no_others() {
     .expect("sync");
 
     let set = db
-        .set_playbook_permission("playbooks/p", "mem:assert", false)
+        .set_playbook_permission("playbooks/p", "mem:assert", false, None)
         .await
         .expect("turn off");
     assert_eq!(set.concept_id, "playbooks/p");
@@ -1128,14 +1129,14 @@ async fn a_scope_turned_off_stops_its_calls_and_no_others() {
     );
 
     let undeclared = db
-        .set_playbook_permission("playbooks/p", "mem:end", false)
+        .set_playbook_permission("playbooks/p", "mem:end", false, None)
         .await;
     assert!(
         matches!(&undeclared, Err(RuntimeError::InvalidInput { field, .. }) if field == "scope"),
         "{undeclared:?}"
     );
 
-    db.set_playbook_permission("playbooks/p", "mem:assert", true)
+    db.set_playbook_permission("playbooks/p", "mem:assert", true, None)
         .await
         .expect("turn on");
     assert_eq!(try_run(&db, "p", agents(), &[]).await, "ok");
@@ -1158,7 +1159,7 @@ async fn a_switch_outlives_what_a_sync_does() {
     let keep = ("keep", "", "1");
     let whole = ("p", TRIES_SCOPES, TRIES);
     sync(&[keep, whole]).await;
-    db.set_playbook_permission("playbooks/p", "mem:assert", false)
+    db.set_playbook_permission("playbooks/p", "mem:assert", false, None)
         .await
         .expect("turn off");
 
@@ -1207,11 +1208,11 @@ async fn a_database_made_before_the_switches_still_runs() {
 
     assert_eq!(try_run(&db, "p", agents(), &[]).await, "ok");
     assert!(switches(&db, "p").await.iter().all(|(_, allowed)| *allowed));
-    db.set_playbook_permission("playbooks/p", "mem:assert", true)
+    db.set_playbook_permission("playbooks/p", "mem:assert", true, None)
         .await
         .expect("it is on already");
     let refused = db
-        .set_playbook_permission("playbooks/p", "mem:assert", false)
+        .set_playbook_permission("playbooks/p", "mem:assert", false, None)
         .await;
     assert!(
         matches!(&refused, Err(RuntimeError::SchemaMissing { label: Some(l), .. })
@@ -1220,7 +1221,7 @@ async fn a_database_made_before_the_switches_still_runs() {
     );
 
     db.schema_init(None).await.expect("add the types");
-    db.set_playbook_permission("playbooks/p", "mem:assert", false)
+    db.set_playbook_permission("playbooks/p", "mem:assert", false, None)
         .await
         .expect("turn off");
     try_run(&db, "p", agents(), &["mem:assert"]).await;
@@ -1256,7 +1257,7 @@ async fn a_scope_written_off_twice_is_turned_on_once() {
         switches(&db, "p").await,
         [("mem:assert".into(), false), ("mem:recall".into(), true)]
     );
-    db.set_playbook_permission("playbooks/p", "mem:assert", true)
+    db.set_playbook_permission("playbooks/p", "mem:assert", true, None)
         .await
         .expect("turn on");
     assert_eq!(try_run(&db, "p", agents(), &[]).await, "ok");
@@ -1280,14 +1281,14 @@ async fn two_changes_at_once_are_both_kept() {
     ))
     .await
     .expect("sync");
-    one.set_playbook_permission("playbooks/p", "mem:recall", false)
+    one.set_playbook_permission("playbooks/p", "mem:recall", false, None)
         .await
         .expect("turn off");
     for round in 0..10 {
         let assert_on = round % 2 == 1;
         let (a, b) = tokio::join!(
-            one.set_playbook_permission("playbooks/p", "mem:assert", assert_on),
-            two.set_playbook_permission("playbooks/p", "mem:recall", !assert_on),
+            one.set_playbook_permission("playbooks/p", "mem:assert", assert_on, None),
+            two.set_playbook_permission("playbooks/p", "mem:recall", !assert_on, None),
         );
         a.unwrap_or_else(|e| panic!("round {round}, assert: {e:?}"));
         b.unwrap_or_else(|e| panic!("round {round}, recall: {e:?}"));
@@ -1299,5 +1300,260 @@ async fn two_changes_at_once_are_both_kept() {
             ],
             "round {round}"
         );
+    }
+}
+
+/// A server on a real socket that answers every request with `status`, and keeps each.
+struct Web {
+    port: u16,
+    requests: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Web {
+    fn start(status: u16) -> Web {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let head: Vec<String> = BufReader::new(&stream)
+                    .lines()
+                    .map(|line| line.unwrap())
+                    .take_while(|line| !line.is_empty())
+                    .collect();
+                kept.lock().unwrap().push(head.join("\n"));
+                let answer = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-length: 2\r\nconnection: close\r\n\r\nhi"
+                );
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        Web { port, requests }
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+/// A computer of one person: a `gecko.toml` and a config directory of its own, and the
+/// database `name` through them.
+struct Desk {
+    dir: tempfile::TempDir,
+    db: Database,
+}
+
+impl Desk {
+    fn new(name: &str) -> Desk {
+        let dir = tempfile::tempdir().unwrap();
+        let source = gecko_runtime::ConnectionSource::Files {
+            config: dir.path().join("gecko.toml"),
+            dir: Ok(dir.path().join("own")),
+        };
+        let db = GeckoRuntime::builder(GeckoConfig::default(), conn_opts())
+            .with_connections(source)
+            .build()
+            .database(name);
+        Desk { dir, db }
+    }
+
+    fn connect(&self, web: &Web, table: &str) {
+        let config = format!(
+            "[connection.web]\nurl = \"http://127.0.0.1:{}/v1\"\n{table}\n",
+            web.port
+        );
+        std::fs::write(self.dir.path().join("gecko.toml"), config).unwrap();
+    }
+
+    async fn permission(&self) -> gecko_runtime::PlaybookPermission {
+        let detail = self.db.playbook("playbooks/p").await.expect("open");
+        let mut all = detail.permissions.into_iter();
+        all.find(|p| p.scope == "http:web").expect("declared")
+    }
+
+    async fn turn(&self, on: bool, review: Option<&str>) -> Result<(), RuntimeError> {
+        self.db
+            .set_playbook_permission("playbooks/p", "http:web", on, review)
+            .await
+            .map(drop)
+    }
+
+    /// Runs the playbook; the status its call got, or what it was refused with.
+    async fn call(&self) -> Result<u64, String> {
+        let run = self
+            .db
+            .run_playbook("playbooks/p", agents())
+            .await
+            .expect("run");
+        assert!(run.execution.success(), "{run:?}");
+        let output = &run.execution.output;
+        let off = run.revoked_scopes.contains(&"http:web".to_string());
+        match output["status"].as_u64() {
+            Some(status) => {
+                assert!(!off, "{run:?}");
+                Ok(status)
+            }
+            None => {
+                assert!(off, "{run:?}");
+                Err(output["error"].as_str().expect("an error").to_string())
+            }
+        }
+    }
+}
+
+const CALLS_WEB: &str = "(() => { try { return http.get(\"web\", \"x\"); } catch (e) { return { error: String(e) }; } })()";
+
+/// catches: a connection that starts on; an approval that outlives a changed program, scope
+/// or connection, that comes back when a sync brings the old program back after *off*, or
+/// that another computer takes from the database; a restart needed to see any of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_is_used_only_as_a_person_approved_it() {
+    use gecko_runtime::PermissionReason::{Changed, NoConnection, NotApproved, NotReady};
+    let tmp = tempfile::tempdir().unwrap();
+    let name = unique("gecko_pb_http");
+    let _cleanup = Cleanup(name.clone());
+    let web = Web::start(200);
+    let desk = Desk::new(&name);
+    let sync = async |scopes: &str, code: &str| {
+        let dir = tmp.path().join("rig");
+        let _ = std::fs::remove_dir_all(&dir);
+        desk.db
+            .sync_okf(&write_bundle(tmp.path(), "rig", &[("p", scopes, code)]))
+            .await
+            .expect("sync");
+    };
+    const SCOPES: &str = "scopes: [http:web]\n";
+    sync(SCOPES, CALLS_WEB).await;
+
+    let shown = desk.permission().await;
+    assert_eq!((shown.allowed, shown.reason), (false, Some(NoConnection)));
+    let refused = desk.turn(true, Some("sha256:0")).await;
+    assert!(
+        matches!(&refused, Err(RuntimeError::InvalidInput { field, .. }) if field == "scope"),
+        "{refused:?}"
+    );
+
+    desk.connect(&web, "");
+    let shown = desk.permission().await;
+    assert_eq!((shown.allowed, shown.reason), (false, Some(NotApproved)));
+    let refusal = desk.call().await.unwrap_err();
+    assert!(refusal.contains("nobody has turned it on"), "{refusal}");
+    let missing = desk.turn(true, None).await;
+    assert!(
+        matches!(&missing, Err(RuntimeError::InvalidInput { field, .. }) if field == "review"),
+        "{missing:?}"
+    );
+
+    // What was read is no longer what would run: nothing is approved.
+    let first = shown.review.expect("a review");
+    let edited = format!("{CALLS_WEB} // edited");
+    sync(SCOPES, &edited).await;
+    let stale = desk.turn(true, Some(&first)).await;
+    assert!(
+        matches!(&stale, Err(RuntimeError::PermissionStale { .. })),
+        "{stale:?}"
+    );
+    assert_eq!(desk.permission().await.reason, Some(NotApproved));
+    assert_eq!(web.requests().len(), 0);
+
+    sync(SCOPES, CALLS_WEB).await;
+    desk.turn(true, Some(&first)).await.expect("turn on");
+    assert_eq!(desk.permission().await.reason, None);
+    assert_eq!(desk.call().await, Ok(200));
+    assert!(web.requests()[0].starts_with("GET /v1/x HTTP/1.1"));
+
+    let elsewhere = Desk::new(&name);
+    elsewhere.connect(&web, "");
+    let reason = elsewhere.permission().await.reason;
+    assert_eq!(reason, Some(NotApproved), "on another computer");
+
+    for (scopes, code) in [
+        (SCOPES, edited.as_str()),
+        ("scopes: [http:web, mem:recall]\n", CALLS_WEB),
+    ] {
+        sync(scopes, code).await;
+        assert_eq!(desk.permission().await.reason, Some(Changed), "{scopes}");
+        let refusal = desk.call().await.unwrap_err();
+        assert!(
+            refusal.contains("changed since it was turned on"),
+            "{refusal}"
+        );
+    }
+    sync(SCOPES, CALLS_WEB).await;
+    for (table, reason) in [
+        ("headers = { x-org = \"other\" }", Some(Changed)),
+        ("methods = [\"GET\", \"POST\"]", Some(Changed)),
+        ("evidence = true", Some(Changed)),
+        ("nonsense = 1", Some(NotReady)),
+        ("", None),
+    ] {
+        desk.connect(&web, table);
+        assert_eq!(desk.permission().await.reason, reason, "{table}");
+        assert_eq!(desk.call().await.is_ok(), reason.is_none(), "{table}");
+    }
+
+    sync(SCOPES, &edited).await;
+    desk.turn(false, None).await.expect("turn off");
+    sync(SCOPES, CALLS_WEB).await;
+    assert_eq!(desk.permission().await.reason, Some(NotApproved));
+    assert_eq!(web.requests().len(), 2, "one for each run that was allowed");
+}
+
+/// catches: a guess of a model, a redirect or an error page that becomes a tool's fact, by
+/// the call itself or by a later run that cites it; a fact that does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_is_evidence_only_where_the_owner_says() {
+    const CITES: &str = "http.get(\"web\");\n\
+         const seen = mem.observations().filter((o) => o.extension === \"http\").map((o) => o.id);\n\
+         ({ seen: seen.length, id: mem.assert(\"The answer says \" + gecko.args.n, seen).id })";
+    let tmp = tempfile::tempdir().unwrap();
+    let name = unique("gecko_pb_http_ev");
+    let _cleanup = Cleanup(name.clone());
+    let desk = Desk::new(&name);
+    desk.db
+        .sync_okf(&write_bundle(
+            tmp.path(),
+            "rig",
+            &[(
+                "p",
+                "scopes: [http:web, mem:assert, mem:observations]\n",
+                CITES,
+            )],
+        ))
+        .await
+        .expect("sync");
+    for (n, (status, evidence, tier)) in [
+        (200, true, "tool-derived"),
+        (200, false, "llm"),
+        (302, true, "llm"),
+        (404, true, "llm"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let web = Web::start(status);
+        desk.connect(&web, &format!("evidence = {evidence}"));
+        let review = desk.permission().await.review;
+        desk.turn(true, review.as_deref()).await.expect("turn on");
+        let args = serde_json::json!({ "n": unique(&format!("n{n}")), });
+        let run = desk
+            .db
+            .run_playbook("playbooks/p", agents().with_args(args.as_object().cloned()))
+            .await
+            .expect("run");
+        assert!(run.execution.success(), "{run:?}");
+        let output = run.execution.output;
+        assert_eq!(
+            output["seen"],
+            u64::from(tier != "llm"),
+            "{status} {output}"
+        );
+        let id = output["id"].as_str().expect("an id");
+        let card = desk.db.belief_card(id).await.expect("a card");
+        let card = serde_json::to_value(card).unwrap();
+        assert_eq!(card["entrenchment"], tier, "{status}, evidence {evidence}");
     }
 }

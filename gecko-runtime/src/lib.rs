@@ -18,6 +18,7 @@ pub mod check;
 pub mod config;
 pub mod doctor;
 pub mod error;
+pub(crate) mod http;
 #[cfg(feature = "logging")]
 pub mod logging;
 pub mod observer;
@@ -91,6 +92,8 @@ pub use gecko_ledger::reads::{
 };
 pub use gecko_ledger::reads::{ObservationPage, ObservationSummary, ObservationView};
 pub use gecko_ledger::{EmbeddingRebuild, EmbeddingStatus};
+pub use http::config::{ConnectionSource, HttpMethod};
+pub use http::decision::{ConnectionInfo, PermissionReason};
 pub use observer::{BundleKind, NoopObserver, Observer, RuntimeEvent, RuntimeEventView};
 pub use ops::audit::{
     AnomalyListOpts, AnomalyListOutcome, DEFAULT_AUDIT_PAGE, DiffOpts, DiffOutcome, MAX_AUDIT_PAGE,
@@ -192,6 +195,12 @@ pub(crate) struct RuntimeInner {
     pub(crate) custom_extensions: Vec<(String, builder::ExtensionFactory)>,
     /// Layers registered on the builder, in registration order.
     pub(crate) bridge_layers: Vec<builder::BridgeLayer>,
+    /// Where the connections playbooks may use are read from.
+    pub(crate) connections: ConnectionSource,
+    /// The port this process serves on, which no playbook reaches.
+    pub(crate) own_port: Option<u16>,
+    /// What last kept a connection from being used, so that the log says it once.
+    pub(crate) network_problems: std::sync::Mutex<Vec<String>>,
     /// The key list cursors are sealed with, drawn on first use.
     cursor_seal: OnceLock<ops::cursor::CursorSeal>,
 }
@@ -499,6 +508,8 @@ impl GeckoRuntime {
         conn: ConnectionOpts,
         custom_extensions: Vec<(String, builder::ExtensionFactory)>,
         bridge_layers: Vec<builder::BridgeLayer>,
+        connections: ConnectionSource,
+        own_port: Option<u16>,
     ) -> Self {
         let ConnectionOpts {
             address,
@@ -528,6 +539,9 @@ impl GeckoRuntime {
                 resources,
                 custom_extensions,
                 bridge_layers,
+                connections,
+                own_port,
+                network_problems: Default::default(),
                 cursor_seal: OnceLock::new(),
             }),
             observer: Arc::new(NoopObserver),

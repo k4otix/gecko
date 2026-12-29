@@ -238,6 +238,10 @@ pub struct PlaybookDetail {
     pub playbook: PlaybookSummary,
     /// One for each declared scope, by scope: whether a run may use it.
     pub permissions: Vec<PlaybookPermission>,
+    /// The very text that a run executes, which `body` need not show as it is. An MCP
+    /// answer leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
 }
@@ -533,7 +537,7 @@ impl Database {
             });
         };
         check_retired(concept_id, doc.get("retired"))?;
-        if first_program(doc.get("code")).is_none() {
+        let Some(program) = first_program(doc.get("code")) else {
             return Err(RuntimeError::NotExecutable {
                 concept_id: concept_id.to_string(),
                 message: format!(
@@ -541,14 +545,15 @@ impl Database {
                      (no code fence matching its engine)."
                 ),
             });
-        }
+        };
         let playbook = summary(&doc, Utc::now())?;
         Ok(PlaybookDetail {
             database: self.name.clone(),
             permissions: self
-                .playbook_permissions(concept_id, &playbook.scopes)
+                .playbook_permissions(concept_id, &program, &playbook.scopes)
                 .await?,
             playbook,
+            program: Some(program),
             body: optional_str(&doc, "body", PLAYBOOK)?,
         })
     }
@@ -840,6 +845,7 @@ mod tests {
             database: "db".into(),
             playbook: row("playbooks/a"),
             permissions: vec![],
+            program: None,
             body: body.map(str::to_string),
         };
         assert_shape(

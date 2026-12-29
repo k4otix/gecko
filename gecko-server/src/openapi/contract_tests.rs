@@ -20,25 +20,26 @@ use gecko_runtime::{
     BlindedOutcome, BundleInfo, BundleKind, BundleListOutcome, BundleStatus, CallOutcome,
     CandidateResult, CheckOutcome, Citation, CitationTarget, CitedMessage, ClaimOutcome, ClaimRef,
     ClaimReply, ConceptDetail, ConceptLink, ConceptListOutcome, ConceptRow, ConceptValue,
-    ContestOutcome, ContradictionView, CoverageGaps, CoverageGapsOutcome, DatabasesOutcome,
-    DerivationEdge, DetectionVerdict, DispositionOutcome, DispositionReply, DomainEdge,
-    DomainEdgePlayer, DownReport, DownStatus, DropOutcome, EndOutcome, EndedSuccessor, EndingView,
-    ErrorCode, ErrorEnvelope, ExecutionFailure, ExecutionOutcome, FailureKind, IngestOutcome,
-    IntervalView, LinkedBelief, LogSourceToAdd, Method, MissingLogSource, ModelFetchOutcome,
-    ModelFetchStatus, NearDuplicateRow, NodeKind, ObservationDetail, ObservationListOutcome,
-    ObservationPage, ObservationSummary, ObservationView, ObserveOutcome, Origin, OriginLink,
-    PlaybookDetail, PlaybookLifecycle, PlaybookListOutcome, PlaybookPermission,
-    PlaybookPermissions, PlaybookSummary, PlaybookTimeout, Precision, PrecisionOutcome,
-    PromoteClaimOutcome, PromoteClaimReply, ProvNode, ProvenanceOutcome, ProvenanceView,
-    QueryOutcome, QueryPayload, RecallChunk, RecallOutcome, RecallRanking, RelatedBelief, Replaced,
-    ReplacedView, RestsOnEdge, RestsOnOutcome, RetiredTechnique, RetractionView, RetrievalView,
-    ReviseDispositionOutcome, ReviseDispositionReply, RunOutcome, RuntimeError, RuntimeEventView,
-    SchemaInitOutcome, SchemaOutcome, SensorRow, Sensors, SensorsOutcome, SimilarBelief,
-    SourceRecommendation, SourceRecommendationOutcome, SourceStep, StaleComponent, StatusOutcome,
-    SubTechniqueCount, SurfacedView, SyncOkfOutcome, SyncResult, SyncSensorsOutcome,
-    SyncStixOutcome, TacticCoverage, Tier, TypeCategory, UndermineRef, Undermined, UnderminedList,
-    UndetectedTechnique, UnfixableClaim, UnfixableReason, UpReport, UpStatus, Verification,
-    Watermark, WithdrawOutcome, WithdrawnKind,
+    ConnectionInfo, ContestOutcome, ContradictionView, CoverageGaps, CoverageGapsOutcome,
+    DatabasesOutcome, DerivationEdge, DetectionVerdict, DispositionOutcome, DispositionReply,
+    DomainEdge, DomainEdgePlayer, DownReport, DownStatus, DropOutcome, EndOutcome, EndedSuccessor,
+    EndingView, ErrorCode, ErrorEnvelope, ExecutionFailure, ExecutionOutcome, FailureKind,
+    HttpMethod, IngestOutcome, IntervalView, LinkedBelief, LogSourceToAdd, Method,
+    MissingLogSource, ModelFetchOutcome, ModelFetchStatus, NearDuplicateRow, NodeKind,
+    ObservationDetail, ObservationListOutcome, ObservationPage, ObservationSummary,
+    ObservationView, ObserveOutcome, Origin, OriginLink, PermissionReason, PlaybookDetail,
+    PlaybookLifecycle, PlaybookListOutcome, PlaybookPermission, PlaybookPermissions,
+    PlaybookSummary, PlaybookTimeout, Precision, PrecisionOutcome, PromoteClaimOutcome,
+    PromoteClaimReply, ProvNode, ProvenanceOutcome, ProvenanceView, QueryOutcome, QueryPayload,
+    RecallChunk, RecallOutcome, RecallRanking, RelatedBelief, Replaced, ReplacedView, RestsOnEdge,
+    RestsOnOutcome, RetiredTechnique, RetractionView, RetrievalView, ReviseDispositionOutcome,
+    ReviseDispositionReply, RunOutcome, RuntimeError, RuntimeEventView, SchemaInitOutcome,
+    SchemaOutcome, SensorRow, Sensors, SensorsOutcome, SimilarBelief, SourceRecommendation,
+    SourceRecommendationOutcome, SourceStep, StaleComponent, StatusOutcome, SubTechniqueCount,
+    SurfacedView, SyncOkfOutcome, SyncResult, SyncSensorsOutcome, SyncStixOutcome, TacticCoverage,
+    Tier, TypeCategory, UndermineRef, Undermined, UnderminedList, UndetectedTechnique,
+    UnfixableClaim, UnfixableReason, UpReport, UpStatus, Verification, Watermark, WithdrawOutcome,
+    WithdrawnKind,
 };
 use gecko_runtime::{
     AddedBelief, AddedCause, AnomalyListOutcome, AnomalyPage, AnomalyRow, AnomalyStatus,
@@ -210,11 +211,40 @@ fn playbook_permissions() -> Vec<PlaybookPermission> {
             scope: "mem:assert".into(),
             allowed: false,
             description: Some("Write a new belief".into()),
+            reason: None,
+            connection: None,
+            review: None,
         },
         PlaybookPermission {
             scope: "other:thing".into(),
             allowed: true,
             description: None,
+            reason: None,
+            connection: None,
+            review: None,
+        },
+        PlaybookPermission {
+            scope: "http:model".into(),
+            allowed: false,
+            description: None,
+            reason: Some(PermissionReason::Changed),
+            connection: Some(ConnectionInfo {
+                url: "http://127.0.0.1:11434/v1/".into(),
+                description: Some("A local model".into()),
+                methods: [HttpMethod::Get, HttpMethod::Post].into(),
+                headers: [("x-org".to_string(), "me".to_string())].into(),
+                evidence: false,
+                key: true,
+            }),
+            review: Some("sha256:00".into()),
+        },
+        PlaybookPermission {
+            scope: "http:gone".into(),
+            allowed: false,
+            description: None,
+            reason: Some(PermissionReason::NoConnection),
+            connection: None,
+            review: None,
         },
     ]
 }
@@ -2305,13 +2335,28 @@ fn fixtures() -> Vec<(&'static str, Value)> {
                 database: db(),
                 permissions: playbook_permissions(),
                 playbook: p,
+                program: Some("1".into()),
                 body: Some("# Hello".into()),
             }),
         );
     }
 
     for p in playbook_permissions() {
+        if let Some(connection) = &p.connection {
+            add("ConnectionInfo", v(connection));
+        }
         add("PlaybookPermission", v(p));
+    }
+    for method in [HttpMethod::Get, HttpMethod::Post] {
+        add("HttpMethod", v(method));
+    }
+    for reason in [
+        PermissionReason::NotApproved,
+        PermissionReason::Changed,
+        PermissionReason::NoConnection,
+        PermissionReason::NotReady,
+    ] {
+        add("PermissionReason", v(reason));
     }
     add(
         "PlaybookPermissions",

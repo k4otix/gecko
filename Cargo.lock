@@ -1962,7 +1962,9 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "typedb-driver",
+ "ulid",
  "ureq",
+ "url",
  "zip",
 ]
 
@@ -1996,6 +1998,7 @@ dependencies = [
  "getrandom 0.4.4",
  "http-body-util",
  "jsonschema",
+ "libc",
  "proptest",
  "schemars",
  "serde",

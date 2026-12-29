@@ -36,6 +36,7 @@ pub enum ErrorCode {
     BeliefTierWrite,
     EntrenchmentViolation,
     LedgerContended,
+    PermissionStale,
     TypeChangeReferenced,
     TypeChangeShared,
     InvalidTimeout,
@@ -70,6 +71,7 @@ impl ErrorCode {
             | ErrorCode::BeliefTierWrite
             | ErrorCode::EntrenchmentViolation
             | ErrorCode::LedgerContended
+            | ErrorCode::PermissionStale
             | ErrorCode::TypeChangeReferenced
             | ErrorCode::TypeChangeShared
             | ErrorCode::SchemaMissing => 409,
@@ -296,6 +298,11 @@ pub enum RuntimeError {
     /// the caller may send the same request again.
     #[error("{message}")]
     LedgerContended { message: String },
+
+    /// What a person approved is no longer what would run: the playbook or the connection
+    /// changed after they were shown it. Nothing was approved.
+    #[error("{message}")]
+    PermissionStale { message: String },
 
     /// A read or write against the graph failed.
     #[error("{message}")]
@@ -585,6 +592,9 @@ impl RuntimeError {
             E::LedgerContended { message } => E::LedgerContended {
                 message: wrap(message),
             },
+            E::PermissionStale { message } => E::PermissionStale {
+                message: wrap(message),
+            },
             E::ReservedDatabase {
                 database,
                 context,
@@ -860,6 +870,7 @@ impl RuntimeError {
                 (ErrorCode::EntrenchmentViolation, None, None)
             }
             RuntimeError::LedgerContended { .. } => (ErrorCode::LedgerContended, None, None),
+            RuntimeError::PermissionStale { .. } => (ErrorCode::PermissionStale, None, None),
             RuntimeError::Storage { .. } => (ErrorCode::StorageError, None, None),
             RuntimeError::Io { .. } => (ErrorCode::IoError, None, None),
             RuntimeError::Internal { .. } => (ErrorCode::Internal, None, None),
@@ -1318,6 +1329,7 @@ mod tests {
             (BeliefTierWrite, 409),
             (EntrenchmentViolation, 409),
             (LedgerContended, 409),
+            (PermissionStale, 409),
             (TypeChangeReferenced, 409),
             (TypeChangeShared, 409),
             (SchemaMissing, 409),

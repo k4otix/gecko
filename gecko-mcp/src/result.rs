@@ -405,7 +405,9 @@ fn playbook_too_large(size: usize, why: &str) -> CallToolResult {
 /// A playbook; one whose result would exceed [`MAX_RESULT_BYTES`] keeps the head of
 /// its body that fits, with `body_truncated` and a note. One over the limit without
 /// its body is `INVALID_INPUT` on `concept_id`.
-pub(crate) fn playbook_result(outcome: PlaybookDetail) -> CallToolResult {
+pub(crate) fn playbook_result(mut outcome: PlaybookDetail) -> CallToolResult {
+    // The body holds the code; the text apart is for a person who approves it.
+    outcome.program = None;
     let mut result = McpPlaybookResult {
         outcome,
         body_truncated: None,
@@ -982,6 +984,7 @@ mod tests {
                     scopes: vec![],
                     timeout: PlaybookTimeout::Default,
                 },
+                program: None,
                 body,
             }
         }
@@ -2533,6 +2536,9 @@ mod prop_tests {
                     scope: "mem:assert".into(),
                     allowed: false,
                     description: Some("Write a new belief".into()),
+                    reason: None,
+                    connection: None,
+                    review: None,
                 }];
                 let detail = PlaybookDetail {
                     database: "db".into(),
@@ -2549,6 +2555,7 @@ mod prop_tests {
                         scopes: vec![],
                         timeout: PlaybookTimeout::Default,
                     },
+                    program: Some("1".into()),
                     body: Some(text.clone()),
                 };
                 let r = playbook_result(detail);

@@ -124,6 +124,22 @@ pub fn read_private_file(path: &Path, max: u64) -> Result<Option<Vec<u8>>, Priva
     Ok(Some(bytes))
 }
 
+/// Puts `bytes` in the place of the private file at `path`, so that a reader finds the old
+/// file or the new one, whole, and so does whoever reads it after a crash.
+pub fn replace_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().ok_or(ErrorKind::InvalidInput)?;
+    let new = dir.join(format!(".{}.tmp", ulid::Ulid::generate()));
+    let replaced = create_private_file(&new, bytes)
+        .and_then(|()| std::fs::rename(&new, path))
+        // The rename itself is only kept once the directory is.
+        .and_then(|()| std::fs::File::open(dir)?.sync_all());
+    if replaced.is_err() {
+        // Nothing reads it; what matters is the error before.
+        let _ = std::fs::remove_file(&new);
+    }
+    replaced
+}
+
 /// Writes `bytes` to a new file at `path`, private from the moment it exists, and syncs it.
 pub fn create_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut options = std::fs::OpenOptions::new();

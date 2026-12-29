@@ -47,6 +47,10 @@ pub struct PermissionBody {
     pub scope: String,
     /// Whether the playbook's runs may use it from now on.
     pub allowed: bool,
+    /// To turn a connection on, `http:<name>`: the `review` that `GET` gave with it, which
+    /// stands for the program, the scopes and the connection that a person looked at.
+    #[serde(default)]
+    pub review: Option<String>,
 }
 
 /// Adds the playbook routes to `r`.
@@ -101,7 +105,9 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
                 "NOT_EXECUTABLE",
                 "CONFLICT",
                 "LEDGER_CONTENDED",
+                "PERMISSION_STALE",
                 "SCHEMA_MISSING",
+                "CONFIG_ERROR",
                 "STORAGE_ERROR",
                 "TYPEDB_AUTH_FAILED",
                 "TYPEDB_CONNECTION_CONFIG",
@@ -141,7 +147,7 @@ async fn set_permission(
     let holder = Holder::request(HoldKind::MemoryWrite);
     let guard = state.locks.try_shared(db.name(), holder)?;
     run_held(guard, async move {
-        db.set_playbook_permission(&id, &body.scope, body.allowed)
+        db.set_playbook_permission(&id, &body.scope, body.allowed, body.review.as_deref())
             .await
     })
     .await

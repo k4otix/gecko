@@ -142,6 +142,11 @@ impl Rig {
         }
     }
 
+    /// The config directory of the rig's child processes, which does not exist at first.
+    pub fn config_dir(&self) -> PathBuf {
+        self.config.with_file_name("own")
+    }
+
     /// An in-process runtime over the rig's own config.
     pub fn runtime(&self) -> GeckoRuntime {
         let cfg = GeckoConfig::parse(&self.config_text, &self.config).expect("rig config parses");
@@ -217,6 +222,7 @@ pub fn command(
         .arg(db)
         .args(args)
         .env("GECKO_CACHE_DIR", &rig.cache)
+        .env("GECKO_CONFIG_DIR", rig.config_dir())
         .env("RUST_LOG", "warn")
         .env_remove("GECKO_LOG_FILE")
         .env_remove("GECKO_TYPEDB_PASSWORD");

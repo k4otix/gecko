@@ -15,12 +15,16 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand};
 use tracing::error;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
-use gecko_runtime::config::GeckoConfig;
+use gecko_runtime::config::{GeckoConfig, PathEnv};
 use gecko_runtime::doctor::{self, DoctorCheck, DoctorOpts, DoctorReport, Status};
+use gecko_runtime::logging::carries_no_payload;
 use gecko_runtime::{
-    ConnectionOpts, GeckoRuntime, NoopObserver, Observer, QueryOpts, RebuildOpts, RunOpts,
-    RuntimeError, TlsMode,
+    ConnectionOpts, ConnectionSource, GeckoRuntime, NoopObserver, Observer, QueryOpts, RebuildOpts,
+    RunOpts, RuntimeError, TlsMode,
 };
 
 use render::CliObserver;
@@ -216,6 +220,7 @@ enum DoctorCheckArg {
     Model,
     Index,
     Embedder,
+    Connections,
 }
 
 impl From<DoctorCheckArg> for DoctorCheck {
@@ -227,6 +232,7 @@ impl From<DoctorCheckArg> for DoctorCheck {
             DoctorCheckArg::Model => DoctorCheck::Model,
             DoctorCheckArg::Index => DoctorCheck::Index,
             DoctorCheckArg::Embedder => DoctorCheck::Embedder,
+            DoctorCheckArg::Connections => DoctorCheck::Connections,
         }
     }
 }
@@ -287,6 +293,8 @@ async fn main() -> ExitCode {
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter)),
         )
+        .finish()
+        .with(filter_fn(carries_no_payload))
         .init();
 
     // `gecko doctor` owns its own exit code (FAILURE iff a hard precondition fails)
@@ -419,7 +427,12 @@ async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<ExitCode, Runtim
     } else {
         Arc::new(CliObserver)
     };
-    let rt = GeckoRuntime::new(cfg, connection_opts(cli)).with_observer(observer);
+    let source = ConnectionSource::files(&cli.config, &PathEnv::from_process())
+        .map_err(|e| RuntimeError::internal("finding gecko.toml", e))?;
+    let rt = GeckoRuntime::builder(cfg, connection_opts(cli))
+        .with_connections(source)
+        .build()
+        .with_observer(observer);
     let json = cli.json;
     match &cli.command {
         Commands::Up => {

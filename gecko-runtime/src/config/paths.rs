@@ -70,7 +70,8 @@ fn resolve_cache_dir(
     }
 }
 
-/// The environment variables that take part in resolving the cache root.
+/// The environment variables that take part in resolving the cache root and the config
+/// directory.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PathEnv {
     /// `GECKO_CACHE_DIR`.
@@ -79,6 +80,10 @@ pub struct PathEnv {
     pub xdg_cache_home: Option<String>,
     /// `HOME`.
     pub home: Option<String>,
+    /// `GECKO_CONFIG_DIR`.
+    pub gecko_config_dir: Option<String>,
+    /// `XDG_CONFIG_HOME`.
+    pub xdg_config_home: Option<String>,
 }
 
 impl PathEnv {
@@ -88,7 +93,34 @@ impl PathEnv {
             gecko_cache_dir: std::env::var("GECKO_CACHE_DIR").ok(),
             xdg_cache_home: std::env::var("XDG_CACHE_HOME").ok(),
             home: std::env::var("HOME").ok(),
+            gecko_config_dir: std::env::var("GECKO_CONFIG_DIR").ok(),
+            xdg_config_home: std::env::var("XDG_CONFIG_HOME").ok(),
         }
+    }
+
+    /// The directory of the user's own files, credentials and approvals: `GECKO_CONFIG_DIR`,
+    /// else `$XDG_CONFIG_HOME/gecko`, else `~/.config/gecko`. Only the environment names it,
+    /// never a file: a `gecko.toml` that came with a repository could name one of its own.
+    pub fn config_dir(&self) -> Result<PathBuf, String> {
+        if let Some(dir) = non_empty(self.gecko_config_dir.as_deref()) {
+            let dir = PathBuf::from(dir);
+            return if dir.is_absolute() {
+                Ok(dir)
+            } else {
+                Err("GECKO_CONFIG_DIR is not an absolute path".to_string())
+            };
+        }
+        // The XDG specification says to ignore a relative one.
+        let absolute = |v: &Option<String>| {
+            let dir = PathBuf::from(non_empty(v.as_deref())?);
+            dir.is_absolute().then_some(dir)
+        };
+        absolute(&self.xdg_config_home)
+            .or_else(|| Some(absolute(&self.home)?.join(".config")))
+            .map(|dir| dir.join("gecko"))
+            .ok_or_else(|| {
+                "no config directory: set HOME, XDG_CONFIG_HOME or GECKO_CONFIG_DIR".to_string()
+            })
     }
 }
 
@@ -255,6 +287,28 @@ mod tests {
 
     /// Serializes the handful of tests that mutate process-global env vars.
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// catches: the user's credentials looked for in a directory they did not name.
+    #[test]
+    fn the_config_directory_comes_from_the_environment() {
+        for (gecko, xdg, home, want) in [
+            (Some("/g"), Some("/x"), Some("/h"), Some("/g")),
+            (Some(""), Some("/x"), Some("/h"), Some("/x/gecko")),
+            (None, Some("x"), Some("/h"), Some("/h/.config/gecko")),
+            (None, None, Some("/h"), Some("/h/.config/gecko")),
+            (Some("g"), Some("/x"), Some("/h"), None),
+            (None, None, Some("h"), None),
+            (None, None, None, None),
+        ] {
+            let env = PathEnv {
+                gecko_config_dir: gecko.map(str::to_string),
+                xdg_config_home: xdg.map(str::to_string),
+                home: home.map(str::to_string),
+                ..PathEnv::default()
+            };
+            assert_eq!(env.config_dir().ok(), want.map(PathBuf::from), "{env:?}");
+        }
+    }
 
     #[test]
     fn cache_dir_precedence_env_over_config_over_xdg_over_home() {

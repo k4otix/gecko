@@ -35,15 +35,17 @@ pub fn open_log_file(path: &Path) -> Result<File, RuntimeError> {
 }
 
 /// Whether an event may be logged at all. `rmcp` traces whole protocol messages, and
-/// those carry what the tools read and reply with: belief text and a check's output.
-fn carries_no_payload(metadata: &Metadata<'_>) -> bool {
-    let rmcp = metadata.target().split("::").next() == Some("rmcp");
-    !(rmcp && *metadata.level() == Level::TRACE)
+/// those carry what the tools read and reply with: belief text and a check's output. `ureq`
+/// hides the addresses and headers of its requests, but not in what it traces.
+pub fn carries_no_payload(metadata: &Metadata<'_>) -> bool {
+    let source = metadata.target().split("::").next();
+    let payload = matches!(source, Some("rmcp" | "ureq" | "ureq_proto"));
+    !(payload && *metadata.level() == Level::TRACE)
 }
 
 /// Installs the stderr `fmt` layer and, when `log_file` is given, an append-only
 /// JSONL file layer behind one shared `RUST_LOG` filter (defaulting to `info`).
-/// `rmcp`'s trace events are never logged.
+/// The trace events of `rmcp` and `ureq` are never logged.
 pub fn init_subscriber(log_file: Option<&Path>) -> Result<(), RuntimeError> {
     let jsonl = log_file
         .map(open_log_file)

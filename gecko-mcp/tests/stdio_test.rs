@@ -764,3 +764,136 @@ async fn relative_log_file_refuses_startup_with_nothing_on_stdout() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("--log-file"), "stderr: {stderr}");
 }
+
+/// One process that was started before there was a connection, a key or an approval. The
+/// server refuses, redirects, answers and hangs up, in turn.
+///
+/// catches: a restart needed to see one of the three; a key in an answer, an error, a log
+/// at its most talkative or a receipt; what was asked about in the log; a connection without
+/// its key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_process_sees_a_new_connection_and_never_tells_its_key() {
+    use std::io::{BufRead, BufReader, Write};
+    const KEY: &str = "k3y-that-nobody-may-see";
+    let web = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let port = web.local_addr().expect("an address").port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&requests);
+    std::thread::spawn(move || {
+        for (n, stream) in web.incoming().enumerate() {
+            let mut stream = stream.expect("a request");
+            let head: Vec<String> = BufReader::new(&stream)
+                .lines()
+                .map(|line| line.expect("text"))
+                .take_while(|line| !line.is_empty())
+                .collect();
+            kept.lock().unwrap().push(head.join("\n"));
+            let status = [401, 302, 200].get(n);
+            let answer = status.map(|status| {
+                format!(
+                    "HTTP/1.1 {status} X\r\nlocation: https://elsewhere.invalid/\r\n\
+                     x-echo: {KEY}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                )
+            });
+            let answer = answer.unwrap_or_default();
+            stream.write_all(answer.as_bytes()).expect("an answer");
+        }
+    });
+
+    let rig = Rig::new();
+    let db = TestDb::new("mcp_stdio_http");
+    setup(&rig, &db).await;
+    std::fs::write(
+        rig.okf_dir.join("playbooks/calls.md"),
+        "---\ntype: playbook\ntitle: calls\nengine: quickjs\n\
+         scopes: [http:web, mem:observations]\n---\n\n# calls\n\n```javascript\n\
+         const tried = [1, 2, 3, 4].map((n) => {\n\
+           try { return http.get(\"web\", \"what-was-asked/\" + n, { query: { q: \"what-was-asked\" } }); } catch (e) { return String(e); }\n\
+         });\n({ tried, seen: mem.observations() })\n```\n",
+    )
+    .expect("a playbook");
+    sync_bundle(&db, &rig.okf_dir).await;
+    let logs = tempfile::tempdir().expect("temp dir");
+    let log = logs.path().join("mcp.jsonl");
+    let client = spawn_mcp_with(
+        &rig,
+        &db.name,
+        &["--log-file", log.to_str().expect("utf8 path")],
+        &[("RUST_LOG", "trace")],
+    )
+    .await;
+    let id = json!({ "concept_id": "playbooks/calls" });
+    let web_permission = |playbook: &serde_json::Value| {
+        let all = playbook["permissions"].as_array().expect("permissions");
+        let web = all.iter().find(|p| p["scope"] == "http:web");
+        web.expect("declared").clone()
+    };
+
+    let before = success(&call(&client, "playbook", id.clone()).await);
+    assert_eq!(web_permission(&before)["reason"], "no-connection");
+    assert!(before.get("program").is_none(), "{before}");
+
+    let table = format!("\n[connection.web]\nurl = \"http://127.0.0.1:{port}\"\nevidence = true\n");
+    std::fs::write(&rig.config, format!("{}{table}", rig.config_text)).expect("gecko.toml");
+    gecko_runtime::private_file::check_private_dir(&rig.config_dir()).expect("a directory");
+    gecko_runtime::private_file::create_private_file(
+        &rig.config_dir().join("credentials.toml"),
+        format!("[\"http://127.0.0.1:{port}\"]\nx-apikey = \"{KEY}\"\n").as_bytes(),
+    )
+    .expect("credentials");
+    let shown = web_permission(&success(&call(&client, "playbook", id.clone()).await));
+    assert_eq!(shown["reason"], "not-approved", "{shown}");
+    assert_eq!(shown["connection"]["key"], true, "{shown}");
+
+    // As a person does, from another process.
+    let env = gecko_runtime::config::PathEnv {
+        gecko_config_dir: Some(rig.config_dir().display().to_string()),
+        ..Default::default()
+    };
+    let source = gecko_runtime::ConnectionSource::files(&rig.config, &env).expect("a source");
+    gecko_runtime::GeckoRuntime::builder(rig.runtime().config().clone(), common::live_conn())
+        .with_connections(source)
+        .build()
+        .database(db.name.clone())
+        .set_playbook_permission(
+            "playbooks/calls",
+            "http:web",
+            true,
+            shown["review"].as_str(),
+        )
+        .await
+        .expect("turn on");
+
+    let run = success(&call(&client, "run", id).await);
+    let output = &run["execution"]["output"];
+    let tried = output["tried"].as_array().expect("four calls");
+    assert_eq!(
+        [
+            &tried[0]["status"],
+            &tried[1]["status"],
+            &tried[2]["status"]
+        ],
+        [401, 302, 200],
+        "{run}"
+    );
+    let lost = tried[3].as_str().expect("an error");
+    assert!(lost.contains("may have been carried out"), "{lost}");
+    assert_eq!(output["seen"].as_array().map(Vec::len), Some(1), "{run}");
+    client.cancel().await.expect("client closes");
+
+    let requests = requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 4, "{requests:?}");
+    assert!(requests.iter().all(|r| r.contains(KEY)), "{requests:?}");
+    let log = std::fs::read_to_string(&log).expect("the log");
+    assert!(log.contains("http.call"), "the calls are logged");
+    assert!(log.contains("\"TRACE\""), "at the level that was asked for");
+    for (place, text) in [
+        ("log", log),
+        ("answer", run.to_string()),
+        ("page", shown.to_string()),
+    ] {
+        assert!(!text.contains(KEY), "the key is in the {place}");
+        let asked = place != "page" && text.contains("what-was-asked");
+        assert!(!asked, "the request's address is in the {place}");
+    }
+}
