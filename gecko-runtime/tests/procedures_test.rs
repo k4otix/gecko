@@ -11,8 +11,8 @@ use common::{Cleanup, LIVE, conn, rows, unique};
 use gecko_runtime::config::ExtSel;
 use gecko_runtime::{
     Audience, ClaimOpts, Database, DetectionOpts, ErrorCode, ErrorEnvelope, GeckoConfig,
-    GeckoRuntime, MatrixOpts, MemSession, ProceduresOpts, PromoteClaimOpts, QueryOpts,
-    QueryPayload, RunOpts, RuntimeError, SyncOkfOutcome,
+    GeckoRuntime, MatrixOpts, MemSession, NeighborhoodOpts, ProceduresOpts, PromoteClaimOpts,
+    QueryOpts, QueryPayload, RunOpts, RuntimeError, SyncOkfOutcome, TelemetryMapOpts,
 };
 use serde_json::{Value, json};
 
@@ -1137,4 +1137,73 @@ async fn a_database_without_claim_procedure_still_takes_claims() {
     detail()
         .await
         .expect("a rule's detail, with the schema up to date");
+}
+
+/// catches: a rule listed or counted once for each procedure it claims a technique through, or
+/// a technique judged otherwise because a claim on it names one.
+#[tokio::test(flavor = "multi_thread")]
+async fn claims_through_procedures_leave_coverage_as_it_was() {
+    let (db, _cleanup) = seeded("gecko_procedures_coverage", &walkthrough::bundle()).await;
+    let sensors = repo("extensions/cyber-gecko/sample-sensors.yaml");
+    db.sync_sensors(&sensors, None).await.expect("sync sensors");
+    let way = || on("[T1053.005]");
+    let files = [("d.md", rule()), ("p.md", way()), ("q.md", way())];
+    sync(&db, &files).await.expect("sync");
+    let session = common::agent(&db, "hunter");
+    let hunter = common::as_actor(&db, "hunter");
+    let coverage = || async {
+        let gaps = hunter.coverage_gaps().await.expect("coverage gaps").report;
+        let blinded = hunter.blinded().await.expect("blinded").report;
+        let sources = hunter.recommend_sources().await.expect("sources").report;
+        json!([gaps, blinded, sources])
+    };
+
+    claimed(&session, None).await;
+    let before = coverage().await;
+    assert_eq!(
+        before[1]["blinded_detections"].as_array().map(Vec::len),
+        Some(1),
+        "{before}"
+    );
+    claimed(&session, Some("p")).await;
+    claimed(&session, Some("q")).await;
+    assert_eq!(coverage().await, before);
+
+    let json = |v: Result<Value, _>| v.expect("json");
+    let matrix = hunter
+        .cyber_matrix(MatrixOpts::default())
+        .await
+        .expect("the matrix");
+    let matrix = json(serde_json::to_value(matrix));
+    let cells = matrix["techniques"].as_array().expect("cells");
+    let cell = cells
+        .iter()
+        .find(|c| c["attack_id"] == "T1053.005")
+        .expect("the cell");
+    assert_eq!(cell["rule_count"], 1, "{cell}");
+    assert_eq!(cell["claims"].as_array().map(Vec::len), Some(3), "{cell}");
+
+    let map = hunter
+        .cyber_telemetry_map(TelemetryMapOpts::default())
+        .await;
+    let map = json(serde_json::to_value(map.expect("the telemetry map")));
+    assert_eq!(map["rules"].as_array().map(Vec::len), Some(1), "{map}");
+
+    let rules = hunter.cyber_detections(DetectionOpts::default()).await;
+    let rules = json(serde_json::to_value(rules.expect("the rules")));
+    let rows = rules["rules"].as_array().expect("rules");
+    assert_eq!(rows.len(), 1, "{rules}");
+    assert_eq!(
+        rows[0]["techniques"].as_array().map(Vec::len),
+        Some(1),
+        "{rules}"
+    );
+
+    let around = hunter
+        .cyber_neighborhood("d", NeighborhoodOpts::default())
+        .await;
+    let around = json(serde_json::to_value(around.expect("the neighborhood")));
+    let edges = around["edges"].as_array().expect("edges");
+    let claims = edges.iter().filter(|e| !e["claim_count"].is_null());
+    assert_eq!(claims.count(), 1, "{around}");
 }

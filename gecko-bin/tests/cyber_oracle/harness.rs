@@ -291,6 +291,9 @@ impl Insert {
 }
 
 const AP: &str = "attack-pattern";
+/// The definition hash of every procedure, and of every claim that names one.
+const PROCEDURE_HASH: &str = "oracle-definition";
+/// The definition hash of every procedure, and of every claim that names one. const PROCEDURE_HASH: &str = "oracle-definition";
 
 /// A relation of `relation` linking the cyber objects whose concept ids are given,
 /// by role; it must insert exactly one row.
@@ -502,6 +505,11 @@ impl Db {
         for l in 0..g.logics {
             w.push(Insert::new("concept", concept_id("logic", l)).write(false));
         }
+        for p in 0..PROCEDURES {
+            let mut ins = Insert::new("attack-procedure", concept_id("procedure", p));
+            ins.has("definition-hash", GraphValue::from(PROCEDURE_HASH));
+            w.push(ins.write(false));
+        }
 
         for (i, t) in g.techniques.iter().enumerate() {
             let tc = technique_concept_id(g, i);
@@ -606,7 +614,7 @@ impl Db {
             let refused = |what, e| setup(format!("claim {i} {c:?}"), what, e);
             let actor = WRITERS[c.writer];
             let (_, edges) = self.claim_writer_at(model.stamp).await?;
-            let edge = BeliefEdge {
+            let mut written_edges = vec![BeliefEdge {
                 relation: "technique-detection".into(),
                 players: vec![
                     (
@@ -619,18 +627,27 @@ impl Db {
                     ),
                 ],
                 attrs: vec![],
-            };
+            }];
+            written_edges.extend(c.procedure.map(|p| BeliefEdge {
+                relation: "claim-procedure".into(),
+                players: vec![(
+                    "claimed-procedure".into(),
+                    GraphValue::from(concept_id("procedure", p)),
+                )],
+                attrs: vec![("procedure-hash".into(), GraphValue::from(PROCEDURE_HASH))],
+            }));
             let draft = Draft {
                 valid_from: Some(model.valid_from),
                 valid_to: model.valid_to,
                 ..claim_draft(c)
             };
             let id = edges
-                .assert_with_edges(&ctx(actor, model.stamp), draft, &[edge])
+                .assert_with_edges(&ctx(actor, model.stamp), draft, &written_edges)
                 .await
                 .map_err(|e| refused("assert", e))?;
+            let relations: Vec<&str> = written_edges.iter().map(|e| e.relation.as_str()).collect();
             let ending = self
-                .end(actor, &id, &model, claim_draft(c), "technique-detection")
+                .end(actor, &id, &model, claim_draft(c), &relations)
                 .await
                 .map_err(|e| refused("ending", e))?;
             written.push(Written { id, ending });
@@ -638,7 +655,7 @@ impl Db {
         Ok(written)
     }
 
-    /// Ends `id` as `model` says, dropping its edge in `relation` when a successor takes
+    /// Ends `id` as `model` says, dropping its edges in `relations` when a successor takes
     /// over, and withdraws the ending if `model` does.
     async fn end(
         &self,
@@ -646,7 +663,7 @@ impl Db {
         id: &MemId,
         model: &BeliefModel,
         successor: Draft,
-        relation: &str,
+        relations: &[&str],
     ) -> Result<Option<EdgeId>, EpistemicError> {
         let Some(ending) = model.ending else {
             return Ok(None);
@@ -660,7 +677,7 @@ impl Db {
             let edged = EdgedEnd {
                 end,
                 written: vec![],
-                dropped: vec![relation.into()],
+                dropped: relations.iter().map(|r| r.to_string()).collect(),
                 keep_others: false,
                 keep_assumptions: false,
             };

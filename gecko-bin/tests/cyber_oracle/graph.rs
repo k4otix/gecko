@@ -226,12 +226,18 @@ pub enum ClaimState {
     WorldChangeWithdrawn,
 }
 
+/// How many procedures every graph holds.
+pub const PROCEDURES: usize = 2;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenClaim {
     /// An index into [`WRITERS`].
     pub writer: usize,
     pub logic: usize,
     pub technique: usize,
+    /// The procedure it names, of [`PROCEDURES`]. No read of coverage depends on it, so the
+    /// model does not look at it.
+    pub procedure: Option<usize>,
     pub visibility: Audience,
     pub state: ClaimState,
 }
@@ -633,6 +639,7 @@ fn random_graph() -> impl Strategy<Value = GenGraph> {
             writer,
             logic,
             technique,
+            procedure: None,
             visibility,
             state,
         },
@@ -734,7 +741,16 @@ pub fn case() -> impl Strategy<Value = GenGraph> {
         ),
         motif_params(),
     )
-        .prop_map(|(g, m, p)| normalise(splice(normalise(g), m, &p)))
+        .prop_map(|(g, m, p)| name_procedures(normalise(splice(normalise(g), m, &p))))
+}
+
+/// `g` with its claims naming no procedure, the first and the second in turn. It follows from
+/// a claim's position, so that it takes nothing from the random stream the graphs come from.
+fn name_procedures(mut g: GenGraph) -> GenGraph {
+    for (i, c) in g.claims.iter_mut().enumerate() {
+        c.procedure = (i % (PROCEDURES + 1)).checked_sub(1);
+    }
+    g
 }
 
 const LIVE_TECHNIQUE: Lifecycle = Lifecycle::Live {
@@ -833,6 +849,7 @@ impl GenGraph {
             writer: p.writer,
             logic: self.logics - 1,
             technique: t,
+            procedure: None,
             visibility: p.visibility,
             state: ClaimState::Holding { bounded: false },
         });
@@ -1339,6 +1356,7 @@ mod tests {
                 writer: 5,
                 logic: 4,
                 technique: 3,
+                procedure: None,
                 visibility: Audience::Team,
                 state: ClaimState::Future,
             }],
@@ -1387,6 +1405,7 @@ mod tests {
                     writer: 0,
                     logic: 0,
                     technique: 0,
+                    procedure: None,
                     visibility: Audience::Private,
                     state: ClaimState::Expired,
                 },
@@ -1394,6 +1413,7 @@ mod tests {
                     writer: 1,
                     logic: 0,
                     technique: 1,
+                    procedure: None,
                     visibility: Audience::Team,
                     state: ClaimState::Retracted,
                 },

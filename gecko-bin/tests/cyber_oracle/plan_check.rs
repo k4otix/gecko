@@ -393,6 +393,7 @@ mod tests {
                 writer: 0,
                 logic: 0,
                 technique: 0,
+                procedure: None,
                 visibility: gecko_extension_api::ledger::Audience::Team,
                 state: ClaimState::Holding { bounded: false },
             }],

@@ -755,6 +755,7 @@ mod tests {
             writer,
             logic: 0,
             technique,
+            procedure: None,
             visibility,
             state,
         }
