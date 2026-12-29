@@ -24,6 +24,7 @@ pub mod check;
 pub(crate) mod cursor;
 #[cfg(feature = "cyber")]
 pub mod cyber;
+pub(crate) mod documents;
 pub mod embeddings;
 pub(crate) mod knowledge;
 pub mod lifecycle;
@@ -103,6 +104,7 @@ where
 /// Ensures the database schema (applied idempotently, so one call serves a fresh
 /// database or a shared one) and syncs a parsed bundle, running `extension_writes`
 /// and then `hook` in the same transaction.
+#[cfg(any(test, feature = "cyber"))]
 pub(crate) async fn sync_manifest(
     db: &mut TypeDbRouter,
     extensions: &[Box<dyn GeckoExtension>],

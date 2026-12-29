@@ -755,6 +755,40 @@ pub struct TechniqueRef {
     pub replaced_by: Option<String>,
 }
 
+/// One stored procedure: an observable way to perform the techniques it names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ProcedureRow {
+    pub concept_id: String,
+    pub title: Option<String>,
+    /// Its lifecycle status as its file writes it; absent means stable.
+    pub status: Option<String>,
+    /// Every technique it is a way to perform, by concept id.
+    pub techniques: Vec<TechniqueRef>,
+    pub platforms: Vec<String>,
+    /// The log sources that can show it.
+    pub log_sources: Vec<String>,
+}
+
+/// Whether a technique has ways to perform it beyond the procedures listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum OtherWays {
+    /// Nobody can tell: the list holds the procedures that were written down.
+    Unknown,
+}
+
+/// The stored procedures, by concept id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Procedures {
+    pub procedures: Vec<ProcedureRow>,
+    /// Present when the list is of one technique.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_ways: Option<OtherWays>,
+}
+
 /// The ending of a belief that still holds: it takes effect later than the point read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

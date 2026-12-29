@@ -1,4 +1,4 @@
-//! The cyber detection tools: four reads and four writes over the cyber-gecko
+//! The cyber detection tools: five reads and four writes over the cyber-gecko
 //! detect operations, listed when the config enables cyber.
 
 use gecko_runtime::{
@@ -21,6 +21,8 @@ const COVERAGE_LISTS: [&str; 2] = ["undetected_techniques", "by_tactic"];
 const BLINDED_LISTS: [&str; 2] = ["blinded_detections", "stale_sensor_components"];
 /// The lists `cyber_recommend_sources` cuts to the result limit, main list first.
 const RECOMMENDATION_LISTS: [&str; 2] = ["steps", "unfixable"];
+/// The lists `cyber_procedures` cuts to the result limit, main list first.
+const PROCEDURE_LISTS: [&str; 1] = ["procedures"];
 
 /// The arguments of the cyber reports that take none.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -121,6 +123,16 @@ pub(crate) struct CyberPrecisionInput {
     /// The trailing window, in whole seconds, whose verdicts count.
     #[schemars(with = "u64", range(min = 1, max = MAX_WINDOW_SECONDS))]
     pub(crate) window: serde_json::Value,
+}
+
+/// The arguments of `cyber_procedures`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CyberProceduresInput {
+    /// The ATT&CK id, live or retired, whose procedures to list (e.g. `T1053.005`); every
+    /// procedure when absent. A parent's id does not select its sub-techniques'.
+    #[serde(default)]
+    pub(crate) technique: Option<String>,
 }
 
 /// The verdict an agent names, refused by name when unknown.
@@ -238,6 +250,28 @@ impl GeckoMcp {
         };
         Ok(match self.db.precision(opts).await {
             Ok(outcome) => ok_result(&outcome),
+            Err(e) => err_result(&e, vec![]),
+        })
+    }
+
+    /// Lists the procedures the team has written down: each is one observable way to
+    /// perform an ATT&CK technique, with the platforms it runs on and the log sources
+    /// that can show it. With `technique`, only that technique's, and `other_ways` is
+    /// `unknown`: the list is never every way to perform it.
+    #[tool(
+        input_schema = schema_for_type::<CyberProceduresInput>(),
+        annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
+    )]
+    async fn cyber_procedures(
+        &self,
+        Parameters(args): Parameters<JsonObject>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let input = match parse_input::<CyberProceduresInput>(args) {
+            Ok(input) => input,
+            Err(e) => return Ok(err_result(&e, vec![])),
+        };
+        Ok(match self.db.cyber_procedures(input.technique).await {
+            Ok(outcome) => report(&outcome, &PROCEDURE_LISTS),
             Err(e) => err_result(&e, vec![]),
         })
     }

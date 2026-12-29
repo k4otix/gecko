@@ -429,3 +429,31 @@ async fn a_cyber_tool_without_the_cyber_schema_is_schema_missing() {
     );
     client.cancel().await.expect("client closes");
 }
+
+/// catches: a filter parsed and not passed on, or a list that reads as every way there is.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_lists_procedures() {
+    let rig = Rig::with(Settings {
+        extensions: r#"["cyber"]"#.to_string(),
+        ..Settings::default()
+    });
+    let db = TestDb::new("mcp_cyber_procedures");
+    seed(&rig, &db).await;
+    rig.runtime()
+        .database(db.name.clone())
+        .sync_okf(&repo("extensions/cyber-gecko/sample-procedures"))
+        .await
+        .expect("sync the sample procedures");
+    let client = spawn_mcp(&rig, &db.name, &[]).await;
+
+    let all = success(&call(&client, "cyber_procedures", json!({})).await);
+    assert_eq!(all["procedures"].as_array().map(Vec::len), Some(2), "{all}");
+    let args = json!({ "technique": "T1053.005" });
+    let one = success(&call(&client, "cyber_procedures", args).await);
+    assert_eq!(one["procedures"], all["procedures"]);
+    assert_eq!(one["other_ways"], "unknown", "{one}");
+    let args = json!({ "technique": "T1059.001" });
+    let none = success(&call(&client, "cyber_procedures", args).await);
+    assert_eq!(none["procedures"], json!([]), "{none}");
+    client.cancel().await.expect("client closes");
+}

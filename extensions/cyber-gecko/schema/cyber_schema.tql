@@ -47,7 +47,8 @@ define
       plays revoked-by:replacement,
       plays mitigates:mitigated,
       plays indicates:indicated,
-      plays uses:used;
+      plays uses:used,
+      plays procedure-of:technique;
 
   entity intrusion-set sub cyber-object @doc("An ATT&CK group (STIX intrusion-set): a tracked set of adversary activity attributed to a common actor."),
       plays attributed-to:attributee,
@@ -214,3 +215,22 @@ define
       relates disposition-belief @card(1) @doc("The belief carrying the disposition verdict and its timestamp.");
   concept plays alert-disposition:dispositioned-logic;
   belief plays alert-disposition:disposition-belief;
+
+  # ── procedures ──
+  # What identifies the definition a procedure's file gives: a hash over its title,
+  # techniques, platforms, log sources and body. Required, so that a retired procedure
+  # keeps it.
+  attribute definition-hash value string;
+
+  # A retirement keeps what a type requires, and a retired procedure is to lose its
+  # platforms and log sources, so they are optional here; the sync requires them of a file.
+  entity attack-procedure sub concept @doc("One observable way to perform an ATT&CK technique, written as an OKF document, with the platforms it runs on and the log sources that can show it."),
+      owns platform @card(0..),
+      owns log-source-name @card(0..),
+      owns log-source-key @card(0..),
+      owns definition-hash @card(1),
+      plays procedure-of:procedure;
+
+  relation procedure-of @doc("Ties a procedure to an ATT&CK technique it is a way to perform."),
+      relates procedure @card(1) @doc("The procedure."),
+      relates technique @card(1) @doc("The technique it performs.");

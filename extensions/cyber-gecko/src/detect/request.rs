@@ -584,6 +584,23 @@ impl CatalogRequest {
     }
 }
 
+/// Which procedures to list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProceduresRequest {
+    pub(super) technique: Option<String>,
+}
+
+impl ProceduresRequest {
+    /// The procedures of `technique`, an ATT&CK id that a live or a retired technique has,
+    /// or every procedure without one. Refused on a blank id.
+    pub fn new(technique: Option<String>) -> Result<ProceduresRequest, DetectError> {
+        if let Some(id) = &technique {
+            non_blank("technique", id)?;
+        }
+        Ok(ProceduresRequest { technique })
+    }
+}
+
 /// The longest concept id a neighborhood or a telemetry map starts from, in bytes.
 pub const MAX_SEED_ID_LEN: usize = 1024;
 

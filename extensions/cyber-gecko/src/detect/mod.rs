@@ -7,9 +7,9 @@
 //! run time (parallel to mem's `mem.*` bridge) that captures a read-only
 //! [`GraphSnapshots`], a [`LedgerEdgeWriter`] bound to cyber-gecko's declared belief
 //! edges, and the host-minted [`RunContext`]. `coverage_gaps`, `blinded`,
-//! `recommend_sources` and `precision` each answer from one snapshot per call, so a
-//! sync landing mid-call is not half seen; `claim`, `promote_claim`, `disposition`
-//! and `revise_disposition` read the store.
+//! `recommend_sources`, `precision` and `procedures` each answer from one snapshot per
+//! call, so a sync landing mid-call is not half seen; `claim`, `promote_claim`,
+//! `disposition` and `revise_disposition` read the store.
 //! Every write is a belief committed atomically with its edges; the bridge holds no
 //! raw graph write path.
 //!
@@ -68,6 +68,9 @@
 //!   `blinded`.
 //! - `precision` counts the visible dispositions in a time window and computes
 //!   true-positive precision host-side.
+//! - `procedures` lists the stored procedures, or those of one technique, live or retired.
+//!   A technique's list says that its other ways are unknown: it holds what was written
+//!   down.
 //!
 //! [`GeckoExtension::call_import`]: gecko_extension_api::GeckoExtension::call_import
 
@@ -80,6 +83,7 @@ mod navigator;
 mod neighborhood;
 mod overlay;
 mod point;
+mod procedures_read;
 mod recommend;
 mod report;
 mod request;
@@ -98,13 +102,15 @@ pub use navigator::{
     NavigatorMetadata, NavigatorTechnique, NavigatorVersions, layer,
 };
 pub use neighborhood::neighborhood;
+pub use procedures_read::procedures;
 pub use report::*;
 pub use request::{
     CatalogFilter, CatalogKey, CatalogRequest, ClaimRequest, DEFAULT_MAX_EDGES, DEFAULT_MAX_NODES,
     DEFAULT_STIX_PAGE, DEFAULT_WINDOW_SECONDS, DetectionVerdict, DispositionRequest, EdgeKind,
     Hops, MAX_MAX_EDGES, MAX_MAX_NODES, MAX_SEED_ID_LEN, MAX_STIX_PAGE, MAX_STIX_TEXT,
     MAX_WINDOW_SECONDS, MIN_MAX_NODES, NeighborhoodRequest, PrecisionRequest, PrecisionWindow,
-    PromoteClaimRequest, ReviseDispositionRequest, StixKind, TelemetryMapRequest,
+    ProceduresRequest, PromoteClaimRequest, ReviseDispositionRequest, StixKind,
+    TelemetryMapRequest,
 };
 pub use sensors_read::sensors;
 use telemetry::{
@@ -129,7 +135,7 @@ use serde_json::Value;
 const CYBER_EXT: &str = "cyber-gecko";
 /// The detect functions a playbook may call through the bridge.
 #[doc(hidden)]
-pub const DETECT_FNS: [&str; 8] = [
+pub const DETECT_FNS: [&str; 9] = [
     "claim",
     "promote_claim",
     "disposition",
@@ -138,6 +144,7 @@ pub const DETECT_FNS: [&str; 8] = [
     "blinded",
     "recommend_sources",
     "precision",
+    "procedures",
 ];
 
 /// Wraps `base` so cyber-gecko's detect host imports reach the read-only `graph`,
@@ -180,6 +187,7 @@ enum DetectCall {
     Blinded,
     RecommendSources,
     Precision(PrecisionRequest),
+    Procedures(ProceduresRequest),
 }
 
 /// The argument names the detect function `func` accepts, or `None` for a function
@@ -213,6 +221,7 @@ pub fn detect_arg_names(func: &str) -> Option<&'static [&'static str]> {
             "reason",
         ],
         "precision" => &["logic_id", "window"],
+        "procedures" => &["technique"],
         "coverage_gaps" | "blinded" | "recommend_sources" => &[],
         _ => return None,
     })
@@ -230,6 +239,7 @@ fn decode_detect_call(func: &str, args: &Value) -> Result<DetectCall, String> {
         "disposition" => DetectCall::Disposition(disposition_request(args)?),
         "revise_disposition" => DetectCall::ReviseDisposition(revise_disposition_request(args)?),
         "precision" => DetectCall::Precision(precision_request(args)?),
+        "procedures" => DetectCall::Procedures(procedures_request(args)?),
         "coverage_gaps" => DetectCall::CoverageGaps,
         "blinded" => DetectCall::Blinded,
         "recommend_sources" => DetectCall::RecommendSources,
@@ -307,6 +317,10 @@ async fn dispatch(
             let snap = snapshot(graph).await?;
             to_json(precision(snap.as_ref(), actor, now, req).await)
         }
+        DetectCall::Procedures(req) => {
+            let snap = snapshot(graph).await?;
+            to_json(procedures(snap.as_ref(), &req).await)
+        }
     }
 }
 
@@ -323,6 +337,16 @@ async fn snapshot(graph: &dyn GraphSnapshots) -> Result<Box<dyn GraphReader + '_
 fn to_json<T: serde::Serialize>(result: Result<T, DetectError>) -> Result<Value, String> {
     let report = result.map_err(|e| e.to_string())?;
     serde_json::to_value(report).map_err(|e| format!("serializing a detect report: {e}"))
+}
+
+/// `procedures`' sandbox arguments; an absent or `null` `technique` lists every procedure.
+fn procedures_request(args: &Value) -> Result<ProceduresRequest, String> {
+    let technique = args
+        .get("technique")
+        .filter(|v| !v.is_null())
+        .map(|_| req_id(args, "technique"))
+        .transpose()?;
+    ProceduresRequest::new(technique).map_err(|e| e.to_string())
 }
 
 /// `claim`'s sandbox arguments.
@@ -940,7 +964,7 @@ pub(crate) fn parse_verdict(row: &Value) -> Result<DetectionVerdict, DetectError
 
 /// The pattern that skips `$var` when it has `retired-at`, `revoked true` or
 /// `deprecated true`. `var` is a variable name from this module, never a value.
-fn live(var: &str) -> String {
+pub(crate) fn live(var: &str) -> String {
     format!(
         "not {{ ${var} has revoked true; }}; \
          not {{ ${var} has deprecated true; }}; \
@@ -1876,7 +1900,7 @@ fn replacement_of(edges: &BTreeMap<String, String>, start: &str) -> Option<Strin
 /// keyed by the start's concept id. A replacement is the end of the start's
 /// `revoked-by` chain when that end is a live `kind` (a fixed schema label) and
 /// carries an attack-id.
-async fn live_replacements(
+pub(crate) async fn live_replacements(
     graph: &dyn GraphReader,
     starts: &BTreeSet<String>,
     kind: &str,

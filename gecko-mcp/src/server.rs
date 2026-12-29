@@ -62,11 +62,12 @@ pub const WRITE_TOOLS: [&str; 7] = [
 ];
 
 /// The cyber detection reads offered when the config enables cyber.
-pub const CYBER_READ_TOOLS: [&str; 4] = [
+pub const CYBER_READ_TOOLS: [&str; 5] = [
     "cyber_coverage_gaps",
     "cyber_blinded",
     "cyber_recommend_sources",
     "cyber_precision",
+    "cyber_procedures",
 ];
 
 /// The cyber detection writes offered when the config enables cyber and
@@ -868,7 +869,9 @@ impl GeckoMcp {
                  covers; `cyber_blinded` lists the claims the synced sensors leave blind; \
                  `cyber_recommend_sources` orders the log sources that would unblind them; \
                  `cyber_precision` scores a detection by its verdicts over a window, split \
-                 into human-verified, other and per-entrenchment-tier counts.",
+                 into human-verified, other and per-entrenchment-tier counts. \
+                 `cyber_procedures` lists the procedures the team has written down, each one \
+                 observable way to perform a technique, not every way there is.",
             );
         }
         if self.offered.contains(&CYBER_WRITE_TOOLS[0]) {

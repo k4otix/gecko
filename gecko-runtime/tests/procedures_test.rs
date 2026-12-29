@@ -1,0 +1,549 @@
+//! Procedures, the `attack-procedure` documents cyber types, synced against live TypeDB
+//! (`localhost:1729`) beside the walkthrough's ATT&CK. Each test uses a throwaway database.
+#![cfg(feature = "cyber")]
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use common::{Cleanup, LIVE, conn, rows, unique};
+use gecko_runtime::config::ExtSel;
+use gecko_runtime::{
+    Audience, ClaimOpts, Database, ErrorCode, ErrorEnvelope, GeckoConfig, GeckoRuntime, QueryOpts,
+    QueryPayload, RunOpts, RuntimeError, SyncOkfOutcome,
+};
+use serde_json::{Value, json};
+
+#[path = "../../gecko-bin/tests/common/walkthrough.rs"]
+mod walkthrough;
+
+fn runtime(enabled: &[&str]) -> GeckoRuntime {
+    let cfg = GeckoConfig {
+        extensions: ExtSel {
+            enabled: enabled.iter().map(|e| e.to_string()).collect(),
+        },
+        ..GeckoConfig::default()
+    };
+    GeckoRuntime::new(cfg, conn(LIVE))
+}
+
+fn repo(path: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(path)
+}
+
+/// The walkthrough's ATT&CK, its objects changed by `edit`.
+fn attack(edit: impl FnOnce(&mut Vec<Value>)) -> String {
+    let mut bundle: Value = serde_json::from_str(&walkthrough::bundle()).expect("JSON");
+    edit(bundle["objects"].as_array_mut().expect("objects"));
+    bundle.to_string()
+}
+
+fn attack_id(object: &Value) -> Option<&str> {
+    object["external_references"][0]["external_id"].as_str()
+}
+
+/// A revoked technique `name` that had the ATT&CK id `id`.
+fn revoked(n: u32, id: &str, name: &str) -> Value {
+    json!({
+        "type": "attack-pattern",
+        "id": format!("attack-pattern--71000000-0000-4000-8000-{n:012}"),
+        "name": name,
+        "external_references": [{ "source_name": "mitre-attack", "external_id": id }],
+        "x_mitre_platforms": ["Windows"],
+        "kill_chain_phases": [],
+        "revoked": true,
+    })
+}
+
+/// The walkthrough's ATT&CK with `T9999`, which two revoked techniques had, one of them
+/// replaced by `T1059.001`; and an older technique that had the live `T1053.005`.
+fn attack_with_retired() -> String {
+    attack(|objects| {
+        let live = objects
+            .iter()
+            .find(|o| attack_id(o) == Some("T1059.001"))
+            .expect("T1059.001")["id"]
+            .clone();
+        let replaced = revoked(1, "T9999", "Old PowerShell");
+        objects.push(json!({
+            "type": "relationship",
+            "id": "relationship--71000000-0000-4000-8000-000000000009",
+            "relationship_type": "revoked-by",
+            "source_ref": replaced["id"],
+            "target_ref": live,
+        }));
+        objects.push(replaced);
+        objects.push(revoked(2, "T9999", "Older PowerShell"));
+        objects.push(revoked(3, "T1053.005", "Old Scheduled Task"));
+    })
+}
+
+async fn sync_attack(db: &Database, stix: &str) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let file = tmp.path().join("attack.json");
+    std::fs::write(&file, stix).expect("write the fixture");
+    db.sync_stix(&file, None).await.expect("sync ATT&CK");
+}
+
+/// A throwaway database holding `stix`.
+async fn seeded(prefix: &str, stix: &str) -> (Database, Cleanup) {
+    let name = unique(prefix);
+    let cleanup = Cleanup(name.clone());
+    let db = runtime(&["cyber"]).database(&name);
+    sync_attack(&db, stix).await;
+    (db, cleanup)
+}
+
+/// A procedure's file, its lists as YAML writes them.
+fn procedure(techniques: &str, platforms: &str, visible_in: &str) -> String {
+    format!(
+        "---\ntype: attack-procedure\ntitle: A way\ntechniques: {techniques}\n\
+         platforms: {platforms}\nvisible_in: {visible_in}\n---\nWhat it does.\n"
+    )
+}
+
+fn on(techniques: &str) -> String {
+    procedure(techniques, "[Windows]", "[WinEventLog:Security]")
+}
+
+/// Syncs a bundle of `files`, each a name and its text, into `db`.
+async fn sync(db: &Database, files: &[(&str, String)]) -> Result<SyncOkfOutcome, RuntimeError> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("bundle.json"), r#"{"name":"ways"}"#).expect("write");
+    for (file, text) in files {
+        std::fs::write(dir.path().join(file), text).expect("write a file");
+    }
+    db.sync_okf(dir.path()).await
+}
+
+fn refused(result: Result<SyncOkfOutcome, RuntimeError>) -> ErrorEnvelope {
+    let envelope = result.expect_err("refused").to_envelope();
+    assert_eq!(envelope.code, ErrorCode::InvalidInput, "{envelope:?}");
+    envelope
+}
+
+async fn documents(db: &Database, tql: &str) -> Vec<Value> {
+    let outcome = db.query(tql, QueryOpts::default()).await.expect("query");
+    match outcome.payload {
+        QueryPayload::Documents { documents } => documents,
+        other => panic!("expected documents, got {other:?}"),
+    }
+}
+
+/// Every stored link, as the procedure's id and the technique's title, sorted.
+async fn links(db: &Database) -> Vec<(String, String)> {
+    let text = |v: &Value| v.as_str().expect("a string").to_string();
+    let mut out: Vec<_> = documents(
+        db,
+        "match $r isa procedure-of, links (procedure: $p, technique: $t); \
+         fetch { \"procedure\": $p.concept-id, \"technique\": $t.title };",
+    )
+    .await
+    .iter()
+    .map(|d| (text(&d["procedure"]), text(&d["technique"])))
+    .collect();
+    out.sort();
+    out
+}
+
+fn linked(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(p, t)| (p.to_string(), t.to_string()))
+        .collect()
+}
+
+/// Claims that the document `logic` detects `T1053.005`, so that a belief refers to it.
+async fn claim(db: &Database, logic: &str) {
+    common::agent(db, "hunter")
+        .claim(ClaimOpts {
+            logic_id: logic.into(),
+            technique_id: "T1053.005".into(),
+            method: None,
+            confidence: 0.8,
+            evidence: vec![],
+            visibility: Audience::Private,
+            source: common::tool("cyber_claim"),
+        })
+        .await
+        .expect("a claim on the procedure");
+}
+
+const ANY_PROCEDURE: &str = "match $p isa attack-procedure; select $p;";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_procedure_is_stored_with_its_techniques() {
+    let (db, _cleanup) = seeded("gecko_procedures_stored", &walkthrough::bundle()).await;
+    let text = procedure(
+        "[T1053.005, ' T1053.005 ']",
+        "[Windows]",
+        "[WinEventLog:Sysmon]",
+    );
+    let outcome = sync(&db, &[("p.md", text)]).await.expect("sync");
+    assert_eq!(outcome.warnings, Vec::<String>::new());
+
+    let stored = documents(
+        &db,
+        "match $p isa attack-procedure, has concept-id $id, has definition-hash $h; \
+         fetch { \"id\": $id, \"platforms\": [$p.platform], \"names\": [$p.log-source-name], \
+                 \"keys\": [$p.log-source-key] };",
+    )
+    .await;
+    assert_eq!(
+        stored,
+        [json!({
+            "id": "p", "platforms": ["Windows"],
+            "names": ["WinEventLog:Sysmon"], "keys": ["wineventlog:sysmon"],
+        })]
+    );
+    // Its own technique, once, and not that one's parent.
+    assert_eq!(links(&db).await, linked(&[("p", "Scheduled Task")]));
+}
+
+/// catches: a bad bundle half-written, or a typo answered as a server failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_attack_does_not_know_is_refused_together() {
+    let (db, _cleanup) = seeded("gecko_procedures_unknown", &walkthrough::bundle()).await;
+    let envelope = refused(
+        sync(
+            &db,
+            &[
+                ("good.md", on("[T1053.005]")),
+                ("id.md", on("[T1053.005, T9999]")),
+                (
+                    "platform.md",
+                    procedure("[T1053.005]", "[windows]", "[WinEventLog:Security]"),
+                ),
+            ],
+        )
+        .await,
+    );
+    let message = &envelope.message;
+    for part in ["id.md", "'T9999'", "platform.md", "'windows'", "'Windows'"] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    assert!(!message.contains("good.md"), "{message}");
+    assert_eq!(rows(&db, ANY_PROCEDURE).await, 0);
+}
+
+/// catches: every bundle now needing ATT&CK, or an ATT&CK of a version without analytics
+/// taken for none.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_attack_only_procedures_are_refused() {
+    let name = unique("gecko_procedures_no_attack");
+    let _cleanup = Cleanup(name.clone());
+    let db = runtime(&["cyber"]).database(&name);
+    let files = [("a.md", on("[T1053.005]")), ("b.md", on("[T1059.001]"))];
+    assert_eq!(
+        refused(sync(&db, &files).await).message,
+        "the database holds no ATT&CK techniques; sync into the database that holds them, or \
+         sync the ATT&CK bundle into this one first"
+    );
+    db.sync_okf(&repo("extensions/cyber-gecko/sample-bundle"))
+        .await
+        .expect("a bundle without a procedure syncs");
+
+    let techniques_only = attack(|objects| {
+        objects.retain(|o| {
+            ![
+                "x-mitre-analytic",
+                "x-mitre-detection-strategy",
+                "relationship",
+            ]
+            .contains(&o["type"].as_str().expect("a type"))
+        })
+    });
+    sync_attack(&db, &techniques_only).await;
+    let outcome = sync(&db, &files[..1]).await.expect("sync");
+    assert_eq!(outcome.warnings.len(), 1, "{outcome:?}");
+    assert!(
+        outcome.warnings[0].contains("WinEventLog:Security"),
+        "{outcome:?}"
+    );
+}
+
+/// catches: a misspelt log source, which would make every clean search impossible, passed
+/// over in silence; or one that only a sensor collects reported as unknown.
+#[tokio::test(flavor = "multi_thread")]
+async fn doubtful_names_are_warned_about() {
+    let (db, _cleanup) = seeded("gecko_procedures_doubtful", &walkthrough::bundle()).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sensors = tmp.path().join("sensors.yaml");
+    std::fs::write(
+        &sensors,
+        "platforms: [Windows]\nsensors:\n  - name: edr\n    platforms: [Windows]\n    \
+         log_sources: [EDR:Tasks]\n",
+    )
+    .expect("write the sensor file");
+    db.sync_sensors(&sensors, None).await.expect("sync sensors");
+
+    let text = procedure(
+        "[T1053.005]",
+        "[Windows, Plan9]",
+        "[edr:tasks, WinEventLog:Security, WinEventLog:Sysmno]",
+    );
+    let warnings = sync(&db, &[("p.md", text)]).await.expect("sync").warnings;
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    for name in ["'Plan9'", "'WinEventLog:Sysmno'"] {
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.starts_with("p.md: ") && w.contains(name)),
+            "{name}: {warnings:?}"
+        );
+    }
+}
+
+/// catches: an ATT&CK upgrade that stops a team's bundle from syncing, or a link to what
+/// had the id of a live technique before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_technique_is_linked_with_a_warning() {
+    let (db, _cleanup) = seeded("gecko_procedures_retired", &attack_with_retired()).await;
+    let outcome = sync(
+        &db,
+        &[("live.md", on("[T1053.005]")), ("old.md", on("[T9999]"))],
+    )
+    .await
+    .expect("sync");
+    assert_eq!(outcome.warnings.len(), 1, "{outcome:?}");
+    for part in ["old.md: ", "'T9999'", "'T1059.001'"] {
+        assert!(outcome.warnings[0].contains(part), "{outcome:?}");
+    }
+    assert_eq!(
+        links(&db).await,
+        linked(&[
+            ("live", "Scheduled Task"),
+            ("old", "Old PowerShell"),
+            ("old", "Older PowerShell"),
+        ])
+    );
+}
+
+/// catches: links written only for changed files, links that pile up, and a link that keeps
+/// a procedure whose file is gone from being deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_link_comes_back() {
+    let (db, _cleanup) = seeded("gecko_procedures_relinked", &walkthrough::bundle()).await;
+    let files = [("p.md", on("[T1053.005]"))];
+    sync(&db, &files).await.expect("sync");
+
+    let without = attack(|objects| {
+        let gone = objects
+            .iter()
+            .find(|o| attack_id(o) == Some("T1053.005"))
+            .expect("T1053.005")["id"]
+            .clone();
+        objects.retain(|o| o["id"] != gone && o["source_ref"] != gone && o["target_ref"] != gone);
+    });
+    sync_attack(&db, &without).await;
+    assert_eq!(links(&db).await, linked(&[]));
+    sync_attack(&db, &walkthrough::bundle()).await;
+    assert_eq!(links(&db).await, linked(&[]));
+
+    let outcome = sync(&db, &files).await.expect("sync again");
+    assert_eq!(outcome.result.concepts_skipped, 1, "{outcome:?}");
+    assert_eq!(links(&db).await, linked(&[("p", "Scheduled Task")]));
+
+    sync(&db, &[("p.md", on("[T1059.001]"))])
+        .await
+        .expect("sync another technique");
+    assert_eq!(links(&db).await, linked(&[("p", "PowerShell")]));
+
+    sync(&db, &[("q.md", on("[T1059.001]"))])
+        .await
+        .expect("sync without the first file");
+    assert_eq!(links(&db).await, linked(&[("q", "PowerShell")]));
+}
+
+/// catches: a file skipped by its hash when its type is new, and a refusal that does not say
+/// what to do.
+#[tokio::test(flavor = "multi_thread")]
+async fn cyber_turned_on_and_off_retypes_procedures() {
+    let (db, _cleanup) = seeded("gecko_procedures_toggled", &walkthrough::bundle()).await;
+    let plain = runtime(&[]).database(db.name());
+    let files = [("p.md", on("[T1053.005]"))];
+
+    sync(&plain, &files).await.expect("sync without cyber");
+    assert_eq!(rows(&db, ANY_PROCEDURE).await, 0);
+    sync(&db, &files).await.expect("sync with cyber");
+    assert_eq!(links(&db).await, linked(&[("p", "Scheduled Task")]));
+    sync(&plain, &files).await.expect("sync without it again");
+    assert_eq!(rows(&db, ANY_PROCEDURE).await, 0);
+
+    sync(&db, &files).await.expect("sync with cyber again");
+    claim(&db, "p").await;
+    let refusal = sync(&plain, &files)
+        .await
+        .expect_err("a belief refers to it")
+        .to_envelope();
+    assert_eq!(refusal.code, ErrorCode::TypeChangeReferenced);
+    for part in [
+        "Failed to sync bundle",
+        "add \"cyber\" to [extensions] enabled",
+    ] {
+        assert!(refusal.message.contains(part), "{}", refusal.message);
+    }
+}
+
+/// The listed procedures of `technique`, as the JSON a client reads.
+async fn listed(db: &Database, technique: Option<&str>) -> Value {
+    let out = db
+        .cyber_procedures(technique.map(str::to_string))
+        .await
+        .expect("procedures");
+    serde_json::to_value(out).expect("json")
+}
+
+fn ids(listed: &Value) -> Vec<&str> {
+    listed["procedures"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|p| p["concept_id"].as_str().expect("an id"))
+        .collect()
+}
+
+/// catches: a row that loses its other techniques to the filter, a typo read as "no
+/// procedures", and a list of one technique that reads as all its ways.
+#[tokio::test(flavor = "multi_thread")]
+async fn procedures_are_listed_whole_or_by_technique() {
+    let (db, _cleanup) = seeded("gecko_procedures_listed", &attack_with_retired()).await;
+    let two = procedure(
+        "[T1059.001, T1053.005]",
+        "[Windows, Linux]",
+        "[WinEventLog:Sysmon, WinEventLog:Security]",
+    );
+    let draft = on("[T1053.005]").replace("title: A way", "title: A way\nstatus: draft");
+    let files = [("c.md", on("[T9999]")), ("b.md", draft), ("a.md", two)];
+    sync(&db, &files).await.expect("sync");
+
+    let all = listed(&db, None).await;
+    assert_eq!(ids(&all), ["a", "b", "c"]);
+    assert_eq!(all["database"], db.name());
+    assert!(all.get("other_ways").is_none(), "{all}");
+    assert_eq!(all["procedures"][1]["status"], "draft");
+    let first = &all["procedures"][0];
+    assert_eq!(first["status"], Value::Null);
+    assert_eq!(first["title"], "A way");
+    assert_eq!(first["platforms"], json!(["Linux", "Windows"]));
+    assert_eq!(
+        first["log_sources"],
+        json!(["WinEventLog:Security", "WinEventLog:Sysmon"])
+    );
+
+    let one = listed(&db, Some("T1053.005")).await;
+    assert_eq!(ids(&one), ["a", "b"]);
+    assert_eq!(one["other_ways"], "unknown");
+    let mut techniques: Vec<_> = one["procedures"][0]["techniques"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|t| (t["attack_id"].as_str(), t["live"].as_bool()))
+        .collect();
+    techniques.sort();
+    assert_eq!(
+        techniques,
+        [
+            (Some("T1053.005"), Some(true)),
+            (Some("T1059.001"), Some(true))
+        ]
+    );
+
+    let parent = listed(&db, Some("T1053")).await;
+    assert_eq!(ids(&parent), Vec::<&str>::new());
+    assert_eq!(parent["other_ways"], "unknown");
+
+    let retired = listed(&db, Some("T9999")).await;
+    assert_eq!(ids(&retired), ["c"]);
+    let techniques = retired["procedures"][0]["techniques"].as_array().unwrap();
+    assert_eq!(techniques.len(), 2, "{techniques:?}");
+    for t in techniques {
+        assert_eq!(t["live"], false, "{t}");
+        assert_eq!(t["retired_attack_id"], "T9999", "{t}");
+        let by = (t["name"] == "Old PowerShell").then_some("T1059.001");
+        assert_eq!(t["replaced_by"].as_str(), by, "{t}");
+    }
+
+    let unknown = db.cyber_procedures(Some("T0000".into())).await;
+    let envelope = unknown.expect_err("no such technique").to_envelope();
+    assert_eq!(envelope.code, ErrorCode::NotFound, "{envelope:?}");
+    assert!(envelope.message.contains("T0000"), "{envelope:?}");
+    let blank = db.cyber_procedures(Some(" ".into())).await;
+    let envelope = blank.expect_err("a blank id").to_envelope();
+    assert_eq!(envelope.code, ErrorCode::InvalidInput, "{envelope:?}");
+    assert_eq!(envelope.field.as_deref(), Some("technique"));
+}
+
+/// catches: the import missing from the bridge, or a misspelt filter that lists everything.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_playbook_reads_procedures() {
+    let (db, _cleanup) = seeded("gecko_procedures_playbook", &walkthrough::bundle()).await;
+    let playbook = "---\ntype: playbook\ntitle: List\nengine: quickjs\n\
+                    scopes: [cyber-gecko:procedures]\n---\n```javascript\n\
+                    const list = (args) => gecko.callExtension(\"cyber-gecko\", \"procedures\", args);\n\
+                    let refused = null;\n\
+                    try { list({ techniqe: \"T1053.005\" }) } catch (e) { refused = String(e) }\n\
+                    ({ refused, ids: list({ technique: \"T1053.005\" }).procedures.map((p) => p.concept_id),\n\
+                    all: list({ technique: null }).procedures.length })\n```\n";
+    let files = [
+        ("list.md", playbook.to_string()),
+        ("p.md", on("[T1053.005]")),
+        ("q.md", on("[T1059.001]")),
+    ];
+    sync(&db, &files).await.expect("sync");
+
+    let run = db
+        .run_playbook("list", RunOpts::cli(false))
+        .await
+        .expect("run");
+    let value = &run.execution.output;
+    assert_eq!(value["ids"], json!(["p"]), "{:?}", run.execution);
+    assert_eq!(value["all"], 2, "{value}");
+    let refused = value["refused"].as_str().expect("refused");
+    assert!(refused.contains("techniqe"), "{refused}");
+}
+
+/// catches: a sample that breaks its own rules, or ids that collide with the detections'.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sample_procedures_sync_beside_the_sample_detections() {
+    let (db, _cleanup) = seeded("gecko_procedures_samples", &walkthrough::bundle()).await;
+    for bundle in ["sample-bundle", "sample-procedures"] {
+        let path = repo("extensions/cyber-gecko").join(bundle);
+        let outcome = db.sync_okf(&path).await.expect(bundle);
+        assert_eq!(outcome.warnings, Vec::<String>::new(), "{bundle}");
+    }
+    assert_eq!(
+        ids(&listed(&db, Some("T1053.005")).await),
+        [
+            "procedures/register_scheduled_task",
+            "procedures/schtasks_create"
+        ]
+    );
+}
+
+/// catches: a retired procedure still listed, one that loses what identifies its definition,
+/// and a required field that makes retiring it keep its platforms or log sources.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_procedure_keeps_only_its_definition_hash() {
+    let (db, _cleanup) = seeded("gecko_procedures_gone", &walkthrough::bundle()).await;
+    let (p, q) = (("p.md", on("[T1053.005]")), ("q.md", on("[T1053.005]")));
+    let both = [p, q.clone()];
+    let stored = "match $p isa attack-procedure, has concept-id \"p\", has definition-hash $h; \
+                  fetch { \"hash\": $h, \"platforms\": [$p.platform], \
+                          \"names\": [$p.log-source-name], \"keys\": [$p.log-source-key] };";
+    sync(&db, &both).await.expect("sync");
+    let hash = documents(&db, stored).await[0]["hash"].clone();
+    claim(&db, "p").await;
+
+    let outcome = sync(&db, &[q]).await.expect("sync without p");
+    assert_eq!(outcome.result.concepts_retired, 1, "{outcome:?}");
+    assert_eq!(
+        documents(&db, stored).await,
+        [json!({ "hash": hash, "platforms": [], "names": [], "keys": [] })]
+    );
+    assert_eq!(ids(&listed(&db, None).await), ["q"]);
+    assert_eq!(ids(&listed(&db, Some("T1053.005")).await), ["q"]);
+
+    sync(&db, &both).await.expect("sync with p again");
+    assert_eq!(ids(&listed(&db, Some("T1053.005")).await), ["p", "q"]);
+}

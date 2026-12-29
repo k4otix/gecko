@@ -8,9 +8,9 @@ use cyber_gecko::detect::{
     CoverageGaps, DetectError, DetectionBasis, DetectionDetail, DetectionVerdict, DispositionReply,
     DispositionRequest, GraphEdge, GraphNode, Matrix, MatrixRequest, NavigatorLayer,
     NeighborhoodBasis, NeighborhoodRequest, Precision, PrecisionRequest, PrecisionWindow,
-    PromoteClaimReply, PromoteClaimRequest, ReviseDispositionReply, ReviseDispositionRequest,
-    RuleSummary, Sensors, SourceRecommendation, StixRow, TelemetryMap, TelemetryMapRequest,
-    Truncation,
+    Procedures, ProceduresRequest, PromoteClaimReply, PromoteClaimRequest, ReviseDispositionReply,
+    ReviseDispositionRequest, RuleSummary, Sensors, SourceRecommendation, StixRow, TelemetryMap,
+    TelemetryMapRequest, Truncation,
 };
 use gecko_extension_api::ledger::{Audience, Method};
 use gecko_extension_api::{ActorId, BitemporalPoint, ProvenanceSource};
@@ -349,6 +349,15 @@ pub struct SensorsOutcome {
     pub sensors: Sensors,
 }
 
+/// The procedures of one database.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ProceduresOutcome {
+    pub database: String,
+    #[serde(flatten)]
+    pub procedures: Procedures,
+}
+
 /// The ATT&CK matrix of one database, as the actor sees it at the requested point.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -681,6 +690,25 @@ impl Database {
         Ok(SensorsOutcome {
             database: self.name.clone(),
             sensors,
+        })
+    }
+
+    /// The stored procedures, or those of one `technique`, an ATT&CK id. A parent's id does
+    /// not select the procedures of its sub-techniques.
+    pub async fn cyber_procedures(
+        &self,
+        technique: Option<String>,
+    ) -> Result<ProceduresOutcome, RuntimeError> {
+        let doing = "reading procedures";
+        require_cyber(&self.inner.extensions()?)?;
+        let req = ProceduresRequest::new(technique).map_err(|e| self.detect_error(e, doing))?;
+        let reader = self.snapshot(doing).await?;
+        let procedures = detect::procedures(&reader, &req)
+            .await
+            .map_err(|e| self.detect_read_error(e, doing))?;
+        Ok(ProceduresOutcome {
+            database: self.name.clone(),
+            procedures,
         })
     }
 
