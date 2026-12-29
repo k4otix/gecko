@@ -29,7 +29,7 @@ real-embedder = ["gecko-runtime/real-embedder"]
 integration-model = ["gecko-semantic-index/integration-model", "real-embedder"]
 
 [dependencies]
-gecko-runtime = { path = "../gecko-runtime", default-features = false, features = ["orchestrate"] }
+gecko-runtime = { path = "../gecko-runtime", default-features = false, features = ["logging", "orchestrate"] }
 cyber-gecko = { path = "../extensions/cyber-gecko", optional = true }
 
 tokio = { workspace = true }
