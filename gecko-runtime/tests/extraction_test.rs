@@ -17,6 +17,12 @@ use serde_json::{Value, json};
 
 const PLAYBOOK: &str = "playbooks/extract_beliefs";
 
+struct Request {
+    /// The first line and the headers, in lower case.
+    head: Vec<String>,
+    body: String,
+}
+
 /// What the model's server does with one request.
 enum Answer {
     /// Answers with this status and body.
@@ -25,12 +31,11 @@ enum Answer {
     HangUp,
 }
 
-/// The model's server: it gives the answers it was handed, in order, and keeps each request's
-/// first line and body.
+/// The model's server: it gives the answers it was handed, in order, and keeps each request.
 struct Model {
     port: u16,
     answers: Arc<Mutex<VecDeque<Answer>>>,
-    requests: Arc<Mutex<Vec<(String, Value)>>>,
+    requests: Arc<Mutex<Vec<Request>>>,
 }
 
 impl Model {
@@ -61,8 +66,8 @@ impl Model {
                     .map_or(0, |n| n.parse().unwrap());
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
-                let body = serde_json::from_slice(&body).unwrap();
-                requests.lock().unwrap().push((head.remove(0), body));
+                let body = String::from_utf8(body).unwrap();
+                requests.lock().unwrap().push(Request { head, body });
                 match answers.lock().unwrap().pop_front() {
                     Some(Answer::Send(status, body)) => write!(
                         stream,
@@ -79,7 +84,7 @@ impl Model {
     }
 
     /// The requests since the last call.
-    fn asked(&self) -> Vec<(String, Value)> {
+    fn asked(&self) -> Vec<Request> {
         std::mem::take(&mut self.requests.lock().unwrap())
     }
 }
@@ -253,10 +258,21 @@ async fn the_facts_of_a_conversation_become_private_candidates() {
     assert_eq!(seen.page.beliefs.len(), 0, "private");
 
     let asked = rig.model.asked();
-    let [(line, request)] = &asked[..] else {
-        panic!("one request: {asked:?}");
-    };
-    assert_eq!(line, "post /v1/chat/completions http/1.1");
+    assert_eq!(asked.len(), 1);
+    let Request { head, body } = &asked[0];
+    assert_eq!(head[0], "post /v1/chat/completions http/1.1");
+    assert!(
+        head.contains(&"content-type: application/json".into()),
+        "{head:?}"
+    );
+    // A model writes the fields in the order of the schema, and finds the sources of a fact
+    // better once it has written the fact.
+    let first = |key: &str| body.find(key).unwrap_or_else(|| panic!("{key}: {body}"));
+    assert!(
+        first(r#""text":{"type""#) < first(r#""from":{"type""#),
+        "{body}"
+    );
+    let request: Value = serde_json::from_str(body).unwrap();
     let fact = json!({
         "type": "object",
         "properties": {
@@ -419,8 +435,8 @@ async fn a_conversation_that_cannot_be_used_is_not_sent() {
             "messages[1].at",
         ),
         (one(json!({ "text": "m", "role": "user" })), "messages[1]"),
-        (long("x".repeat(5_982)), "6001"),
-        (long("é".repeat(1_496)), "6003"),
+        (long("x".repeat(2_482)), "2501"),
+        (long("é".repeat(621)), "2503"),
     ] {
         let run = rig.run(args, []).await;
         let error = error_of(&run);
@@ -428,7 +444,7 @@ async fn a_conversation_that_cannot_be_used_is_not_sent() {
         assert!(!error.contains("giraffe"), "{error}");
         assert_eq!(rig.model.asked().len(), 0, "{cause}");
     }
-    let longest = json!([{ "text": "x".repeat(5_981) }]);
+    let longest = json!([{ "text": "x".repeat(2_481) }]);
     rig.drawn(longest, json!([])).await;
 }
 
