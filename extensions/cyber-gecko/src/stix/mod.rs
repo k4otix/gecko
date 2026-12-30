@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub mod normalize;
 
-fn get_str<'a>(val: &'a Value, field: &str) -> Option<&'a str> {
+pub(crate) fn get_str<'a>(val: &'a Value, field: &str) -> Option<&'a str> {
     val.get(field).and_then(Value::as_str)
 }
 
@@ -31,7 +31,7 @@ fn derive_id(stix_id: &str) -> String {
 /// Maps a STIX Cyber-observable Object (SCO) to a normalized `(ioc-type,
 /// ioc-value)` pair, or `None` if the object is not a supported observable. The
 /// ioc-type tokens match the `ioc-type` `@values` set in the cyber schema.
-fn sco_ioc(type_str: &str, obj: &Value) -> Option<(&'static str, String)> {
+pub(crate) fn sco_ioc(type_str: &str, obj: &Value) -> Option<(&'static str, String)> {
     let (ioc_type, raw) = match type_str {
         "ipv4-addr" => ("ipv4", get_str(obj, "value")?),
         "ipv6-addr" => ("ipv6", get_str(obj, "value")?),
