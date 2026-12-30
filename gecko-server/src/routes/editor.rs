@@ -101,6 +101,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
             errors: &[
                 "FEATURE_DISABLED",
                 "DATABASE_NOT_FOUND",
+                "SCHEMA_MISSING",
                 "STORAGE_ERROR",
                 "TYPEDB_AUTH_FAILED",
                 "TYPEDB_CONNECTION_CONFIG",
@@ -120,6 +121,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
                 "DATABASE_NOT_FOUND",
                 "NOT_FOUND",
                 "IO_ERROR",
+                "SCHEMA_MISSING",
                 "STORAGE_ERROR",
                 "TYPEDB_AUTH_FAILED",
                 "TYPEDB_CONNECTION_CONFIG",

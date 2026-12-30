@@ -132,6 +132,18 @@ impl Database {
         roots: &EditableRoots,
         edit: &FileEdit,
     ) -> Result<FilePreview, RuntimeError> {
+        self.preview_file_with(roots, edit, || {}).await
+    }
+
+    /// [`Database::preview_file`], running `after_parse` between the parse and the second look
+    /// at the path. For tests that swap the directory during the parse.
+    #[doc(hidden)]
+    pub async fn preview_file_with(
+        &self,
+        roots: &EditableRoots,
+        edit: &FileEdit,
+        after_parse: impl FnOnce(),
+    ) -> Result<FilePreview, RuntimeError> {
         let Admitted {
             dir,
             path,
@@ -161,14 +173,15 @@ impl Database {
             let (dir, extensions) = (Arc::clone(&dir), Arc::clone(&extensions));
             let path = PathBuf::from(&path);
             blocking("bundle parse", move || {
-                let before = dir.is_at(&path);
-                let looked = look(path.clone(), in_place, extensions);
-                (before && dir.is_at(&path)).then_some(looked)
+                dir.is_at(&path).then(|| look(path, in_place, extensions))
             })
         };
         let text = (id.to_string(), edit.text.clone());
         let (with, without) = tokio::try_join!(read(Some(text)), read(None))?;
-        let (Some(Looked(with)), Some(Looked(without))) = (with, without) else {
+        after_parse();
+        let (held, at) = (Arc::clone(&dir), PathBuf::from(&path));
+        let still = blocking("bundle path check", move || held.is_at(&at)).await?;
+        let (true, Some(Looked(with)), Some(Looked(without))) = (still, with, without) else {
             let moved = "its directory was replaced while it was read; try again";
             let moved = EditError::Bundle(moved.to_string());
             return Err(edit_error(moved, &edit.bundle, id));

@@ -169,12 +169,18 @@ impl Place<'_> {
                     self.id
                 )));
             }
-        } else if statat(&self.folder, &*self.name, AtFlags::SYMLINK_NOFOLLOW).is_ok() {
-            return Err(EditError::Id(format!(
-                "`{}` names a file that is there under another name: this disk takes both for \
-                 one, as it does with upper and lower case",
-                self.id
-            )));
+        } else {
+            match statat(&self.folder, &*self.name, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(Errno::NOENT) => {}
+                Err(e) => return Err(on_the_way(e, self.id)),
+                Ok(_) => {
+                    return Err(EditError::Id(format!(
+                        "`{}` names a file that is there under another name: this disk takes \
+                         both for one, as it does with upper and lower case",
+                        self.id
+                    )));
+                }
+            }
         }
         if !writable(".", Access::WRITE_OK | Access::EXEC_OK)? {
             return Err(EditError::Id(format!(
@@ -437,6 +443,18 @@ mod tests {
         fn ignores_case(&self) -> bool {
             self.at("A.md").exists()
         }
+    }
+
+    /// catches: a file that another program made after the check replaced by a new one's rename.
+    #[test]
+    fn a_new_file_takes_no_name_that_was_taken_meanwhile() {
+        let kb = Kb::new();
+        let before = kb.names("");
+        let dir = kb.open();
+        let written = dir.place("a").unwrap().write("mine", None);
+        assert!(matches!(written, Err(EditError::Changed)), "{written:?}");
+        assert_eq!(fs::read_to_string(kb.at("a.md")).unwrap(), OLD);
+        assert_eq!(kb.names(""), before, "no temporary file is left");
     }
 
     fn refused_id(result: Result<impl std::fmt::Debug, EditError>, what: &str) -> String {

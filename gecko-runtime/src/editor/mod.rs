@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use crate::error::RuntimeError;
+use crate::ops::status::{BundleStatus, STATUS_QUERY, bundle_status};
 use crate::ops::{blocking, documents, non_blank};
 use crate::owner::decision::PermissionReason;
 use crate::policy::EditableRoots;
@@ -296,7 +297,7 @@ impl Database {
         bundle: &str,
     ) -> Result<String, RuntimeError> {
         non_blank("bundle", bundle)?;
-        let bundles = self.status().await?.bundles;
+        let bundles = self.stored_bundles().await?;
         let Some(found) = bundles.into_iter().find(|b| b.name == bundle) else {
             return Err(invalid(
                 "bundle",
@@ -315,7 +316,7 @@ impl Database {
         &self,
         roots: &EditableRoots,
     ) -> Result<EditableBundlesOutcome, RuntimeError> {
-        let mut bundles = self.status().await?.bundles;
+        let mut bundles = self.stored_bundles().await?;
         bundles.sort_by(|a, b| a.name.cmp(&b.name));
         let roots = roots.clone();
         let bundles = blocking("bundle folders", move || {
@@ -433,19 +434,7 @@ impl Database {
         })
         .await??;
         if edit.revision.is_none() {
-            let reader = self.graph_store("looking for the id").await?;
-            let stored = self.stored(&reader, &edit.concept_id, false).await?;
-            if let Some(stored) = stored.filter(|s| !s.bundles.contains(&edit.bundle)) {
-                let id = &edit.concept_id;
-                let by = match stored.bundles.first() {
-                    Some(other) => format!("the bundle `{other}` has a concept of that id"),
-                    None => "the database has a concept of that id in no bundle".to_string(),
-                };
-                return Err(invalid(
-                    "id",
-                    format!("`{id}` is taken: {by}, and every sync would be refused for it"),
-                ));
-            }
+            self.untaken(edit).await?;
         }
         Ok(Admitted {
             dir: Arc::new(dir),
@@ -453,6 +442,48 @@ impl Database {
             concept,
             warnings,
         })
+    }
+
+    /// Refuses a new file whose id something outside its bundle has, a concept or a memory: written,
+    /// it would stop every later sync of the bundle.
+    async fn untaken(&self, edit: &FileEdit) -> Result<(), RuntimeError> {
+        let (id, doing) = (&edit.concept_id, "looking for the id");
+        let reader = self.graph_store(doing).await?;
+        let holder = match self.stored(&reader, id, false).await? {
+            Some(stored) if stored.bundles.contains(&edit.bundle) => return Ok(()),
+            Some(stored) => match stored.bundles.first() {
+                Some(other) => format!("the bundle `{other}` has a concept of that id"),
+                None => "the database has a concept of that id in no bundle".to_string(),
+            },
+            None => {
+                let query = "given $id: string; \
+                             match $x has concept-id $of; $of == $id; fetch { \"id\": $of };";
+                let others = reader
+                    .read(query, &["id".to_string()], &[id.as_str().into()])
+                    .await
+                    .map_err(|e| self.read_error(e, doing))?;
+                if others.is_empty() {
+                    return Ok(());
+                }
+                "a memory has that id".to_string()
+            }
+        };
+        Err(invalid(
+            "id",
+            format!("`{id}` is taken: {holder}, and every sync would be refused for it"),
+        ))
+    }
+
+    /// The bundles of this database, by [`Database::graph_store`], which tells a database without
+    /// a schema from a broken query.
+    async fn stored_bundles(&self) -> Result<Vec<BundleStatus>, RuntimeError> {
+        let doing = "reading the bundles";
+        let reader = self.graph_store(doing).await?;
+        let docs = reader
+            .read(STATUS_QUERY, &[], &[])
+            .await
+            .map_err(|e| self.read_error(e, doing))?;
+        docs.into_iter().map(bundle_status).collect()
     }
 
     /// What the database holds of the concept `id`. One without `knows_retired` may lack the

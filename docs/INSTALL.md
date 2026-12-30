@@ -282,8 +282,9 @@ editable_roots = ["/Users/me/gecko/bundles"]  # each lies in one of allowed_root
   and any `--allow-root`. A root outside them is refused at start.
 - **A bundle is editable** only when its directory, as the database has it, lies in one of the
   roots.
-- **Anyone holding the server's token** can read the file of any concept in an editable bundle,
-  and preview or save a text as a playbook's file. A text that is not a playbook is refused: it
+- **Anyone holding the server's token** can read every Markdown file of an editable bundle that is
+  not hidden, no link and at most 512 KiB, and can make any directory in an editable root a bundle
+  by syncing it. They can preview or save a text as a playbook's file. A text that is not a playbook is refused: it
   needs frontmatter with a `type` and an `engine`, and a non-empty code block in that language.
 - **A save writes that file and nothing else.** It replaces a file only if the `revision` it was
   read with still matches. It creates a file that does not exist yet, unless another bundle holds

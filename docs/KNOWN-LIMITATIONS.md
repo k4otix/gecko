@@ -59,8 +59,8 @@ Short, load-bearing caveats, so that nothing is taken as doing more than it does
 ## Editing playbook files
 
 - **A save gives the file a different inode.** It renames a temporary file over the old one, so a
-  hard link to the old file keeps the old text. Extended attributes and ACLs are not carried over;
-  only the mode bits are.
+  hard link to the old file keeps the old text. The mode bits are carried over. The owner, the
+  group, extended attributes and ACLs are not: the file is then the server's user's.
 - **Another program can lose its text.** The check of the `revision` and the rename are separate
   steps. A program that saves the file between them has its text replaced. The lock a save holds
   covers only the saves of this process.

@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 
 /// Types `type: test-note`, and refuses what a word of its text says: `bad` in the file alone,
 /// `absent` in the check against the graph, and `nothing` there too, for the bundle as a whole.
+/// With `typeless` that check reads a type that the database lacks.
 struct Notes;
 
 #[async_trait::async_trait]
@@ -61,6 +62,12 @@ impl GeckoExtension for Notes {
     ) -> Result<DocumentCheck, EpistemicError> {
         let has = |c: &&OkfConcept, word| c.type_hint.is_some() && c.body.contains(word);
         let concepts = bundle.concepts.iter();
+        if concepts.clone().any(|c| has(&c, "typeless")) {
+            return Err(EpistemicError::SchemaMismatch {
+                label: Some("test-thing".into()),
+                message: "no type `test-thing`".into(),
+            });
+        }
         let mut refusals: Vec<String> = concepts
             .clone()
             .filter(|c| has(c, "absent"))
@@ -480,6 +487,12 @@ async fn a_schema_that_a_sync_would_add_to_is_not_known() {
     let text = typed("test-note", "", "1");
     without("no type of the extension", desk, &text, "test-note").await;
 
+    let desk = Desk::new("gecko_editor_check");
+    desk.write("p.md", &mine);
+    desk.sync().await;
+    let text = typed("test-note", "", "typeless");
+    without("no type that a check reads", desk, &text, "test-thing").await;
+
     // The earlier memory is refused for good.
     let desk = Desk::new("gecko_editor_earlier");
     let mut router = shared().router(desk.db.name());
@@ -595,6 +608,35 @@ async fn a_path_outside_is_not_looked_at() {
     assert_eq!(there, read("nowhere").await);
 }
 
+/// catches: what a link leads to parsed and told, when it took the bundle's place meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bundle_that_is_replaced_during_the_parse_is_not_told_of() {
+    let desk = Desk::new("gecko_editor_swapped");
+    let text = playbook("", "1");
+    desk.write("p.md", &text);
+    desk.sync().await;
+    let edit = desk.edit("p", &text).await;
+    let (rig, moved) = (desk.root.join("rig"), desk.root.join("moved"));
+    let swap = || {
+        std::fs::rename(&rig, &moved).unwrap();
+        std::os::unix::fs::symlink(desk.tmp.path(), &rig).unwrap();
+    };
+    let preview = desk.db.preview_file_with(&desk.roots, &edit, swap).await;
+    let refused = preview.expect_err("replaced").to_envelope();
+    assert_eq!(refused.field.as_deref(), Some("bundle"), "{refused:?}");
+}
+
+/// catches: a database without a schema told as a broken query.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_without_a_schema_says_so() {
+    let desk = Desk::new("gecko_editor_empty");
+    let mut router = shared().router(desk.db.name());
+    router.ensure_database().await.expect("a database");
+    let listed = desk.db.editable_bundles(&desk.roots).await;
+    let code = listed.expect_err("no schema").to_envelope().code;
+    assert_eq!(code.to_string(), "SCHEMA_MISSING");
+}
+
 /// catches: somebody else's change shown as one's own.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_that_differed_already() {
@@ -650,6 +692,9 @@ async fn the_save_and_the_preview_refuse_the_same() {
         r#"insert $c isa concept, has concept-id "loose";"#,
     ])
     .await;
+
+    let belief = assert(&person(&desk.db, "eve"), "it holds", &[]).await;
+    std::fs::create_dir_all(desk.at("mem/bel")).unwrap();
 
     let p = desk.edit("p", &good).await;
     let long = format!("{good}{}", "x".repeat(512 * 1024));
@@ -716,6 +761,18 @@ async fn the_save_and_the_preview_refuse_the_same() {
         (
             "an id of no bundle",
             as_new("loose"),
+            "INVALID_INPUT",
+            Some("id"),
+        ),
+        (
+            "a belief's id",
+            as_new(&belief),
+            "INVALID_INPUT",
+            Some("id"),
+        ),
+        (
+            "a name too long",
+            as_new(&"x".repeat(253)),
             "INVALID_INPUT",
             Some("id"),
         ),
