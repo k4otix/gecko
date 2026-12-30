@@ -46,6 +46,15 @@ pub struct Named {
     pub key: String,
 }
 
+impl From<String> for Named {
+    fn from(name: String) -> Named {
+        Named {
+            key: name.to_lowercase(),
+            name,
+        }
+    }
+}
+
 /// One sensor entry: its name, the platforms it runs on, the log sources it
 /// collects and the data components it declares as a fallback.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,10 +191,7 @@ fn named(map: &Mapping, field: &str, context: &str) -> Result<Vec<Named>, String
         None | Some(Value::Null) => Vec::new(),
         Some(v) => strings(v, &format!("{context}: `{field}`"))?
             .into_iter()
-            .map(|name| Named {
-                key: name.to_lowercase(),
-                name,
-            })
+            .map(Named::from)
             .collect(),
     })
 }

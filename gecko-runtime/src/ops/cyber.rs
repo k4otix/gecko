@@ -5,10 +5,11 @@
 use chrono::{DateTime, Utc};
 use cyber_gecko::detect::{
     self, Blinded, CatalogFilter, CatalogKey, CatalogRequest, ClaimReply, ClaimRequest,
-    CoverageGaps, DetectError, DetectionBasis, DetectionDetail, DetectionVerdict, DispositionReply,
-    DispositionRequest, GraphEdge, GraphNode, Matrix, MatrixRequest, NavigatorLayer,
-    NeighborhoodBasis, NeighborhoodRequest, Precision, PrecisionRequest, PrecisionWindow,
-    Procedures, ProceduresRequest, PromoteClaimReply, PromoteClaimRequest, ReviseDispositionReply,
+    CoverageGaps, Derived, DetectError, DetectionBasis, DetectionDetail, DetectionVerdict,
+    DispositionReply, DispositionRequest, FindingFields, GraphEdge, GraphNode, Matrix,
+    MatrixRequest, NavigatorLayer, NeighborhoodBasis, NeighborhoodRequest, Precision,
+    PrecisionRequest, PrecisionWindow, Procedures, ProceduresRequest, PromoteClaimReply,
+    PromoteClaimRequest, RecordFindingReply, RecordFindingRequest, ReviseDispositionReply,
     ReviseDispositionRequest, RuleSummary, Sensors, SourceRecommendation, StixRow, TelemetryMap,
     TelemetryMapRequest, Truncation,
 };
@@ -54,6 +55,37 @@ pub struct ClaimOutcome {
     pub run_id: String,
     #[serde(flatten)]
     pub reply: ClaimReply,
+}
+
+/// The arguments of [`MemSession::record_finding`].
+#[derive(Debug, Clone)]
+pub struct RecordFindingOpts {
+    /// The concept id of the procedure that was searched for.
+    pub procedure_id: String,
+    /// The concept id of the hunt that made the search; required unless the behavior was
+    /// observed.
+    pub hunt_id: Option<String>,
+    pub fields: FindingFields,
+    /// As in [`BeliefDraft`](crate::BeliefDraft).
+    pub method: Option<Method>,
+    /// In `[0.0, 1.0]`, below 1.0 for a probabilistic method.
+    pub confidence: f64,
+    /// Ids of the beliefs or episodes the finding is derived from.
+    pub evidence: Vec<String>,
+    /// Who may see the finding.
+    pub visibility: Audience,
+    pub source: ProvenanceSource,
+}
+
+/// A committed finding, stamped with the session's run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RecordFindingOutcome {
+    pub database: String,
+    pub actor: String,
+    pub run_id: String,
+    #[serde(flatten)]
+    pub reply: RecordFindingReply,
 }
 
 /// The arguments of [`MemSession::disposition`].
@@ -167,6 +199,45 @@ impl MemSession {
             let reply = result.map_err(|e| db.detect_error(e, doing))?;
             let (database, actor, run_id) = self.stamp();
             Ok(ClaimOutcome {
+                database,
+                actor,
+                run_id,
+                reply,
+            })
+        })
+        .await
+    }
+
+    /// Records what a search for one procedure found, or did not find, on one platform in a
+    /// stated scope, as a belief committed with its finding edges in this session's run.
+    /// Evidence this session recalled links the finding to that recall.
+    pub async fn record_finding(
+        &self,
+        opts: RecordFindingOpts,
+    ) -> Result<RecordFindingOutcome, RuntimeError> {
+        self.logged("record_finding", self.run_id(), async {
+            let doing = "recording a finding";
+            let db = self.database();
+            require_cyber(&db.inner.extensions()?)?;
+            let derived = Derived {
+                method: opts.method,
+                confidence: opts.confidence,
+                evidence: mem_ids(opts.evidence),
+            };
+            let req = RecordFindingRequest::new(
+                opts.procedure_id,
+                opts.hunt_id,
+                opts.fields,
+                derived,
+                opts.visibility,
+            )
+            .map_err(|e| db.detect_error(e, doing))?;
+            let (store, edges) = self.cyber_writer(doing).await?;
+            let ctx = self.context(opts.source);
+            let result = detect::record_finding(store.as_ref(), edges.as_ref(), &ctx, req).await;
+            let reply = result.map_err(|e| db.detect_error(e, doing))?;
+            let (database, actor, run_id) = self.stamp();
+            Ok(RecordFindingOutcome {
                 database,
                 actor,
                 run_id,

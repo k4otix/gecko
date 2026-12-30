@@ -9,15 +9,15 @@
 //! edges, and the host-minted [`RunContext`]. `coverage_gaps`, `blinded`,
 //! `recommend_sources`, `precision` and `procedures` each answer from one snapshot per
 //! call, so a sync landing mid-call is not half seen; `claim`, `promote_claim`,
-//! `disposition` and `revise_disposition` read the store.
+//! `disposition`, `revise_disposition` and `record_finding` read the store.
 //! Every write is a belief committed atomically with its edges; the bridge holds no
 //! raw graph write path.
 //!
 //! The same functions are a typed API for a host that calls them directly: each
 //! takes a request checked before any I/O ([`ClaimRequest`], [`PromoteClaimRequest`],
-//! [`DispositionRequest`], [`ReviseDispositionRequest`], [`PrecisionRequest`]) and
-//! returns a serde report or a [`DetectError`]. The bridge parses a playbook's JSON
-//! into those requests and returns the reports as JSON.
+//! [`DispositionRequest`], [`ReviseDispositionRequest`], [`RecordFindingRequest`],
+//! [`PrecisionRequest`]) and returns a serde report or a [`DetectError`]. The bridge
+//! parses a playbook's JSON into those requests and returns the reports as JSON.
 //!
 //! - `claim` asserts a detection belief with a `technique-detection` edge to its
 //!   logic and technique. A claim on a retired technique is refused, naming the
@@ -36,6 +36,11 @@
 //!   verdict with a successor on the verdict's own logic, over the same window, at the
 //!   request's verdict, method and visibility, resting on each assumption of the old
 //!   verdict that the caller may see.
+//! - `record_finding` records what a search for one procedure found, on one platform in a
+//!   stated scope: that it was seen, that it was not, or that nothing can be said. The text
+//!   is written from the typed fields, with every gap they show. A finding other than a
+//!   sighting needs a hunt that lists the procedure, and a clean one a log source that can
+//!   show it and that the sensor file does not say is missing.
 //! - A human's run names the method of what it writes. The host decides an agent's from
 //!   the evidence, so a method in an agent's run is refused.
 //! - The reads count only the claims and verdicts the reading actor may see: those
@@ -82,6 +87,7 @@ mod claim_procedure;
 mod claims;
 mod detections;
 mod error;
+mod finding;
 mod matrix;
 mod navigator;
 mod neighborhood;
@@ -101,6 +107,7 @@ pub use catalog::stix_catalog;
 use claim_procedure::{Claimable, PROCEDURE_FETCH};
 pub use detections::{MAX_DISPOSITIONS, MAX_ENDED_CLAIMS, detection, detections};
 pub use error::DetectError;
+pub use finding::record_finding;
 pub use matrix::{MatrixRequest, matrix};
 pub use navigator::{
     LAYER_VERSION, NAVIGATOR_VERSION, NavigatorFilters, NavigatorLayer, NavigatorLegendItem,
@@ -111,11 +118,11 @@ pub use procedures_read::procedures;
 pub use report::*;
 pub use request::{
     CatalogFilter, CatalogKey, CatalogRequest, ClaimRequest, DEFAULT_MAX_EDGES, DEFAULT_MAX_NODES,
-    DEFAULT_STIX_PAGE, DEFAULT_WINDOW_SECONDS, DetectionVerdict, DispositionRequest, EdgeKind,
-    Hops, MAX_MAX_EDGES, MAX_MAX_NODES, MAX_SEED_ID_LEN, MAX_STIX_PAGE, MAX_STIX_TEXT,
-    MAX_WINDOW_SECONDS, MIN_MAX_NODES, NeighborhoodRequest, PrecisionRequest, PrecisionWindow,
-    ProceduresRequest, PromoteClaimRequest, ReviseDispositionRequest, StixKind,
-    TelemetryMapRequest,
+    DEFAULT_STIX_PAGE, DEFAULT_WINDOW_SECONDS, Derived, DetectionVerdict, DispositionRequest,
+    EdgeKind, FindingFields, FindingOutcome, Hops, MAX_MAX_EDGES, MAX_MAX_NODES, MAX_SEED_ID_LEN,
+    MAX_STIX_PAGE, MAX_STIX_TEXT, MAX_WINDOW_SECONDS, MIN_MAX_NODES, NeighborhoodRequest,
+    PrecisionRequest, PrecisionWindow, ProceduresRequest, PromoteClaimRequest,
+    RecordFindingRequest, ReviseDispositionRequest, StixKind, TelemetryMapRequest,
 };
 pub use sensors_read::sensors;
 use telemetry::{
@@ -140,11 +147,12 @@ use serde_json::Value;
 const CYBER_EXT: &str = "cyber-gecko";
 /// The detect functions a playbook may call through the bridge.
 #[doc(hidden)]
-pub const DETECT_FNS: [&str; 9] = [
+pub const DETECT_FNS: [&str; 10] = [
     "claim",
     "promote_claim",
     "disposition",
     "revise_disposition",
+    "record_finding",
     "coverage_gaps",
     "blinded",
     "recommend_sources",
@@ -188,6 +196,7 @@ enum DetectCall {
     PromoteClaim(PromoteClaimRequest),
     Disposition(DispositionRequest),
     ReviseDisposition(ReviseDispositionRequest),
+    RecordFinding(RecordFindingRequest),
     CoverageGaps,
     Blinded,
     RecommendSources,
@@ -232,6 +241,22 @@ pub fn detect_arg_names(func: &str) -> Option<&'static [&'static str]> {
             "visibility",
             "reason",
         ],
+        "record_finding" => &[
+            "procedure_id",
+            "hunt_id",
+            "platform",
+            "outcome",
+            "from",
+            "to",
+            "location",
+            "log_sources",
+            "not_examined",
+            "inconclusive_because",
+            "method",
+            "confidence",
+            "evidence",
+            "visibility",
+        ],
         "precision" => &["logic_id", "window"],
         "procedures" => &["technique", "as_of", "known_at"],
         "coverage_gaps" | "blinded" | "recommend_sources" => &[],
@@ -250,6 +275,7 @@ fn decode_detect_call(func: &str, args: &Value) -> Result<DetectCall, String> {
         "promote_claim" => DetectCall::PromoteClaim(promote_claim_request(args)?),
         "disposition" => DetectCall::Disposition(disposition_request(args)?),
         "revise_disposition" => DetectCall::ReviseDisposition(revise_disposition_request(args)?),
+        "record_finding" => DetectCall::RecordFinding(record_finding_request(args)?),
         "precision" => DetectCall::Precision(precision_request(args)?),
         "procedures" => DetectCall::Procedures {
             req: ProceduresRequest::new(opt_id(args, "technique")?).map_err(|e| e.to_string())?,
@@ -317,6 +343,7 @@ async fn dispatch(
         DetectCall::ReviseDisposition(req) => {
             to_json(revise_disposition(graph, edges, ctx, req).await)
         }
+        DetectCall::RecordFinding(req) => to_json(record_finding(graph, edges, ctx, req).await),
         DetectCall::CoverageGaps => {
             let snap = snapshot(graph).await?;
             to_json(coverage_gaps(snap.as_ref(), actor, now).await)
@@ -433,6 +460,50 @@ fn revise_disposition_request(args: &Value) -> Result<ReviseDispositionRequest, 
         reason,
     )
     .map_err(|e| e.to_string())
+}
+
+/// `record_finding`'s sandbox arguments.
+fn record_finding_request(args: &Value) -> Result<RecordFindingRequest, String> {
+    RecordFindingRequest::new(
+        req_id(args, "procedure_id")?,
+        opt_id(args, "hunt_id")?,
+        finding_fields(args)?,
+        derived(args)?,
+        opt_visibility(args)?,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// The arguments that say what a search found and where it looked.
+fn finding_fields(args: &Value) -> Result<FindingFields, String> {
+    Ok(FindingFields {
+        platform: req_str(args, "platform")?,
+        outcome: outcome_arg(args)?,
+        from: req_str(args, "from")?,
+        to: req_str(args, "to")?,
+        location: req_str(args, "location")?,
+        log_sources: req_strings(args, "log_sources")?,
+        not_examined: opt_id(args, "not_examined")?,
+        inconclusive_because: opt_id(args, "inconclusive_because")?,
+    })
+}
+
+/// The arguments that say how a belief came about.
+fn derived(args: &Value) -> Result<Derived, String> {
+    Ok(Derived {
+        method: opt_method(args)?,
+        confidence: req_f64(args, "confidence")?,
+        evidence: mem_ids(args, "evidence")?,
+    })
+}
+
+/// The required `outcome` argument, refused unless it names an outcome.
+fn outcome_arg(args: &Value) -> Result<FindingOutcome, String> {
+    let raw = req_str(args, "outcome")?;
+    FindingOutcome::from_str(&raw).ok_or_else(|| {
+        let names: Vec<&str> = FindingOutcome::ALL.iter().map(|o| o.as_str()).collect();
+        format!("unknown outcome {raw:?}; expected one of {names:?}")
+    })
 }
 
 /// The required `verdict` argument, refused unless it names a verdict.
@@ -1818,6 +1889,15 @@ fn req_f64(args: &Value, field: &str) -> Result<f64, String> {
     args.get(field)
         .and_then(Value::as_f64)
         .ok_or_else(|| format!("missing required numeric argument '{field}'"))
+}
+
+/// The required array of strings `field`.
+fn req_strings(args: &Value, field: &str) -> Result<Vec<String>, String> {
+    let strings = args.get(field).and_then(Value::as_array).and_then(|items| {
+        let strings = items.iter().map(|v| v.as_str().map(str::to_string));
+        strings.collect::<Option<Vec<_>>>()
+    });
+    strings.ok_or_else(|| format!("argument '{field}' must be an array of strings"))
 }
 
 /// Parses an optional JSON string array of belief/episode ids into `MemId`s: absent or

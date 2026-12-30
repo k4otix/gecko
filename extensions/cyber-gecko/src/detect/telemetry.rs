@@ -233,7 +233,20 @@ pub(crate) async fn telemetry_with_titles(
             .push(requirement_row(row).map_err(DetectError::Malformed)?);
     }
 
-    let sensor_rows = graph
+    let sensors = live_sensors(graph).await?;
+    let titles = sensors
+        .iter()
+        .map(|s| (s.concept_id.clone(), s.title.clone()))
+        .collect();
+    Ok((
+        evaluate(pairs, declared, &analytics, &requirements, &sensors),
+        titles,
+    ))
+}
+
+/// Every live sensor, whatever sensor file declares it.
+pub(crate) async fn live_sensors(graph: &dyn GraphReader) -> Result<Vec<LiveSensor>, DetectError> {
+    let rows = graph
         .read(
             &format!(
                 "match $s isa sensor, has concept-id $sc; {} \
@@ -246,19 +259,10 @@ pub(crate) async fn telemetry_with_titles(
             &[],
         )
         .await?;
-    let sensors = sensor_rows
-        .iter()
+    rows.iter()
         .map(live_sensor)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(DetectError::Malformed)?;
-    let titles = sensors
-        .iter()
-        .map(|s| (s.concept_id.clone(), s.title.clone()))
-        .collect();
-    Ok((
-        evaluate(pairs, declared, &analytics, &requirements, &sensors),
-        titles,
-    ))
+        .map_err(DetectError::Malformed)
 }
 
 /// Each pair's evaluation, and each live sensor's title by concept id.

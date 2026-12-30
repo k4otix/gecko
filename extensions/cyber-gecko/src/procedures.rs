@@ -67,10 +67,9 @@ fn fields(doc: &OkfConcept) -> Result<Fields, String> {
     match (techniques, platforms, visible_in) {
         (Ok(techniques), Ok(platforms), Ok(names)) => {
             let mut visible_in: Vec<Named> = Vec::new();
-            for name in names {
-                let key = name.to_lowercase();
-                if !visible_in.iter().any(|n| n.key == key) {
-                    visible_in.push(Named { name, key });
+            for source in names.into_iter().map(Named::from) {
+                if !visible_in.iter().any(|n| n.key == source.key) {
+                    visible_in.push(source);
                 }
             }
             Ok(Fields {

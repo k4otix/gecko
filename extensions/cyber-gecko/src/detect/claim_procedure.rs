@@ -1,11 +1,15 @@
 //! The procedure a detection claim names: which one a claim may name, and the
 //! `claim-procedure` edge that holds it.
 
+use std::collections::BTreeSet;
+
 use gecko_extension_api::{BeliefEdge, GraphReader, GraphValue};
 use serde_json::Value;
 
 use super::detections::list;
+use super::telemetry::strings;
 use super::{ClaimProcedure, DetectError, field, opt_str, read};
+use crate::sensors::Named;
 
 const PROCEDURE_ID: &str = "procedure_id";
 
@@ -86,14 +90,48 @@ pub(super) fn swap_refusal(belief_id: &str, current: &ClaimProcedure) -> DetectE
     )
 }
 
-/// The procedure `id`, for a claim on the live technique `technique_id` to name. Refuses one
-/// that is absent, retired, a draft or deprecated, and one whose file does not list the
-/// technique itself.
-pub(super) async fn claimable(
-    graph: &dyn GraphReader,
-    id: &str,
-    technique_id: &str,
-) -> Result<Claimable, DetectError> {
+/// A technique that a procedure is linked to, under the id it has or had.
+pub(super) struct LinkedTechnique {
+    pub(super) attack_id: Option<String>,
+    pub(super) retired_attack_id: Option<String>,
+}
+
+/// A procedure whose file is in its bundle, as it is defined now.
+pub(super) struct Usable {
+    pub(super) concept_id: String,
+    pub(super) title: Option<String>,
+    status: String,
+    pub(super) definition_hash: String,
+    pub(super) platforms: BTreeSet<String>,
+    /// The log sources that can show it, by name.
+    pub(super) visible_in: Vec<Named>,
+    pub(super) techniques: Vec<LinkedTechnique>,
+}
+
+impl Usable {
+    /// The refusal of this procedure, because of what `why` says of it.
+    pub(super) fn refusal(&self, why: impl std::fmt::Display) -> DetectError {
+        refusal(&self.concept_id, why)
+    }
+
+    /// The procedure, refused when it is a draft or deprecated.
+    pub(super) fn accepted(self) -> Result<Usable, DetectError> {
+        match self.status.trim().to_ascii_lowercase().as_str() {
+            "draft" => Err(self.refusal("is a draft, which nobody has accepted yet")),
+            "deprecated" => {
+                Err(self.refusal("is deprecated; name the one that replaces it, if any"))
+            }
+            _ => Ok(self),
+        }
+    }
+}
+
+fn refusal(id: &str, why: impl std::fmt::Display) -> DetectError {
+    DetectError::invalid(PROCEDURE_ID, format!("procedure '{id}' {why}"))
+}
+
+/// The procedure `id`. Refuses one that is absent or retired.
+pub(super) async fn usable(graph: &dyn GraphReader, id: &str) -> Result<Usable, DetectError> {
     let rows = read(
         graph,
         "given $id: string; \
@@ -101,10 +139,10 @@ pub(super) async fn claimable(
          fetch { \
            \"concept_id\": $pid, \"title\": $p.title, \"status\": $p.okf-status, \
            \"definition_hash\": $p.definition-hash, \"retired_at\": $p.retired-at, \
+           \"platforms\": [ $p.platform ], \"log_sources\": [ $p.log-source-name ], \
            \"techniques\": [ \
              match $l isa procedure-of, links (procedure: $p, technique: $t); \
-                   $t has attack-id $a; \
-             fetch { \"attack_id\": $a }; \
+             fetch { \"attack_id\": $t.attack-id, \"retired\": $t.retired-attack-id }; \
            ] \
          };",
         &["id"],
@@ -121,42 +159,64 @@ pub(super) async fn claimable(
             ),
         });
     };
-    let refuse = |why: String| {
-        Err(DetectError::invalid(
-            PROCEDURE_ID,
-            format!("procedure '{id}' {why}"),
-        ))
-    };
     if !row["retired_at"].is_null() {
-        return refuse("is retired: its file is gone from its bundle".into());
+        return Err(refusal(id, "is retired: its file is gone from its bundle"));
     }
-    let status = opt_str(row, "status").unwrap_or_default();
-    match status.trim().to_ascii_lowercase().as_str() {
-        "draft" => return refuse("is a draft, which nobody has accepted yet".into()),
-        "deprecated" => {
-            return refuse("is deprecated; name the one that replaces it, if any".into());
-        }
-        _ => {}
-    }
-    let mut techniques = list(row, "techniques")?
+    let mut visible_in: Vec<Named> = strings(row, "log_sources")
+        .map_err(DetectError::Malformed)?
+        .into_iter()
+        .map(Named::from)
+        .collect();
+    visible_in.sort_by(|a, b| a.name.cmp(&b.name));
+    let techniques = list(row, "techniques")?.iter();
+    Ok(Usable {
+        concept_id: field(row, "concept_id")?,
+        title: opt_str(row, "title"),
+        status: opt_str(row, "status").unwrap_or_default(),
+        definition_hash: field(row, "definition_hash")?,
+        platforms: strings(row, "platforms")
+            .map_err(DetectError::Malformed)?
+            .into_iter()
+            .collect(),
+        visible_in,
+        techniques: techniques
+            .map(|t| LinkedTechnique {
+                attack_id: opt_str(t, "attack_id"),
+                retired_attack_id: opt_str(t, "retired"),
+            })
+            .collect(),
+    })
+}
+
+/// The procedure `id`, for a claim on the live technique `technique_id` to name. Refuses one
+/// that is absent, retired, a draft or deprecated, and one whose file does not list the
+/// technique itself.
+pub(super) async fn claimable(
+    graph: &dyn GraphReader,
+    id: &str,
+    technique_id: &str,
+) -> Result<Claimable, DetectError> {
+    let procedure = usable(graph, id).await?.accepted()?;
+    let mut techniques: Vec<&str> = procedure
+        .techniques
         .iter()
-        .map(|t| field(t, "attack_id"))
-        .collect::<Result<Vec<_>, _>>()?;
-    if !techniques.iter().any(|t| t == technique_id) {
-        techniques.sort();
+        .filter_map(|t| t.attack_id.as_deref())
+        .collect();
+    if !techniques.contains(&technique_id) {
+        techniques.sort_unstable();
         let linked = if techniques.is_empty() {
             "none".to_string()
         } else {
             format!("'{}'", techniques.join("', '"))
         };
-        return refuse(format!(
+        return Err(procedure.refusal(format!(
             "is not linked to technique '{technique_id}'; it is linked to {linked}. If its file \
              lists '{technique_id}', sync its bundle again"
-        ));
+        )));
     }
     Ok(Claimable {
-        concept_id: field(row, "concept_id")?,
-        title: opt_str(row, "title"),
-        definition_hash: field(row, "definition_hash")?,
+        concept_id: procedure.concept_id,
+        title: procedure.title,
+        definition_hash: procedure.definition_hash,
     })
 }

@@ -257,3 +257,47 @@ define
       relates hunt @card(1) @doc("The threat hunt."),
       relates hunted-procedure @card(1) @doc("The procedure it looks for.");
   attack-procedure plays hunt-procedure:hunted-procedure;
+
+  # ── findings ──
+  attribute finding-outcome @doc("What a search found: the behavior (observed), not the behavior in the stated scope (not-observed), or nothing that can be judged (inconclusive)."), value string @values("observed", "not-observed", "inconclusive");
+  attribute searched-from @doc("The start of the period searched, in UTC."), value datetime;
+  attribute searched-to @doc("The end of the period searched, in UTC."), value datetime;
+  attribute searched-location @doc("Which part of the estate was searched, in words."), value string;
+  attribute not-examined @doc("What a search left out, in words."), value string;
+  attribute inconclusive-because @doc("Why a search can say nothing either way, in words."), value string;
+  attribute sensor-check @doc("How far the sensor file bears out that a clean search had the data it needed."), value string @values("collected", "no-sensor-file", "platform-not-declared", "components-declared");
+  # An attribute of its own, since attack-id names one ATT&CK object and a finding is none.
+  attribute finding-attack-id @doc("The ATT&CK id of a technique that a finding's procedure performed when the finding was written."), value string;
+
+  relation procedure-finding @doc("Ties a finding to the one procedure searched for, with the outcome and the scope searched, and the procedure's definition hash of that time."),
+      owns finding-outcome @card(1),
+      owns platform @card(1),
+      owns searched-from @card(1),
+      owns searched-to @card(1),
+      owns searched-location @card(1),
+      owns not-examined @card(0..1),
+      owns inconclusive-because @card(0..1),
+      owns sensor-check @card(0..1),
+      owns procedure-hash @card(1),
+      relates finding @card(1) @doc("The belief carrying the finding."),
+      relates examined-procedure @card(1) @doc("The procedure searched for.");
+
+  relation finding-source @doc("One log source that was searched for a finding."),
+      owns log-source-name @card(1),
+      owns log-source-key @card(1),
+      relates sourced-finding @card(1) @doc("The belief carrying the finding.");
+
+  relation finding-technique @doc("One ATT&CK technique of a finding, which stays when the procedure's file is moved or deleted."),
+      owns finding-attack-id @card(1),
+      relates technique-finding @card(1) @doc("The belief carrying the finding.");
+
+  relation finding-hunt @doc("Ties a finding to the threat hunt that made it."),
+      relates hunt-finding @card(1) @doc("The belief carrying the finding."),
+      relates searching-hunt @card(1) @doc("The hunt that made it.");
+
+  attack-procedure plays procedure-finding:examined-procedure;
+  threat-hunt plays finding-hunt:searching-hunt;
+  belief plays procedure-finding:finding,
+      plays finding-source:sourced-finding,
+      plays finding-technique:technique-finding,
+      plays finding-hunt:hunt-finding;

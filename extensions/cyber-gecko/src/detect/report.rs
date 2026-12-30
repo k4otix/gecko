@@ -32,6 +32,61 @@ pub struct ClaimProcedure {
     pub definition_changed: bool,
 }
 
+/// How far the sensor file bears out that a clean search had the data it needed, matching the
+/// schema's `sensor-check @values(...)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum SensorCheck {
+    /// A live sensor on the platform collects a searched log source that can show the
+    /// procedure.
+    Collected,
+    /// No sensor file was synced.
+    NoSensorFile,
+    /// The sensor file does not declare the platform.
+    PlatformNotDeclared,
+    /// A live sensor on the platform declares data components, which may stand for a log
+    /// source under another name.
+    ComponentsDeclared,
+}
+
+impl SensorCheck {
+    /// Every result, in the schema's order.
+    pub const ALL: [SensorCheck; 4] = [
+        SensorCheck::Collected,
+        SensorCheck::NoSensorFile,
+        SensorCheck::PlatformNotDeclared,
+        SensorCheck::ComponentsDeclared,
+    ];
+
+    /// The result's schema value.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SensorCheck::Collected => "collected",
+            SensorCheck::NoSensorFile => "no-sensor-file",
+            SensorCheck::PlatformNotDeclared => "platform-not-declared",
+            SensorCheck::ComponentsDeclared => "components-declared",
+        }
+    }
+
+    /// The result whose schema value is `raw`.
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(raw: &str) -> Option<SensorCheck> {
+        Self::ALL.into_iter().find(|c| c.as_str() == raw)
+    }
+}
+
+/// A committed finding.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RecordFindingReply {
+    pub belief_id: String,
+    /// The finding's text, which GECKO writes from its fields and what they leave out.
+    pub text: String,
+    /// Null unless the outcome is `not-observed`, the only one that is checked.
+    pub sensor_check: Option<SensorCheck>,
+}
+
 /// A revised detection claim: the successor belief and the claim it replaced.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

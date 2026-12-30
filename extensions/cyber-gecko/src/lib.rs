@@ -28,9 +28,10 @@ const CYBER_FUNCTIONS: &str = include_str!("../schema/cyber_functions.tql");
 const CLAIM_HOLDS: &str = "<holds: $b at $now>";
 
 /// The relations cyber-gecko writes alongside a belief: a detection claim linking
-/// detecting logic to an ATT&CK technique, the procedure such a claim names, and an analyst
-/// verdict on detecting logic.
-pub static CYBER_BELIEF_EDGES: [BeliefEdgeDecl; 3] = [
+/// detecting logic to an ATT&CK technique, the procedure such a claim names, an analyst
+/// verdict on detecting logic, and a hunt's finding on a procedure with its log sources,
+/// techniques and hunt.
+pub static CYBER_BELIEF_EDGES: [BeliefEdgeDecl; 7] = [
     BeliefEdgeDecl {
         relation: "technique-detection",
         belief_role: "detection-claim",
@@ -79,7 +80,64 @@ pub static CYBER_BELIEF_EDGES: [BeliefEdgeDecl; 3] = [
         }],
         scope: EdgeScope::EVERYWHERE,
     },
+    BeliefEdgeDecl {
+        relation: "procedure-finding",
+        belief_role: "finding",
+        roles: &[RoleDecl {
+            role: "examined-procedure",
+            player: "attack-procedure",
+            key: "concept-id",
+        }],
+        owned_attrs: &[
+            attr("finding-outcome", AttrValueType::String, true),
+            attr("platform", AttrValueType::String, true),
+            attr("searched-from", AttrValueType::Datetime, true),
+            attr("searched-to", AttrValueType::Datetime, true),
+            attr("searched-location", AttrValueType::String, true),
+            attr("not-examined", AttrValueType::String, false),
+            attr("inconclusive-because", AttrValueType::String, false),
+            attr("sensor-check", AttrValueType::String, false),
+            attr("procedure-hash", AttrValueType::String, true),
+        ],
+        scope: EdgeScope::EVERYWHERE,
+    },
+    BeliefEdgeDecl {
+        relation: "finding-source",
+        belief_role: "sourced-finding",
+        roles: &[],
+        owned_attrs: &[
+            attr("log-source-name", AttrValueType::String, true),
+            attr("log-source-key", AttrValueType::String, true),
+        ],
+        scope: EdgeScope::EVERYWHERE,
+    },
+    BeliefEdgeDecl {
+        relation: "finding-technique",
+        belief_role: "technique-finding",
+        roles: &[],
+        owned_attrs: &[attr("finding-attack-id", AttrValueType::String, true)],
+        scope: EdgeScope::EVERYWHERE,
+    },
+    BeliefEdgeDecl {
+        relation: "finding-hunt",
+        belief_role: "hunt-finding",
+        roles: &[RoleDecl {
+            role: "searching-hunt",
+            player: "threat-hunt",
+            key: "concept-id",
+        }],
+        owned_attrs: &[],
+        scope: EdgeScope::EVERYWHERE,
+    },
 ];
+
+const fn attr(attr: &'static str, value: AttrValueType, required: bool) -> AttrDecl {
+    AttrDecl {
+        attr,
+        value,
+        required,
+    }
+}
 
 /// Cyber threat intelligence extension.
 pub struct CyberGecko {
@@ -187,6 +245,12 @@ impl GeckoExtension for CyberGecko {
                 description: "Revise a current alert disposition to a new verdict".to_string(),
             },
             HostImportDef {
+                name: "record_finding".to_string(),
+                description:
+                    "Record what a search for one procedure found, or did not find, on one platform in a stated scope"
+                        .to_string(),
+            },
+            HostImportDef {
                 name: "coverage_gaps".to_string(),
                 description: "List undetected techniques".to_string(),
             },
@@ -238,6 +302,7 @@ mod tests {
             ("schema/cyber_functions.tql", CYBER_FUNCTIONS),
             ("src/detect/mod.rs", include_str!("detect/mod.rs")),
             ("src/stix/mod.rs", include_str!("stix/mod.rs")),
+            ("src/detect/finding.rs", include_str!("detect/finding.rs")),
             ("src/hunts.rs", include_str!("hunts.rs")),
             ("src/sensors.rs", include_str!("sensors.rs")),
         ] {
