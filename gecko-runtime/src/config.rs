@@ -494,6 +494,7 @@ mode = "orchestrated"
 # allowed_origins = []       # browser origins that may call, as scheme://host[:port]
 # allow_query = false        # true serves the admin TypeQL route
 # allowed_roots = []         # absolute folders; non-empty serves the sync routes for bundle directories inside one
+# editable_roots = []        # absolute folders, each inside an allowed one; non-empty lets a person write the playbooks of synced bundles inside one
 # max_concurrent_runs = 4    # playbook runs beyond this wait for a permit
 
 # A connection is an address a playbook may call over the network, by its name. None is

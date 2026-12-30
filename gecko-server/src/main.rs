@@ -12,7 +12,9 @@ use clap::Parser;
 use gecko_runtime::config::{PathEnv, cache_root};
 use gecko_runtime::doctor::DoctorOpts;
 use gecko_runtime::logging::init_subscriber;
-use gecko_runtime::policy::{AllowedRoots, absolute_required, validate_absolute_paths};
+use gecko_runtime::policy::{
+    AllowedRoots, EditableRoots, absolute_required, validate_absolute_paths,
+};
 use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime, OwnerFiles, RuntimeError, TlsMode};
 use gecko_server::config::ServerConfig;
 use gecko_server::jobs::{JobStore, SWEEP_INTERVAL};
@@ -174,14 +176,19 @@ async fn load(cli: &Cli) -> Result<Loaded, BoxError> {
 }
 
 /// The directories sync routes may read from: `[server] allowed_roots`, then the
-/// `--allow-root` flags, each checked under its own name. Checked off the async
-/// workers, since it reads the filesystem.
-async fn allowed_roots(cfg: &[PathBuf], flags: &[PathBuf]) -> Result<AllowedRoots, BoxError> {
-    let (cfg, flags) = (cfg.to_vec(), flags.to_vec());
+/// `--allow-root` flags, each checked under its own name; and those of `[server]
+/// editable_roots`, each inside one of them. Checked off the async workers, since it reads the
+/// filesystem.
+async fn roots(
+    cfg: &ServerConfig,
+    flags: &[PathBuf],
+) -> Result<(AllowedRoots, EditableRoots), BoxError> {
+    let (cfg, flags) = (cfg.clone(), flags.to_vec());
     let roots = tokio::task::spawn_blocking(move || {
-        let cfg = AllowedRoots::new("server.allowed_roots", &cfg)?;
         let flags = AllowedRoots::new("--allow-root", &flags)?;
-        Ok::<_, RuntimeError>(cfg.merge(flags))
+        let allowed = AllowedRoots::new("server.allowed_roots", &cfg.allowed_roots)?.merge(flags);
+        let editable = EditableRoots::new("server.editable_roots", &cfg.editable_roots, &allowed)?;
+        Ok::<_, RuntimeError>((allowed, editable))
     })
     .await
     .map_err(|e| RuntimeError::internal("checking the allowed roots", e))??;
@@ -230,7 +237,7 @@ async fn run(cli: Cli) -> Result<(), BoxError> {
         print_token(&token);
         return Ok(());
     }
-    let roots = allowed_roots(&loaded.server.allowed_roots, &cli.allow_root).await?;
+    let (roots, editable) = roots(&loaded.server, &cli.allow_root).await?;
 
     let listener =
         tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, loaded.port)))
@@ -254,7 +261,9 @@ async fn run(cli: Cli) -> Result<(), BoxError> {
         .with_owner_files(OwnerFiles::files(&cli.config, &PathEnv::from_process())?)
         .with_own_port(bound_port)
         .build();
-    let state = AppState::new(rt, loaded.server, token, bound_port, doctor).with_roots(roots);
+    let state = AppState::new(rt, loaded.server, token, bound_port, doctor)
+        .with_roots(roots)
+        .with_editable(editable);
 
     tracing::info!("gecko-server listening on 127.0.0.1:{bound_port}");
     match &source {

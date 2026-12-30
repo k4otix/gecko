@@ -23,6 +23,8 @@ pub(crate) mod http;
 #[cfg(feature = "logging")]
 pub mod logging;
 pub mod observer;
+#[cfg(unix)]
+pub(crate) mod opendir;
 pub(crate) mod ops;
 pub mod orchestrator;
 pub(crate) mod owner;

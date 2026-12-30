@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use gecko_runtime::GeckoRuntime;
 use gecko_runtime::doctor::DoctorOpts;
-use gecko_runtime::policy::AllowedRoots;
+use gecko_runtime::policy::{AllowedRoots, EditableRoots};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
@@ -25,6 +25,8 @@ pub struct AppState {
     pub doctor: Arc<DoctorOpts>,
     /// The directories sync routes may read from; empty disables those routes.
     pub roots: Arc<AllowedRoots>,
+    /// The directories in which a playbook's file may be written; empty disables those routes.
+    pub editable: Arc<EditableRoots>,
     /// Permits for concurrent playbook runs.
     pub runs: Arc<Semaphore>,
     /// Every job the server holds, active and recently finished.
@@ -53,6 +55,7 @@ impl AppState {
             locks: DbLocks::default(),
             doctor: Arc::new(doctor),
             roots: Arc::new(AllowedRoots::default()),
+            editable: Arc::new(EditableRoots::default()),
             runs,
             jobs: JobStore::default(),
             shutdown: CancellationToken::new(),
@@ -62,6 +65,12 @@ impl AppState {
     /// This state with `roots` as the directories sync routes may read from.
     pub fn with_roots(mut self, roots: AllowedRoots) -> AppState {
         self.roots = Arc::new(roots);
+        self
+    }
+
+    /// This state with `editable` as the directories in which a playbook's file may be written.
+    pub fn with_editable(mut self, editable: EditableRoots) -> AppState {
+        self.editable = Arc::new(editable);
         self
     }
 }

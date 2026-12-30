@@ -2520,7 +2520,10 @@ fn fixtures() -> Vec<(&'static str, Value)> {
     );
 
     // System.
-    for allowed_roots in [vec![], strings(&["/srv/okf", "/srv/stix"])] {
+    for (allowed_roots, editable_roots) in [
+        (vec![], vec![]),
+        (strings(&["/srv/okf", "/srv/stix"]), strings(&["/srv/okf"])),
+    ] {
         add(
             "Health",
             v(Health {
@@ -2532,6 +2535,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
                 actor: actor(),
                 allow_query: false,
                 allowed_roots,
+                editable_roots,
             }),
         );
     }
