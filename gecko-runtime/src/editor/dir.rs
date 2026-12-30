@@ -470,8 +470,8 @@ mod tests {
         let kb = Kb::new();
         let out = kb.tmp.path().join("out");
         fs::create_dir_all(out.join("sub")).unwrap();
-        let secrets = [out.join("x.md"), out.join("sub/x.md"), kb.root.join("x.md")];
-        for file in &secrets {
+        let outside = [out.join("x.md"), out.join("sub/x.md"), kb.root.join("x.md")];
+        for file in &outside {
             fs::write(file, "OUT").unwrap();
         }
         symlink(&out, kb.at("l")).unwrap();
@@ -510,7 +510,7 @@ mod tests {
                 refused_id(dir.save(id, "NEW", revision.as_deref()), id);
             }
         }
-        for file in &secrets {
+        for file in &outside {
             assert_eq!(fs::read_to_string(file).unwrap(), "OUT", "{file:?}");
         }
         assert_eq!(fs::read_to_string(kb.at(".h/x.md")).unwrap(), "OUT");
