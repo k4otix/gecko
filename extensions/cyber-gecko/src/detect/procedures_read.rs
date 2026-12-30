@@ -112,11 +112,16 @@ impl Findings {
         Ok(Findings(on))
     }
 
-    /// The procedures with a finding made on the ATT&CK id `technique`.
-    fn procedures_on(&self, technique: &str) -> BTreeSet<String> {
-        let carries = |f: &Finding| f.techniques.iter().any(|t| t == technique);
-        let on = self.0.iter().filter(|(_, all)| all.iter().any(carries));
-        on.map(|(procedure, _)| procedure.clone()).collect()
+    /// The procedures with a finding, by each ATT&CK id that one was made on.
+    fn by_technique(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let mut found_on: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (procedure, findings) in &self.0 {
+            for technique in findings.iter().flat_map(|f| &f.techniques) {
+                let on = found_on.entry(technique.clone()).or_default();
+                on.insert(procedure.clone());
+            }
+        }
+        found_on
     }
 
     /// Takes the first finding on `procedure` for each platform and outcome.
@@ -127,6 +132,70 @@ impl Findings {
             latest.entry(key).or_insert(finding);
         }
         latest.into_values().collect()
+    }
+}
+
+/// The stored procedures at a point, with the claims on them and the latest findings.
+pub(super) struct StoredProcedures {
+    /// By concept id. A retired one is here only for its claims and findings.
+    rows: Vec<ProcedureRow>,
+    /// The claims that name no procedure, each beside its technique's concept id, strongest
+    /// first.
+    pub(super) unspecified: Vec<(String, ClaimCell)>,
+    /// The procedures with a finding, not only a latest one, by the ATT&CK id it was made on.
+    found_on: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl StoredProcedures {
+    /// Every procedure, with the claims and findings holding at `point` that `actor` may see.
+    pub(super) async fn read(
+        graph: &dyn GraphReader,
+        actor: &ActorId,
+        point: &BitemporalPoint,
+    ) -> Result<StoredProcedures, DetectError> {
+        let mut found = Findings::read(graph, actor, point).await?;
+        let found_on = found.by_technique();
+        let mut rows = read(graph, PROCEDURES, &[], &[])
+            .await?
+            .iter()
+            .map(procedure_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        let Claims {
+            mut on,
+            unspecified,
+        } = Claims::read(graph, actor, point).await?;
+        for p in &mut rows {
+            p.claims = on.remove(&p.concept_id).unwrap_or_default();
+            p.latest_findings = found.latest_on(&p.concept_id);
+        }
+        rows.retain(|p| !p.retired || !p.claims.is_empty() || !p.latest_findings.is_empty());
+        rows.sort_by(|a, b| a.concept_id.cmp(&b.concept_id));
+        Ok(StoredProcedures {
+            rows,
+            unspecified,
+            found_on,
+        })
+    }
+
+    pub(super) fn rows(&self) -> &[ProcedureRow] {
+        &self.rows
+    }
+
+    /// Whether `row`'s file, a claim on it or a finding made on it ties it to a technique with
+    /// one of `concept_ids`, or with the ATT&CK id `attack_id`.
+    pub(super) fn ties(
+        &self,
+        row: &ProcedureRow,
+        concept_ids: &BTreeSet<String>,
+        attack_id: &str,
+    ) -> bool {
+        let on = |t: &String| concept_ids.contains(t);
+        row.techniques.iter().any(|t| on(&t.concept_id))
+            || row.claims.iter().any(|c| on(&c.technique.concept_id))
+            || self
+                .found_on
+                .get(attack_id)
+                .is_some_and(|found| found.contains(&row.concept_id))
     }
 }
 
@@ -159,43 +228,23 @@ pub async fn procedures(
     point: &BitemporalPoint,
     req: &ProceduresRequest,
 ) -> Result<Procedures, DetectError> {
-    let mut found = Findings::read(graph, actor, point).await?;
+    let stored = StoredProcedures::read(graph, actor, point).await?;
     let wanted = match &req.technique {
         None => None,
         Some(id) => {
             let techniques = techniques_of(graph, id).await?;
-            let on = found.procedures_on(id);
-            if techniques.is_none() && on.is_empty() {
+            if techniques.is_none() && !stored.found_on.contains_key(id) {
                 return Err(no_technique(id));
             }
-            Some((techniques.unwrap_or_default(), on))
+            Some((techniques.unwrap_or_default(), id))
         }
     };
-
-    let mut procedures = read(graph, PROCEDURES, &[], &[])
-        .await?
-        .iter()
-        .map(procedure_row)
-        .collect::<Result<Vec<_>, _>>()?;
-    let Claims {
-        mut on,
-        unspecified,
-    } = Claims::read(graph, actor, point).await?;
-    for p in &mut procedures {
-        p.claims = on.remove(&p.concept_id).unwrap_or_default();
-        p.latest_findings = found.latest_on(&p.concept_id);
-    }
-    procedures.retain(|p| !p.retired || !p.claims.is_empty() || !p.latest_findings.is_empty());
-    if let Some((wanted, found_on)) = &wanted {
-        let listed = |p: &ProcedureRow| p.techniques.iter().any(|t| wanted.contains(&t.concept_id));
-        let claimed = |p: &ProcedureRow| {
-            p.claims
-                .iter()
-                .any(|c| wanted.contains(&c.technique.concept_id))
-        };
-        procedures.retain(|p| listed(p) || claimed(p) || found_on.contains(&p.concept_id));
-    }
-    procedures.sort_by(|a, b| a.concept_id.cmp(&b.concept_id));
+    let selected = |p: &&ProcedureRow| match &wanted {
+        None => true,
+        Some((concept_ids, id)) => stored.ties(p, concept_ids, id),
+    };
+    let mut procedures: Vec<ProcedureRow> =
+        stored.rows().iter().filter(selected).cloned().collect();
 
     let techniques = || procedures.iter().flat_map(|p| &p.techniques);
     let retired: BTreeSet<String> = techniques()
@@ -216,8 +265,11 @@ pub async fn procedures(
         },
         procedures,
         unspecified_claims: wanted.as_ref().map(|(wanted, _)| {
-            let on_it = unspecified.into_iter().filter(|(t, _)| wanted.contains(t));
-            on_it.map(|(_, cell)| cell).collect()
+            let on_it = stored
+                .unspecified
+                .iter()
+                .filter(|(t, _)| wanted.contains(t));
+            on_it.map(|(_, cell)| cell.clone()).collect()
         }),
         other_ways: wanted.map(|_| OtherWays::Unknown),
     })

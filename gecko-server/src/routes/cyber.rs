@@ -17,7 +17,8 @@ use gecko_runtime::{
     PromoteClaimOpts, PromoteClaimOutcome, ProvenanceSource, RecordFindingOpts,
     RecordFindingOutcome, ReviseDispositionOpts, ReviseDispositionOutcome, ReviseFindingOpts,
     ReviseFindingOutcome, SensorsOutcome, SourceRecommendationOutcome, StixCatalogOpts,
-    StixCatalogOutcome, TelemetryMapOpts, TelemetryMapOutcome, kebab,
+    StixCatalogOutcome, TelemetryMapOpts, TelemetryMapOutcome, ThreatOpts, ThreatOutcome,
+    ThreatsOpts, ThreatsOutcome, kebab,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -46,8 +47,8 @@ const READ_ERRORS: [&str; 8] = [
 
 /// Errors a blindness or matrix read can answer with: a cyber read's, plus
 /// `NOT_FOUND` while the database holds no sensor file or no ATT&CK detection
-/// strategies (blindness), or when a matrix overlay names no ATT&CK object or a
-/// telemetry map's start no concept.
+/// strategies (blindness), or when a matrix overlay names no ATT&CK object, a
+/// telemetry map's start no concept, or an id no threat.
 const JUDGED_READ_ERRORS: [&str; 9] = [
     "INVALID_INPUT",
     "DATABASE_NOT_FOUND",
@@ -191,13 +192,66 @@ impl From<FindingsQuery> for FindingsOpts {
     }
 }
 
+/// The threats a search finds: `q`, `technique` or both name what is searched for.
+#[derive(Deserialize, JsonSchema)]
+pub struct ThreatsQuery {
+    /// Part of any of its names, compared case-insensitively, or its ATT&CK or STIX id.
+    pub q: Option<String>,
+    /// A live technique's ATT&CK id: those that use it, themselves or through a campaign attributed to them.
+    pub technique: Option<String>,
+    /// Comma-separated kinds to find: intrusion-set, threat-actor, campaign, malware, tool; all five when absent.
+    pub kinds: Option<String>,
+    /// Includes revoked, deprecated and retired ones; `false` when absent.
+    pub include_retired: Option<bool>,
+    /// The most rows to list, `1..=1000`; 50 when absent.
+    pub limit: Option<usize>,
+}
+
+impl From<ThreatsQuery> for ThreatsOpts {
+    fn from(q: ThreatsQuery) -> Self {
+        let kinds = q.kinds.as_deref();
+        ThreatsOpts {
+            q: q.q,
+            technique: q.technique,
+            kinds: kinds.map(|k| k.split(',').map(str::to_string).collect()),
+            include_retired: q.include_retired.unwrap_or(false),
+            limit: q.limit,
+        }
+    }
+}
+
+/// The threat read, and the point its claims and findings are read at.
+#[derive(Deserialize, JsonSchema)]
+pub struct ThreatQuery {
+    /// Its concept id, STIX id or ATT&CK id.
+    pub id: String,
+    /// Lists the techniques known only through its software too; `false` when absent. They are counted either way.
+    pub include_software_techniques: Option<bool>,
+    /// Reads the claims and findings holding at this world time; ATT&CK, the sensors and the
+    /// documents are always as currently synced.
+    pub as_of: Option<DateTime<Utc>>,
+    /// Reads them as recorded at this time; alone, also the world time.
+    pub known_at: Option<DateTime<Utc>>,
+}
+
+impl From<ThreatQuery> for ThreatOpts {
+    fn from(q: ThreatQuery) -> Self {
+        ThreatOpts {
+            id: q.id,
+            include_software_techniques: q.include_software_techniques.unwrap_or(false),
+            as_of: q.as_of,
+            known_at: q.known_at,
+        }
+    }
+}
+
 /// What the STIX catalog lists: the filters, the page size and the page to resume at.
 #[derive(Deserialize, JsonSchema)]
 pub struct StixQuery {
     /// Comma-separated STIX kinds to list: intrusion-set, threat-actor, campaign, malware, tool, attack-pattern, course-of-action, tactic; all when absent.
     #[serde(rename = "type")]
     pub kinds: Option<String>,
-    /// A case-insensitive substring of the title and ATT&CK id (and the retired ATT&CK id when retired rows are included); a STIX id matches exactly, or by substring when `q` contains `--`.
+    /// A case-insensitive substring of the title, another name and the ATT&CK id (and the retired ATT&CK id when retired rows are included); a STIX id matches exactly, or by substring when `q` contains `--`.
     pub q: Option<String>,
     /// A stored platform value, compared case-insensitively.
     pub platform: Option<String>,
@@ -589,6 +643,26 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         detection,
     )
     .get(
+        "/api/v1/db/{db}/cyber/threats",
+        Op {
+            id: "cyberThreats",
+            summary: "The groups, threat actors, campaigns and software that a name or an id matches, or that use a technique, themselves or through a campaign",
+            tag: TAG,
+            errors: &JUDGED_READ_ERRORS,
+        },
+        threats,
+    )
+    .get(
+        "/api/v1/db/{db}/cyber/threat",
+        Op {
+            id: "cyberThreat",
+            summary: "One group, threat actor, campaign or piece of software: each technique it uses, with the claims and findings the reader sees at a point, what the sensors can show, and the procedures tied to it",
+            tag: TAG,
+            errors: &JUDGED_READ_ERRORS,
+        },
+        threat,
+    )
+    .get(
         "/api/v1/db/{db}/cyber/stix",
         Op {
             id: "cyberStix",
@@ -807,6 +881,22 @@ async fn precision(
         window,
     };
     Ok(ApiJson(db.precision(opts).await?))
+}
+
+async fn threats(
+    _: CyberEnabled,
+    PlainDb(db): PlainDb,
+    ApiQuery(q): ApiQuery<ThreatsQuery>,
+) -> ApiResult<ThreatsOutcome> {
+    Ok(ApiJson(db.cyber_threats(q.into()).await?))
+}
+
+async fn threat(
+    _: CyberEnabled,
+    ReadDb { db, .. }: ReadDb,
+    ApiQuery(q): ApiQuery<ThreatQuery>,
+) -> ApiResult<ThreatOutcome> {
+    Ok(ApiJson(db.cyber_threat(q.into()).await?))
 }
 
 async fn stix(

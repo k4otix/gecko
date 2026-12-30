@@ -59,6 +59,20 @@ fn relationship(n: u32, rel_type: &str, source: &Value, target: &Value) -> Value
     })
 }
 
+/// The bundle with the group G0016, "APT29" and also "Cozy Bear", which uses T1059.001.
+#[allow(dead_code)]
+pub fn bundle_with_group() -> String {
+    let mut bundle: Value = serde_json::from_str(&bundle()).expect("JSON");
+    let objects = bundle["objects"].as_array_mut().expect("objects");
+    let has = |o: &&Value| o["external_references"][0]["external_id"] == "T1059.001";
+    let technique = objects.iter().find(has).expect("T1059.001").clone();
+    let mut group = object("intrusion-set", 90, "APT29", "G0016");
+    group["aliases"] = json!(["APT29", "Cozy Bear"]);
+    objects.push(relationship(91, "uses", &group, &technique));
+    objects.push(group);
+    bundle.to_string()
+}
+
 /// The bundle as STIX JSON text.
 pub fn bundle() -> String {
     let execution = tactic(1, "TA0002", "execution", "Execution");

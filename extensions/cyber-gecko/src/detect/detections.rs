@@ -670,7 +670,7 @@ fn notes(attack: bool, declared: &[String]) -> Vec<String> {
     }
 }
 
-fn check_status(status: PlatformStatus) -> PlatformCheckStatus {
+pub(super) fn check_status(status: PlatformStatus) -> PlatformCheckStatus {
     match status {
         PlatformStatus::Covered => PlatformCheckStatus::Covered,
         PlatformStatus::Blind => PlatformCheckStatus::Blind,

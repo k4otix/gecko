@@ -7,15 +7,17 @@ monitor, and gives playbooks the `cyber-gecko` host imports [`claim`](#claim),
 [`revise_disposition`](#revise_disposition), [`coverage_gaps`](#coverage_gaps),
 [`blinded`](#blinded), [`recommend_sources`](#recommend_sources),
 [`precision`](#precision), [`procedures`](#procedures), [`record_finding`](#record_finding),
-[`revise_finding`](#revise_finding) and [`findings`](#findings). It compiles in under
+[`revise_finding`](#revise_finding), [`findings`](#findings) and
+[`threats` and `threat`](#asking-about-threats). It compiles in under
 the `cyber` feature and is activated with `"cyber"` in `gecko.toml`'s `[extensions] enabled`.
 An agent on `gecko-mcp` reaches the same operations as the tools `cyber_claim`,
 `cyber_promote_claim`, `cyber_disposition`, `cyber_revise_disposition`,
-`cyber_coverage_gaps`, `cyber_blinded`, `cyber_recommend_sources`, `cyber_precision` and
-`cyber_procedures`, `cyber_findings`, `cyber_record_finding` and `cyber_revise_finding` (the
+`cyber_coverage_gaps`, `cyber_blinded`, `cyber_recommend_sources`, `cyber_precision`,
+`cyber_procedures`, `cyber_findings`, `cyber_threats`, `cyber_threat`,
+`cyber_record_finding` and `cyber_revise_finding` (the
 writes only with `[mcp] allow_writes`; an agent names no `method`). The
 [worked example](#worked-example) walks through all of them but the three revisions, the
-procedures and `findings`. The extension contract it follows is [`extensions/README.md`](../README.md); its caveats
+procedures, `findings` and the threats. The extension contract it follows is [`extensions/README.md`](../README.md); its caveats
 are in [`docs/KNOWN-LIMITATIONS.md`](../../docs/KNOWN-LIMITATIONS.md).
 
 ## Importing ATT&CK
@@ -293,6 +295,53 @@ Record a finding with `POST /api/v1/db/{db}/cyber/finding` or the MCP tool
 `cyber_record_finding`. Revise one with `POST /api/v1/db/{db}/cyber/finding/revise` or
 `cyber_revise_finding`. The reference is [`record_finding`](#record_finding),
 [`revise_finding`](#revise_finding) and [`findings`](#findings).
+
+## Asking about threats
+
+A threat is a group, a threat actor, a campaign or a piece of software (`intrusion-set`,
+`threat-actor`, `campaign`, `malware` or `tool`) from ATT&CK or another STIX source. Two reads
+answer who uses a technique, and what you have against one threat.
+
+**`threats` finds them.** `q` matches a part of any of their names, in any case, or an ATT&CK
+id. `technique` selects those that use a live technique, themselves or through a campaign
+attributed to them. Give one or both; `kinds`, `include_retired` and `limit` (50 by default,
+1,000 at the most) narrow the list. `total` counts every match. Exact ids and names come first.
+A row found by another name says which in `matched_name`.
+
+```javascript
+const found = gecko.callExtension("cyber-gecko", "threats", { q: "cozy bear" });
+```
+
+**`threat` reads one,** by its concept id, STIX id or ATT&CK id:
+
+```javascript
+const apt29 = gecko.callExtension("cyber-gecko", "threat", { id: "G0016" });
+```
+
+The MCP tools are `cyber_threats` and `cyber_threat`, the routes `/cyber/threats` and
+`/cyber/threat`, and the scopes `cyber-gecko:threats` and `cyber-gecko:threat`.
+
+Each technique of a threat has:
+
+- `used`: how it is linked. `direct` says that a source links it to the threat itself.
+  `campaigns` names the campaigns attributed to the threat that used it. `software` names the
+  software of the threat or its campaigns that can do it.
+- `claims`: the visible detection claims on it, strongest first, with the procedure each names.
+- `status`: what the ATT&CK matrix shows for it, over every platform the sensor file declares; `telemetry` gives the status of each platform.
+- `procedures`: the stored procedures tied to it. They are listed once in the reply's
+  `procedures`, with their log sources and latest findings.
+
+A technique known only through software is counted in `counts.software` and left out of the
+list, since a tool can do more than the threat used it for. `include_software_techniques` lists
+those too. `as_of` and `known_at` move the claims and findings in time, and nothing else.
+
+What a reply does not say:
+
+- How the threat performed a technique. A procedure is listed because it is tied to a technique
+  that the threat uses, not because the threat is known to use the procedure.
+- What a group does that this one is attributed to, or the reverse. The attribution is listed or
+  noted, and its techniques are not.
+- That a threat does not do what is not listed. The links are what the source reported.
 
 ## Worked example
 

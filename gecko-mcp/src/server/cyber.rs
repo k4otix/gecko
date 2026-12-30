@@ -1,10 +1,11 @@
-//! The cyber detection tools: six reads and six writes over the cyber-gecko
+//! The cyber detection tools: eight reads and six writes over the cyber-gecko
 //! detect operations, listed when the config enables cyber.
 
 use gecko_runtime::{
     Audience, ClaimOpts, DetectionVerdict, DispositionOpts, FindingFields, FindingOutcome,
     FindingsOpts, MAX_WINDOW_SECONDS, PrecisionOpts, PrecisionWindow, ProceduresOpts,
     PromoteClaimOpts, RecordFindingOpts, ReviseDispositionOpts, ReviseFindingOpts, RuntimeError,
+    ThreatOpts, ThreatsOpts,
 };
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::handler::server::wrapper::Parameters;
@@ -27,6 +28,10 @@ const PROCEDURE_LISTS: [&str; 2] = ["procedures", "unspecified_claims"];
 /// The lists `cyber_findings` cuts to the result limit, main list first. A null
 /// `without_findings` is skipped by the cut.
 const FINDING_LISTS: [&str; 2] = ["findings", "without_findings"];
+/// The list `cyber_threats` cuts to the result limit.
+const THREATS_LISTS: [&str; 1] = ["threats"];
+/// The lists `cyber_threat` cuts to the result limit, main list first.
+const THREAT_LISTS: [&str; 2] = ["procedures", "techniques"];
 
 /// The arguments of the cyber reports that take none.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -169,6 +174,48 @@ pub(crate) struct CyberFindingsInput {
     #[serde(default)]
     pub(crate) hunt: Option<String>,
     /// RFC 3339: reads the findings holding at this world time.
+    #[serde(default)]
+    pub(crate) as_of: Option<String>,
+    /// RFC 3339: reads them as recorded at this time; alone, also the world time.
+    #[serde(default)]
+    pub(crate) known_at: Option<String>,
+}
+
+/// The arguments of `cyber_threats`, with `q`, `technique` or both.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CyberThreatsInput {
+    /// Part of any of its names, in any case, or its ATT&CK or STIX id.
+    #[serde(default)]
+    pub(crate) q: Option<String>,
+    /// A live technique's ATT&CK id (e.g. `T1059.001`): those that use it, themselves or
+    /// through a campaign attributed to them.
+    #[serde(default)]
+    pub(crate) technique: Option<String>,
+    /// Only these kinds: `intrusion-set`, `threat-actor`, `campaign`, `malware` or `tool`;
+    /// all five when absent.
+    #[serde(default)]
+    pub(crate) kinds: Option<Vec<String>>,
+    /// Includes revoked, deprecated and retired ones; `false` when absent.
+    #[serde(default)]
+    pub(crate) include_retired: Option<bool>,
+    /// The most rows to list, 1 to 1,000; 50 when absent.
+    #[serde(default)]
+    pub(crate) limit: Option<usize>,
+}
+
+/// The arguments of `cyber_threat`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CyberThreatInput {
+    /// Its concept id, from `cyber_threats`, or its STIX or ATT&CK id (e.g. `G0016`).
+    pub(crate) id: String,
+    /// Lists the techniques known only through its software too; `false` when absent. They
+    /// are counted either way.
+    #[serde(default)]
+    pub(crate) include_software_techniques: Option<bool>,
+    /// RFC 3339: reads the claims and findings holding at this world time; ATT&CK, the
+    /// sensors and the procedures are always as currently synced.
     #[serde(default)]
     pub(crate) as_of: Option<String>,
     /// RFC 3339: reads them as recorded at this time; alone, also the world time.
@@ -462,6 +509,69 @@ impl GeckoMcp {
         })
     }
 
+    /// Finds groups, threat actors, campaigns and software by any of their names with `q`,
+    /// or those that use a `technique`, themselves or through a campaign attributed to them.
+    /// `total` counts all that match, whatever the limit.
+    #[tool(
+        input_schema = schema_for_type::<CyberThreatsInput>(),
+        annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
+    )]
+    async fn cyber_threats(
+        &self,
+        Parameters(args): Parameters<JsonObject>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let input = match parse_input::<CyberThreatsInput>(args) {
+            Ok(input) => input,
+            Err(e) => return Ok(err_result(&e, vec![])),
+        };
+        let opts = ThreatsOpts {
+            q: input.q,
+            technique: input.technique,
+            kinds: input.kinds,
+            include_retired: input.include_retired.unwrap_or(false),
+            limit: input.limit,
+        };
+        Ok(match self.db.cyber_threats(opts).await {
+            Ok(outcome) => report(&outcome, &THREATS_LISTS),
+            Err(e) => err_result(&e, vec![]),
+        })
+    }
+
+    /// Shows one group, threat actor, campaign or piece of software: each technique it uses,
+    /// with how it is linked to it, the detection claims on it that you may see, whether the
+    /// sensors can show it, and the procedures and findings held for it. Techniques known
+    /// only through its software are counted, and listed with `include_software_techniques`.
+    /// It does not say how the threat performed a technique.
+    #[tool(
+        input_schema = schema_for_type::<CyberThreatInput>(),
+        annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
+    )]
+    async fn cyber_threat(
+        &self,
+        Parameters(args): Parameters<JsonObject>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let input = match parse_input::<CyberThreatInput>(args) {
+            Ok(input) => input,
+            Err(e) => return Ok(err_result(&e, vec![])),
+        };
+        let parsed = super::rfc3339("as_of", input.as_of)
+            .and_then(|as_of| Ok((as_of, super::rfc3339("known_at", input.known_at)?)));
+        let (as_of, known_at) = match parsed {
+            Ok(parsed) => parsed,
+            Err(e) => return Ok(err_result(&e, vec![])),
+        };
+        let opts = ThreatOpts {
+            id: input.id,
+            include_software_techniques: input.include_software_techniques.unwrap_or(false),
+            as_of,
+            known_at,
+        };
+        Ok(match self.db.cyber_threat(opts).await {
+            Ok(outcome) => report(&outcome, &THREAT_LISTS),
+            Err(e) => err_result(&e, vec![]),
+        })
+    }
+
     /// Records that a detection logic detects an ATT&CK technique, as a belief in
     /// this session's run. A technique ATT&CK has retired is refused, naming its
     /// replacement. A claim without a procedure does not say which ways of performing
@@ -710,7 +820,7 @@ mod tests {
         BlindedDetection, BlindedOutcome, ClaimRef, CoverageGaps, CoverageGapsOutcome,
         SourceRecommendation, SourceRecommendationOutcome, SourceStep, UndetectedTechnique,
     };
-    use serde_json::Value;
+    use serde_json::{Value, json};
 
     use super::*;
 
@@ -808,5 +918,20 @@ mod tests {
             RECOMMENDATION_LISTS[0],
             2000,
         );
+    }
+
+    /// catches: techniques dropped to keep procedures, which `cyber_procedures` can give again.
+    #[test]
+    fn a_large_threat_loses_procedures_before_techniques() {
+        let rows = |n: usize| (0..n).map(|n| json!({ "concept_id": long_id(n) }));
+        let threat = json!({
+            "techniques": rows(600).collect::<Vec<_>>(),
+            "procedures": rows(600).collect::<Vec<_>>(),
+            "notes": ["a note"],
+        });
+        let body = body(&report(&threat, &THREAT_LISTS));
+        assert_eq!(body["techniques"].as_array().map(Vec::len), Some(600));
+        assert_cut(&body, "procedures", 600);
+        assert_eq!(body["notes"].as_array().map(Vec::len), Some(2));
     }
 }

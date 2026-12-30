@@ -284,6 +284,18 @@ impl GeckoExtension for CyberGecko {
                     "Read what searches found, for one procedure, technique or hunt, and what has no finding"
                         .to_string(),
             },
+            HostImportDef {
+                name: "threats".to_string(),
+                description:
+                    "Find the groups, campaigns and software that a name matches or that use an ATT&CK technique"
+                        .to_string(),
+            },
+            HostImportDef {
+                name: "threat".to_string(),
+                description:
+                    "Read one group, campaign or piece of software with the detection claims, telemetry, procedures and findings held for each of its techniques"
+                        .to_string(),
+            },
         ]
     }
 

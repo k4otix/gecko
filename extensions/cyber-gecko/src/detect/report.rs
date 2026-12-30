@@ -585,6 +585,19 @@ pub struct StatusCounts {
     pub undetected: u64,
 }
 
+impl StatusCounts {
+    /// Counts one technique that has `status`.
+    pub(super) fn add(&mut self, status: CellStatus) {
+        self.live += 1;
+        match status {
+            CellStatus::Covered => self.covered += 1,
+            CellStatus::Blind => self.blind += 1,
+            CellStatus::Unassessed => self.unassessed += 1,
+            CellStatus::Undetected => self.undetected += 1,
+        }
+    }
+}
+
 /// One detection claim on a cell.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1308,6 +1321,11 @@ pub struct StixRow {
     pub stix_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Its other names, at most 50, without its title.
+    pub also_known_as: Vec<String>,
+    /// The first other name that matched `q`, when neither the title nor an id did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Not revoked, not deprecated and not retired.
@@ -1336,6 +1354,206 @@ pub struct CatalogPage {
     pub rows: Vec<StixRow>,
     /// The last row's key, set exactly when more rows follow.
     pub last: Option<CatalogKey>,
+}
+
+/// The adversaries and software a search or a technique selects.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Threats {
+    /// Every match, not only those listed.
+    pub total: u64,
+    /// Exact ids and names first, then by kind and ATT&CK id.
+    pub threats: Vec<ThreatRow>,
+}
+
+/// One group, threat actor, campaign, malware or tool, without its description.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreatRow {
+    #[serde(flatten)]
+    pub object: StixRow,
+    /// How it uses the technique asked for; absent when none was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<UsedBy>,
+}
+
+/// Who uses something: the threat itself, campaigns attributed to it, or both.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct UsedBy {
+    /// The threat uses it itself.
+    pub direct: bool,
+    /// The live campaigns attributed to the threat that use it: their ATT&CK ids, or
+    /// concept ids without one, sorted.
+    pub campaigns: Vec<String>,
+}
+
+/// One adversary or piece of software at a point: the techniques its sources say it uses, and
+/// for each what is held here.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Threat {
+    pub basis: ThreatBasis,
+    pub threat: StixRow,
+    pub source: ThreatSource,
+    /// The live campaigns attributed to it.
+    pub campaigns: Vec<ThreatRef>,
+    /// The live groups or actors it is attributed to. Their techniques are not here.
+    pub attributed_to: Vec<ThreatRef>,
+    /// The live software that it or those campaigns use.
+    pub software: Vec<ThreatSoftware>,
+    /// What it uses itself, then what its campaigns use, then, when asked for, what only its
+    /// software can do; each in the order of the ATT&CK ids.
+    pub techniques: Vec<ThreatTechnique>,
+    /// The rules of the listed claims, by concept id.
+    pub rules: Vec<RuleRef>,
+    /// The procedures tied to a listed technique, by concept id. No source says that the
+    /// threat uses one of them.
+    pub procedures: Vec<ThreatProcedure>,
+    pub counts: ThreatCounts,
+    /// What limits the reply.
+    pub notes: Vec<String>,
+}
+
+/// What each part of a threat was read at: claims and findings move in time, while the rest is
+/// always as currently synced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreatBasis {
+    pub claims: ClaimsBasis,
+    pub findings: ClaimsBasis,
+    pub documents: ReferenceBasis,
+    pub attack: ReferenceBasis,
+    pub sensors: ReferenceBasis,
+}
+
+/// Where a threat's entry comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreatSource {
+    /// The bundles that contain it, sorted.
+    pub bundles: Vec<String>,
+    /// The one live STIX collection in those bundles; null with none or several.
+    pub collection: Option<StixCollection>,
+}
+
+/// A published set of STIX objects, such as Enterprise ATT&CK 20.1.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct StixCollection {
+    pub name: String,
+    pub version: Option<String>,
+}
+
+/// A STIX object by its ids and title.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreatRef {
+    pub concept_id: String,
+    pub attack_id: Option<String>,
+    pub title: Option<String>,
+}
+
+/// Software, and who uses it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreatSoftware {
+    #[serde(flatten)]
+    pub software: ThreatRef,
+    pub used_by: UsedBy,
+}
+
+/// How a threat is linked to a technique. Each list holds ATT&CK ids, or concept ids without
+/// one, sorted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreatUse {
+    /// A source says that the threat uses it itself.
+    pub direct: bool,
+    /// The campaigns attributed to the threat that use it.
+    pub campaigns: Vec<String>,
+    /// The software of the threat or those campaigns that can do it. That does not say that
+    /// the threat did.
+    pub software: Vec<String>,
+}
+
+/// A live technique of a threat.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreatTechnique {
+    pub concept_id: String,
+    pub attack_id: Option<String>,
+    pub name: Option<String>,
+    /// The live parent technique's concept id.
+    pub parent: Option<String>,
+    pub used: ThreatUse,
+    /// The matrix's status for it over every declared platform.
+    pub status: CellStatus,
+    /// Whether its analytics can run, on each declared platform that it lists and each other
+    /// one where they are covered or blind.
+    pub telemetry: Vec<PlatformCheck>,
+    /// Every visible claim on it holding at the point, strongest first.
+    pub claims: Vec<ThreatClaim>,
+    /// The procedures tied to it, by concept id.
+    pub procedures: Vec<String>,
+}
+
+/// A technique's telemetry status on one platform.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PlatformCheck {
+    pub platform: String,
+    pub status: PlatformCheckStatus,
+}
+
+/// A claim on a threat's technique.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreatClaim {
+    #[serde(flatten)]
+    pub claim: ClaimCell,
+    /// The procedure through which the rule detects the technique; null when the claim names
+    /// none.
+    pub procedure: Option<String>,
+    /// Whether that procedure's definition changed since; null without one.
+    pub definition_changed: Option<bool>,
+}
+
+/// A rule by concept id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RuleRef {
+    pub concept_id: String,
+    /// Null for a retired rule, since a sync deletes its title.
+    pub title: Option<String>,
+}
+
+/// A procedure tied to a technique of a threat. Its claims are with the technique.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreatProcedure {
+    pub concept_id: String,
+    pub title: Option<String>,
+    /// Its lifecycle status as its file writes it; absent means stable.
+    pub status: Option<String>,
+    pub retired: bool,
+    pub platforms: Vec<String>,
+    /// The log sources that can show it.
+    pub log_sources: Vec<String>,
+    /// As in the list of procedures.
+    pub latest_findings: Vec<Finding>,
+}
+
+/// A threat's techniques by status, each counted once, at its closest link.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreatCounts {
+    /// Those it uses itself.
+    pub direct: StatusCounts,
+    /// Those that only campaigns attributed to it use.
+    pub campaigns: StatusCounts,
+    /// Those that only its software can do, listed or not.
+    pub software: StatusCounts,
 }
 
 /// One node of a neighborhood.

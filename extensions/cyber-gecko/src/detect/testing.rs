@@ -14,6 +14,8 @@ use serde_json::Value;
 pub(crate) struct ScriptedReader {
     replies: Mutex<VecDeque<Vec<Value>>>,
     calls: Mutex<Vec<(String, Vec<GraphValue>)>>,
+    /// Whether a read over many rows is one read, as in the store, or one for each row.
+    batched: bool,
 }
 
 impl ScriptedReader {
@@ -22,7 +24,16 @@ impl ScriptedReader {
         ScriptedReader {
             replies: Mutex::new(replies.into()),
             calls: Mutex::new(Vec::new()),
+            batched: false,
         }
+    }
+
+    /// As [`new`](Self::new), but a read over many rows takes one reply and is one call, which
+    /// holds the values of every row.
+    pub(crate) fn batched(replies: Vec<Vec<Value>>) -> ScriptedReader {
+        let mut reader = ScriptedReader::new(replies);
+        reader.batched = true;
+        reader
     }
 
     /// Drops the replies not yet read, for a test whose code stops early on purpose.
@@ -66,6 +77,25 @@ impl GraphReader for ScriptedReader {
             .unwrap_or_else(|e| e.into_inner())
             .pop_front()
             .unwrap_or_else(|| panic!("an unscripted read: {query}")))
+    }
+
+    async fn read_rows(
+        &self,
+        query: &str,
+        vars: &[String],
+        rows: &[Vec<GraphValue>],
+    ) -> Result<Vec<Value>, EpistemicError> {
+        if self.batched {
+            return match rows {
+                [] => Ok(Vec::new()),
+                _ => self.read(query, vars, &rows.concat()).await,
+            };
+        }
+        let mut out = Vec::new();
+        for row in rows {
+            out.extend(self.read(query, vars, row).await?);
+        }
+        Ok(out)
     }
 }
 

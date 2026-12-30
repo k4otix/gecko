@@ -22,11 +22,16 @@ fn repo(path: &str) -> PathBuf {
 /// Syncs the walkthrough ATT&CK bundle, the sample sensor file and the sample
 /// detections into `db` through the rig's cyber runtime.
 async fn seed(rig: &Rig, db: &TestDb) {
+    seed_attack(rig, db, &walkthrough::bundle()).await;
+}
+
+/// As [`seed`], with `attack` as the ATT&CK bundle.
+async fn seed_attack(rig: &Rig, db: &TestDb, attack: &str) {
     let handle = rig.runtime().database(db.name.clone());
     handle.schema_init(None).await.expect("schema with cyber");
     let tmp = tempfile::tempdir().expect("tempdir");
     let stix = tmp.path().join("attack.json");
-    std::fs::write(&stix, walkthrough::bundle()).expect("write the fixture");
+    std::fs::write(&stix, attack).expect("write the fixture");
     handle.sync_stix(&stix, None).await.expect("sync ATT&CK");
     handle
         .sync_sensors(&repo("extensions/cyber-gecko/sample-sensors.yaml"), None)
@@ -427,6 +432,43 @@ async fn a_cyber_tool_without_the_cyber_schema_is_schema_missing() {
         message.contains(&format!("gecko schema-init --database {}", db.name)),
         "{message}"
     );
+    client.cancel().await.expect("client closes");
+}
+
+/// catches: a tool that is not offered, or an argument parsed and not passed on.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_goes_from_a_name_to_what_we_have() {
+    let rig = Rig::with(Settings {
+        extensions: r#"["cyber"]"#.to_string(),
+        mcp: Some("allow_writes = true".to_string()),
+        ..Settings::default()
+    });
+    let db = TestDb::new("mcp_cyber_threats");
+    seed_attack(&rig, &db, &walkthrough::bundle_with_group()).await;
+    let client = spawn_mcp(&rig, &db.name, &[]).await;
+    let before = chrono::Utc::now().to_rfc3339();
+    let claim = json!({ "logic_id": "detections/encoded_powershell",
+                        "technique_id": "T1059.001", "confidence": 0.8 });
+    let claim = success(&call(&client, "cyber_claim", claim).await);
+
+    let found = success(&call(&client, "cyber_threats", json!({ "q": "cozy" })).await);
+    assert_eq!(found["total"], 1, "{found}");
+    assert_eq!(found["threats"][0]["matched_name"], "Cozy Bear", "{found}");
+    let args = json!({ "technique": "T1059.001", "kinds": ["malware"] });
+    let malware = success(&call(&client, "cyber_threats", args).await);
+    assert_eq!(malware["threats"], json!([]), "{malware}");
+
+    let id = &found["threats"][0]["concept_id"];
+    let threat = success(&call(&client, "cyber_threat", json!({ "id": id })).await);
+    let technique = &threat["techniques"][0];
+    assert_eq!(technique["attack_id"], "T1059.001", "{threat}");
+    assert_eq!(technique["claims"][0]["belief_id"], claim["belief_id"]);
+    for time in ["known_at", "as_of"] {
+        let mut args = json!({ "id": id });
+        args[time] = json!(before);
+        let then = success(&call(&client, "cyber_threat", args).await);
+        assert_eq!(then["techniques"][0]["claims"], json!([]), "{time}: {then}");
+    }
     client.cancel().await.expect("client closes");
 }
 

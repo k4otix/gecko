@@ -11,7 +11,8 @@ use cyber_gecko::detect::{
     Precision, PrecisionRequest, PrecisionWindow, Procedures, ProceduresRequest, PromoteClaimReply,
     PromoteClaimRequest, RecordFindingReply, RecordFindingRequest, ReviseDispositionReply,
     ReviseDispositionRequest, ReviseFindingReply, ReviseFindingRequest, RuleSummary, Sensors,
-    SourceRecommendation, StixRow, TelemetryMap, TelemetryMapRequest, Truncation,
+    SourceRecommendation, StixRow, TelemetryMap, TelemetryMapRequest, Threat, ThreatRequest,
+    Threats, ThreatsRequest, Truncation,
 };
 use gecko_extension_api::ledger::{Audience, Method};
 use gecko_extension_api::{ActorId, BitemporalPoint, ProvenanceSource};
@@ -505,6 +506,60 @@ pub struct SensorsOutcome {
     pub sensors: Sensors,
 }
 
+/// The arguments of [`Database::cyber_threats`], with `q`, `technique` or both.
+#[derive(Debug, Clone, Default)]
+pub struct ThreatsOpts {
+    /// Finds threats as [`StixCatalogOpts::q`] does.
+    pub q: Option<String>,
+    /// A live technique's ATT&CK id: the threats that use it, themselves or through a
+    /// campaign attributed to them.
+    pub technique: Option<String>,
+    /// Some of `intrusion-set`, `threat-actor`, `campaign`, `malware` and `tool`; all five
+    /// when absent.
+    pub kinds: Option<Vec<String>>,
+    /// Includes revoked, deprecated and retired threats.
+    pub include_retired: bool,
+    /// The most rows to list, 1 to 1,000; 50 when absent.
+    pub limit: Option<usize>,
+}
+
+/// The threats of one database that a search or a technique selects.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreatsOutcome {
+    pub database: String,
+    #[serde(flatten)]
+    pub threats: Threats,
+}
+
+/// The arguments of [`Database::cyber_threat`].
+#[derive(Debug, Clone, Default)]
+pub struct ThreatOpts {
+    /// Its concept id, STIX id or ATT&CK id.
+    pub id: String,
+    /// Lists the techniques known only through its software too. They are counted either way.
+    pub include_software_techniques: bool,
+    /// Reads the claims and findings holding at this world time.
+    pub as_of: Option<DateTime<Utc>>,
+    /// Reads them as recorded at this time; alone, also the world time.
+    pub known_at: Option<DateTime<Utc>>,
+}
+
+/// One threat of one database, with the claims and findings the actor sees at the point.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreatOutcome {
+    pub database: String,
+    /// The actor the read ran as.
+    pub actor: String,
+    /// The world time asked for, if any.
+    pub as_of: Option<DateTime<Utc>>,
+    /// The recorded time asked for, if any.
+    pub known_at: Option<DateTime<Utc>>,
+    #[serde(flatten)]
+    pub threat: Threat,
+}
+
 /// The arguments of [`Database::cyber_procedures`].
 #[derive(Debug, Clone, Default)]
 pub struct ProceduresOpts {
@@ -724,7 +779,7 @@ pub struct NeighborhoodOutcome {
 pub struct StixCatalogOpts {
     /// Comma-separated kinds; every kind when absent.
     pub kinds: Option<String>,
-    /// A case-insensitive substring of the title and ATT&CK id (and the retired ATT&CK id when retired rows are included); a STIX id matches exactly, or by substring when `q` contains `--`.
+    /// A case-insensitive substring of the title, another name and the ATT&CK id (and the retired ATT&CK id when retired rows are included); a STIX id matches exactly, or by substring when `q` contains `--`.
     pub q: Option<String>,
     /// A stored platform value, compared case-insensitively.
     pub platform: Option<String>,
@@ -894,6 +949,52 @@ impl Database {
         Ok(SensorsOutcome {
             database: self.name.clone(),
             sensors,
+        })
+    }
+
+    /// The groups, threat actors, campaigns and software that a name or an id finds, that use
+    /// one technique, or both. It reads what ATT&CK or another source says, and no belief.
+    pub async fn cyber_threats(&self, opts: ThreatsOpts) -> Result<ThreatsOutcome, RuntimeError> {
+        let doing = "reading threats";
+        require_cyber(&self.inner.extensions()?)?;
+        let req = ThreatsRequest::new(
+            opts.q.as_deref(),
+            opts.technique,
+            opts.kinds.as_deref(),
+            opts.include_retired,
+            opts.limit,
+        )
+        .map_err(|e| self.detect_error(e, doing))?;
+        let reader = self.snapshot(doing).await?;
+        let threats = detect::threats(&reader, &req)
+            .await
+            .map_err(|e| self.detect_read_error(e, doing))?;
+        Ok(ThreatsOutcome {
+            database: self.name.clone(),
+            threats,
+        })
+    }
+
+    /// One group, threat actor, campaign or piece of software: its techniques, each with the
+    /// claims this database's actor sees at the point, what the sensors can show, and the
+    /// procedures and findings held for it. The links are what ATT&CK or another source says.
+    pub async fn cyber_threat(&self, opts: ThreatOpts) -> Result<ThreatOutcome, RuntimeError> {
+        let doing = "reading a threat";
+        require_cyber(&self.inner.extensions()?)?;
+        let req = ThreatRequest::new(opts.id, opts.include_software_techniques)
+            .map_err(|e| self.detect_error(e, doing))?;
+        let point = BitemporalPoint::resolve(opts.as_of, opts.known_at, Utc::now());
+        let actor = ActorId::new(self.actor.as_str());
+        let reader = self.snapshot(doing).await?;
+        let threat = detect::threat(&reader, &actor, &point, &req)
+            .await
+            .map_err(|e| self.detect_read_error(e, doing))?;
+        Ok(ThreatOutcome {
+            database: self.name.clone(),
+            actor: self.actor.to_string(),
+            as_of: opts.as_of,
+            known_at: opts.known_at,
+            threat,
         })
     }
 
