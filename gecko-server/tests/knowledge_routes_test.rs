@@ -52,7 +52,7 @@ async fn bundles_and_schema_answer() {
     let bundles = body["bundles"].as_array().unwrap();
     assert_eq!(bundles.len(), 1, "{body}");
     assert_eq!(bundles[0]["name"], "gecko-sample", "{body}");
-    assert_eq!(bundles[0]["live_concepts"], 5, "{body}");
+    assert_eq!(bundles[0]["live_concepts"], 6, "{body}");
     assert_eq!(bundles[0]["retired_concepts"], 0, "{body}");
 
     let (status, body) = get(&name, "schema").await;
