@@ -350,8 +350,8 @@ mod tests {
                 panic!("{:?}", folders.problems());
             };
             let tree = crate::files::tree::Tree::open(volumes).unwrap();
-            for secret in ["project/gecko.toml", "home/cache/server/x", "home/own/x"] {
-                let path = format!("Data{}/{secret}", root.display());
+            for below in ["project/gecko.toml", "home/cache/server/x", "home/own/x"] {
+                let path = format!("Data{}/{below}", root.display());
                 // The temporary directory has a hidden name, which would refuse it by itself.
                 assert!(!path.contains("/."), "{path}");
                 let read = tree.read(&path);
