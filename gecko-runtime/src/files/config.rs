@@ -36,7 +36,13 @@ pub(crate) struct Folder {
     pub(crate) path: String,
     /// Whether a file is a fact from a tool, which a belief can cite.
     pub(crate) evidence: bool,
+    /// The secrets, whose directories are not entered and whose files are not read by whatever
+    /// name a path leads to them.
+    pub(crate) off_limits: Vec<Identity>,
 }
+
+/// The device and inode of a file or a directory.
+pub(crate) type Identity = (u64, u64);
 
 impl Kind for Folder {
     const KIND: &'static str = "folder";
@@ -79,7 +85,7 @@ impl Folders {
             };
             let at = path.clone();
             let found = ask_folder(&path, ANSWER_LIMIT, move || resolve(&at, &secrets));
-            let resolved = found.map_err(|e| match e {
+            let (path_now, off_limits) = found.map_err(|e| match e {
                 GaveUp::NotStarted(why) => why,
                 _ => "it did not answer".to_string(),
             })??;
@@ -87,8 +93,9 @@ impl Folders {
                 name: name.to_string(),
                 description: table.description.filter(|d| !d.trim().is_empty()),
                 configured: path,
-                path: resolved,
+                path: path_now,
                 evidence: table.evidence,
+                off_limits,
             })
         })
     }
@@ -114,6 +121,21 @@ struct Secrets {
 }
 
 impl Secrets {
+    /// The secrets that exist.
+    fn identities(&self) -> Vec<Identity> {
+        let Protected {
+            config,
+            config_dir,
+            cache_root,
+        } = &self.protected;
+        let all = [Some(config), config_dir.as_ref(), cache_root.as_ref()];
+        all.into_iter()
+            .chain([self.token_file.as_ref()])
+            .flatten()
+            .filter_map(|path| identity(&path.metadata().ok()?))
+            .collect()
+    }
+
     /// Refuses the directory `folder`, a path with no symlink in it, when a secret is in it or
     /// it is in a directory of secrets.
     fn keep_from(&self, folder: &Path) -> Result<(), String> {
@@ -217,8 +239,8 @@ fn lies_inside(folder: &Path, secrets: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
-/// Where `path` leads, or why no playbook may read there.
-fn resolve(path: &Path, secrets: &Secrets) -> Result<String, String> {
+/// Where `path` leads and what is off limits there, or why no playbook may read there.
+fn resolve(path: &Path, secrets: &Secrets) -> Result<(String, Vec<Identity>), String> {
     if !cfg!(unix) {
         return Err("folders can be read on macOS and Linux only".to_string());
     }
@@ -230,7 +252,7 @@ fn resolve(path: &Path, secrets: &Secrets) -> Result<String, String> {
     std::fs::read_dir(&folder).map_err(unopened)?;
     secrets.keep_from(&folder)?;
     match folder.into_os_string().into_string() {
-        Ok(folder) => Ok(folder),
+        Ok(folder) => Ok((folder, secrets.identities())),
         Err(_) => Err("`path` leads to a name that is not UTF-8".to_string()),
     }
 }
@@ -260,7 +282,7 @@ mod tests {
     /// name; a rule so wide that no folder is ready.
     #[test]
     fn folders_near_secrets_are_refused() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempfile::Builder::new().prefix("near").tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         for dir in [
             "home/own/deep",
@@ -324,6 +346,24 @@ mod tests {
         let volume = Path::new("/System/Volumes/Data");
         if cfg!(target_os = "macos") {
             assert!(refused(volume, &there, "").is_some(), "it holds every home");
+            // Nothing in this path says that the secrets are below it.
+            let config = "[folder.v]\npath = \"/System/Volumes\"";
+            let folders = Folders::parse(config, &there, |_| true);
+            let Found::Ready(volumes) = folders.find("v") else {
+                panic!("{:?}", folders.problems());
+            };
+            let tree = crate::files::tree::Tree::open(volumes).unwrap();
+            for secret in ["project/gecko.toml", "home/cache/server/x", "home/own/x"] {
+                let path = format!("Data{}/{secret}", root.display());
+                // The temporary directory has a hidden name, which would refuse it by itself.
+                assert!(!path.contains("/."), "{path}");
+                let read = tree.read(&path);
+                assert_eq!(
+                    read,
+                    Err(crate::files::tree::TreeError::NotPermitted),
+                    "{path}"
+                );
+            }
         }
         assert!(refused(Path::new("/"), &there, "").is_some());
     }
