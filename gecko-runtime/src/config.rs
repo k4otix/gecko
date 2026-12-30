@@ -507,6 +507,14 @@ mode = "orchestrated"
 # evidence = false                               # true: a 2xx answer may be cited as a tool's fact
 # timeout_secs = 30                              # 1 to 600
 # allow_http = false                             # true allows http to another computer, unencrypted
+
+# A folder is a directory whose files a playbook may list and read, by its name; it writes
+# none. None is readable by default: a person turns each on for one playbook. Hidden files and
+# links are left out. Read each time it is used, so no restart.
+# [folder.notes]
+# path = "/abs/path/to/notes"   # not your home directory: a folder that holds GECKO's own files is refused
+# description = "Daily notes"   # optional; shown to whoever decides
+# evidence = false              # true: a file may be cited as a tool's fact
 "#
 }
 

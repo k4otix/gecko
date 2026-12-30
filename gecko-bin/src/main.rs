@@ -222,6 +222,7 @@ enum DoctorCheckArg {
     Index,
     Embedder,
     Connections,
+    Folders,
 }
 
 impl From<DoctorCheckArg> for DoctorCheck {
@@ -234,6 +235,7 @@ impl From<DoctorCheckArg> for DoctorCheck {
             DoctorCheckArg::Index => DoctorCheck::Index,
             DoctorCheckArg::Embedder => DoctorCheck::Embedder,
             DoctorCheckArg::Connections => DoctorCheck::Connections,
+            DoctorCheckArg::Folders => DoctorCheck::Folders,
         }
     }
 }
