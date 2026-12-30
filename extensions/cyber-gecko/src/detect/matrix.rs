@@ -300,13 +300,7 @@ pub(crate) fn claim_order(a: &ClaimCell, b: &ClaimCell) -> Ordering {
 fn count<'a>(cells: impl Iterator<Item = &'a MatrixCell>) -> StatusCounts {
     let mut counts = StatusCounts::default();
     for cell in cells {
-        counts.live += 1;
-        match cell.status {
-            CellStatus::Covered => counts.covered += 1,
-            CellStatus::Blind => counts.blind += 1,
-            CellStatus::Unassessed => counts.unassessed += 1,
-            CellStatus::Undetected => counts.undetected += 1,
-        }
+        counts.add(cell.status);
     }
     counts
 }

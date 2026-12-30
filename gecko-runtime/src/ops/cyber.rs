@@ -11,8 +11,8 @@ use cyber_gecko::detect::{
     Precision, PrecisionRequest, PrecisionWindow, Procedures, ProceduresRequest, PromoteClaimReply,
     PromoteClaimRequest, RecordFindingReply, RecordFindingRequest, ReviseDispositionReply,
     ReviseDispositionRequest, ReviseFindingReply, ReviseFindingRequest, RuleSummary, Sensors,
-    SourceRecommendation, StixRow, TelemetryMap, TelemetryMapRequest, Threats, ThreatsRequest,
-    Truncation,
+    SourceRecommendation, StixRow, TelemetryMap, TelemetryMapRequest, Threat, ThreatRequest,
+    Threats, ThreatsRequest, Truncation,
 };
 use gecko_extension_api::ledger::{Audience, Method};
 use gecko_extension_api::{ActorId, BitemporalPoint, ProvenanceSource};
@@ -532,6 +532,34 @@ pub struct ThreatsOutcome {
     pub threats: Threats,
 }
 
+/// The arguments of [`Database::cyber_threat`].
+#[derive(Debug, Clone, Default)]
+pub struct ThreatOpts {
+    /// Its concept id, STIX id or ATT&CK id.
+    pub id: String,
+    /// Lists the techniques known only through its software too. They are counted either way.
+    pub include_software_techniques: bool,
+    /// Reads the claims and findings holding at this world time.
+    pub as_of: Option<DateTime<Utc>>,
+    /// Reads them as recorded at this time; alone, also the world time.
+    pub known_at: Option<DateTime<Utc>>,
+}
+
+/// One threat of one database, with the claims and findings the actor sees at the point.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreatOutcome {
+    pub database: String,
+    /// The actor the read ran as.
+    pub actor: String,
+    /// The world time asked for, if any.
+    pub as_of: Option<DateTime<Utc>>,
+    /// The recorded time asked for, if any.
+    pub known_at: Option<DateTime<Utc>>,
+    #[serde(flatten)]
+    pub threat: Threat,
+}
+
 /// The arguments of [`Database::cyber_procedures`].
 #[derive(Debug, Clone, Default)]
 pub struct ProceduresOpts {
@@ -944,6 +972,29 @@ impl Database {
         Ok(ThreatsOutcome {
             database: self.name.clone(),
             threats,
+        })
+    }
+
+    /// One group, threat actor, campaign or piece of software: its techniques, each with the
+    /// claims this database's actor sees at the point, what the sensors can show, and the
+    /// procedures and findings held for it. The links are what ATT&CK or another source says.
+    pub async fn cyber_threat(&self, opts: ThreatOpts) -> Result<ThreatOutcome, RuntimeError> {
+        let doing = "reading a threat";
+        require_cyber(&self.inner.extensions()?)?;
+        let req = ThreatRequest::new(opts.id, opts.include_software_techniques)
+            .map_err(|e| self.detect_error(e, doing))?;
+        let point = BitemporalPoint::resolve(opts.as_of, opts.known_at, Utc::now());
+        let actor = ActorId::new(self.actor.as_str());
+        let reader = self.snapshot(doing).await?;
+        let threat = detect::threat(&reader, &actor, &point, &req)
+            .await
+            .map_err(|e| self.detect_read_error(e, doing))?;
+        Ok(ThreatOutcome {
+            database: self.name.clone(),
+            actor: self.actor.to_string(),
+            as_of: opts.as_of,
+            known_at: opts.known_at,
+            threat,
         })
     }
 

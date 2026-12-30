@@ -643,7 +643,7 @@ impl StixKind {
     }
 
     /// The kind whose schema label is `raw`.
-    fn parse(raw: &str) -> Option<StixKind> {
+    pub(super) fn parse(raw: &str) -> Option<StixKind> {
         Self::ALL.into_iter().find(|k| k.as_str() == raw)
     }
 
@@ -659,7 +659,7 @@ impl StixKind {
 /// The most other names a [`StixRow`](super::StixRow) shows. A search sees every one.
 pub const MAX_OTHER_NAMES: usize = 50;
 
-/// The longest other name a row shows, in characters.
+/// The longest other name, and in a threat the longest title, that is shown, in characters.
 pub(super) const MAX_NAME_CHARS: usize = 200;
 
 /// What a catalog request selects, each part checked before any I/O.
@@ -891,6 +891,31 @@ impl ThreatsRequest {
             },
             technique,
             limit,
+        })
+    }
+}
+
+/// Which adversary or software to read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreatRequest {
+    pub(super) id: String,
+    pub(super) include_software_techniques: bool,
+}
+
+impl ThreatRequest {
+    /// The threat with the concept id, STIX id or ATT&CK id `id`. Refuses one that is blank,
+    /// padded or over [`MAX_SEED_ID_LEN`] bytes.
+    pub fn new(id: String, include_software_techniques: bool) -> Result<Self, DetectError> {
+        unpadded("id", &id)?;
+        if id.len() > MAX_SEED_ID_LEN {
+            return Err(DetectError::invalid(
+                "id",
+                format!("id must be at most {MAX_SEED_ID_LEN} bytes"),
+            ));
+        }
+        Ok(ThreatRequest {
+            id,
+            include_software_techniques,
         })
     }
 }

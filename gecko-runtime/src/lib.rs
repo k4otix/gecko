@@ -68,6 +68,12 @@ pub use cyber_gecko::detect::{
     Procedures, ProceduresBasis, ReachCounts, RecordFindingReply, ReviseFindingReply, SensorCheck,
     TelemetryMap, WithoutFindings,
 };
+#[cfg(feature = "cyber")]
+pub use cyber_gecko::detect::{
+    PlatformCheck, RuleRef, StixCollection, Threat, ThreatBasis, ThreatClaim, ThreatCounts,
+    ThreatProcedure, ThreatRef, ThreatRow, ThreatSoftware, ThreatSource, ThreatTechnique,
+    ThreatUse, Threats, UsedBy,
+};
 pub use error::{ErrorCode, ErrorEnvelope, RuntimeError};
 pub use gecko_engine::db::router::TlsMode;
 pub use gecko_engine::db::surface::BeliefTierChange;
@@ -118,7 +124,7 @@ pub use ops::cyber::{
     PromoteClaimOutcome, RecordFindingOpts, RecordFindingOutcome, ReviseDispositionOpts,
     ReviseDispositionOutcome, ReviseFindingOpts, ReviseFindingOutcome, SensorsOutcome,
     SourceRecommendationOutcome, StixCatalogOpts, StixCatalogOutcome, TelemetryMapOpts,
-    TelemetryMapOutcome, ThreatsOpts, ThreatsOutcome,
+    TelemetryMapOutcome, ThreatOpts, ThreatOutcome, ThreatsOpts, ThreatsOutcome,
 };
 pub use ops::embeddings::{RebuildOpts, RebuildOutcome};
 pub use ops::knowledge::{

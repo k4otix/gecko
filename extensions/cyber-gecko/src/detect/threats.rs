@@ -6,14 +6,12 @@ use gecko_extension_api::GraphReader;
 
 use super::catalog::{cut_chars, enrich, matching};
 use super::procedures_read::no_technique;
+use super::request::MAX_NAME_CHARS;
 use super::{
     DetectError, StixRow, ThreatRow, Threats, ThreatsRequest, UsedBy, field, live,
     live_replacements, opt_str, read, retired_technique_message,
 };
 use crate::procedures::resolve_techniques;
-
-/// The longest title a threat shows, in characters.
-const MAX_TITLE_CHARS: usize = 200;
 
 /// The threats that `req` selects, the closest matches first. A group or threat actor uses a
 /// technique when it does so itself or a live campaign attributed to it does; what only its
@@ -43,7 +41,7 @@ pub async fn threats(
     let threats = rows
         .into_iter()
         .map(|mut row| {
-            row.title = row.title.map(|t| cut_chars(&t, MAX_TITLE_CHARS));
+            row.title = row.title.map(|t| cut_chars(&t, MAX_NAME_CHARS));
             row.description = None;
             let used = users.as_ref().and_then(|u| u.get(&row.concept_id)).cloned();
             ThreatRow { object: row, used }

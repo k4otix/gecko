@@ -111,6 +111,7 @@ mod telemetry;
 mod telemetry_map;
 #[cfg(test)]
 pub(crate) mod testing;
+mod threat;
 mod threats;
 
 pub use catalog::stix_catalog;
@@ -134,13 +135,14 @@ pub use request::{
     MAX_MAX_NODES, MAX_SEED_ID_LEN, MAX_STIX_PAGE, MAX_STIX_TEXT, MAX_THREATS, MAX_WINDOW_SECONDS,
     MIN_MAX_NODES, NeighborhoodRequest, PrecisionRequest, PrecisionWindow, ProceduresRequest,
     PromoteClaimRequest, RecordFindingRequest, ReviseDispositionRequest, ReviseFindingRequest,
-    StixKind, TelemetryMapRequest, ThreatsRequest,
+    StixKind, TelemetryMapRequest, ThreatRequest, ThreatsRequest,
 };
 pub use sensors_read::sensors;
 use telemetry::{
     AnalyticCheck, PairTelemetry, PlatformStatus, RequirementCheck, RequirementStatus,
 };
 pub use telemetry_map::telemetry_map;
+pub use threat::threat;
 pub use threats::threats;
 
 use std::collections::{BTreeMap, BTreeSet};

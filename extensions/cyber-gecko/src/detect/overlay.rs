@@ -7,8 +7,8 @@ use gecko_extension_api::GraphReader;
 use serde_json::Value;
 
 use super::{
-    CellStatus, DetectError, MatrixCell, OverlayCounts, OverlayMatch, OverlaySummary, field, live,
-    opt_str, read,
+    CellStatus, DetectError, MatrixCell, OverlayCounts, OverlayMatch, OverlaySummary,
+    field as text, live, opt_str, read,
 };
 
 /// The STIX types that play `uses:user`, the only ones an overlay may name.
@@ -20,7 +20,7 @@ pub(super) const USER_TYPES: [&str; 5] = [
     "tool",
 ];
 /// The user types that reach techniques through the software they use.
-const SOFTWARE_USERS: [&str; 3] = ["intrusion-set", "campaign", "threat-actor"];
+pub(super) const SOFTWARE_USERS: [&str; 3] = ["intrusion-set", "campaign", "threat-actor"];
 
 /// The adversary an overlay names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,35 +121,51 @@ pub(super) fn not_live(field: &str, id: &str, row: &Value) -> Option<DetectError
     ))
 }
 
-fn invalid(message: String) -> DetectError {
-    DetectError::invalid("overlay", message)
-}
-
-/// The adversary `id` names: a STIX id (holding `--`) by `stix-id`, anything else
-/// by `attack-id` and, failing that, by `retired-attack-id`. Refuses a blank or
-/// padded id, an object that is not live or cannot use techniques, and an id
-/// naming only retired objects; an id naming nothing is not found.
+/// The adversary that the overlay `id` names, as a STIX id or an ATT&CK id. Refuses a blank or
+/// padded id, and what [`resolve_user`] refuses.
 pub(crate) async fn resolve_overlay(
     graph: &dyn GraphReader,
     id: &str,
 ) -> Result<OverlayTarget, DetectError> {
     if id.trim().is_empty() || id.trim() != id {
-        return Err(invalid(format!(
-            "overlay '{id}' is blank or has surrounding whitespace"
-        )));
+        return Err(DetectError::invalid(
+            "overlay",
+            format!("overlay '{id}' is blank or has surrounding whitespace"),
+        ));
     }
-    let stix = id.contains("--");
-    let attr = if stix { "stix-id" } else { "attack-id" };
+    resolve_user(graph, "overlay", id_attribute(id), id).await
+}
+
+/// The attribute that holds `id`: `stix-id` for a STIX id, which has a `--`, or `attack-id`.
+pub(super) fn id_attribute(id: &str) -> &'static str {
+    if id.contains("--") {
+        "stix-id"
+    } else {
+        "attack-id"
+    }
+}
+
+/// The adversary or software whose `attr`, one of this module's fixed labels, is `id`, the
+/// input `field`. An ATT&CK id that no object has now is looked for among the retired ones.
+/// Refuses an object that is not live or cannot use techniques, and an id naming only retired
+/// objects; an id naming nothing is not found.
+pub(super) async fn resolve_user(
+    graph: &dyn GraphReader,
+    field: &str,
+    attr: &str,
+    id: &str,
+) -> Result<OverlayTarget, DetectError> {
+    let invalid = |message: String| DetectError::invalid(field, message);
     let rows = read(graph, &lookup_query(attr), &["id"], &[id]).await?;
     let Some(row) = rows.first() else {
-        let retired = if stix {
-            Vec::new()
-        } else {
+        let retired = if attr == "attack-id" {
             read(graph, &lookup_query("retired-attack-id"), &["id"], &[id]).await?
+        } else {
+            Vec::new()
         };
         if retired.is_empty() {
             return Err(DetectError::NotFound {
-                resource: "overlay".into(),
+                resource: field.into(),
                 id: id.into(),
                 message: format!("no ATT&CK object has the id '{id}'"),
             });
@@ -159,22 +175,22 @@ pub(crate) async fn resolve_overlay(
             .map(|row| retired_description(row, retired_reason(row).unwrap_or("retired")))
             .collect();
         return Err(invalid(format!(
-            "overlay '{id}' names only retired objects: {}",
+            "{field} '{id}' names only retired objects: {}",
             named.join("; ")
         )));
     };
-    let stix_type = field(row, "type")?;
-    if let Some(refusal) = not_live("overlay", id, row) {
+    let stix_type = text(row, "type")?;
+    if let Some(refusal) = not_live(field, id, row) {
         return Err(refusal);
     }
     if !USER_TYPES.contains(&stix_type.as_str()) {
         return Err(invalid(format!(
-            "overlay '{id}' is a {stix_type}; an overlay names one of {}",
+            "{field} '{id}' is a {stix_type}; {field} names one of {}",
             USER_TYPES.join(", ")
         )));
     }
     Ok(OverlayTarget {
-        concept_id: field(row, "concept_id")?,
+        concept_id: text(row, "concept_id")?,
         stix_id: opt_str(row, "stix_id"),
         attack_id: opt_str(row, "attack_id"),
         name: opt_str(row, "name"),
@@ -196,14 +212,14 @@ pub(crate) async fn overlay_matches(
     let id = [target.concept_id.as_str()];
     for row in read(graph, &direct_query(), &["o"], &id).await? {
         matches
-            .entry(field(&row, "technique")?)
+            .entry(text(&row, "technique")?)
             .or_insert(none)
             .direct = true;
     }
     if SOFTWARE_USERS.contains(&target.stix_type.as_str()) {
         for row in read(graph, &via_software_query(), &["o"], &id).await? {
             matches
-                .entry(field(&row, "technique")?)
+                .entry(text(&row, "technique")?)
                 .or_insert(none)
                 .via_software = true;
         }

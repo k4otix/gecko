@@ -54,7 +54,7 @@ pub(super) async fn matching(
     let mut scanned = Vec::new();
     let mut badly_named = Vec::new();
     for kind in filter.kinds.iter().copied() {
-        let rows = read(graph, &scan_query(kind), &[], &[]).await?;
+        let rows = read(graph, &scan_query(kind, false), &[], &[]).await?;
         for row in &rows {
             let (row, names) = scan_row(kind, row)?;
             if names.skipped {
@@ -110,8 +110,25 @@ pub(super) async fn matching(
     Ok(matches)
 }
 
-/// The slim scan of `kind`'s objects. The label is a fixed schema type, never input.
-fn scan_query(kind: StixKind) -> String {
+/// The object of `kind` with the concept id `id`, in full.
+pub(super) async fn object(
+    graph: &dyn GraphReader,
+    kind: StixKind,
+    id: &str,
+) -> Result<StixRow, DetectError> {
+    let rows = read(graph, &scan_query(kind, true), &["id"], &[id]).await?;
+    let row = rows.first().ok_or_else(|| {
+        DetectError::Malformed(format!("the {} '{id}' has no catalog row", kind.as_str()))
+    })?;
+    let mut found = [scan_row(kind, row)?.0];
+    enrich(graph, &mut found).await?;
+    let [found] = found;
+    Ok(found)
+}
+
+/// The slim scan of `kind`'s objects, or of the `one` whose concept id is `$id`. The label is a
+/// fixed schema type, never input.
+fn scan_query(kind: StixKind, one: bool) -> String {
     let platforms = if kind.owns_platform() {
         ", \"platforms\": [ $o.platform ]"
     } else {
@@ -122,8 +139,13 @@ fn scan_query(kind: StixKind) -> String {
     } else {
         ""
     };
+    let (given, only) = if one {
+        ("given $id: string; ", "$c == $id; ")
+    } else {
+        ("", "")
+    };
     format!(
-        "match $o isa! {}, has concept-id $c; \
+        "{given}match $o isa! {}, has concept-id $c; {only}\
          fetch {{ \"concept_id\": $c, \"title\": $o.title, \"attack_id\": $o.attack-id, \
                  \"retired_attack_id\": $o.retired-attack-id, \"stix_id\": $o.stix-id, \
                  \"revoked\": $o.revoked, \"deprecated\": $o.deprecated, \

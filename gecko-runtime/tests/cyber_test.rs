@@ -661,6 +661,11 @@ mod writes {
             };
             missing("cyber_threats", db.cyber_threats(opts).await.map(drop));
         }
+        let opts = gecko_runtime::ThreatOpts {
+            id: "G0016".into(),
+            ..Default::default()
+        };
+        missing("cyber_threat", db.cyber_threat(opts).await.map(drop));
         missing(
             "cyber_matrix",
             db.cyber_matrix(MatrixOpts::default()).await.map(drop),
