@@ -16,7 +16,7 @@ use crate::ops::query::{document_json, drain_limited};
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BundleInfo {
     pub name: String,
-    /// The path the bundle was synced from: machine-local provenance.
+    /// The path of its last sync: machine-local provenance, which a sync from another copy moves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

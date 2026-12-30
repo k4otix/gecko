@@ -16,7 +16,7 @@ const STATUS_QUERY: &str =
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BundleStatus {
     pub name: String,
-    /// The path the bundle was synced from, when one was recorded.
+    /// The path of its last sync, when one was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
 }

@@ -1305,7 +1305,7 @@
             "type": "string"
           },
           "path": {
-            "description": "The path the bundle was synced from: machine-local provenance.",
+            "description": "The path of its last sync: machine-local provenance, which a sync from another copy moves.",
             "type": "string"
           },
           "retired_concepts": {
@@ -1376,7 +1376,7 @@
             "type": "string"
           },
           "path": {
-            "description": "The path the bundle was synced from, when one was recorded.",
+            "description": "The path of its last sync, when one was recorded.",
             "type": "string"
           }
         },

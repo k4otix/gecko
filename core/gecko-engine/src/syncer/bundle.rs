@@ -524,8 +524,8 @@ async fn run_rows(
     Ok(())
 }
 
-/// Ensures this sync's bundle entity exists (keyed on bundle-name), sets its
-/// `bundle-path` once (machine-local provenance), and replaces its `title`,
+/// Ensures this sync's bundle entity exists (keyed on bundle-name), and replaces its
+/// `bundle-path` with the place this sync read (machine-local provenance), and its `title`,
 /// `description`, `okf-version` and `okf-license` with the values the bundle declares
 /// now. It also replaces `synced-at` with `now`, so every sync leaves exactly one stamp.
 async fn upsert_bundle(
@@ -541,28 +541,14 @@ async fn upsert_bundle(
     )
     .await?;
 
-    // Set bundle-path if not already recorded (set-once provenance).
-    run_rows(
-        tx,
-        "given $name: string, $path: string; \
-         match $b isa bundle, has bundle-name $bn; $bn == $name; \
-               not { $b has bundle-path $existing; }; \
-         insert $b has bundle-path == $path;",
-        &["name", "path"],
-        vec![vec![
-            str_entry(&manifest.bundle_name),
-            str_entry(&manifest.bundle_path),
-        ]],
-    )
-    .await?;
-
     for (attr, value) in [
-        ("title", &manifest.bundle_title),
-        ("description", &manifest.bundle_description),
-        ("okf-version", &manifest.okf_version),
-        ("okf-license", &manifest.bundle_license),
+        ("bundle-path", Some(manifest.bundle_path.as_str())),
+        ("title", manifest.bundle_title.as_deref()),
+        ("description", manifest.bundle_description.as_deref()),
+        ("okf-version", manifest.okf_version.as_deref()),
+        ("okf-license", manifest.bundle_license.as_deref()),
     ] {
-        replace_bundle_attr(tx, &manifest.bundle_name, attr, value.as_deref()).await?;
+        replace_bundle_attr(tx, &manifest.bundle_name, attr, value).await?;
     }
 
     run_rows(
