@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::labels::{Named, attack_id, cve_id, galaxy_label, id_kind};
+use super::marking::marking;
 use super::{Content, MAX_OBJECTS, Record, Statement};
 use crate::stix::{get_str, sco_ioc};
 
@@ -75,9 +76,12 @@ pub fn convert(json: &str) -> Result<Content, String> {
             objects.len()
         ));
     }
+    let (marking, unread_markings) = marking(objects);
     let mut file = File {
         content: Content {
             objects: objects.len(),
+            marking,
+            unread_markings,
             ..Content::default()
         },
         held: BTreeMap::new(),
