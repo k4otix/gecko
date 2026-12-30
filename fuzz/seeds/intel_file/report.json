@@ -1,0 +1,60 @@
+{
+ "type": "bundle",
+ "id": "bundle--00000000-0000-4000-8000-000000000009",
+ "objects": [
+  {
+   "type": "report",
+   "id": "report--00000000-0000-4000-8000-000000000001",
+   "name": "Winter",
+   "published": "2026-01-02T03:04:05Z",
+   "created_by_ref": "identity--00000000-0000-4000-8000-000000000002",
+   "labels": [
+    "tlp:amber",
+    "misp-galaxy:mitre-attack-pattern=\"PowerShell - T1059.001\"",
+    "misp-galaxy:threat-actor=\"Axiom\"",
+    "misp-galaxy:producer=\"Acme\""
+   ],
+   "object_refs": [
+    "intrusion-set--00000000-0000-4000-8000-000000000003",
+    "malware--00000000-0000-4000-8000-000000000004",
+    "relationship--00000000-0000-4000-8000-000000000005"
+   ],
+   "object_marking_refs": [
+    "marking-definition--f88d31f6-486f-44da-b317-01333bde0b82"
+   ]
+  },
+  {
+   "type": "identity",
+   "id": "identity--00000000-0000-4000-8000-000000000002",
+   "name": "Acme"
+  },
+  {
+   "type": "intrusion-set",
+   "id": "intrusion-set--00000000-0000-4000-8000-000000000003",
+   "name": "APT29",
+   "aliases": [
+    "Cozy Bear"
+   ],
+   "external_references": [
+    {
+     "source_name": "mitre-attack",
+     "external_id": "G0016"
+    }
+   ]
+  },
+  {
+   "type": "relationship",
+   "id": "relationship--00000000-0000-4000-8000-000000000005",
+   "relationship_type": "uses",
+   "source_ref": "intrusion-set--00000000-0000-4000-8000-000000000003",
+   "target_ref": "malware--00000000-0000-4000-8000-000000000004",
+   "confidence": 80,
+   "start_time": "2026-01-01T00:00:00Z"
+  },
+  {
+   "type": "vulnerability",
+   "id": "vulnerability--00000000-0000-4000-8000-000000000006",
+   "name": "CVE-2026-0001"
+  }
+ ]
+}

@@ -106,6 +106,8 @@ The `gecko` CLI manages the full lifecycle of the knowledge graph and playbook e
 | `gecko status` | List the synced bundles (name and path). |
 | `gecko sync-stix <file>` | Import a STIX 2.1 / ATT&CK bundle (`cyber` builds). |
 | `gecko sync-sensors <file>` | Load a sensor file into an ATT&CK database (`cyber` builds). |
+| `gecko sync-intel <file> --source <name>` | Load one intelligence source, a STIX report or a MISP event, beside ATT&CK (`cyber` builds). |
+| `gecko intel-sources` / `gecko remove-intel <name>` | List the intelligence sources / remove one with all it says (`cyber` builds). |
 | `gecko index rebuild` | Re-embed the beliefs of one database whose embedding is missing or from another model. |
 | `gecko databases` / `gecko drop <name>` | List / delete TypeDB databases. |
 | `gecko model fetch` | Pre-stage the embedding model into the cache (one-time ~1.3 GB). |

@@ -62,6 +62,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "intel_file"
+path = "fuzz_targets/intel_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "guest_output"
 path = "fuzz_targets/guest_output.rs"
 test = false

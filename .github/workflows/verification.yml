@@ -57,6 +57,7 @@ jobs:
             mem_guest_args,
             cyber_guest_args,
             sensor_file,
+            intel_file,
             guest_output,
           ]
     steps:
