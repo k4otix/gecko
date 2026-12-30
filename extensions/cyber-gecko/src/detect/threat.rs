@@ -148,17 +148,23 @@ pub async fn threat(
     if !links.campaigns.is_empty() {
         notes.push(NOT_IN_THE_OVERLAY.into());
     }
-    let others: Vec<&str> = links
-        .attributed_to
-        .iter()
-        .chain(&links.attributed_from)
-        .map(|other| other.title.as_deref().unwrap_or(label(other)))
-        .collect();
-    if !others.is_empty() {
-        notes.push(format!(
-            "attribution links this threat and {}; what the one uses is not listed for the other",
-            others.join(", ")
-        ));
+    // Ids, not titles: a title is text from a file, and a note is this reply's own words.
+    let ids = |of: &[ThreatRef]| of.iter().map(label).collect::<Vec<_>>().join(", ");
+    let (to, from) = (ids(&links.attributed_to), ids(&links.attributed_from));
+    if target.stix_type == StixKind::Campaign.as_str() {
+        if !to.is_empty() {
+            notes.push(format!(
+                "these techniques are listed for {to} too, under `campaigns`; what {to} uses \
+                 itself is not listed here"
+            ));
+        }
+    } else {
+        for others in [to, from].iter().filter(|ids| !ids.is_empty()) {
+            notes.push(format!(
+                "attribution links this threat and {others}; what the one uses is not listed \
+                 for the other"
+            ));
+        }
     }
     notes.push(NOT_HOW.into());
 

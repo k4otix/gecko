@@ -549,6 +549,9 @@ async fn a_campaign_and_a_tool_can_be_asked_about() {
     let of = &campaign.threat.attributed_to;
     assert_eq!(of.len(), 1);
     assert_eq!(of[0].attack_id.as_deref(), Some("G0016"));
+    let counted = "listed for G0016 too, under `campaigns`";
+    assert!(noted(&campaign, counted), "{:?}", campaign.threat.notes);
+    assert!(!noted(&campaign, "not listed for the other"));
 
     let software = threat(&db, "S0154").await;
     assert_eq!(listed(&software), ["T1105"]);
@@ -608,10 +611,16 @@ async fn an_attribution_between_actors_is_said_and_not_followed() {
     let (db, _cleanup) = seeded("gecko_threat_attributed", &attack.bundle()).await;
     let group = threat(&db, "G0016").await;
     assert_eq!(listed(&group), ["T1059.001", "T1053.005"]);
-    assert!(noted(&group, "An Agency"), "{:?}", group.threat.notes);
+    let notes = &group.threat.notes;
+    assert!(noted(&group, "this threat and A0001;"), "{notes:?}");
+    assert!(!noted(&group, "An Agency"), "a name from a file: {notes:?}");
     let actor = threat(&db, "A0001").await;
     assert_eq!(listed(&actor), ["T1021"]);
-    assert!(noted(&actor, "APT29"), "{:?}", actor.threat.notes);
+    assert!(
+        noted(&actor, "this threat and G0016;"),
+        "{:?}",
+        actor.threat.notes
+    );
 }
 
 /// catches: a technique listed or counted once for each link.
