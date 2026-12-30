@@ -62,10 +62,13 @@ use gecko_runtime::{
     StixKind, StixRow, Truncation,
 };
 use gecko_runtime::{
-    MapPlatform, MapRule, MapStart, MapTechnique, ReachCounts, TelemetryMap, TelemetryMapOutcome,
+    Finding, FindingHunt, FindingOutcome, Findings, FindingsBasis, FindingsOutcome, HuntShown,
+    OtherWays, ProcedureClaim, ProcedureRow, Procedures, ProceduresBasis, ProceduresOutcome,
+    RecordFindingOutcome, RecordFindingReply, ReviseFindingOutcome, ReviseFindingReply,
+    SensorCheck, WithoutFindings,
 };
 use gecko_runtime::{
-    OtherWays, ProcedureClaim, ProcedureRow, Procedures, ProceduresBasis, ProceduresOutcome,
+    MapPlatform, MapRule, MapStart, MapTechnique, ReachCounts, TelemetryMap, TelemetryMapOutcome,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -75,7 +78,10 @@ use crate::error::{ApiError, ApiErrorBody, ApiErrorDetail, ServerErrorCode};
 use crate::jobs::{JobEvent, JobFrame, JobId, JobKind, JobRecord, JobResult, JobState, JobStatus};
 use crate::locks::{Conflict, HoldKind, Holder};
 use crate::routes::check::{CheckBody, CheckList, ConfiguredCheck};
-use crate::routes::cyber::{ClaimBody, DispositionBody, PromoteClaimBody, ReviseDispositionBody};
+use crate::routes::cyber::{
+    ClaimBody, DispositionBody, PromoteClaimBody, RecordFindingBody, ReviseDispositionBody,
+    ReviseFindingBody,
+};
 use crate::routes::jobs::JobList;
 use crate::routes::memory_read::RecallBody;
 use crate::routes::memory_write::{
@@ -3014,6 +3020,158 @@ fn fixtures() -> Vec<(&'static str, Value)> {
         definition_changed: true,
     };
     add("ProcedureClaim", v(on_procedure.clone()));
+    for outcome in FindingOutcome::ALL {
+        add("FindingOutcome", v(outcome));
+    }
+    for check in SensorCheck::ALL {
+        add("SensorCheck", v(check));
+    }
+    let clean = Finding {
+        belief_id: "mem/bel/3".into(),
+        text: "Not observed: Remote scheduled task".into(),
+        procedure: ClaimProcedure {
+            concept_id: "procedures/schtasks-remote".into(),
+            title: Some("Remote scheduled task".into()),
+            retired: false,
+            definition_changed: false,
+        },
+        techniques: vec!["T1053.005".into()],
+        platform: "Windows".into(),
+        outcome: FindingOutcome::NotObserved,
+        hunt: Some(FindingHunt {
+            concept_id: "hunts/tasks".into(),
+            title: Some("Scheduled tasks".into()),
+            retired: false,
+        }),
+        from: at("2026-11-01T00:00:00Z"),
+        to: at("2026-11-30T23:59:59.999Z"),
+        age_days: 2,
+        location: "servers".into(),
+        log_sources: vec!["WinEventLog:Security".into()],
+        not_examined: Some("workstations".into()),
+        inconclusive_because: None,
+        sensor_check: Some(SensorCheck::Collected),
+        entrenchment: Tier::UserStated,
+        confidence: Some(0.8),
+        visibility: Audience::Team,
+        owners: vec!["ann".into()],
+        method: Method::HumanAssertion,
+        ending: Some(ScheduledEnding {
+            edge_id: "mem/edge/3".into(),
+            effective_at: at("2027-01-01T00:00:00Z"),
+        }),
+    };
+    add("FindingHunt", v(clean.hunt.clone()));
+    add(
+        "FindingHunt",
+        v(FindingHunt {
+            concept_id: "hunts/gone".into(),
+            title: None,
+            retired: true,
+        }),
+    );
+    add("Finding", v(clean.clone()));
+    let unclear = Finding {
+        outcome: FindingOutcome::Inconclusive,
+        hunt: None,
+        not_examined: None,
+        inconclusive_because: Some("the log was cut".into()),
+        sensor_check: None,
+        confidence: None,
+        ending: None,
+        ..clean.clone()
+    };
+    add("Finding", v(unclear.clone()));
+    let basis = FindingsBasis {
+        findings: ClaimsBasis::AsOf,
+        documents: ReferenceBasis::Current,
+        attack: ReferenceBasis::Current,
+    };
+    add("FindingsBasis", v(basis));
+    let hunt = HuntShown {
+        concept_id: "hunts/tasks".into(),
+        title: Some("Scheduled tasks".into()),
+        hypothesis: Some("Attackers persist with scheduled tasks".into()),
+        retired: false,
+    };
+    add("HuntShown", v(hunt.clone()));
+    add(
+        "HuntShown",
+        v(HuntShown {
+            concept_id: "hunts/gone".into(),
+            title: None,
+            hypothesis: None,
+            retired: true,
+        }),
+    );
+    let without = WithoutFindings {
+        concept_id: "procedures/gone-task".into(),
+        title: Some("Task on a retired host".into()),
+        status: None,
+        platforms: vec!["Linux".into()],
+    };
+    add("WithoutFindings", v(without.clone()));
+    add(
+        "FindingsOutcome",
+        v(FindingsOutcome {
+            database: db(),
+            actor: actor(),
+            as_of: Some(at("2026-12-01T00:00:00Z")),
+            known_at: None,
+            findings: Findings {
+                basis,
+                hunt: Some(hunt),
+                findings: vec![clean.clone(), unclear.clone()],
+                without_findings: Some(vec![without]),
+            },
+        }),
+    );
+    add(
+        "FindingsOutcome",
+        v(FindingsOutcome {
+            database: db(),
+            actor: actor(),
+            as_of: None,
+            known_at: Some(at("2026-12-02T00:00:00Z")),
+            findings: Findings {
+                basis,
+                hunt: None,
+                findings: vec![clean.clone()],
+                without_findings: None,
+            },
+        }),
+    );
+    add(
+        "RecordFindingOutcome",
+        v(RecordFindingOutcome {
+            database: db(),
+            actor: actor(),
+            run_id: run(),
+            reply: RecordFindingReply {
+                belief_id: "mem/bel/3".into(),
+                text: "Not observed: Remote scheduled task".into(),
+                sensor_check: Some(SensorCheck::Collected),
+            },
+        }),
+    );
+    for undermined in undermined_lists() {
+        add(
+            "ReviseFindingOutcome",
+            v(ReviseFindingOutcome {
+                database: db(),
+                actor: actor(),
+                run_id: run(),
+                reply: ReviseFindingReply {
+                    belief_id: "mem/bel/4".into(),
+                    replaced: "mem/bel/3".into(),
+                    edge_id: "mem/edge/4".into(),
+                    text: "Inconclusive: Remote scheduled task".into(),
+                    sensor_check: None,
+                    undermined,
+                },
+            }),
+        );
+    }
     let procedure = ProcedureRow {
         concept_id: "procedures/schtasks-remote".into(),
         title: Some("Remote scheduled task".into()),
@@ -3023,6 +3181,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
         platforms: vec!["Windows".into()],
         log_sources: vec!["WinEventLog:Security".into()],
         claims: vec![on_procedure.clone()],
+        latest_findings: vec![clean, unclear],
     };
     add("ProcedureRow", v(procedure.clone()));
     let retired = ProcedureRow {
@@ -3034,6 +3193,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
         platforms: vec![],
         log_sources: vec![],
         claims: vec![on_procedure],
+        latest_findings: vec![],
     };
     add("ProcedureRow", v(retired.clone()));
     add("OtherWays", v(OtherWays::Unknown));
@@ -3949,6 +4109,42 @@ fn request_examples() -> Vec<(&'static str, Value, Deserializes)> {
             deserializes::<PromoteClaimBody>,
         ),
         (
+            "RecordFindingBody",
+            json!({
+                "procedure_id": "procedures/schtasks-remote",
+                "hunt_id": "hunts/tasks",
+                "platform": "Windows",
+                "outcome": "not-observed",
+                "from": "2026-11-01",
+                "to": "2026-11-30T23:59:59Z",
+                "location": "servers",
+                "log_sources": ["WinEventLog:Security"],
+                "not_examined": "workstations",
+                "method": "external-tool",
+                "confidence": 0.9,
+                "evidence": ["e-1"],
+            }),
+            deserializes::<RecordFindingBody>,
+        ),
+        (
+            "ReviseFindingBody",
+            json!({
+                "belief_id": "b-1",
+                "platform": "Windows",
+                "outcome": "inconclusive",
+                "from": "2026-11-02",
+                "to": "2026-11-29",
+                "location": "domain controllers",
+                "log_sources": ["WinEventLog:Security"],
+                "inconclusive_because": "the log was cut",
+                "method": "human-assertion",
+                "confidence": 0.7,
+                "evidence": ["e-1"],
+                "reason": "the log was cut on the 3rd",
+            }),
+            deserializes::<ReviseFindingBody>,
+        ),
+        (
             "ReviseDispositionBody",
             json!({
                 "belief_id": "b-1",
@@ -4038,7 +4234,7 @@ fn required_names(schema: &Value) -> BTreeSet<&str> {
 fn no_optional_request_property_carries_a_default() {
     let doc = openapi().as_json().clone();
     let bodies = request_body_schemas(&doc);
-    assert_eq!(bodies.len(), 19, "request bodies: {bodies:?}");
+    assert_eq!(bodies.len(), 21, "request bodies: {bodies:?}");
     let mut offenders = Vec::new();
     for name in &bodies {
         let schema = &doc["components"]["schemas"][name];
@@ -4071,6 +4267,8 @@ fn every_write_body_accepts_its_required_fields_alone() {
             "DispositionBody",
             "PromoteClaimBody",
             "ReviseDispositionBody",
+            "RecordFindingBody",
+            "ReviseFindingBody",
         ]
         .contains(&name)
         {

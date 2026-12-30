@@ -9,6 +9,7 @@ use gecko_extension_api::{DerivationMethod, MemId, validation};
 use serde::{Deserialize, Serialize};
 
 use super::DetectError;
+use super::finding::{own_sentence, quoted};
 
 /// The longest rejected token an error message repeats, in chars.
 const MAX_ECHOED_TOKEN: usize = 64;
@@ -275,6 +276,233 @@ impl ReviseDispositionRequest {
             verdict,
             method,
             evidence,
+            visibility,
+            reason,
+        })
+    }
+}
+
+/// What a search for a procedure found, matching the schema's `finding-outcome
+/// @values(...)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum FindingOutcome {
+    /// The behavior was seen.
+    Observed,
+    /// It was not seen in the stated scope.
+    NotObserved,
+    /// Nothing can be said either way.
+    Inconclusive,
+}
+
+impl FindingOutcome {
+    /// Every outcome, in the schema's order.
+    pub const ALL: [FindingOutcome; 3] = [
+        FindingOutcome::Observed,
+        FindingOutcome::NotObserved,
+        FindingOutcome::Inconclusive,
+    ];
+
+    /// The outcome's schema value.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FindingOutcome::Observed => "observed",
+            FindingOutcome::NotObserved => "not-observed",
+            FindingOutcome::Inconclusive => "inconclusive",
+        }
+    }
+
+    /// The outcome whose schema value is `raw`.
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(raw: &str) -> Option<FindingOutcome> {
+        Self::ALL.into_iter().find(|o| o.as_str() == raw)
+    }
+}
+
+/// What a finding says about a search: its outcome and its scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindingFields {
+    /// One of the platforms the procedure lists.
+    pub platform: String,
+    pub outcome: FindingOutcome,
+    /// The start of the period searched: `YYYY-MM-DD`, or an RFC 3339 time.
+    pub from: String,
+    /// The end of the period searched, in the same forms; a date means the end of that day.
+    pub to: String,
+    /// Which part of the estate, in words.
+    pub location: String,
+    /// What was searched, at least one.
+    pub log_sources: Vec<String>,
+    /// What was left out, in words; required for `NotObserved`.
+    pub not_examined: Option<String>,
+    /// Why nothing can be said; required for `Inconclusive`, and for it alone.
+    pub inconclusive_because: Option<String>,
+}
+
+impl FindingFields {
+    /// The fields trimmed, each log source once as first spelled. Refuses a blank one, one
+    /// that the outcome requires and lacks, a reason with an outcome that needs none, and
+    /// words that a finding's text keeps for what GECKO says itself.
+    fn checked(self) -> Result<FindingFields, DetectError> {
+        let own_words = |field: &str, value: &str| match own_sentence(value) {
+            Some(own) => Err(DetectError::invalid(
+                field,
+                format!("{field} holds '{own}', which only GECKO writes in a finding's text"),
+            )),
+            None => Ok(()),
+        };
+        let required = |field: &str, value: &str| {
+            non_blank(field, value)?;
+            Ok::<_, DetectError>(value.trim().to_string())
+        };
+        let words = |field: &str, value: &str| {
+            non_blank(field, &quoted(value))?;
+            own_words(field, value)?;
+            required(field, value)
+        };
+        let optional = |field: &str, value: Option<String>| {
+            value.map(|value| words(field, &value)).transpose()
+        };
+        let platform = required("platform", &self.platform)?;
+        let from = required("from", &self.from)?;
+        let to = required("to", &self.to)?;
+        let location = words("location", &self.location)?;
+        let mut log_sources: Vec<String> = Vec::new();
+        for source in &self.log_sources {
+            let source = words("log_sources", source)?;
+            let key = source.to_lowercase();
+            if !log_sources.iter().any(|s| s.to_lowercase() == key) {
+                log_sources.push(source);
+            }
+        }
+        if log_sources.is_empty() {
+            return Err(DetectError::invalid(
+                "log_sources",
+                "log_sources is empty; name at least one log source that was searched",
+            ));
+        }
+        // The text joins them, and two harmless ones can spell an opening together.
+        own_words("log_sources", &log_sources.join(", "))?;
+        let not_examined = optional("not_examined", self.not_examined)?;
+        let inconclusive_because = optional("inconclusive_because", self.inconclusive_because)?;
+        if self.outcome == FindingOutcome::NotObserved && not_examined.is_none() {
+            return Err(DetectError::invalid(
+                "not_examined",
+                "a finding that is not-observed says what was left out, in not_examined",
+            ));
+        }
+        let unclear = self.outcome == FindingOutcome::Inconclusive;
+        if unclear != inconclusive_because.is_some() {
+            return Err(DetectError::invalid(
+                "inconclusive_because",
+                "inconclusive_because says why nothing can be said: a finding that is \
+                 inconclusive needs it, and no other takes it",
+            ));
+        }
+        Ok(FindingFields {
+            platform,
+            outcome: self.outcome,
+            from,
+            to,
+            location,
+            log_sources,
+            not_examined,
+            inconclusive_because,
+        })
+    }
+}
+
+/// How a belief came about, as its writer gives it.
+#[derive(Debug, Clone)]
+pub struct Derived {
+    /// Only a human's run may name it.
+    pub method: Option<Method>,
+    pub confidence: f64,
+    /// The beliefs or episodes it is derived from.
+    pub evidence: Vec<MemId>,
+}
+
+impl Derived {
+    fn check(&self, op: &str) -> Result<(), DetectError> {
+        checked_confidence(self.confidence, self.method)?;
+        checked_evidence(&self.evidence, op)
+    }
+}
+
+/// What a search for one procedure found.
+#[derive(Debug, Clone)]
+pub struct RecordFindingRequest {
+    pub(crate) procedure_id: String,
+    /// The hunt that made the search.
+    pub(crate) hunt_id: Option<String>,
+    pub(crate) fields: FindingFields,
+    pub(crate) derived: Derived,
+    /// Who may see the finding.
+    pub(crate) visibility: Audience,
+}
+
+impl RecordFindingRequest {
+    /// A finding, refused on a blank id, fields that do not go together, a confidence the
+    /// method cannot carry, or a blank or repeated evidence id.
+    pub fn new(
+        procedure_id: String,
+        hunt_id: Option<String>,
+        fields: FindingFields,
+        derived: Derived,
+        visibility: Audience,
+    ) -> Result<RecordFindingRequest, DetectError> {
+        non_blank("procedure_id", &procedure_id)?;
+        if let Some(id) = &hunt_id {
+            non_blank("hunt_id", id)?;
+        }
+        derived.check("record_finding")?;
+        Ok(RecordFindingRequest {
+            procedure_id,
+            hunt_id,
+            fields: fields.checked()?,
+            derived,
+            visibility,
+        })
+    }
+}
+
+/// A revision of a current finding: the same procedure and search, with what it says given
+/// again.
+#[derive(Debug, Clone)]
+pub struct ReviseFindingRequest {
+    pub(crate) belief_id: String,
+    /// The hunt the revised finding names; `None` keeps the one it has, if any.
+    pub(crate) hunt_id: Option<String>,
+    pub(crate) fields: FindingFields,
+    pub(crate) derived: Derived,
+    /// Who may see the revised finding; `None` keeps the replaced finding's visibility.
+    pub(crate) visibility: Option<Audience>,
+    /// Why the finding is revised, recorded on the ending.
+    pub(crate) reason: String,
+}
+
+impl ReviseFindingRequest {
+    /// A revision, refused on a blank `reason` and as [`RecordFindingRequest::new`] refuses.
+    pub fn new(
+        belief_id: String,
+        hunt_id: Option<String>,
+        fields: FindingFields,
+        derived: Derived,
+        visibility: Option<Audience>,
+        reason: String,
+    ) -> Result<ReviseFindingRequest, DetectError> {
+        non_blank("belief_id", &belief_id)?;
+        if let Some(id) = &hunt_id {
+            non_blank("hunt_id", id)?;
+        }
+        non_blank("reason", &reason)?;
+        derived.check("revise_finding")?;
+        Ok(ReviseFindingRequest {
+            belief_id,
+            hunt_id,
+            fields: fields.checked()?,
+            derived,
             visibility,
             reason,
         })
@@ -612,6 +840,40 @@ impl ProceduresRequest {
             non_blank("technique", id)?;
         }
         Ok(ProceduresRequest { technique })
+    }
+}
+
+/// Which findings to read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FindingsBy {
+    /// Those on the procedure of this concept id.
+    Procedure(String),
+    /// Those that carry this ATT&CK id.
+    Technique(String),
+    /// Those of the hunt of this concept id.
+    Hunt(String),
+}
+
+impl FindingsBy {
+    /// The one filter that is given. Refuses none, several and a blank one.
+    pub fn one_of(
+        procedure: Option<String>,
+        technique: Option<String>,
+        hunt: Option<String>,
+    ) -> Result<FindingsBy, DetectError> {
+        let (field, id, by): (_, _, fn(String) -> FindingsBy) = match (procedure, technique, hunt) {
+            (Some(id), None, None) => ("procedure", id, FindingsBy::Procedure),
+            (None, Some(id), None) => ("technique", id, FindingsBy::Technique),
+            (None, None, Some(id)) => ("hunt", id, FindingsBy::Hunt),
+            _ => {
+                return Err(DetectError::invalid(
+                    "procedure",
+                    "findings are read by exactly one of procedure, technique and hunt",
+                ));
+            }
+        };
+        non_blank(field, &id)?;
+        Ok(by(id))
     }
 }
 

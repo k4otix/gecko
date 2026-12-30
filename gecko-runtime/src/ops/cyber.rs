@@ -5,12 +5,13 @@
 use chrono::{DateTime, Utc};
 use cyber_gecko::detect::{
     self, Blinded, CatalogFilter, CatalogKey, CatalogRequest, ClaimReply, ClaimRequest,
-    CoverageGaps, DetectError, DetectionBasis, DetectionDetail, DetectionVerdict, DispositionReply,
-    DispositionRequest, GraphEdge, GraphNode, Matrix, MatrixRequest, NavigatorLayer,
-    NeighborhoodBasis, NeighborhoodRequest, Precision, PrecisionRequest, PrecisionWindow,
-    Procedures, ProceduresRequest, PromoteClaimReply, PromoteClaimRequest, ReviseDispositionReply,
-    ReviseDispositionRequest, RuleSummary, Sensors, SourceRecommendation, StixRow, TelemetryMap,
-    TelemetryMapRequest, Truncation,
+    CoverageGaps, Derived, DetectError, DetectionBasis, DetectionDetail, DetectionVerdict,
+    DispositionReply, DispositionRequest, FindingFields, Findings, FindingsBy, GraphEdge,
+    GraphNode, Matrix, MatrixRequest, NavigatorLayer, NeighborhoodBasis, NeighborhoodRequest,
+    Precision, PrecisionRequest, PrecisionWindow, Procedures, ProceduresRequest, PromoteClaimReply,
+    PromoteClaimRequest, RecordFindingReply, RecordFindingRequest, ReviseDispositionReply,
+    ReviseDispositionRequest, ReviseFindingReply, ReviseFindingRequest, RuleSummary, Sensors,
+    SourceRecommendation, StixRow, TelemetryMap, TelemetryMapRequest, Truncation,
 };
 use gecko_extension_api::ledger::{Audience, Method};
 use gecko_extension_api::{ActorId, BitemporalPoint, ProvenanceSource};
@@ -54,6 +55,70 @@ pub struct ClaimOutcome {
     pub run_id: String,
     #[serde(flatten)]
     pub reply: ClaimReply,
+}
+
+/// The arguments of [`MemSession::record_finding`].
+#[derive(Debug, Clone)]
+pub struct RecordFindingOpts {
+    /// The concept id of the procedure that was searched for.
+    pub procedure_id: String,
+    /// The concept id of the hunt that made the search; required unless the behavior was
+    /// observed.
+    pub hunt_id: Option<String>,
+    pub fields: FindingFields,
+    /// As in [`BeliefDraft`](crate::BeliefDraft).
+    pub method: Option<Method>,
+    /// In `[0.0, 1.0]`, below 1.0 for a probabilistic method.
+    pub confidence: f64,
+    /// Ids of the beliefs or episodes the finding is derived from.
+    pub evidence: Vec<String>,
+    /// Who may see the finding.
+    pub visibility: Audience,
+    pub source: ProvenanceSource,
+}
+
+/// A committed finding, stamped with the session's run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RecordFindingOutcome {
+    pub database: String,
+    pub actor: String,
+    pub run_id: String,
+    #[serde(flatten)]
+    pub reply: RecordFindingReply,
+}
+
+/// The arguments of [`MemSession::revise_finding`].
+#[derive(Debug, Clone)]
+pub struct ReviseFindingOpts {
+    /// The current finding to revise.
+    pub belief_id: String,
+    /// The hunt the revised finding names, which a finding without one gains. `None` keeps
+    /// the one it has.
+    pub hunt_id: Option<String>,
+    pub fields: FindingFields,
+    /// As in [`BeliefDraft`](crate::BeliefDraft).
+    pub method: Option<Method>,
+    /// In `[0.0, 1.0]`, below 1.0 for a probabilistic method.
+    pub confidence: f64,
+    /// Ids of the beliefs or episodes the revised finding is derived from.
+    pub evidence: Vec<String>,
+    /// Who may see the revised finding; `None` keeps the replaced finding's visibility.
+    pub visibility: Option<Audience>,
+    /// Why the finding is revised; required and non-blank.
+    pub reason: String,
+    pub source: ProvenanceSource,
+}
+
+/// A committed revision of a finding, stamped with the session's run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ReviseFindingOutcome {
+    pub database: String,
+    pub actor: String,
+    pub run_id: String,
+    #[serde(flatten)]
+    pub reply: ReviseFindingReply,
 }
 
 /// The arguments of [`MemSession::disposition`].
@@ -167,6 +232,90 @@ impl MemSession {
             let reply = result.map_err(|e| db.detect_error(e, doing))?;
             let (database, actor, run_id) = self.stamp();
             Ok(ClaimOutcome {
+                database,
+                actor,
+                run_id,
+                reply,
+            })
+        })
+        .await
+    }
+
+    /// Records what a search for one procedure found, or did not find, on one platform in a
+    /// stated scope, as a belief committed with its finding edges in this session's run.
+    /// Evidence this session recalled links the finding to that recall.
+    pub async fn record_finding(
+        &self,
+        opts: RecordFindingOpts,
+    ) -> Result<RecordFindingOutcome, RuntimeError> {
+        self.logged("record_finding", self.run_id(), async {
+            let doing = "recording a finding";
+            let db = self.database();
+            require_cyber(&db.inner.extensions()?)?;
+            let derived = Derived {
+                method: opts.method,
+                confidence: opts.confidence,
+                evidence: mem_ids(opts.evidence),
+            };
+            let req = RecordFindingRequest::new(
+                opts.procedure_id,
+                opts.hunt_id,
+                opts.fields,
+                derived,
+                opts.visibility,
+            )
+            .map_err(|e| db.detect_error(e, doing))?;
+            let (store, edges) = self.cyber_writer(doing).await?;
+            let ctx = self.context(opts.source);
+            let result = detect::record_finding(store.as_ref(), edges.as_ref(), &ctx, req).await;
+            let reply = result.map_err(|e| db.detect_error(e, doing))?;
+            let (database, actor, run_id) = self.stamp();
+            Ok(RecordFindingOutcome {
+                database,
+                actor,
+                run_id,
+                reply,
+            })
+        })
+        .await
+    }
+
+    /// Revises a current finding the session's actor may see: ends it as a correction, with a
+    /// successor on the same procedure that keeps the ATT&CK ids and the definition the
+    /// finding was made with, and rests on each of its assumptions that the actor may see. A
+    /// finding on a retired procedure, or with an ending in force, also one still to come, is
+    /// refused on `belief_id`.
+    pub async fn revise_finding(
+        &self,
+        opts: ReviseFindingOpts,
+    ) -> Result<ReviseFindingOutcome, RuntimeError> {
+        self.logged("revise_finding", self.run_id(), async {
+            let doing = "revising a finding";
+            let db = self.database();
+            require_cyber(&db.inner.extensions()?)?;
+            let derived = Derived {
+                method: opts.method,
+                confidence: opts.confidence,
+                evidence: mem_ids(opts.evidence),
+            };
+            let req = ReviseFindingRequest::new(
+                opts.belief_id,
+                opts.hunt_id,
+                opts.fields,
+                derived,
+                opts.visibility,
+                opts.reason,
+            )
+            .map_err(|e| db.detect_error(e, doing))?;
+            let (store, edges) = self.cyber_writer(doing).await?;
+            let ctx = self.context(opts.source);
+            let result = detect::revise_finding(store.as_ref(), edges.as_ref(), &ctx, req).await;
+            let reply = result.map_err(|e| {
+                db.detect_error(e, doing)
+                    .with_field_renamed("id", "belief_id")
+            })?;
+            let (database, actor, run_id) = self.stamp();
+            Ok(ReviseFindingOutcome {
                 database,
                 actor,
                 run_id,
@@ -380,6 +529,37 @@ pub struct ProceduresOutcome {
     pub known_at: Option<DateTime<Utc>>,
     #[serde(flatten)]
     pub procedures: Procedures,
+}
+
+/// The arguments of [`Database::cyber_findings`], with exactly one of `procedure`,
+/// `technique` and `hunt`.
+#[derive(Debug, Clone, Default)]
+pub struct FindingsOpts {
+    /// A procedure's concept id.
+    pub procedure: Option<String>,
+    /// An ATT&CK id, live or retired.
+    pub technique: Option<String>,
+    /// A hunt's concept id.
+    pub hunt: Option<String>,
+    /// Reads the findings holding at this world time.
+    pub as_of: Option<DateTime<Utc>>,
+    /// Reads them as recorded at this time; alone, also the world time.
+    pub known_at: Option<DateTime<Utc>>,
+}
+
+/// The findings of one procedure, technique or hunt that the actor sees at the point.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct FindingsOutcome {
+    pub database: String,
+    /// The actor the read ran as.
+    pub actor: String,
+    /// The world time asked for, if any.
+    pub as_of: Option<DateTime<Utc>>,
+    /// The recorded time asked for, if any.
+    pub known_at: Option<DateTime<Utc>>,
+    #[serde(flatten)]
+    pub findings: Findings,
 }
 
 /// The ATT&CK matrix of one database, as the actor sees it at the requested point.
@@ -740,6 +920,32 @@ impl Database {
             as_of: opts.as_of,
             known_at: opts.known_at,
             procedures,
+        })
+    }
+
+    /// The findings of one procedure, technique or hunt that this database's actor sees at the
+    /// point, and the procedures that lack one. A technique's findings are those made on it,
+    /// whatever its procedures list now; the documents are as currently synced.
+    pub async fn cyber_findings(
+        &self,
+        opts: FindingsOpts,
+    ) -> Result<FindingsOutcome, RuntimeError> {
+        let doing = "reading findings";
+        require_cyber(&self.inner.extensions()?)?;
+        let by = FindingsBy::one_of(opts.procedure, opts.technique, opts.hunt)
+            .map_err(|e| self.detect_error(e, doing))?;
+        let point = BitemporalPoint::resolve(opts.as_of, opts.known_at, Utc::now());
+        let actor = ActorId::new(self.actor.as_str());
+        let reader = self.snapshot(doing).await?;
+        let findings = detect::findings(&reader, &actor, &point, by)
+            .await
+            .map_err(|e| self.detect_read_error(e, doing))?;
+        Ok(FindingsOutcome {
+            database: self.name.clone(),
+            actor: self.actor.to_string(),
+            as_of: opts.as_of,
+            known_at: opts.known_at,
+            findings,
         })
     }
 

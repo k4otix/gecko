@@ -7,14 +7,12 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
+use common::cyber::walkthrough;
 use common::{Cleanup, LIVE, conn, end, end_opts, observe, rests_on, rows, shared, tool, unique};
 use gecko_runtime::config::ExtSel;
 use gecko_runtime::{
     ActorClass, Database, ErrorCode, GeckoConfig, GeckoRuntime, MemSession, RuntimeError, Surface,
 };
-
-#[path = "../../gecko-bin/tests/common/walkthrough.rs"]
-mod walkthrough;
 
 fn config(enabled: &[&str]) -> GeckoConfig {
     GeckoConfig {

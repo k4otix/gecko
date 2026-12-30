@@ -45,6 +45,7 @@ use common::TestDb;
 const MEM_PLAYBOOK: &str = "playbooks/rig_mem";
 const CYBER_PLAYBOOK: &str = "playbooks/rig_cyber";
 const PROCEDURE: &str = "procedures/rig_way";
+const HUNT: &str = "hunts/rig_hunt";
 
 /// The episode `rig_mem` observes. Recall returns beliefs only, so it never
 /// surfaces this.
@@ -216,7 +217,7 @@ const r = mem.end(b2.id, null, {{ reason: "rig retraction" }});
     )
 }
 
-/// The `rig_cyber` playbook: cyber-gecko's two belief-writing detect imports, and a belief
+/// The `rig_cyber` playbook: cyber-gecko's three belief-writing detect imports, and a belief
 /// that cites the first call, which stores the host's observation of it.
 fn cyber_playbook() -> String {
     format!(
@@ -224,7 +225,7 @@ fn cyber_playbook() -> String {
 type: playbook
 title: Rig cyber
 engine: quickjs
-scopes: [cyber-gecko:claim, cyber-gecko:disposition, mem:observations, mem:assert]
+scopes: [cyber-gecko:claim, cyber-gecko:disposition, cyber-gecko:record_finding, mem:observations, mem:assert]
 ---
 
 # Rig cyber
@@ -232,12 +233,14 @@ scopes: [cyber-gecko:claim, cyber-gecko:disposition, mem:observations, mem:asser
 ```javascript
 const c = gecko.callExtension("cyber-gecko", "claim", {{ logic_id: {logic}, technique_id: "T1059", procedure_id: {procedure}, confidence: 0.9 }});
 const d = gecko.callExtension("cyber-gecko", "disposition", {{ logic_id: {logic}, verdict: "true-positive" }});
+const f = gecko.callExtension("cyber-gecko", "record_finding", {{ procedure_id: {procedure}, hunt_id: {hunt}, platform: "Windows", outcome: "not-observed", from: "2026-11-01", to: "2026-11-30", location: "servers", log_sources: ["WinEventLog:Security"], not_examined: "workstations", confidence: 0.8 }});
 const o = mem.assert({cites}, [mem.observations()[0].id]);
-({{ claim: c.belief_id, disposition: d.belief_id, cites: o.id }})
+({{ claim: c.belief_id, disposition: d.belief_id, finding: f.belief_id, cites: o.id }})
 ```
 "#,
         logic = js(CYBER_PLAYBOOK),
         procedure = js(PROCEDURE),
+        hunt = js(HUNT),
         cites = js(T_C),
     )
 }
@@ -253,9 +256,19 @@ visible_in: [WinEventLog:Security]
 A way to run a script.
 ";
 
+/// The hunt `rig_cyber` records a finding of.
+const HUNT_FILE: &str = "---
+type: threat-hunt
+title: Rig hunt
+hypothesis: Someone runs scripts
+procedures: [procedures/rig_way]
+---
+Where to look.
+";
+
 /// The rig's working directory: the config, cache, OKF bundle and STIX bundle the
 /// binary is driven with, a copy of the OKF bundle without `rig_cyber`, and a bundle of one
-/// procedure, which only a database that holds ATT&CK takes.
+/// procedure and its hunt, which only a database that holds ATT&CK takes.
 struct Rig {
     _tmp: tempfile::TempDir,
     config: PathBuf,
@@ -304,11 +317,10 @@ impl Rig {
             serde_json::json!({ "name": "rig-procedures" }).to_string(),
         )
         .expect("write bundle.json");
-        std::fs::write(
-            procedures_dir.join(format!("{PROCEDURE}.md")),
-            PROCEDURE_FILE,
-        )
-        .expect("write rig_way");
+        std::fs::create_dir_all(procedures_dir.join("hunts")).expect("hunts dir");
+        for (id, text) in [(PROCEDURE, PROCEDURE_FILE), (HUNT, HUNT_FILE)] {
+            std::fs::write(procedures_dir.join(format!("{id}.md")), text).expect("write a file");
+        }
 
         let stix = root.join("stix.json");
         std::fs::write(&stix, STIX_BUNDLE).expect("write stix.json");
@@ -773,7 +785,7 @@ async fn the_ledger_is_the_sole_belief_tier_writer() {
     // Step 6: cyber-gecko's belief-edge writes.
     let out = run_playbook(&rig, &rig_prod, CYBER_PLAYBOOK).await;
     assert!(
-        out["claim"].is_string() && out["disposition"].is_string(),
+        out["claim"].is_string() && out["disposition"].is_string() && out["finding"].is_string(),
         "step 6: unexpected output {out}"
     );
     let after = fingerprint(&rig_prod).await;
@@ -828,6 +840,50 @@ async fn the_ledger_is_the_sole_belief_tier_writer() {
         )
         .await
         .expect("ref disposition");
+    let text = |name: &str, value: &str| (name.to_string(), GraphValue::from(value));
+    let at = |time: &str| GraphValue::Datetime(time.parse().expect("a time"));
+    let edge = |relation: &str, players, attrs| BeliefEdge {
+        relation: relation.into(),
+        players,
+        attrs,
+    };
+    cyber_edges
+        .assert_with_edges(
+            &cyber_ctx,
+            guest_draft("the rig's finding", Some(0.8), &[]),
+            &[
+                edge(
+                    "procedure-finding",
+                    vec![text("examined-procedure", PROCEDURE)],
+                    vec![
+                        text("finding-outcome", "not-observed"),
+                        text("platform", "Windows"),
+                        ("searched-from".into(), at("2026-11-01T00:00:00Z")),
+                        ("searched-to".into(), at("2026-11-30T23:59:59.999Z")),
+                        text("searched-location", "servers"),
+                        text("not-examined", "workstations"),
+                        text("sensor-check", "no-sensor-file"),
+                        text("procedure-hash", "sha256:way"),
+                    ],
+                ),
+                edge(
+                    "finding-source",
+                    vec![],
+                    vec![
+                        text("log-source-name", "WinEventLog:Security"),
+                        text("log-source-key", "wineventlog:security"),
+                    ],
+                ),
+                edge(
+                    "finding-technique",
+                    vec![],
+                    vec![text("finding-attack-id", "T1059")],
+                ),
+                edge("finding-hunt", vec![text("searching-hunt", HUNT)], vec![]),
+            ],
+        )
+        .await
+        .expect("ref finding");
     let call = cyber_ctx.push_observation(ObservationDraft {
         extension: "cyber-gecko".into(),
         function: "claim".into(),

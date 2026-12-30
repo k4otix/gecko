@@ -7,13 +7,11 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "cyber")]
+use common::cyber::walkthrough;
 use common::*;
 use gecko_runtime::config::ExtSel;
 use gecko_runtime::{Database, EndOpts, GeckoConfig, GeckoRuntime, Method, RecallOpts, Surface};
-
-#[cfg(feature = "cyber")]
-#[path = "../../gecko-bin/tests/common/walkthrough.rs"]
-mod walkthrough;
 
 /// A runtime with semantic recall and the check `passes`, run in `cwd`.
 fn checking(cwd: &Path) -> GeckoRuntime {

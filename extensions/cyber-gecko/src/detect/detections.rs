@@ -54,7 +54,7 @@ const TECHNIQUE_FETCH: &str = "\"technique_concept_id\": $t.concept-id, \
      \"revoked\": $t.revoked, \"deprecated\": $t.deprecated, \"retired_at\": $t.retired-at";
 
 /// The fetch entries of belief `$b`'s method, owners, visibility and runs.
-const BELIEF_FETCH: &str = "\"method\": $b.method, \
+pub(super) const BELIEF_FETCH: &str = "\"method\": $b.method, \
      \"owners\": [ match $ow isa ownership, links (owned: $b, owner: $owa); \
                    $owa has agent-id $owid; fetch { \"a\": $owid }; ], \
      \"vis\": [ match $ov isa ownership, links (owned: $b), has visibility $ovv; \
@@ -63,7 +63,7 @@ const BELIEF_FETCH: &str = "\"method\": $b.method, \
                  has run-id $srid; fetch { \"r\": $srid }; ]";
 
 /// The fetch entry of belief `$b`'s endings in force at `point`.
-fn endings_fetch(point: &BitemporalPoint) -> String {
+pub(super) fn endings_fetch(point: &BitemporalPoint) -> String {
     format!(
         "\"endings\": [ match $e isa ending, links (ended: $b); {} \
                        fetch {{ \"edge_id\": $e.edge-id, \"at\": $e.created-at, \
@@ -75,14 +75,14 @@ fn endings_fetch(point: &BitemporalPoint) -> String {
 }
 
 /// A read's `given` declarations and values: the point's, the actor's, then extras.
-struct Params {
+pub(super) struct Params {
     decls: String,
     names: Vec<String>,
     values: Vec<GraphValue>,
 }
 
 impl Params {
-    fn new(point: &BitemporalPoint, actor: &ActorId) -> Params {
+    pub(super) fn new(point: &BitemporalPoint, actor: &ActorId) -> Params {
         let (names, values) = point.params();
         let mut p = Params {
             decls: point.given_decls().to_string(),
@@ -93,13 +93,17 @@ impl Params {
         p
     }
 
-    fn push(&mut self, name: &str, ty: &str, value: GraphValue) {
+    pub(super) fn push(&mut self, name: &str, ty: &str, value: GraphValue) {
         self.decls.push_str(&format!(", ${name}: {ty}"));
         self.names.push(name.to_string());
         self.values.push(value);
     }
 
-    async fn read(&self, graph: &dyn GraphReader, body: &str) -> Result<Vec<Value>, DetectError> {
+    pub(super) async fn read(
+        &self,
+        graph: &dyn GraphReader,
+        body: &str,
+    ) -> Result<Vec<Value>, DetectError> {
         Ok(graph
             .read(
                 &format!("given {}; {body}", self.decls),
@@ -764,7 +768,7 @@ fn ending_in_force(row: &Value) -> Result<Option<&Value>, DetectError> {
 }
 
 /// The ending of a belief that holds, which must have an effective time.
-fn scheduled_ending(row: &Value) -> Result<Option<ScheduledEnding>, DetectError> {
+pub(super) fn scheduled_ending(row: &Value) -> Result<Option<ScheduledEnding>, DetectError> {
     ending_in_force(row)?
         .map(|ending| {
             Ok(ScheduledEnding {
@@ -828,7 +832,7 @@ pub(super) fn technique(row: &Value) -> Result<TechniqueRef, DetectError> {
     })
 }
 
-fn opt_f64(row: &Value, name: &str) -> Result<Option<f64>, DetectError> {
+pub(super) fn opt_f64(row: &Value, name: &str) -> Result<Option<f64>, DetectError> {
     match row.get(name) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v.as_f64().map(Some).ok_or_else(|| {
@@ -850,7 +854,7 @@ fn sub_strings(row: &Value, key: &str, inner: &str) -> Result<Vec<String>, Detec
     list(row, key)?.iter().map(|d| field(d, inner)).collect()
 }
 
-fn owners(row: &Value) -> Result<Vec<String>, DetectError> {
+pub(super) fn owners(row: &Value) -> Result<Vec<String>, DetectError> {
     let mut owners = sub_strings(row, "owners", "a")?;
     owners.sort();
     owners.dedup();
@@ -862,7 +866,7 @@ fn run_id(row: &Value) -> Result<Option<String>, DetectError> {
 }
 
 /// A belief's visibility, from its one ownership.
-fn visibility(row: &Value) -> Result<Audience, DetectError> {
+pub(super) fn visibility(row: &Value) -> Result<Audience, DetectError> {
     match sub_strings(row, "vis", "v")?.as_slice() {
         [v] => Audience::from_str(v)
             .ok_or_else(|| DetectError::Malformed(format!("an unknown visibility `{v}`: {row}"))),
@@ -889,7 +893,7 @@ pub(super) fn parse_dt(row: &Value, name: &str) -> Result<Option<DateTime>, Dete
     }
 }
 
-fn required_dt(row: &Value, name: &str) -> Result<DateTime, DetectError> {
+pub(super) fn required_dt(row: &Value, name: &str) -> Result<DateTime, DetectError> {
     parse_dt(row, name)?
         .ok_or_else(|| DetectError::Malformed(format!("a row has no datetime `{name}`: {row}")))
 }

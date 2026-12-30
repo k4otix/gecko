@@ -6,7 +6,7 @@ use gecko_extension_api::ledger::{Audience, Method, Tier, UnderminedList};
 use gecko_extension_api::{ClaimsBasis, DateTime};
 use serde::{Deserialize, Serialize};
 
-use super::{CatalogKey, DetectionVerdict, StixKind};
+use super::{CatalogKey, DetectionVerdict, FindingOutcome, StixKind};
 
 /// A committed detection claim.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -30,6 +30,80 @@ pub struct ClaimProcedure {
     pub retired: bool,
     /// Whether its definition changed since the claim named it.
     pub definition_changed: bool,
+}
+
+/// How far the sensor file bears out that a clean search had the data it needed, matching the
+/// schema's `sensor-check @values(...)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum SensorCheck {
+    /// A live sensor on the platform collects a searched log source that can show the
+    /// procedure.
+    Collected,
+    /// No sensor file was synced.
+    NoSensorFile,
+    /// The sensor file does not declare the platform.
+    PlatformNotDeclared,
+    /// A live sensor on the platform declares data components, which may stand for a log
+    /// source under another name.
+    ComponentsDeclared,
+}
+
+impl SensorCheck {
+    /// Every result, in the schema's order.
+    pub const ALL: [SensorCheck; 4] = [
+        SensorCheck::Collected,
+        SensorCheck::NoSensorFile,
+        SensorCheck::PlatformNotDeclared,
+        SensorCheck::ComponentsDeclared,
+    ];
+
+    /// The result's schema value.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SensorCheck::Collected => "collected",
+            SensorCheck::NoSensorFile => "no-sensor-file",
+            SensorCheck::PlatformNotDeclared => "platform-not-declared",
+            SensorCheck::ComponentsDeclared => "components-declared",
+        }
+    }
+
+    /// The result whose schema value is `raw`.
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(raw: &str) -> Option<SensorCheck> {
+        Self::ALL.into_iter().find(|c| c.as_str() == raw)
+    }
+}
+
+/// A committed finding.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RecordFindingReply {
+    pub belief_id: String,
+    /// The finding's text, which GECKO writes from its fields and what they leave out.
+    pub text: String,
+    /// Null unless the outcome is `not-observed`, the only one that is checked.
+    pub sensor_check: Option<SensorCheck>,
+}
+
+/// A revised finding: the successor belief and the finding it replaced.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ReviseFindingReply {
+    /// The successor belief.
+    pub belief_id: String,
+    /// The replaced finding.
+    pub replaced: String,
+    /// The ending that replaced it.
+    pub edge_id: String,
+    /// The successor's text, which GECKO writes from its fields and what they leave out.
+    pub text: String,
+    /// Null unless the outcome is `not-observed`, the only one that is checked.
+    pub sensor_check: Option<SensorCheck>,
+    /// The beliefs that rested on the finding and not on its successor.
+    #[serde(flatten)]
+    pub undermined: UnderminedList,
 }
 
 /// A revised detection claim: the successor belief and the claim it replaced.
@@ -784,8 +858,8 @@ pub struct ProcedureRow {
     pub title: Option<String>,
     /// Its lifecycle status as its file writes it; absent means stable.
     pub status: Option<String>,
-    /// Whether its file is gone from its bundle. It is then listed only while a claim on it
-    /// holds, without a title, a status, techniques, platforms or log sources.
+    /// Whether its file is gone from its bundle. It is then listed only while a claim or a
+    /// finding on it holds, without a title, a status, techniques, platforms or log sources.
     pub retired: bool,
     /// Every technique it is a way to perform, by concept id.
     pub techniques: Vec<TechniqueRef>,
@@ -795,6 +869,9 @@ pub struct ProcedureRow {
     /// The visible claims holding at the point that name it, strongest first. A rule with two
     /// claims is there twice.
     pub claims: Vec<ProcedureClaim>,
+    /// Of the visible findings on it holding at the point, the one with the latest period for
+    /// each platform and outcome, sorted by platform and then as the outcomes are listed.
+    pub latest_findings: Vec<Finding>,
 }
 
 /// A detection claim on a procedure.
@@ -852,6 +929,121 @@ pub struct ScheduledEnding {
     pub edge_id: String,
     /// Until when the belief holds.
     pub effective_at: DateTime,
+}
+
+/// The hunt that made a finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct FindingHunt {
+    pub concept_id: String,
+    /// Null when the hunt is retired.
+    pub title: Option<String>,
+    /// Whether its file is gone from its bundle.
+    pub retired: bool,
+}
+
+/// A finding holding at the point: what a search for one procedure found, in the scope it
+/// states.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Finding {
+    pub belief_id: String,
+    /// Written by GECKO from the fields, with what they leave out.
+    pub text: String,
+    /// The procedure looked for, as it is now.
+    pub procedure: ClaimProcedure,
+    /// The ATT&CK ids of the procedure's techniques when the finding was made, sorted.
+    pub techniques: Vec<String>,
+    pub platform: String,
+    pub outcome: FindingOutcome,
+    /// Null for a sighting that no hunt made.
+    pub hunt: Option<FindingHunt>,
+    /// The period searched, in UTC.
+    pub from: DateTime,
+    pub to: DateTime,
+    /// The calendar days in UTC from the end of the period to the time asked about, 0 at the
+    /// least: a period that ended yesterday is 1 day old all of today.
+    pub age_days: i64,
+    pub location: String,
+    /// The log sources searched, sorted.
+    pub log_sources: Vec<String>,
+    pub not_examined: Option<String>,
+    /// Null unless the outcome is `inconclusive`.
+    pub inconclusive_because: Option<String>,
+    /// Null unless the outcome is `not-observed`, the only one that is checked.
+    pub sensor_check: Option<SensorCheck>,
+    #[serde(with = "gecko_extension_api::kebab")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "gecko_extension_api::kebab::KebabTier")
+    )]
+    pub entrenchment: Tier,
+    pub confidence: Option<f64>,
+    #[serde(with = "gecko_extension_api::kebab")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "gecko_extension_api::kebab::KebabAudience")
+    )]
+    pub visibility: Audience,
+    /// Its owners' agent ids, sorted.
+    pub owners: Vec<String>,
+    /// How it came about.
+    #[serde(with = "gecko_extension_api::kebab")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "gecko_extension_api::kebab::KebabMethod")
+    )]
+    pub method: Method,
+    /// Its ending in force at the point, which takes effect later; `None` when it has none.
+    pub ending: Option<ScheduledEnding>,
+}
+
+/// The hunt whose findings were asked for, as it is now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct HuntShown {
+    pub concept_id: String,
+    pub title: Option<String>,
+    pub hypothesis: Option<String>,
+    /// Whether its file is gone from its bundle; it then has no title and no hypothesis.
+    pub retired: bool,
+}
+
+/// A procedure with no finding in the reply, on the platforms named.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WithoutFindings {
+    pub concept_id: String,
+    pub title: Option<String>,
+    /// Its lifecycle status as its file writes it; absent means stable.
+    pub status: Option<String>,
+    /// The platforms it lists that no finding in the reply is on, sorted.
+    pub platforms: Vec<String>,
+}
+
+/// What each part of a list of findings was read at: the findings move in time, while the
+/// documents and ATT&CK are always as currently synced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct FindingsBasis {
+    pub findings: ClaimsBasis,
+    pub documents: ReferenceBasis,
+    pub attack: ReferenceBasis,
+}
+
+/// The findings of one procedure, technique or hunt.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Findings {
+    pub basis: FindingsBasis,
+    /// Null unless the findings are of one hunt.
+    pub hunt: Option<HuntShown>,
+    /// By procedure, and the latest period first in each.
+    pub findings: Vec<Finding>,
+    /// The procedures that the technique or the hunt has now and that lack a finding here: of
+    /// a technique, those with none; of a hunt, those with a platform the hunt has none on.
+    /// Null when the findings are of one procedure.
+    pub without_findings: Option<Vec<WithoutFindings>>,
 }
 
 /// A claim holding at the point.

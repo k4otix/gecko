@@ -63,8 +63,10 @@ pub use cyber_gecko::detect::{
 };
 #[cfg(feature = "cyber")]
 pub use cyber_gecko::detect::{
+    Finding, FindingFields, FindingHunt, FindingOutcome, Findings, FindingsBasis, HuntShown,
     MapPlatform, MapRule, MapStart, MapTechnique, OtherWays, ProcedureClaim, ProcedureRow,
-    Procedures, ProceduresBasis, ReachCounts, TelemetryMap,
+    Procedures, ProceduresBasis, ReachCounts, RecordFindingReply, ReviseFindingReply, SensorCheck,
+    TelemetryMap, WithoutFindings,
 };
 pub use error::{ErrorCode, ErrorEnvelope, RuntimeError};
 pub use gecko_engine::db::router::TlsMode;
@@ -110,11 +112,13 @@ pub use ops::check::{CheckExit, CheckOutcome, CheckReport};
 #[cfg(feature = "cyber")]
 pub use ops::cyber::{
     BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DetectionOpts, DetectionOutcome,
-    DetectionRow, DetectionsOutcome, DispositionOpts, DispositionOutcome, MatrixOpts,
-    MatrixOutcome, NeighborhoodOpts, NeighborhoodOutcome, PrecisionOpts, PrecisionOutcome,
-    ProceduresOpts, ProceduresOutcome, PromoteClaimOpts, PromoteClaimOutcome,
-    ReviseDispositionOpts, ReviseDispositionOutcome, SensorsOutcome, SourceRecommendationOutcome,
-    StixCatalogOpts, StixCatalogOutcome, TelemetryMapOpts, TelemetryMapOutcome,
+    DetectionRow, DetectionsOutcome, DispositionOpts, DispositionOutcome, FindingsOpts,
+    FindingsOutcome, MatrixOpts, MatrixOutcome, NeighborhoodOpts, NeighborhoodOutcome,
+    PrecisionOpts, PrecisionOutcome, ProceduresOpts, ProceduresOutcome, PromoteClaimOpts,
+    PromoteClaimOutcome, RecordFindingOpts, RecordFindingOutcome, ReviseDispositionOpts,
+    ReviseDispositionOutcome, ReviseFindingOpts, ReviseFindingOutcome, SensorsOutcome,
+    SourceRecommendationOutcome, StixCatalogOpts, StixCatalogOutcome, TelemetryMapOpts,
+    TelemetryMapOutcome,
 };
 pub use ops::embeddings::{RebuildOpts, RebuildOutcome};
 pub use ops::knowledge::{

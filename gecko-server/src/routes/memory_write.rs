@@ -536,7 +536,7 @@ mod tests {
             assert!(conflict.contains("LEDGER_CONTENDED"), "{path}: {conflict}");
             writes.push(path);
         }
-        let cyber = if cfg!(feature = "cyber") { 4 } else { 0 };
+        let cyber = if cfg!(feature = "cyber") { 6 } else { 0 };
         assert_eq!(writes.len(), 8 + cyber, "{writes:?}");
     }
 

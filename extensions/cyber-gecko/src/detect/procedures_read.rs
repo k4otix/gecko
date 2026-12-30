@@ -1,5 +1,6 @@
 //! The procedures: every observable way to perform an ATT&CK technique that the
-//! database holds, or those of one technique, each with the detection claims on it.
+//! database holds, or those of one technique, each with the detection claims on it and the latest
+//! findings.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -8,11 +9,13 @@ use serde_json::Value;
 
 use super::claims::point_claims;
 use super::detections::technique;
+use super::findings_read::read_findings;
 use super::matrix::claim_order;
 use super::telemetry::strings;
 use super::{
-    ClaimCell, DetectError, OtherWays, ProcedureClaim, ProcedureRow, Procedures, ProceduresBasis,
-    ProceduresRequest, ReferenceBasis, TechniqueBrief, field, live_replacements, opt_str, read,
+    ClaimCell, DetectError, Finding, OtherWays, ProcedureClaim, ProcedureRow, Procedures,
+    ProceduresBasis, ProceduresRequest, ReferenceBasis, TechniqueBrief, field, live_replacements,
+    opt_str, read,
 };
 use crate::procedures::resolve_techniques;
 
@@ -90,29 +93,82 @@ impl Claims {
     }
 }
 
+/// The findings holding at a point on each procedure, by its concept id, the latest period
+/// first.
+struct Findings(BTreeMap<String, Vec<Finding>>);
+
+impl Findings {
+    /// The findings holding at `point` that `actor` may see.
+    async fn read(
+        graph: &dyn GraphReader,
+        actor: &ActorId,
+        point: &BitemporalPoint,
+    ) -> Result<Findings, DetectError> {
+        let mut on: BTreeMap<String, Vec<Finding>> = BTreeMap::new();
+        for finding in read_findings(graph, actor, point, None).await? {
+            let procedure = finding.procedure.concept_id.clone();
+            on.entry(procedure).or_default().push(finding);
+        }
+        Ok(Findings(on))
+    }
+
+    /// The procedures with a finding made on the ATT&CK id `technique`.
+    fn procedures_on(&self, technique: &str) -> BTreeSet<String> {
+        let carries = |f: &Finding| f.techniques.iter().any(|t| t == technique);
+        let on = self.0.iter().filter(|(_, all)| all.iter().any(carries));
+        on.map(|(procedure, _)| procedure.clone()).collect()
+    }
+
+    /// Takes the first finding on `procedure` for each platform and outcome.
+    fn latest_on(&mut self, procedure: &str) -> Vec<Finding> {
+        let mut latest = BTreeMap::new();
+        for finding in self.0.remove(procedure).unwrap_or_default() {
+            let key = (finding.platform.clone(), finding.outcome);
+            latest.entry(key).or_insert(finding);
+        }
+        latest.into_values().collect()
+    }
+}
+
+/// The concept ids of the techniques that have or had the ATT&CK id `id`, or `None` when
+/// ATT&CK has none.
+pub(super) async fn techniques_of(
+    graph: &dyn GraphReader,
+    id: &str,
+) -> Result<Option<BTreeSet<String>>, DetectError> {
+    let found = resolve_techniques(graph, &BTreeSet::from([id.to_string()])).await?;
+    Ok(found.into_values().next().map(|t| t.concept_ids))
+}
+
+pub(super) fn no_technique(id: &str) -> DetectError {
+    DetectError::NotFound {
+        resource: "technique".into(),
+        id: id.to_string(),
+        message: format!("the database holds no ATT&CK technique '{id}'"),
+    }
+}
+
 /// The stored procedures that `req` selects, by concept id, with the claims on them that
-/// hold at `point` and `actor` may see. A technique selects the procedures whose files list
-/// it and those with a claim on it. A retired procedure is listed only for its claims.
-/// Refuses a technique that ATT&CK does not have, which an empty list would hide.
+/// hold at `point` and `actor` may see, and the latest such findings. A technique selects the
+/// procedures whose files list it and those with a claim on it or a finding made on it. A
+/// retired procedure is listed only for its claims and findings. Refuses a technique that
+/// neither ATT&CK nor such a finding has, which an empty list would hide.
 pub async fn procedures(
     graph: &dyn GraphReader,
     actor: &ActorId,
     point: &BitemporalPoint,
     req: &ProceduresRequest,
 ) -> Result<Procedures, DetectError> {
+    let mut found = Findings::read(graph, actor, point).await?;
     let wanted = match &req.technique {
         None => None,
         Some(id) => {
-            let found = resolve_techniques(graph, &BTreeSet::from([id.clone()])).await?;
-            let technique = found
-                .into_values()
-                .next()
-                .ok_or_else(|| DetectError::NotFound {
-                    resource: "technique".into(),
-                    id: id.clone(),
-                    message: format!("the database holds no ATT&CK technique '{id}'"),
-                })?;
-            Some(technique.concept_ids)
+            let techniques = techniques_of(graph, id).await?;
+            let on = found.procedures_on(id);
+            if techniques.is_none() && on.is_empty() {
+                return Err(no_technique(id));
+            }
+            Some((techniques.unwrap_or_default(), on))
         }
     };
 
@@ -127,16 +183,17 @@ pub async fn procedures(
     } = Claims::read(graph, actor, point).await?;
     for p in &mut procedures {
         p.claims = on.remove(&p.concept_id).unwrap_or_default();
+        p.latest_findings = found.latest_on(&p.concept_id);
     }
-    procedures.retain(|p| !p.retired || !p.claims.is_empty());
-    if let Some(wanted) = &wanted {
+    procedures.retain(|p| !p.retired || !p.claims.is_empty() || !p.latest_findings.is_empty());
+    if let Some((wanted, found_on)) = &wanted {
         let listed = |p: &ProcedureRow| p.techniques.iter().any(|t| wanted.contains(&t.concept_id));
         let claimed = |p: &ProcedureRow| {
             p.claims
                 .iter()
                 .any(|c| wanted.contains(&c.technique.concept_id))
         };
-        procedures.retain(|p| listed(p) || claimed(p));
+        procedures.retain(|p| listed(p) || claimed(p) || found_on.contains(&p.concept_id));
     }
     procedures.sort_by(|a, b| a.concept_id.cmp(&b.concept_id));
 
@@ -158,7 +215,7 @@ pub async fn procedures(
             attack: ReferenceBasis::Current,
         },
         procedures,
-        unspecified_claims: wanted.as_ref().map(|wanted| {
+        unspecified_claims: wanted.as_ref().map(|(wanted, _)| {
             let on_it = unspecified.into_iter().filter(|(t, _)| wanted.contains(t));
             on_it.map(|(_, cell)| cell).collect()
         }),
@@ -191,5 +248,6 @@ fn procedure_row(row: &Value) -> Result<ProcedureRow, DetectError> {
         log_sources: sorted("log_sources")?,
         retired: !row["retired_at"].is_null(),
         claims: vec![],
+        latest_findings: vec![],
     })
 }

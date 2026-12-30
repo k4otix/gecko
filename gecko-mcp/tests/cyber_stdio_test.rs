@@ -514,3 +514,166 @@ async fn an_agent_claims_through_a_procedure() {
     assert_eq!(promoted["undermined"], json!([]), "{promoted}");
     client.cancel().await.expect("client closes");
 }
+
+/// Syncs the sample procedures, and a bundle of one hunt, `look`, over the way with
+/// `schtasks.exe`.
+async fn sync_hunt(db: &gecko_runtime::Database) {
+    db.sync_okf(&repo("extensions/cyber-gecko/sample-procedures"))
+        .await
+        .expect("sync the sample procedures");
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("bundle.json"), r#"{"name":"looks"}"#).expect("write");
+    let hunt = "---\ntype: threat-hunt\ntitle: A look\nhypothesis: Someone persists this way\n\
+                procedures: [procedures/schtasks_create]\n---\nWhere to look.\n";
+    std::fs::write(dir.path().join("look.md"), hunt).expect("write");
+    db.sync_okf(dir.path()).await.expect("sync the hunt");
+}
+
+/// `finding` holds every field of `sent` that a read shows under the same name.
+fn assert_says(finding: &Value, sent: &Value) {
+    for field in [
+        "platform",
+        "outcome",
+        "location",
+        "log_sources",
+        "not_examined",
+        "inconclusive_because",
+        "confidence",
+        "visibility",
+    ] {
+        assert_eq!(finding[field], sent[field], "{field}: {finding}");
+    }
+    assert_eq!(finding["hunt"]["concept_id"], sent["hunt_id"], "{finding}");
+    let day = |date: &Value, time: &str| json!(format!("{}{time}", date.as_str().expect("a date")));
+    assert_eq!(
+        finding["from"],
+        day(&sent["from"], "T00:00:00Z"),
+        "{finding}"
+    );
+    assert_eq!(
+        finding["to"],
+        day(&sent["to"], "T23:59:59.999Z"),
+        "{finding}"
+    );
+}
+
+/// The belief ids of the findings in `list`.
+fn found(list: &Value) -> Vec<&str> {
+    let findings = list["findings"].as_array().expect("findings").iter();
+    findings
+        .map(|f| f["belief_id"].as_str().expect("an id"))
+        .collect()
+}
+
+/// catches: an argument of a finding tool parsed and not passed on, and one that lets an
+/// agent name its method.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_records_a_finding() {
+    let cwd = tempfile::tempdir().expect("tempdir");
+    let rig = Rig::with(Settings {
+        extensions: r#"["cyber"]"#.to_string(),
+        mcp: Some("allow_writes = true".to_string()),
+        tables: format!(
+            "\n[check.search]\ncommand = [\"/bin/sh\", \"-c\", \"echo none\"]\ncwd = {}\n",
+            Value::from(cwd.path().to_str().expect("a utf-8 path"))
+        ),
+        ..Settings::default()
+    });
+    let db = TestDb::new("mcp_cyber_findings");
+    seed(&rig, &db).await;
+    sync_hunt(&rig.runtime().database(db.name.clone())).await;
+    let client = spawn_mcp(&rig, &db.name, &[]).await;
+    let way = "procedures/schtasks_create";
+    let read = async |args: Value| success(&call(&client, "cyber_findings", args).await);
+
+    let searched = success(&call(&client, "check", json!({ "name": "search" })).await);
+    let mut clean = json!({
+        "procedure_id": way, "hunt_id": "look", "platform": "Windows",
+        "outcome": "not-observed", "from": "2026-11-01", "to": "2026-11-30",
+        "location": "servers", "log_sources": ["WinEventLog:Sysmon"],
+        "not_examined": "workstations", "confidence": 0.9,
+        "evidence": [searched["observation"]], "visibility": "team",
+    });
+    let recorded = success(&call(&client, "cyber_record_finding", clean.clone()).await);
+    assert_eq!(recorded["sensor_check"], "collected", "{recorded}");
+    let clean_id = recorded["belief_id"].as_str().expect("an id");
+    for (filter, id) in [
+        ("procedure", way),
+        ("technique", "T1053.005"),
+        ("hunt", "look"),
+    ] {
+        let list = read(json!({ filter: id })).await;
+        assert_eq!(found(&list), [clean_id], "{filter}: {list}");
+        assert_says(&list["findings"][0], &clean);
+        // It cites a call that succeeded.
+        assert_eq!(list["findings"][0]["method"], "external-tool");
+    }
+
+    let mut seen = clean.clone();
+    seen["outcome"] = json!("observed");
+    for field in ["hunt_id", "not_examined", "evidence", "visibility"] {
+        seen.as_object_mut().expect("an object").remove(field);
+    }
+    let sighting = success(&call(&client, "cyber_record_finding", seen).await);
+    let sighting = sighting["belief_id"].as_str().expect("an id");
+    let between = chrono::Utc::now().to_rfc3339();
+    let mut revision = json!({
+        "belief_id": sighting, "hunt_id": "look", "platform": "Windows",
+        "outcome": "inconclusive", "from": "2026-11-02", "to": "2026-11-29",
+        "location": "domain controllers",
+        "log_sources": ["WinEventLog:Security", "WinEventLog:Sysmon"],
+        "not_examined": "laptops", "inconclusive_because": "the log was cut",
+        "confidence": 0.7, "visibility": "team", "reason": "the log was cut on the 3rd",
+    });
+    let revised = success(&call(&client, "cyber_revise_finding", revision.clone()).await);
+    assert_eq!(revised["replaced"], sighting, "{revised}");
+    let revised = revised["belief_id"].as_str().expect("an id");
+    let now = read(json!({ "hunt": "look" })).await;
+    assert_eq!(found(&now), [clean_id, revised], "{now}");
+    assert_says(&now["findings"][1], &revision);
+    assert_eq!(now["findings"][1]["method"], "llm-synthesis", "{now}");
+    let then = read(json!({ "procedure": way, "known_at": between })).await;
+    assert!(found(&then).contains(&sighting), "{then}");
+    let long_ago = read(json!({ "procedure": way, "as_of": "2026-01-01T00:00:00Z" })).await;
+    assert_eq!(found(&long_ago), Vec::<&str>::new(), "{long_ago}");
+
+    revision["belief_id"] = json!(revised);
+    for (tool, args) in [
+        ("cyber_record_finding", &mut clean),
+        ("cyber_revise_finding", &mut revision),
+    ] {
+        args["evidence"] = json!(["mem/bel/absent"]);
+        let refused = common::error_body(&call(&client, tool, args.clone()).await);
+        assert!(
+            refused.to_string().contains("mem/bel/absent"),
+            "{tool}: {refused}"
+        );
+        args["method"] = json!("human-assertion");
+        let refused = common::error_body(&call(&client, tool, args.clone()).await);
+        assert_eq!(
+            refused["error"]["code"], "INVALID_INPUT",
+            "{tool}: {refused}"
+        );
+        assert!(refused.to_string().contains("method"), "{tool}: {refused}");
+    }
+    for args in [&mut clean, &mut revision] {
+        let args = args.as_object_mut().expect("an object");
+        args.remove("method");
+        args.remove("evidence");
+    }
+    revision["reason"] = json!(" ");
+    let refused = call(&client, "cyber_revise_finding", revision).await;
+    let refused = common::error_body(&refused);
+    assert_eq!(refused["error"]["field"], "reason", "{refused}");
+    clean["outcome"] = json!("inconclusive");
+    clean["inconclusive_because"] = json!("the log was cut");
+    let unsure = success(&call(&client, "cyber_record_finding", clean).await);
+    let said = unsure["text"].as_str().expect("a text");
+    assert!(
+        said.contains("Nothing can be said: the log was cut."),
+        "{said}"
+    );
+    let refused = common::error_body(&call(&client, "cyber_findings", json!({})).await);
+    assert_eq!(refused["error"]["field"], "procedure", "{refused}");
+    client.cancel().await.expect("client closes");
+}

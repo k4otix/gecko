@@ -6,14 +6,16 @@ monitor, and gives playbooks the `cyber-gecko` host imports [`claim`](#claim),
 [`promote_claim`](#promote_claim), [`disposition`](#disposition),
 [`revise_disposition`](#revise_disposition), [`coverage_gaps`](#coverage_gaps),
 [`blinded`](#blinded), [`recommend_sources`](#recommend_sources),
-[`precision`](#precision) and [`procedures`](#procedures). It compiles in under
+[`precision`](#precision), [`procedures`](#procedures), [`record_finding`](#record_finding),
+[`revise_finding`](#revise_finding) and [`findings`](#findings). It compiles in under
 the `cyber` feature and is activated with `"cyber"` in `gecko.toml`'s `[extensions] enabled`.
 An agent on `gecko-mcp` reaches the same operations as the tools `cyber_claim`,
 `cyber_promote_claim`, `cyber_disposition`, `cyber_revise_disposition`,
 `cyber_coverage_gaps`, `cyber_blinded`, `cyber_recommend_sources`, `cyber_precision` and
-`cyber_procedures` (the writes only with `[mcp] allow_writes`; an agent names no `method`). The [worked example](#worked-example) walks through all of them but the
-two revisions and the procedures. The
-extension contract it follows is [`extensions/README.md`](../README.md); its caveats
+`cyber_procedures`, `cyber_findings`, `cyber_record_finding` and `cyber_revise_finding` (the
+writes only with `[mcp] allow_writes`; an agent names no `method`). The
+[worked example](#worked-example) walks through all of them but the three revisions, the
+procedures and `findings`. The extension contract it follows is [`extensions/README.md`](../README.md); its caveats
 are in [`docs/KNOWN-LIMITATIONS.md`](../../docs/KNOWN-LIMITATIONS.md).
 
 ## Importing ATT&CK
@@ -162,15 +164,17 @@ not select its sub-techniques' procedures. An id ATT&CK does not have is `NOT_FO
 the technique can be performed.
 
 Each procedure lists the visible claims that name it, strongest first. A claim names a
-procedure with its `procedure_id`. With `technique`, the reply also has `unspecified_claims`:
+procedure with its `procedure_id`. Each procedure also lists `latest_findings`: of the visible
+findings on it that hold at the point, the one with the latest period for each platform and
+outcome (see [Findings](#findings)). With `technique`, the reply also has `unspecified_claims`:
 the visible claims on the technique that name no procedure. They do not say which way of
 performing it the rule sees.
 
 The reply is `{ "basis", "procedures", "unspecified_claims", "other_ways" }`. The last two are
 present only with `technique`. Each procedure has `concept_id`, `title`, `status`, `retired`,
-`techniques`, `platforms`, `log_sources` and `claims`. A procedure whose file is gone from its
-bundle is `retired`. It is listed only while a claim on it holds, with a null `title` and no
-status, techniques, platforms or log sources. Each claim has `definition_changed`, which is
+`techniques`, `platforms`, `log_sources`, `claims` and `latest_findings`. A procedure whose file is gone from its
+bundle is `retired`. It is listed only while a claim or a finding on it holds, with a null
+`title` and no status, techniques, platforms or log sources. Each claim has `definition_changed`, which is
 true when the procedure's title, techniques, platforms, log sources or body changed since the
 claim named it. A change of status does not set it.
 
@@ -181,6 +185,113 @@ recorded, as the telemetry map does. The procedures are always as currently sync
 A claim cannot name a draft, a deprecated or a retired procedure. A claim that already names
 one can still be promoted without naming it again, and keeps it.
 
+## Hunts
+
+A threat hunt is an OKF document of `type: threat-hunt`. It states one hypothesis and the
+procedures that the hunt sets out to find. The sample
+[`hunts/scheduled_tasks.md`](sample-procedures/hunts/scheduled_tasks.md) is one:
+
+```yaml
+---
+type: threat-hunt
+title: Scheduled tasks for persistence on servers
+hypothesis: An intruder on our Windows servers persists with a scheduled task
+procedures: [procedures/schtasks_create, procedures/register_scheduled_task]
+prompted_by: APT29, from last week's report
+engine: quickjs
+scopes: [cyber-gecko:record_finding]
+---
+```
+
+- `hypothesis` (required): one sentence that the hunt tests. It must be text, and not blank.
+- `procedures` (required): a non-empty list of the concept ids of the procedures the hunt looks
+  for, without repeats. A procedure may be in another bundle of the database.
+- Any other key, such as `prompted_by`, is kept as written.
+
+A sync refuses a hunt that lists an id which is not an `attack-procedure` in its own bundle or
+in another bundle of the database, an id that no bundle of the database has, and an id whose
+procedure in another bundle is retired. A refusal writes no document. A draft procedure can be
+listed; a finding cannot be recorded on one (see [Findings](#findings)).
+
+With an `engine` and a code block, a hunt is also a playbook: `gecko run hunts/scheduled_tasks`
+runs it. The sample records a finding of the hunt from its arguments, as step 10 of the worked
+example shows.
+
+## Findings
+
+A finding is a belief about one procedure, on one platform, in one stated scope: what a search
+for the procedure found, where it looked, and over which period. Its outcome is one of three:
+
+- `observed`: the behavior was seen. It needs no hunt.
+- `not-observed`: it was not seen in the stated scope. It needs a hunt that lists the procedure,
+  and `not_examined`, what was left out.
+- `inconclusive`: nothing can be said either way. It needs a hunt that lists the procedure, and
+  `inconclusive_because`, why. No other outcome takes that field.
+
+A finding is not detection coverage. It records what a search found. It does not say that any
+detection covers the technique.
+
+The fields are the arguments of [`record_finding`](#record_finding): the procedure, the hunt,
+the platform (one the procedure lists, spelled as ATT&CK spells it), the outcome, the period
+(`from` and `to`), the location in words, and the log sources searched, at least one. GECKO
+writes the text from these fields. It adds each gap that the typed data shows: a log source
+that can show the procedure and was not searched, the other platforms of the procedure, the
+searched log sources that no live sensor on the platform collects, and whether the sensor file
+could check the search. A field that holds the opening of one of
+GECKO's own sentences, such as `Not observed:`, is refused. `location`, `not_examined` and
+`inconclusive_because` are otherwise in the words of whoever recorded the finding.
+
+A finding is refused when:
+
+- the procedure is absent, retired, a draft, deprecated, or linked to no ATT&CK technique;
+- the platform is one the procedure does not list (a platform spelled otherwise is refused
+  with the spelling ATT&CK uses);
+- it names a hunt that is absent or retired;
+- the outcome is not `observed`, and there is no hunt or the hunt does not list the procedure;
+- the outcome is `not-observed`, and none of the log sources searched can show the procedure;
+- the outcome is `not-observed`, the sensor file declares the platform, and no live sensor there
+  collects a searched log source that can show the procedure, or declares data components;
+- the period starts or ends in the future (`to` may be today's date, in UTC), or `from` is after
+  `to`;
+- `not_examined` is missing for `not-observed`, or `inconclusive_because` is missing for
+  `inconclusive` or given with another outcome.
+
+A clean finding from a search that could not have seen the behavior says nothing about it, so it
+is refused; record it as `inconclusive`. An outcome other than `observed` needs a hunt because the
+hunt says how someone looked. An observed behavior is not judged further: it was seen.
+
+`from` and `to` are `YYYY-MM-DD` (in UTC; as `to` it means the end of that day) or an RFC 3339
+time.
+
+`sensor_check` is set only on a `not-observed` finding. It is one of:
+
+- `collected`: a live sensor on the platform collects a searched log source that can show the
+  procedure;
+- `no-sensor-file`: no sensor file is synced, and the text says so;
+- `platform-not-declared`: the sensor file does not declare the platform, and the text says so;
+- `components-declared`: no live sensor there collects such a log source, but one declares data
+  components, which do not say which logs it collects, so the finding is accepted and its text says it was not checked against sensors.
+
+`age_days` counts the calendar days in UTC from the end of the period (`to`) to the time asked
+about, the present or `as_of`. It is 0 at the least.
+
+Read findings with `GET /api/v1/db/{db}/cyber/findings`, the MCP tool `cyber_findings`, or from
+a playbook with `gecko.callExtension("cyber-gecko", "findings", args)` (scope
+`cyber-gecko:findings`). Give exactly one of `procedure`, `technique` or `hunt`. A read by
+technique returns the findings that carry that ATT&CK id. A technique's findings stay under the
+ATT&CK id they were made on, whatever their procedures list at present. A read by hunt also gives the
+hunt, and a retired hunt has no title or hypothesis.
+
+A technique or hunt read also lists `without_findings`: the procedures that lack a finding in
+the reply, each with the platforms that lack one. For a technique, these are its procedures
+with no finding on any platform. For a hunt, these are the procedures it lists that have a
+platform on which the hunt has no finding. In a read by procedure it is null.
+
+Record a finding with `POST /api/v1/db/{db}/cyber/finding` or the MCP tool
+`cyber_record_finding`. Revise one with `POST /api/v1/db/{db}/cyber/finding/revise` or
+`cyber_revise_finding`. The reference is [`record_finding`](#record_finding),
+[`revise_finding`](#revise_finding) and [`findings`](#findings).
+
 ## Worked example
 
 The sample bundle [`sample-bundle/`](sample-bundle/) holds two detections and five playbooks
@@ -189,7 +300,10 @@ that take their inputs from `gecko run --args`. It runs against the ATT&CK datab
 - `detections/encoded_powershell` detects `T1059.001` (PowerShell);
 - `detections/scheduled_task_persistence` detects `T1053.005` (Scheduled Task);
 - [`sample-sensors.yaml`](sample-sensors.yaml) declares one Windows sensor that collects Sysmon
-  and PowerShell logging, but not the Security log.
+  and PowerShell logging, but not the Security log;
+- [`sample-procedures/`](sample-procedures/) holds the two scheduled-task procedures
+  (`procedures/schtasks_create` and `procedures/register_scheduled_task`) and the hunt
+  [`hunts/scheduled_tasks`](sample-procedures/hunts/scheduled_tasks.md), which step 10 runs.
 
 **Before you start:**
 
@@ -301,6 +415,33 @@ gecko run playbooks/withdraw_claim --database attack --args '{"belief_id":"<powe
 
 ```json
 {"edge_id":"mem/edge/01MASAYHR1SBZZWWASVZEXH8WS","effective_at":null,"id":"mem/bel/01MASAYCF94NRRT2PTGB769K77","successor":null,"undermined":[{"id":"mem/bel/01MASAYH5NYTHBP9NEP5EAR4QJ","undermined":"refuted"}],"undermined_more":false}
+```
+
+**10. Hunt for scheduled tasks.** The hunt `hunts/scheduled_tasks` sets out to find
+`procedures/schtasks_create`. Suppose that your searches found nothing. Each run below records
+the outcome of a search of one log source. A run writes as an agent, as in
+step 4. The first search names `WinEventLog:Security`, which no sensor in the sample file
+collects. The search could not have seen the procedure, so it is refused:
+
+```bash
+gecko run hunts/scheduled_tasks --database attack --args '{"procedure_id":"procedures/schtasks_create","platform":"Windows","outcome":"not-observed","from":"2026-11-01","to":"2026-11-30","location":"production servers","log_sources":["WinEventLog:Security"],"not_examined":"workstations","confidence":0.8}'
+```
+
+```text
+Execution failed!
+Error: JS Execution Error: Error: Host call failed: the sensor file declares Windows, and no live sensor there collects WinEventLog:Security. Record it as inconclusive, or correct the file (unknown at :1:20)…
+```
+
+The second search names `WinEventLog:Sysmon`, which the sample sensor collects. The finding is
+recorded. Its text says what was left out, and that the Security log, which can also show the
+procedure, was not searched:
+
+```bash
+gecko run hunts/scheduled_tasks --database attack --args '{"procedure_id":"procedures/schtasks_create","platform":"Windows","outcome":"not-observed","from":"2026-11-01","to":"2026-11-30","location":"production servers","log_sources":["WinEventLog:Sysmon"],"not_examined":"workstations","confidence":0.8}'
+```
+
+```json
+{"belief_id":"mem/bel/01MB2CA1K90DXB2ZTXXV03ZYZ3","sensor_check":"collected","text":"Not observed: Scheduled task created with schtasks.exe (procedures/schtasks_create, T1053.005) on Windows, production servers, 2026-11-01 to 2026-11-30, in WinEventLog:Sysmon. Not examined: workstations. Not searched, though it can show this: WinEventLog:Security."}
 ```
 
 ## `claim`
@@ -622,3 +763,95 @@ It errors when `logic_id` is missing or not a string, and when `window` is missi
 whole number from 1 to 3155760000. It does not check that `logic_id` names a detection in the
 graph: an unknown or misspelled id has no verdicts, so it returns zero counts and
 `precision: null`.
+
+## `record_finding`
+
+A playbook granted the `cyber-gecko:record_finding` scope calls
+`gecko.callExtension("cyber-gecko", "record_finding", args)`. It records what a search for one
+procedure found, as a belief with a `procedure-finding` edge, one `finding-source` for each log
+source, one `finding-technique` for each ATT&CK id of the procedure, and `finding-hunt` when a
+hunt made the search. [Findings](#findings) says what it refuses and why.
+
+| Argument | Type | |
+| --- | --- | --- |
+| `procedure_id` | string | The procedure's concept id, such as `procedures/schtasks_create`. |
+| `hunt_id` | string | Optional: the concept id of the hunt that made the search. Required unless `outcome` is `observed`. The hunt must list the procedure. |
+| `platform` | string | One of the platforms the procedure lists, spelled as ATT&CK spells it. |
+| `outcome` | string | `observed`, `not-observed` or `inconclusive`. |
+| `from` | string | The start of the period searched: a date (`YYYY-MM-DD`, in UTC) or an RFC 3339 time. |
+| `to` | string | The end of the period searched, in the same forms. As a date it means the end of that day. |
+| `location` | string | Which part of the estate was searched, in words. |
+| `log_sources` | string array | The log sources searched, at least one. |
+| `not_examined` | string | What was left out, in words. Required for `not-observed`. |
+| `inconclusive_because` | string | Why nothing can be said. Required for `inconclusive`, and for it alone. |
+| `method` | string | As for `claim`: required in a human's run, and refused in an agent's. [Who names the method](#who-names-the-method). |
+| `confidence` | number | In `[0.0, 1.0]`, and below `1.0` for `llm-synthesis`. |
+| `evidence` | string array | Optional memory ids that back the finding. |
+| `visibility` | string | Optional: `private` (the default) or `team`. Anything else is refused. |
+
+Any other argument is refused, naming it.
+
+The reply is `{ "belief_id", "text", "sensor_check" }`. `text` is the finding's text as GECKO
+wrote it, and `sensor_check` is as [Findings](#findings) describes it.
+
+## `revise_finding`
+
+A playbook granted the `cyber-gecko:revise_finding` scope calls
+`gecko.callExtension("cyber-gecko", "revise_finding", args)`. It revises a current finding the
+caller may see: it ends the finding with a successor about the same search. A search made again
+is not a revision but a finding of its own. The
+successor keeps the finding's procedure, its ATT&CK ids and the definition hash it was made
+with. Its hunt is the finding's own, or one it gains if it had none.
+
+| Argument | Type | |
+| --- | --- | --- |
+| `belief_id` | string | The current finding's memory id. |
+| `hunt_id` | string | Optional: a hunt for a finding without one, or the finding's own. Another hunt is refused, since a revision cannot change the hunt. |
+| `platform`, `outcome`, `from`, `to`, `location`, `log_sources`, `not_examined`, `inconclusive_because` | | As for `record_finding`. Everything the finding says is given again. |
+| `method`, `confidence`, `evidence` | | As for `record_finding`. |
+| `visibility` | string | Optional: `private` or `team`. When absent, the revision keeps the finding's visibility. |
+| `reason` | string | Required and non-blank: why the finding is revised, recorded on the ending. |
+
+Any other argument is refused, naming it.
+
+The reply is `{ "belief_id", "replaced", "edge_id", "text", "sensor_check", "undermined" }`: the
+successor, the finding it replaced, the ending, the text and `sensor_check` of the successor, and
+`undermined` as [`promote_claim`](#promote_claim) gives it.
+
+- A belief that is absent, not visible to the caller, or not a finding is refused as not found.
+- A finding whose procedure is retired cannot be revised, since the procedure's platforms and log
+  sources are gone with its file. End it with `mem.end` if it is wrong.
+- A finding of a hunt that is retired, or that does not list the procedure, cannot be revised to
+  `not-observed` or `inconclusive`. End it and record another. A revision to `observed` is still
+  allowed.
+- A finding with an ending in force, also one still to come, is refused, naming the ending, as
+  for a verdict.
+- A successor whose tier would be below the finding's is refused as an entrenchment violation,
+  and so is an agent's revision of a `user-stated` finding.
+
+## `findings`
+
+A playbook granted the `cyber-gecko:findings` scope calls
+`gecko.callExtension("cyber-gecko", "findings", args)`. It reads the findings that hold, which
+the caller may see. [Findings](#findings) says what each read returns.
+
+| Argument | Type | |
+| --- | --- | --- |
+| `procedure` | string | The procedure's concept id. |
+| `technique` | string | An ATT&CK id such as `T1053.005`. |
+| `hunt` | string | The hunt's concept id, such as `hunts/scheduled_tasks`. |
+| `as_of` | string | Optional: an RFC 3339 time. The findings that hold at this world time. |
+| `known_at` | string | Optional: an RFC 3339 time. The findings as recorded at this time. Alone, it also sets the world time. |
+
+Give exactly one of `procedure`, `technique` or `hunt`; none, several and a blank one are
+refused. Any other argument is refused, naming it.
+
+The reply is `{ "basis", "hunt", "findings", "without_findings" }`. `hunt` is null unless the read
+is of one hunt. `without_findings` is null unless the read is of a technique or a hunt.
+
+A procedure or hunt that is absent is refused as not found. So is a retired one with no finding
+in the read, and an ATT&CK id that neither ATT&CK nor a finding has.
+
+Each finding has `belief_id`, `text`, `procedure`, `techniques`, `platform`, `outcome`, `hunt`,
+`from`, `to`, `age_days`, `location`, `log_sources`, `not_examined`, `inconclusive_because`,
+`sensor_check`, `entrenchment`, `confidence`, `visibility`, `owners`, `method` and `ending`.
