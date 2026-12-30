@@ -52,11 +52,23 @@ pub(super) async fn matching(
     filter: &CatalogFilter,
 ) -> Result<Vec<(CatalogKey, StixRow)>, DetectError> {
     let mut scanned = Vec::new();
+    let mut badly_named = Vec::new();
     for kind in filter.kinds.iter().copied() {
         let rows = read(graph, &scan_query(kind), &[], &[]).await?;
         for row in &rows {
-            scanned.push(scan_row(kind, row)?);
+            let (row, names) = scan_row(kind, row)?;
+            if names.skipped {
+                badly_named.push(row.concept_id.clone());
+            }
+            scanned.push((row, names.all));
         }
+    }
+    if let Some(first) = badly_named.first() {
+        tracing::warn!(
+            objects = badly_named.len(),
+            first = %first,
+            "skipped other names that are not text"
+        );
     }
 
     let technique_tactics = match &filter.tactic {
@@ -120,8 +132,16 @@ fn scan_query(kind: StixKind) -> String {
     )
 }
 
-/// A scanned object, before enrichment, and every other name it has.
-fn scan_row(kind: StixKind, row: &Value) -> Result<(StixRow, Vec<String>), DetectError> {
+/// An object's other names.
+#[derive(Default)]
+struct OtherNames {
+    all: Vec<String>,
+    /// Whether the source wrote some that are not text.
+    skipped: bool,
+}
+
+/// A scanned object, before enrichment, and its other names.
+fn scan_row(kind: StixKind, row: &Value) -> Result<(StixRow, OtherNames), DetectError> {
     let flag = |name: &str| match row.get(name) {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(b)) => Ok(*b),
@@ -143,7 +163,7 @@ fn scan_row(kind: StixKind, row: &Value) -> Result<(StixRow, Vec<String>), Detec
     let names = if kind.has_other_names() {
         other_names(row, title.as_deref())?
     } else {
-        Vec::new()
+        OtherNames::default()
     };
     let row = StixRow {
         concept_id: field(row, "concept_id")?,
@@ -153,6 +173,7 @@ fn scan_row(kind: StixKind, row: &Value) -> Result<(StixRow, Vec<String>), Detec
         stix_id: opt_str(row, "stix_id"),
         title,
         also_known_as: names
+            .all
             .iter()
             .take(MAX_OTHER_NAMES)
             .map(|n| cut_chars(n, MAX_NAME_CHARS))
@@ -172,21 +193,28 @@ fn scan_row(kind: StixKind, row: &Value) -> Result<(StixRow, Vec<String>), Detec
 }
 
 /// The names of `row`'s stored STIX object other than `title`, each once ignoring case.
-/// STIX lists them under `aliases`, and ATT&CK under a key of its own for software.
-fn other_names(row: &Value, title: Option<&str>) -> Result<Vec<String>, DetectError> {
+/// STIX lists them under `aliases`, and ATT&CK under a key of its own for software. Sync
+/// stores what a source wrote unchecked, so a name that is not text is skipped: it must not
+/// keep the other objects from being found.
+fn other_names(row: &Value, title: Option<&str>) -> Result<OtherNames, DetectError> {
+    let mut names = OtherNames::default();
     let Some(stix) = stored_stix_if_any(row)? else {
-        return Ok(Vec::new());
+        return Ok(names);
     };
     let mut seen: BTreeSet<String> = title.map(|t| t.trim().to_lowercase()).into_iter().collect();
-    let mut names = Vec::new();
-    for key in ["aliases", "x_mitre_aliases"] {
-        if stix.get(key).is_none() {
+    for written in ["aliases", "x_mitre_aliases"].map(|key| stix.get(key)) {
+        let Some(written) = written else { continue };
+        let Some(entries) = written.as_array() else {
+            names.skipped = true;
             continue;
-        }
-        for name in strings(&stix, key).map_err(DetectError::Malformed)? {
-            let name = name.trim();
+        };
+        for entry in entries {
+            let Some(name) = entry.as_str().map(str::trim) else {
+                names.skipped = true;
+                continue;
+            };
             if !name.is_empty() && seen.insert(name.to_lowercase()) {
-                names.push(name.to_string());
+                names.all.push(name.to_string());
             }
         }
     }
@@ -842,19 +870,26 @@ mod tests {
         assert_eq!(ids(&page), ["a"]);
     }
 
-    /// catches: bad data read as "it has no other names".
+    /// catches: one object whose names a source wrote wrongly that breaks every search.
     #[tokio::test]
-    async fn names_that_are_not_text_are_malformed() {
-        for bad in [json!("x"), json!([1]), json!({})] {
-            for key in ["aliases", "x_mitre_aliases"] {
-                let graph =
-                    ScriptedReader::new(vec![vec![named("a", "A", json!({ key: bad.clone() }))]]);
-                let r = req(filter("intrusion-set", Some("nothing"), false), 10, None);
-                let reply = stix_catalog(&graph, &r).await;
-                assert!(
-                    matches!(reply, Err(DetectError::Malformed(_))),
-                    "{key} {bad}: {reply:?}"
-                );
+    async fn a_badly_written_name_is_skipped_and_the_search_goes_on() {
+        for bad in [json!("x"), json!({}), Value::Null, json!([1, null])] {
+            for (key, other) in [
+                ("aliases", "x_mitre_aliases"),
+                ("x_mitre_aliases", "aliases"),
+            ] {
+                let scan = vec![vec![
+                    named(
+                        "a",
+                        "A",
+                        json!({ key: bad.clone(), other: [7, "Needle A"] }),
+                    ),
+                    named("b", "B", json!({ "aliases": ["Needle B"] })),
+                ]];
+                let r = req(filter("intrusion-set", Some("needle"), false), 10, None);
+                let page = run(scan, 2, &r).await.expect("page");
+                assert_eq!(ids(&page), ["a", "b"], "{key} {bad}");
+                assert_eq!(page.rows[0].also_known_as, ["Needle A"], "{key} {bad}");
             }
         }
     }
