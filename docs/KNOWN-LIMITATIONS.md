@@ -688,7 +688,8 @@ run's actor, MCP as the configured actor, and the server as the configured actor
 
 When `[extensions] enabled` lists `"cyber"` (and the build has the `cyber` feature),
 `gecko-mcp` lists `cyber_coverage_gaps`, `cyber_blinded`, `cyber_recommend_sources`,
-`cyber_precision`, `cyber_procedures` and `cyber_findings`, and with `[mcp] allow_writes` also
+`cyber_precision`, `cyber_procedures`, `cyber_findings`, `cyber_threats` and `cyber_threat`, and
+with `[mcp] allow_writes` also
 `cyber_claim`, `cyber_promote_claim`, `cyber_disposition`, `cyber_revise_disposition`,
 `cyber_record_finding` and `cyber_revise_finding`. They run cyber-gecko's detect operations directly, on the server's
 `MemSession` for the writes, so a claim or verdict citing evidence the session recalled is
@@ -713,7 +714,8 @@ when its evidence cites a successful observation and `llm` otherwise.
   the same way if that is not enough. When the second list alone is over the limit it is
   cut first, so a short main list stays whole. `cyber_procedures` is cut the same way,
   along both its lists, `procedures` and `unspecified_claims`. `cyber_findings` is cut along
-  `findings` and `without_findings`. Enterprise ATT&CK fits well
+  `findings` and `without_findings`. `cyber_threat` loses `procedures` before `techniques`,
+  since `cyber_procedures` can give them again. Enterprise ATT&CK fits well
   under the limit.
 - **The sample playbooks run over MCP are an agent's.** They name no `method`; a playbook
   that does fails in an agent's run. An agent cannot withdraw a claim or verdict above
@@ -1078,6 +1080,23 @@ their analytics need.
   on Windows, the platform with the most techniques, with every technique claimed by one of
   20 rules and 500 verdicts: all 479 techniques read in 185 ms (644 KB of JSON), and the 205
   that the largest group reaches in 172 ms (283 KB); each the median of five calls.
+
+## cyber-gecko threats
+
+`GET /cyber/threats` and `GET /cyber/threat?id=` (`Database::cyber_threats`, `cyber_threat`).
+
+- **`/cyber/threats` has no cursor.** It lists at most 1,000 rows, and `total` says how many
+  match. A narrower `q`, `technique` or `kinds` finds the rest.
+- **At most 50 other names are shown, each cut to 200 characters.** A search sees them all, whole. A
+  name that is not text is skipped, with a warning in the log.
+- **A group with campaigns has two totals.** `/cyber/threat` counts the techniques of the
+  campaigns attributed to a group, and the matrix overlay does not follow them. The reply
+  notes this.
+- **`/cyber/threats` takes no `view_as`,** since it reads no belief. `/cyber/threat` does.
+- **Measured on Enterprise ATT&CK 20.1** (local TypeDB, release build over HTTP, load average
+  about 9, the median of five calls): G0016 with its 119 techniques all claimed reads in 132 ms
+  (72 KB), and with the 131 that only its software can do in 132 ms (116 KB). The 239 users of
+  T1059.001 are found in 48 ms.
 
 ## cyber-gecko STIX catalog and neighborhood
 

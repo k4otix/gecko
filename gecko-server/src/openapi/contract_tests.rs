@@ -1750,7 +1750,7 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
         campaigns: some,
         software: some,
     };
-    add("ThreatCounts", v(counts.clone()));
+    add("ThreatCounts", v(counts));
     let threat = Threat {
         basis,
         threat: group,

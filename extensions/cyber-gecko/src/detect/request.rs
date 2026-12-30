@@ -1277,20 +1277,27 @@ mod tests {
     /// catches: a request that would answer with every threat, or with none for a typing error.
     #[test]
     fn threats_request_refuses_bad_input() {
-        let tool = || vec!["tool".to_string()];
-        let kinds = |k: &[&str]| k.iter().map(|k| k.to_string()).collect::<Vec<_>>();
-        let cases: [(&str, Option<&str>, Option<&str>, Vec<String>, usize); 9] = [
-            ("q", None, None, tool(), 1),
-            ("q", Some("  "), Some("T1059"), tool(), 1),
-            ("technique", Some("a"), Some(" "), tool(), 1),
-            ("kinds", Some("a"), None, vec![], 1),
-            ("kinds", Some("a"), None, kinds(&["actor"]), 1),
-            ("kinds", Some("a"), None, kinds(&["tool", "tool"]), 1),
-            ("kinds", Some("a"), None, kinds(&["attack-pattern"]), 1),
-            ("limit", Some("a"), None, tool(), 0),
-            ("limit", Some("a"), None, tool(), 1001),
+        /// The refused field, `q`, the technique, the kinds and the limit.
+        type Case = (
+            &'static str,
+            Option<&'static str>,
+            Option<&'static str>,
+            &'static [&'static str],
+            usize,
+        );
+        let cases: [Case; 9] = [
+            ("q", None, None, &["tool"], 1),
+            ("q", Some("  "), Some("T1059"), &["tool"], 1),
+            ("technique", Some("a"), Some(" "), &["tool"], 1),
+            ("kinds", Some("a"), None, &[], 1),
+            ("kinds", Some("a"), None, &["actor"], 1),
+            ("kinds", Some("a"), None, &["tool", "tool"], 1),
+            ("kinds", Some("a"), None, &["attack-pattern"], 1),
+            ("limit", Some("a"), None, &["tool"], 0),
+            ("limit", Some("a"), None, &["tool"], 1001),
         ];
         for (field, q, technique, kinds, limit) in cases {
+            let kinds: Vec<String> = kinds.iter().map(|k| k.to_string()).collect();
             let request = ThreatsRequest::new(
                 q,
                 technique.map(str::to_string),
@@ -1302,7 +1309,7 @@ mod tests {
             assert_eq!(field_of(request.expect_err(&what)).0, field, "{what}");
         }
         for limit in [1, 1000] {
-            ThreatsRequest::new(Some("a"), None, Some(&tool()), false, Some(limit)).expect("limit");
+            ThreatsRequest::new(Some("a"), None, None, false, Some(limit)).expect("limit");
         }
     }
 
