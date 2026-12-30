@@ -21,6 +21,7 @@ crash, leak or OOM.
 | `mem_guest_args` | byte 0 picks a `MemHostFn` and the class of the run; the rest to `wasm_executor::decode_guest_args`, then that function's request `parse` | an accepted payload is an object holding only `allowed_keys(func)`; an agent's names no `method`; a refusal has a message |
 | `cyber_guest_args` | byte 0 picks one of `detect::DETECT_FNS`; the rest to `decode_guest_args`, then `detect::decode_detect_args` | accepted args are an object holding only `detect_arg_names(func)`; a refusal has a message |
 | `sensor_file` | UTF-8 bytes to `cyber_gecko::sensors::parse`, then `to_okf(_, "sensors")` | every sensor name is valid; `1 + sensors` concepts, with distinct ids |
+| `intel_file` | one STIX file (lossy UTF-8) to `cyber_gecko::intel::convert::convert`, then `import_writes` | records and mentions are within their limits; every statement and mention is between records that are there; text of the file in `left_out` and `unread_markings` is cut; every row has a value for each variable |
 | `guest_output` | stdout bytes to `wasm_executor::decode_guest_output` | a script error has a non-blank message; an invalid-output refusal quotes at most `MAX_QUOTED_OUTPUT_LEN` bytes, which start the trimmed output |
 
 The sources are fixed and valid for `okf_resolve_path` because `resolve_path` copies a
@@ -41,6 +42,8 @@ source's directory segments unchecked, trusting `file_to_concept_id`.
   `visiblity`. Byte 0 is the raw `DETECT_FNS` index (`\x00`–`\x05`).
 - `sensor_file`: the sensor files of `gecko-bin/tests/cyber_sensors_sync_test.rs`, and one
   using a YAML anchor.
+- `intel_file`: the seeds of `stix_to_okf`, and a report with an author, a marking, labels
+  and a relationship whose target the file does not hold.
 - `guest_output`: the envelopes of `wasm_executor.rs`'s `read_guest_output` tests, and
   1,027 bytes of invalid UTF-8 with an `é` across the 1024-byte quote cut.
 

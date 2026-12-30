@@ -6,6 +6,7 @@
 //! and host-imported functions for security operations (e.g., host isolation).
 pub mod detect;
 pub mod hunts;
+pub mod intel;
 pub mod procedures;
 #[cfg(test)]
 pub(crate) mod prop;
@@ -328,6 +329,8 @@ mod tests {
             ("src/stix/mod.rs", include_str!("stix/mod.rs")),
             ("src/detect/finding.rs", include_str!("detect/finding.rs")),
             ("src/hunts.rs", include_str!("hunts.rs")),
+            ("src/intel/resolve.rs", include_str!("intel/resolve.rs")),
+            ("src/intel/write.rs", include_str!("intel/write.rs")),
             ("src/sensors.rs", include_str!("sensors.rs")),
         ] {
             let lines = deprecated_relation_lines(text);

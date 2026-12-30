@@ -72,6 +72,10 @@ use gecko_runtime::{
     SensorCheck, WithoutFindings,
 };
 use gecko_runtime::{
+    IntelSourceRow, IntelSourcesOutcome, Listed, Marking, OnlyHere, Recognised, RemoveIntelOutcome,
+    RetiredId, SyncIntelOutcome,
+};
+use gecko_runtime::{
     MapPlatform, MapRule, MapStart, MapTechnique, ReachCounts, TelemetryMap, TelemetryMapOutcome,
 };
 use gecko_runtime::{
@@ -100,7 +104,7 @@ use crate::routes::memory_write::{
 use crate::routes::playbooks::PermissionBody;
 use crate::routes::query::QueryBody;
 use crate::routes::run::RunBody;
-use crate::routes::sync::{OkfSyncBody, SensorsSyncBody, StixSyncBody};
+use crate::routes::sync::{IntelSyncBody, OkfSyncBody, SensorsSyncBody, StixSyncBody};
 use crate::routes::system::Health;
 use crate::{openapi, registered_routes};
 
@@ -3943,6 +3947,95 @@ fn job_fixtures() -> Vec<(&'static str, Value)> {
     add("SyncOkfOutcome", v(&okf));
     add("SyncStixOutcome", v(&stix));
     add("SyncSensorsOutcome", v(&sensors));
+    let ids = |id: &str| Listed {
+        count: 1,
+        first: strings(&[id]),
+    };
+    let retired = |replaced_by: Option<&str>| RetiredId {
+        attack_id: "T1086".into(),
+        replaced_by: replaced_by.map(String::from),
+    };
+    let only_here = OnlyHere {
+        actors: 1,
+        campaigns: 0,
+        software: 2,
+        techniques: 3,
+    };
+    let intel = SyncIntelOutcome {
+        database: db(),
+        source: "winter".into(),
+        objects_found: 9,
+        records: 7,
+        statements: 2,
+        mentions: 3,
+        left_out: [("misp-object".to_string(), 1)].into(),
+        recognised: Recognised {
+            unknown_attack_ids: ids("T9999"),
+            retired_attack_ids: 2,
+            retired_first: vec![retired(None), retired(Some("T1059.001"))],
+            other_kind: ids("T1105"),
+            stubs_in_attack: 1,
+            unmatched_stubs: ids("malware--1"),
+            only_here: only_here.clone(),
+        },
+        marking: Some(Marking::Amber),
+        unread_markings: ids("tlp:odd"),
+        result: sync_result(),
+    };
+    add("SyncIntelOutcome", v(&intel));
+    let source = IntelSourceRow {
+        name: "winter".into(),
+        marking: Some(Marking::Amber),
+        imported_at: Some(at("2026-12-30T10:00:00Z")),
+        records: 7,
+        statements: 2,
+        mentions: 3,
+        retired: false,
+    };
+    let removed = IntelSourceRow {
+        marking: None,
+        imported_at: None,
+        retired: true,
+        ..source.clone()
+    };
+    add("IntelSourceRow", v(&source));
+    add("IntelSourceRow", v(&removed));
+    let sources = vec![source, removed];
+    add(
+        "IntelSourcesOutcome",
+        v(IntelSourcesOutcome {
+            database: db(),
+            sources,
+        }),
+    );
+    let removal = RemoveIntelOutcome {
+        database: db(),
+        source: "winter".into(),
+        retired: true,
+    };
+    add("RemoveIntelOutcome", v(removal));
+    add(
+        "SyncIntelOutcome",
+        v(SyncIntelOutcome {
+            marking: None,
+            ..intel.clone()
+        }),
+    );
+    add("Listed", v(ids("T9999")));
+    add("OnlyHere", v(only_here));
+    for replaced_by in [None, Some("T1059.001")] {
+        add("RetiredId", v(retired(replaced_by)));
+    }
+    for marking in [
+        Marking::Clear,
+        Marking::Green,
+        Marking::Amber,
+        Marking::Unknown,
+        Marking::AmberStrict,
+        Marking::Red,
+    ] {
+        add("Marking", v(marking));
+    }
     let run = RunOutcome {
         database: db(),
         run_id: "run-1".into(),
@@ -3979,6 +4072,7 @@ fn job_fixtures() -> Vec<(&'static str, Value)> {
         JobResult::SyncSensors(sensors),
         JobResult::PlaybookRun(Box::new(run)),
         JobResult::Check(checks[0].clone()),
+        JobResult::SyncIntel(Box::new(intel)),
     ];
     for result in &results {
         add("JobResult", v(result));
@@ -4011,6 +4105,7 @@ fn job_fixtures() -> Vec<(&'static str, Value)> {
         JobKind::SyncOkf,
         JobKind::SyncStix,
         JobKind::SyncSensors,
+        JobKind::SyncIntel,
         JobKind::PlaybookRun,
         JobKind::Check,
     ] {
@@ -4144,7 +4239,12 @@ fn job_fixtures() -> Vec<(&'static str, Value)> {
     );
     add("JobList", v(JobList { jobs: Vec::new() }));
 
-    for kind in [BundleKind::Okf, BundleKind::Stix, BundleKind::Sensors] {
+    for kind in [
+        BundleKind::Okf,
+        BundleKind::Stix,
+        BundleKind::Sensors,
+        BundleKind::Intel,
+    ] {
         add("BundleKind", v(kind));
     }
     let model = || "BAAI/bge-large-en-v1.5@abc".to_string();
@@ -4537,6 +4637,11 @@ fn request_examples() -> Vec<(&'static str, Value, Deserializes)> {
             deserializes::<SensorsSyncBody>,
         ),
         (
+            "IntelSyncBody",
+            json!({"path": "/abs/report.json", "source": "winter"}),
+            deserializes::<IntelSyncBody>,
+        ),
+        (
             "PermissionBody",
             json!({"scope": "mem:assert", "allowed": false}),
             deserializes::<PermissionBody>,
@@ -4605,7 +4710,7 @@ fn required_names(schema: &Value) -> BTreeSet<&str> {
 fn no_optional_request_property_carries_a_default() {
     let doc = openapi().as_json().clone();
     let bodies = request_body_schemas(&doc);
-    assert_eq!(bodies.len(), 22, "request bodies: {bodies:?}");
+    assert_eq!(bodies.len(), 23, "request bodies: {bodies:?}");
     let mut offenders = Vec::new();
     for name in &bodies {
         let schema = &doc["components"]["schemas"][name];

@@ -322,4 +322,139 @@ mod cyber {
         );
         assert!(state.locks.holders(None).is_empty(), "no hold was taken");
     }
+
+    const REPORT: &str = r#"{ "type": "bundle", "objects": [{ "type": "report",
+        "id": "report--99000000-0000-4000-8000-000000000001", "name": "Winter" }] }"#;
+
+    /// A database with ATT&CK, and the state and root that sync a report into it.
+    async fn with_attack() -> (Throwaway, AppState, tempfile::TempDir) {
+        let root = tempfile::tempdir().unwrap();
+        let guard = Throwaway(throwaway_name());
+        let stix = file(root.path(), "attack.json", BUNDLE);
+        let db = cyber_runtime().database(guard.0.clone());
+        db.sync_stix(&stix, None).await.expect("sync ATT&CK");
+        file(root.path(), "report.json", REPORT);
+        let state = rooted(cyber_runtime(), root.path());
+        (guard, state, root)
+    }
+
+    async fn call(state: &AppState, method: Method, db: &str, tail: &str) -> (u16, Value) {
+        let uri = format!("/api/v1/db/{db}/cyber/{tail}");
+        send(state.clone(), method, &uri, None).await
+    }
+
+    async fn sync_intel(state: &AppState, db: &str, root: &Path, source: &str) -> (u16, Value) {
+        let uri = format!("/api/v1/db/{db}/cyber/sync-intel");
+        let body = json!({ "path": path(&root.join("report.json")), "source": source });
+        send(state.clone(), Method::POST, &uri, Some(body)).await
+    }
+
+    /// catches: a route on another source or database, or a hold that is never released.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn intel_sync_lists_and_removes() {
+        let (guard, state, root) = with_attack().await;
+        let db = guard.0.as_str();
+        let (status, body) = sync_intel(&state, db, root.path(), "winter").await;
+        let id = accepted(status, &body);
+        assert_eq!(body["kind"], "sync_intel");
+        match succeeded(finished(&state, id).await) {
+            JobResult::SyncIntel(outcome) => {
+                let said = (outcome.database.as_str(), outcome.source.as_str());
+                assert_eq!((said, outcome.records), ((db, "winter"), 1));
+            }
+            other => panic!("expected an intel sync, got {other:?}"),
+        }
+
+        let (status, body) = call(&state, Method::GET, db, "intel-sources").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["sources"].as_array().unwrap().len(), 1, "{body}");
+        assert_eq!(body["sources"][0]["name"], "winter");
+
+        let (status, body) = call(&state, Method::DELETE, db, "intel-sources/autumn").await;
+        let refused = (status, body["error"]["code"].as_str());
+        assert_eq!(refused, (404, Some("NOT_FOUND")), "{body}");
+        let (status, body) = call(&state, Method::DELETE, db, "intel-sources/winter").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body,
+            json!({ "database": db, "source": "winter", "retired": false })
+        );
+        let (_, body) = call(&state, Method::GET, db, "intel-sources").await;
+        assert_eq!(body["sources"], json!([]));
+        assert!(state.locks.holders(None).is_empty(), "no hold is left");
+    }
+
+    /// catches: a name that is found out only when its job fails.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bad_source_name_is_refused_before_a_job() {
+        let guard = created().await;
+        let root = tempfile::tempdir().unwrap();
+        file(root.path(), "report.json", REPORT);
+        let state = rooted(cyber_runtime(), root.path());
+        let refused = |(status, body): (u16, Value)| {
+            assert_eq!(status, 400, "{body}");
+            assert_eq!(body["error"]["code"], "INVALID_INPUT", "{body}");
+            assert_eq!(body["error"]["field"], "source", "{body}");
+        };
+        for bad in ["", "..", "a b", "x/y"] {
+            refused(sync_intel(&state, &guard.0, root.path(), bad).await);
+        }
+        // Before the database is looked for, too.
+        for bad in ["%2E%2E", "a%20b", "x%2Fy", ".a"] {
+            let tail = format!("intel-sources/{bad}");
+            refused(call(&state, Method::DELETE, "nowhere", &tail).await);
+        }
+        assert!(
+            state.jobs.list(None, None).is_empty(),
+            "no job was recorded"
+        );
+        assert!(state.locks.holders(None).is_empty(), "no hold was taken");
+    }
+
+    /// catches: a removal in the middle of a write.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removing_is_refused_while_the_database_is_held() {
+        let (guard, state, _root) = with_attack().await;
+        let holder = Holder::request(HoldKind::CyberWrite);
+        let held = state
+            .locks
+            .try_shared(&guard.0, holder)
+            .expect("a shared hold");
+        let tail = "intel-sources/winter";
+        let (status, body) = call(&state, Method::DELETE, &guard.0, tail).await;
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (409, Some("CONFLICT")),
+            "{body}"
+        );
+        drop(held);
+        let (status, _) = call(&state, Method::DELETE, &guard.0, tail).await;
+        assert_eq!(
+            status, 404,
+            "it is looked for once nothing holds the database"
+        );
+    }
+
+    /// catches: a gate left off a route, or roots asked of a route that opens no file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_gates_of_the_intel_routes() {
+        let guard = created().await;
+        let root = tempfile::tempdir().unwrap();
+        let status_of = async |state: &AppState| {
+            [
+                sync_intel(state, &guard.0, root.path(), "a").await.0,
+                call(state, Method::GET, &guard.0, "intel-sources").await.0,
+                call(state, Method::DELETE, &guard.0, "intel-sources/a")
+                    .await
+                    .0,
+            ]
+        };
+        let without_cyber = rooted(common::runtime(), root.path());
+        assert_eq!(status_of(&without_cyber).await, [403, 403, 403]);
+        let without_roots = state_with(cyber_runtime(), ServerConfig::default());
+        let [sync, list, remove] = status_of(&without_roots).await;
+        assert_eq!(sync, 403);
+        // The database holds no schema yet, which only an open gate gets to say.
+        assert_eq!((list, remove), (409, 409));
+    }
 }

@@ -5,6 +5,8 @@ use std::fmt;
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
+#[cfg(feature = "cyber")]
+use gecko_runtime::SyncIntelOutcome;
 use gecko_runtime::{
     CheckOutcome, DownReport, ErrorEnvelope, ModelFetchOutcome, RunOutcome, RuntimeEventView,
     SyncOkfOutcome, SyncSensorsOutcome, SyncStixOutcome, UpReport,
@@ -66,6 +68,7 @@ pub enum JobKind {
     SyncOkf,
     SyncStix,
     SyncSensors,
+    SyncIntel,
     PlaybookRun,
     Check,
 }
@@ -79,6 +82,7 @@ impl From<JobKind> for HoldKind {
             JobKind::SyncOkf => HoldKind::SyncOkf,
             JobKind::SyncStix => HoldKind::SyncStix,
             JobKind::SyncSensors => HoldKind::SyncSensors,
+            JobKind::SyncIntel => HoldKind::SyncIntel,
             JobKind::PlaybookRun => HoldKind::PlaybookRun,
             JobKind::Check => HoldKind::Check,
         }
@@ -273,6 +277,8 @@ pub enum JobResult {
     SyncOkf(SyncOkfOutcome),
     SyncStix(SyncStixOutcome),
     SyncSensors(SyncSensorsOutcome),
+    #[cfg(feature = "cyber")]
+    SyncIntel(Box<SyncIntelOutcome>),
     PlaybookRun(Box<RunOutcome>),
     /// A check's receipt, which holds nothing the command printed.
     Check(CheckOutcome),
@@ -495,6 +501,7 @@ mod tests {
             JobKind::SyncOkf,
             JobKind::SyncStix,
             JobKind::SyncSensors,
+            JobKind::SyncIntel,
             JobKind::PlaybookRun,
             JobKind::Check,
         ] {

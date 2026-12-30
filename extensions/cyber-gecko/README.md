@@ -95,6 +95,51 @@ sensor platform outside the file's `platforms`, and each declared platform no li
 analytic runs on. A re-sync under the same bundle name replaces the previous file. Two
 sensor files can share a database under two bundle names; `blinded` reads their union.
 
+## Intelligence sources
+
+```bash
+gecko sync-intel winter.json --source acme-winter --database attack
+gecko intel-sources --database attack
+gecko remove-intel acme-winter --database attack
+```
+
+A source is one STIX 2.1 file that you chose: a report, or a MISP event converted to STIX.
+`sync-intel` loads it into the database that already holds ATT&CK, and keeps what it says
+apart from ATT&CK and from every other source. It is one document, `intel/<name>`; the
+objects in the file are not documents, count towards no coverage, and are not gaps.
+Loading a file under the same name replaces the earlier one whole, and `remove-intel`
+removes the source with all it said. If a belief refers to the source, its name stays,
+retired and without its content.
+
+| In the file | Stored |
+|---|---|
+| A domain object or an observable | A record, with its ids, names and description |
+| An object that is named and not in the file | A record with only its id |
+| A relationship | A statement between two records, whatever its verb, with its text, confidence and dates |
+| `object_refs`, such as a report's | A mention of each object |
+| A MISP galaxy label with an ATT&CK id | A mention of the record with that id |
+| A `threat-actor`, `malpedia` or similar label without an id | A mention of a record with only a name |
+| `x-mitre-*` objects, Attack Flow, sightings, revoked objects, any other type or reference | Nothing; the reply counts them |
+| An observable that has no value gecko reads, such as a MAC address, a certificate or a file with only an SSDEEP hash | A record without its value; the reply counts it as `value: <type>` |
+
+An object is matched to ATT&CK's by its STIX id, or by its ATT&CK id and kind, and never by
+its name. The reply says which ATT&CK ids are unknown, retired (with what replaced them) or
+of another kind, and how many actors, campaigns, software and techniques only this source
+has.
+
+The source gets one marking, the most restrictive TLP level anywhere in its file, in the
+order clear, green, amber, unknown, amber+strict, red. A marking that cannot be read makes
+it `unknown`, and the reply names it. See [`docs/KNOWN-LIMITATIONS.md`](../../docs/KNOWN-LIMITATIONS.md)
+for what a marking does not do yet.
+
+It refuses a database without ATT&CK techniques, a name that is not letters, digits, `.`,
+`_` and `-` beginning with a letter or digit, a bundle of that name that holds anything
+else, an object without a valid STIX id, a relationship without two ends and a type, a
+name, description, alias, label or reference that is not what STIX says it is, a date or a
+confidence that cannot be read, more
+than 5,000 objects held or named, and more than 20,000 mentions. `sync-stix` refuses a file
+that holds a report, a grouping or an Attack Flow, and names `sync-intel`.
+
 ## Procedures
 
 A procedure is an OKF document of `type: attack-procedure`. It describes one observable way

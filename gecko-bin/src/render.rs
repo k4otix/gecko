@@ -5,6 +5,11 @@ use gecko_runtime::{
     ModelFetchStatus, Observer, QueryStreamItem, RebuildOutcome, RunOutcome, RuntimeError,
     RuntimeEvent, SchemaInitOutcome, StatusOutcome, SyncResult, UpReport, UpStatus,
 };
+#[cfg(feature = "cyber")]
+use gecko_runtime::{
+    IntelSourceRow, IntelSourcesOutcome, Listed, Marking, OnlyHere, RemoveIntelOutcome,
+    SyncIntelOutcome,
+};
 use indicatif::{ProgressBar, ProgressStyle};
 use serde_json::Value as Json;
 use std::borrow::Cow;
@@ -39,11 +44,13 @@ fn clear_model_progress() {
     }
 }
 
-/// Text an untrusted playbook wrote, made safe to print on one line: every control
+/// Text from an untrusted playbook or file, made safe to print on one line: every control
 /// character but tab is shown escaped (`\u{1b}`, `\r`, `\n`), so the text cannot move
-/// the cursor, restyle or retitle the terminal, or forge or overwrite another line.
+/// the cursor, restyle or retitle the terminal, or forge or overwrite another line. So is
+/// every character that changes the direction of the text, which could show it out of order.
 fn terminal_safe(text: &str) -> Cow<'_, str> {
-    let unsafe_char = |c: char| c.is_control() && c != '\t';
+    let turns = |c: char| matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let unsafe_char = |c: char| (c.is_control() && c != '\t') || turns(c);
     if !text.chars().any(unsafe_char) {
         return Cow::Borrowed(text);
     }
@@ -101,6 +108,7 @@ impl Observer for CliObserver {
                     BundleKind::Okf => "bundle",
                     BundleKind::Stix => "STIX bundle",
                     BundleKind::Sensors => "sensor file",
+                    BundleKind::Intel => "intelligence source",
                 };
                 println!("Parsing {what} at {}...", path.display());
             }
@@ -114,6 +122,7 @@ impl Observer for CliObserver {
                     BundleKind::Okf => "concepts",
                     BundleKind::Stix => "STIX concepts",
                     BundleKind::Sensors => "sensors",
+                    BundleKind::Intel => "records",
                 };
                 println!(
                     "Found {count} {what}. Syncing bundle '{bundle_name}' to database '{database}'..."
@@ -319,6 +328,148 @@ pub fn index_rebuild(outcome: &RebuildOutcome) {
     }
 }
 
+#[cfg(feature = "cyber")]
+pub fn sync_intel(outcome: &SyncIntelOutcome) {
+    for line in intel_summary(outcome) {
+        println!("{line}");
+    }
+}
+
+#[cfg(feature = "cyber")]
+pub fn intel_sources(outcome: &IntelSourcesOutcome) {
+    for line in intel_source_lines(outcome) {
+        println!("{line}");
+    }
+}
+
+#[cfg(feature = "cyber")]
+pub fn remove_intel(outcome: &RemoveIntelOutcome) {
+    println!(
+        "✓ Removed '{}' from '{}'",
+        outcome.source,
+        terminal_safe(&outcome.database)
+    );
+    if outcome.retired {
+        println!("A belief refers to it, so its name stays, retired.");
+    }
+}
+
+/// What `sync-intel` prints: the counts, then what was left out or not recognised, then the
+/// marking. The file's own text is made terminal-safe.
+#[cfg(feature = "cyber")]
+fn intel_summary(outcome: &SyncIntelOutcome) -> Vec<String> {
+    let found = &outcome.recognised;
+    let mut lines = vec![format!(
+        "✓ Loaded '{}': {} records, {} statements and {} mentions from {} objects",
+        outcome.source,
+        outcome.records,
+        outcome.statements,
+        outcome.mentions,
+        outcome.objects_found
+    )];
+    if !outcome.left_out.is_empty() {
+        lines.push("Left out:".to_string());
+        let counts = outcome.left_out.iter();
+        lines.extend(counts.map(|(what, n)| format!("  {}: {n}", terminal_safe(what))));
+    }
+    let retired = Listed {
+        count: found.retired_attack_ids,
+        first: found
+            .retired_first
+            .iter()
+            .map(|id| match &id.replaced_by {
+                Some(live) => format!("{} (now {live})", id.attack_id),
+                None => id.attack_id.clone(),
+            })
+            .collect(),
+    };
+    for (what, ids) in [
+        (
+            "ATT&CK ids that this ATT&CK does not have",
+            &found.unknown_attack_ids,
+        ),
+        ("Retired ATT&CK ids", &retired),
+        ("ATT&CK ids of an object of another kind", &found.other_kind),
+        (
+            "Named, but neither in the file nor in ATT&CK",
+            &found.unmatched_stubs,
+        ),
+        ("Markings that could not be read", &outcome.unread_markings),
+    ] {
+        lines.extend(listed(what, ids));
+    }
+    let here = &found.only_here;
+    if *here != OnlyHere::default() {
+        lines.push(format!(
+            "In no other source and not in ATT&CK: {} actors, {} campaigns, {} software, {} \
+             techniques",
+            here.actors, here.campaigns, here.software, here.techniques
+        ));
+    }
+    lines.push(format!("Marking: {}", marking(outcome.marking)));
+    lines
+}
+
+/// `what` with the first of `ids` and how many more there are, or `None` when there are none.
+#[cfg(feature = "cyber")]
+fn listed(what: &str, ids: &Listed) -> Option<String> {
+    if ids.count == 0 {
+        return None;
+    }
+    let first: Vec<Cow<'_, str>> = ids.first.iter().map(|id| terminal_safe(id)).collect();
+    let more = match ids.count.saturating_sub(first.len()) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    Some(format!(
+        "{what} ({}): {}{more}",
+        ids.count,
+        first.join(", ")
+    ))
+}
+
+/// A marking, and whether it restricts who may see the source.
+#[cfg(feature = "cyber")]
+fn marking(marking: Option<Marking>) -> String {
+    match marking {
+        None => "none".to_string(),
+        Some(level @ (Marking::Unknown | Marking::AmberStrict | Marking::Red)) => {
+            format!("{} (restricted)", level.as_str())
+        }
+        Some(level) => level.as_str().to_string(),
+    }
+}
+
+/// One line for each source.
+#[cfg(feature = "cyber")]
+fn intel_source_lines(outcome: &IntelSourcesOutcome) -> Vec<String> {
+    if outcome.sources.is_empty() {
+        return vec!["No intelligence sources.".to_string()];
+    }
+    let line = |row: &IntelSourceRow| {
+        if row.retired {
+            return format!(
+                "{}: removed; its name stays because a belief refers to it",
+                row.name
+            );
+        }
+        let at = row
+            .imported_at
+            .map_or("at an unknown time".to_string(), |at| {
+                at.format("%Y-%m-%d %H:%M UTC").to_string()
+            });
+        format!(
+            "{}: marking {}, loaded {at}, {} records, {} statements, {} mentions",
+            row.name,
+            marking(row.marking),
+            row.records,
+            row.statements,
+            row.mentions
+        )
+    };
+    outcome.sources.iter().map(line).collect()
+}
+
 pub fn status(outcome: &StatusOutcome) {
     if outcome.bundles.is_empty() {
         println!("No bundles synced yet.");
@@ -481,6 +632,117 @@ mod tests {
     use super::*;
     use gecko_runtime::PlaybookLifecycle;
     use serde_json::json;
+
+    /// catches: a list that is not shown, or a file's text that restyles the terminal.
+    #[cfg(feature = "cyber")]
+    #[test]
+    fn a_loaded_source_says_what_was_not_kept() {
+        let ids = |ids: &[&str], count: usize| Listed {
+            count,
+            first: ids.iter().map(|id| id.to_string()).collect(),
+        };
+        let retired = |id: &str, by: Option<&str>| gecko_runtime::RetiredId {
+            attack_id: id.into(),
+            replaced_by: by.map(String::from),
+        };
+        let mut outcome = SyncIntelOutcome {
+            database: "db".into(),
+            source: "a".into(),
+            objects_found: 9,
+            records: 6,
+            statements: 1,
+            mentions: 2,
+            left_out: [
+                ("misp-object".to_string(), 1),
+                ("reference: x_ref".to_string(), 3),
+            ]
+            .into(),
+            recognised: gecko_runtime::Recognised {
+                unknown_attack_ids: ids(&["T9998", "T9999"], 22),
+                retired_attack_ids: 2,
+                retired_first: vec![retired("T1086", Some("T1059.001")), retired("T1212", None)],
+                other_kind: ids(&["T1105"], 1),
+                stubs_in_attack: 4,
+                unmatched_stubs: ids(&["malware--1"], 1),
+                only_here: OnlyHere {
+                    actors: 1,
+                    campaigns: 2,
+                    software: 3,
+                    techniques: 4,
+                },
+            },
+            marking: Some(Marking::Unknown),
+            unread_markings: ids(&["tlp:\u{1b}[31m"], 1),
+            result: SyncResult::default(),
+        };
+        let first = "✓ Loaded 'a': 6 records, 1 statements and 2 mentions from 9 objects";
+        assert_eq!(
+            intel_summary(&outcome),
+            [
+                first,
+                "Left out:",
+                "  misp-object: 1",
+                "  reference: x_ref: 3",
+                "ATT&CK ids that this ATT&CK does not have (22): T9998, T9999 and 20 more",
+                "Retired ATT&CK ids (2): T1086 (now T1059.001), T1212",
+                "ATT&CK ids of an object of another kind (1): T1105",
+                "Named, but neither in the file nor in ATT&CK (1): malware--1",
+                "Markings that could not be read (1): tlp:\\u{1b}[31m",
+                "In no other source and not in ATT&CK: 1 actors, 2 campaigns, 3 software, 4 \
+                 techniques",
+                "Marking: unknown (restricted)",
+            ]
+        );
+        outcome.left_out.clear();
+        outcome.recognised = gecko_runtime::Recognised::default();
+        outcome.unread_markings = Listed::default();
+        for (marking, shown) in [
+            (None, "Marking: none"),
+            (Some(Marking::Amber), "Marking: amber"),
+            (
+                Some(Marking::AmberStrict),
+                "Marking: amber+strict (restricted)",
+            ),
+            (Some(Marking::Red), "Marking: red (restricted)"),
+        ] {
+            outcome.marking = marking;
+            assert_eq!(intel_summary(&outcome), [first, shown]);
+        }
+    }
+
+    /// catches: a removed source listed as one that says nothing.
+    #[cfg(feature = "cyber")]
+    #[test]
+    fn a_source_is_one_line() {
+        let row = IntelSourceRow {
+            name: "a".into(),
+            marking: Some(Marking::Red),
+            imported_at: Some("2026-12-30T10:20:30Z".parse().unwrap()),
+            records: 3,
+            statements: 2,
+            mentions: 1,
+            retired: false,
+        };
+        let removed = IntelSourceRow {
+            name: "b".into(),
+            retired: true,
+            ..row.clone()
+        };
+        let mut outcome = IntelSourcesOutcome {
+            database: "db".into(),
+            sources: vec![row, removed],
+        };
+        assert_eq!(
+            intel_source_lines(&outcome),
+            [
+                "a: marking red (restricted), loaded 2026-12-30 10:20 UTC, 3 records, 2 statements, \
+                 1 mentions",
+                "b: removed; its name stays because a belief refers to it",
+            ]
+        );
+        outcome.sources.clear();
+        assert_eq!(intel_source_lines(&outcome), ["No intelligence sources."]);
+    }
 
     #[test]
     fn the_truncation_notice_names_both_limits() {
@@ -712,6 +974,11 @@ mod tests {
 
     #[test]
     fn guest_text_reaches_the_terminal_with_its_controls_escaped() {
+        // A character that turns the text around would hide what a line says.
+        assert_eq!(
+            terminal_safe("a\u{202e}b\u{2066}c\u{200f}d\u{61c}e\u{200d}f"),
+            "a\\u{202e}b\\u{2066}c\\u{200f}d\\u{61c}e\u{200d}f"
+        );
         assert_eq!(
             terminal_safe("a\u{1b}[31mb\tc\u{9b}d\re\u{7f}"),
             "a\\u{1b}[31mb\tc\\u{9b}d\\re\\u{7f}"

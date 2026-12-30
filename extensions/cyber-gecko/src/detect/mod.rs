@@ -119,6 +119,7 @@ pub(crate) mod testing;
 mod threat;
 mod threats;
 
+pub(crate) use catalog::datetime;
 pub use catalog::stix_catalog;
 use claim_procedure::{Claimable, PROCEDURE_FETCH};
 pub use detections::{MAX_DISPOSITIONS, MAX_ENDED_CLAIMS, detection, detections};
@@ -1224,17 +1225,17 @@ fn row_str(row: &Value, field: &str) -> Result<String, String> {
 }
 
 /// `row`'s string `field`, or a malformed-row error naming it.
-fn field(row: &Value, name: &str) -> Result<String, DetectError> {
+pub(crate) fn field(row: &Value, name: &str) -> Result<String, DetectError> {
     row_str(row, name).map_err(DetectError::Malformed)
 }
 
 /// `row`'s string `field`, or `None` when it is absent or not a string.
-fn opt_str(row: &Value, name: &str) -> Option<String> {
+pub(crate) fn opt_str(row: &Value, name: &str) -> Option<String> {
     row.get(name).and_then(Value::as_str).map(str::to_string)
 }
 
 /// Runs `query` with the string parameters `names` bound to `values`.
-async fn read(
+pub(crate) async fn read(
     graph: &dyn GraphReader,
     query: &str,
     names: &[&str],
@@ -1247,7 +1248,7 @@ async fn read(
 
 /// Runs `query` once over every row of `rows`, binding the string parameters
 /// `names` to each row's values.
-async fn read_rows(
+pub(crate) async fn read_rows(
     graph: &dyn GraphReader,
     query: &str,
     names: &[&str],

@@ -301,3 +301,68 @@ define
       plays finding-source:sourced-finding,
       plays finding-technique:technique-finding,
       plays finding-hunt:hunt-finding;
+
+  # ── what intelligence sources say ──
+  # A source's records are not concepts: they are in no list of documents, no coverage counts
+  # them, and no belief can refer to them. A record is matched to an ATT&CK object by a shared
+  # id when it is read, so nothing here links to one.
+  attribute record-key @doc("What names a record or a statement in the database: the source's name, a colon, and the id or name the file gives."), value string;
+  attribute stix-kind @doc("The STIX type of a record, such as malware or indicator."), value string;
+  attribute stub @doc("True on a record of an object that the file names by its STIX id and does not hold."), value boolean;
+  attribute cve-id @doc("The CVE id of a vulnerability, in upper case."), value string;
+  attribute other-name @doc("Another name the source gives an object."), value string;
+  attribute stix-verb @doc("What a relationship says of its two ends, as the file writes it, such as uses."), value string;
+  attribute statement-text @doc("What the source writes about a relationship."), value string;
+  attribute stix-confidence @doc("How sure the source is of a relationship, from 0 to 100."), value integer @range(0..100);
+  attribute stated-from @doc("When a relationship began, as the source has it."), value datetime;
+  attribute stated-until @doc("When a relationship ended, as the source has it."), value datetime;
+  attribute report-author @doc("Who wrote a report, by the name the file gives."), value string;
+  attribute published @doc("When a report was published."), value datetime;
+  attribute tlp @doc("With whom a source may be shared, in TLP's levels; unknown when the file has a marking that is not understood."), value string @values("clear", "green", "amber", "unknown", "amber+strict", "red");
+
+  entity intel-source sub concept @doc("One report or event that a person loaded, whose records and statements hang from it; its bundle has the same name."),
+      owns tlp @card(0..1),
+      plays intel-content:source,
+      plays intel-statement:stated-by;
+
+  entity intel-record @doc("One object that a source holds or names, such as an actor, a technique or a file hash; each source has its own record of it."),
+      owns record-key @key,
+      owns stix-kind @card(1),
+      owns stub @card(0..1),
+      owns stix-id @card(0..1),
+      owns attack-id @card(0..1),
+      owns cve-id @card(0..1),
+      owns title @card(0..1),
+      owns description @card(0..1),
+      owns other-name @card(0..),
+      owns stix-pattern @card(0..1),
+      owns valid-until @card(0..1),
+      owns ioc-type @card(0..1),
+      owns ioc-value @card(0..1),
+      owns report-author @card(0..1),
+      owns published @card(0..1),
+      plays intel-content:record,
+      plays intel-statement:subject,
+      plays intel-statement:object,
+      plays intel-mention:naming,
+      plays intel-mention:named;
+
+  relation intel-content @doc("Ties a source to one record of its own; a record without this is deleted by the next import or removal."),
+      relates source @card(1) @doc("The source."),
+      relates record @card(1) @doc("The record it holds.");
+
+  relation intel-statement @doc("One relationship that a source states between two of its records."),
+      owns record-key @key,
+      owns stix-id @card(0..1),
+      owns stix-verb @card(1),
+      owns statement-text @card(0..1),
+      owns stix-confidence @card(0..1),
+      owns stated-from @card(0..1),
+      owns stated-until @card(0..1),
+      relates subject @card(1) @doc("The record the statement is about."),
+      relates object @card(1) @doc("The record it is related to."),
+      relates stated-by @card(1) @doc("The source that says so.");
+
+  relation intel-mention @doc("Ties a record, most often a report, to another that it names without saying how they are related."),
+      relates naming @card(1) @doc("The record that names the other."),
+      relates named @card(1) @doc("The record that is named.");

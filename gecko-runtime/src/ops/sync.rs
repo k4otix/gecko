@@ -399,17 +399,8 @@ impl Database {
         let (inner, database) = (&self.inner, &self.name);
         let db_err = |e, context: Option<&str>| inner.db_error(e, context);
         let mut db = inner.router(database);
-        let exists = db
-            .list_databases()
-            .await
-            .map_err(|e| db_err(e, Some("Failed to list databases")))?
-            .contains(database);
-        if !exists {
-            return Err(RuntimeError::database_not_found(
-                database,
-                format!("database {database} does not exist; sync the ATT&CK bundle into it first"),
-            ));
-        }
+        self.require_database("; sync the ATT&CK bundle into it first")
+            .await?;
 
         self.observer.event(RuntimeEvent::ParsingBundle {
             kind: BundleKind::Sensors,
@@ -496,6 +487,21 @@ impl Database {
             result,
             notices,
         })
+    }
+
+    /// Refuses a database that the server does not have, with `advice` after the message.
+    #[cfg(feature = "cyber")]
+    pub(crate) async fn require_database(&self, advice: &str) -> Result<(), RuntimeError> {
+        let failed = |e| self.inner.db_error(e, Some("Failed to list databases"));
+        let databases = self.inner.router(&self.name).list_databases().await;
+        if databases.map_err(failed)?.contains(&self.name) {
+            return Ok(());
+        }
+        let name = &self.name;
+        Err(RuntimeError::database_not_found(
+            name,
+            format!("database {name} does not exist{advice}"),
+        ))
     }
 }
 

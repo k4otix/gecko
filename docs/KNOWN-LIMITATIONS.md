@@ -994,6 +994,27 @@ settings parses `gecko.toml`, or its own file, itself.
   the properties of a greedy plan, not its tie-break order. The listing's one analytic
   per attack-id never drops one, because `attack-id` is unique across the graph.
 
+## cyber-gecko intelligence sources
+
+- **A marking is stored and shown, not enforced.** Nothing yet withholds a source marked
+  red. No tool for agents reads what a source says, except MCP's `query`, which is off by
+  default and reads the whole graph.
+- **A source's name is not secret.** MCP's `status` shows it to agents, as it does every
+  bundle's, and HTTP shows the name and the path of the file. Choose a name that does not
+  give away what is restricted.
+- **One marking for a file.** A file that mixes a red report with others is red as a whole.
+  Split it to keep them apart.
+- **Some fields are not kept,** such as a report's `confidence`, an indicator's
+  `valid_from` and the file's own JSON. Nothing says which fields those are, only which
+  objects, references and values of observables were left out. Load the file again if a later version keeps more.
+- **A report, not a feed.** A file is refused above 5,000 objects, held or named, or 20,000
+  mentions.
+- **A feed that `sync-stix` loaded earlier stays as it is.** If it holds a report, it can
+  not be synced again; its techniques count as coverage gaps until the database is built
+  again without it.
+- **Two sources are never joined by name.** The same actor under one name and no id is a
+  record in each.
+
 ## cyber-gecko matrix and Navigator
 
 `GET /cyber/matrix`, `GET /cyber/matrix/navigator` and `GET /cyber/sensors`

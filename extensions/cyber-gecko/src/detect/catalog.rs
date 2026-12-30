@@ -244,8 +244,8 @@ fn other_names(row: &Value, title: Option<&str>) -> Result<OtherNames, DetectErr
 }
 
 /// `row`'s datetime `name` in the driver's form (zone-less UTC, or RFC 3339).
-fn datetime(row: &Value, name: &str) -> Result<Option<DateTime>, DetectError> {
-    let malformed = || DetectError::Malformed(format!("a catalog row has a bad `{name}`: {row}"));
+pub(crate) fn datetime(row: &Value, name: &str) -> Result<Option<DateTime>, DetectError> {
+    let malformed = || DetectError::Malformed(format!("a graph row has a bad `{name}`: {row}"));
     match row.get(name) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")

@@ -3,6 +3,8 @@
 #![allow(dead_code)]
 
 #[cfg(feature = "cyber")]
+pub mod attack;
+#[cfg(feature = "cyber")]
 pub mod cyber;
 
 use std::sync::Arc;
