@@ -47,8 +47,9 @@ pub struct PermissionBody {
     pub scope: String,
     /// Whether the playbook's runs may use it from now on.
     pub allowed: bool,
-    /// To turn a connection on, `http:<name>`: the `review` that `GET` gave with it, which
-    /// stands for the program, the scopes and the connection that a person looked at.
+    /// To turn a connection or a folder on, `http:<name>` or `files:<name>`: the `review` that
+    /// `GET` gave with it, which stands for the program, the scopes and the connection or
+    /// folder that a person looked at.
     #[serde(default)]
     pub review: Option<String>,
 }

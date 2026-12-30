@@ -17,13 +17,14 @@ use typedb_driver::concept::Value;
 use typedb_driver::given::{GivenRowEntry, GivenRows};
 
 use crate::error::RuntimeError;
-use crate::http::decision::server_name;
+use crate::files::layer::{FilesRun, files_layer};
 use crate::http::layer::{HttpRun, http_layer};
 use crate::observer::{Observer, RuntimeEvent};
 use crate::ops::build_host_bridge;
 use crate::ops::knowledge::{datetime, optional_str};
 use crate::ops::permissions::{Off, decide, revoked_scopes};
 use crate::ops::playbooks::{PlaybookLifecycle, check_retired, first_program, sorted_list};
+use crate::owner::decision::{HostScope, Target, server_name};
 use crate::{Database, RuntimeInner};
 use gecko_engine::sandbox::{LogSink, RunControl};
 
@@ -667,23 +668,31 @@ impl Database {
         let off = revoked_scopes(&*store, concept_id)
             .await
             .map_err(|e| self.read_error(e, "reading a playbook's permissions"))?;
-        let network = self.inner.network(&playbook.scopes).await?;
+        let owned = self.inner.owned(&playbook.scopes).await?;
         let server = server_name(&self.inner.address);
         let program = self.program(&server, concept_id, &playbook.code_block, &playbook.scopes);
         let mut allowed = Vec::new();
         let mut refused = Vec::new();
         let mut connections = BTreeMap::new();
-        for state in decide(&program, &off, &network) {
+        let mut folders = BTreeMap::new();
+        for state in decide(&program, &off, &owned) {
             let scope = state.scope.to_string();
-            let as_human = opts.class == ActorClass::Human && state.connection.is_some();
+            let as_human = opts.class == ActorClass::Human && HostScope::of(&scope).is_some();
             let off = state.off.or(as_human.then_some(Off::AsHuman));
-            match (off, state.connection) {
+            match (off, state.target) {
                 (Some(off), _) => refused.push(RefusedScope {
                     refusal: off.refusal(&scope),
                     scope,
                 }),
-                (None, Some((connection, _))) => {
-                    connections.insert(connection.name.clone(), connection.clone());
+                (None, Some((target, _))) => {
+                    match target {
+                        Target::Connection(it) => {
+                            connections.insert(it.name.clone(), it.clone());
+                        }
+                        Target::Folder(it) => {
+                            folders.insert(it.name.clone(), it.clone());
+                        }
+                    }
                     allowed.push(scope);
                 }
                 (None, None) => allowed.push(scope),
@@ -712,6 +721,18 @@ impl Database {
                 ctx: run_ctx.clone(),
             };
             http_layer(run, ext_cb)
+        };
+        let ext_cb = if folders.is_empty() {
+            ext_cb
+        } else {
+            let run = FilesRun {
+                database: self.name.clone(),
+                concept_id: concept_id.to_string(),
+                folders,
+                control: Arc::clone(cancel),
+                ctx: run_ctx.clone(),
+            };
+            files_layer(run, ext_cb)
         };
         if cancel.is_requested() {
             return Ok(PlaybookRunExit::Cancelled);

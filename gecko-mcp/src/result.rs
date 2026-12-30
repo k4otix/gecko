@@ -2538,6 +2538,7 @@ mod prop_tests {
                     description: Some("Write a new belief".into()),
                     reason: None,
                     connection: None,
+                    folder: None,
                     review: None,
                 }];
                 let detail = PlaybookDetail {

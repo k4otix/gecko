@@ -5,11 +5,9 @@
 //! used, so that a change needs no restart.
 
 pub(crate) mod address;
-pub(crate) mod approvals;
 pub(crate) mod client;
 pub(crate) mod config;
 pub(crate) mod credentials;
-pub(crate) mod decision;
 pub(crate) mod layer;
 pub(crate) mod origin;
 pub(crate) mod request;
@@ -20,13 +18,14 @@ pub(crate) mod tests {
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
-    use super::config::{Connection, Connections, Found};
+    use super::config::{Connection, Connections};
     use super::credentials::Credentials;
+    use crate::owner::named::Found;
 
     /// The connection `c` to `url`, with the other lines of its table.
     pub(crate) fn connection(url: &str, table: &str) -> Connection {
         let config = format!("[connection.c]\nurl = \"{url}\"\n{table}\n");
-        let connections = Connections::parse(&config, &Ok(Credentials::default()));
+        let connections = Connections::parse(&config, &Ok(Credentials::default()), |_| true);
         match connections.find("c") {
             Found::Ready(connection) => connection.clone(),
             other => panic!("{config}: {other:?}"),

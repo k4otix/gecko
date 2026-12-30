@@ -324,7 +324,7 @@ fn mem_observations(
     call_mem("observations", Payload::new(), context)
 }
 
-/// A function of the `mem` or the `http` object.
+/// A function of the `mem`, the `http` or the `files` object.
 type GuestFn = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
 
 /// An object's function: its name, and its number of parameters last.
@@ -412,6 +412,40 @@ const HTTP_FUNCTIONS: [Named; 3] = [
     ("post", http_post, 3),
     ("request", http_request, 2),
 ];
+
+// ── files.* namespace ────────────────────────────────────────────────────────
+//
+// A folder is a function of the extension `files`, so the scope that lets a playbook read one
+// names it. The host decides what a path may be.
+
+/// The string at `args[idx]`, the parameter `what`.
+fn files_string(args: &[JsValue], idx: usize, what: &str) -> JsResult<String> {
+    args.get(idx)
+        .and_then(JsValue::as_string)
+        .map(|s| s.to_std_string_escaped())
+        .ok_or_else(|| type_error(format!("files: '{what}' must be a string")))
+}
+
+/// `files.list(folder, path?)` → `{ entries: [{ name, kind, size, modified }], skipped }`, one
+/// level: the folder itself, or `path` in it.
+fn files_list(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let folder = files_string(args, 0, "folder")?;
+    let mut payload = json!({ "op": "list" });
+    if args.get(1).is_some_and(|path| !path.is_undefined()) {
+        payload["path"] = json!(files_string(args, 1, "path")?);
+    }
+    JsValue::from_json(&host_call("files", &folder, &payload)?, context)
+}
+
+/// `files.read(folder, path)` → `{ text, size, modified }`, the whole file.
+fn files_read(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let folder = files_string(args, 0, "folder")?;
+    let payload = json!({ "op": "read", "path": files_string(args, 1, "path")? });
+    JsValue::from_json(&host_call("files", &folder, &payload)?, context)
+}
+
+/// The functions of the `files` object, each with its name and its number of parameters.
+const FILES_FUNCTIONS: [Named; 2] = [("list", files_list, 2), ("read", files_read, 2)];
 
 /// `gecko.callExtension(ext, func, args?)` — the generic host-call surface. `ext`
 /// and `func` must be strings; an absent, `undefined` or `null` `args` is sent as
@@ -551,8 +585,13 @@ fn main() {
         .register_global_property(js_string!("gecko"), gecko, Attribute::all())
         .expect("Failed to register gecko");
 
-    // Register the `mem` global, the run's memory, and `http`, the connections it may use.
-    let namespaces: [(&str, &[Named]); 2] = [("mem", &MEM_FUNCTIONS), ("http", &HTTP_FUNCTIONS)];
+    // Register the `mem` global, the run's memory, and `http` and `files`, the connections and
+    // folders it may use.
+    let namespaces: [(&str, &[Named]); 3] = [
+        ("mem", &MEM_FUNCTIONS),
+        ("http", &HTTP_FUNCTIONS),
+        ("files", &FILES_FUNCTIONS),
+    ];
     for (namespace, functions) in namespaces {
         let mut object = ObjectInitializer::new(&mut context);
         for &(name, function, parameters) in functions {

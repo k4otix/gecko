@@ -13,9 +13,7 @@ use gecko_runtime::config::{PathEnv, cache_root};
 use gecko_runtime::doctor::DoctorOpts;
 use gecko_runtime::logging::init_subscriber;
 use gecko_runtime::policy::{AllowedRoots, absolute_required, validate_absolute_paths};
-use gecko_runtime::{
-    ConnectionOpts, ConnectionSource, GeckoConfig, GeckoRuntime, RuntimeError, TlsMode,
-};
+use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime, OwnerFiles, RuntimeError, TlsMode};
 use gecko_server::config::ServerConfig;
 use gecko_server::jobs::{JobStore, SWEEP_INTERVAL};
 use gecko_server::state::AppState;
@@ -253,10 +251,7 @@ async fn run(cli: Cli) -> Result<(), BoxError> {
         only: None,
     };
     let rt = GeckoRuntime::builder(loaded.gecko, conn)
-        .with_connections(ConnectionSource::files(
-            &cli.config,
-            &PathEnv::from_process(),
-        )?)
+        .with_owner_files(OwnerFiles::files(&cli.config, &PathEnv::from_process())?)
         .with_own_port(bound_port)
         .build();
     let state = AppState::new(rt, loaded.server, token, bound_port, doctor).with_roots(roots);

@@ -23,7 +23,7 @@ use gecko_runtime::config::{GeckoConfig, PathEnv};
 use gecko_runtime::doctor::{self, DoctorCheck, DoctorOpts, DoctorReport, Status};
 use gecko_runtime::logging::carries_no_payload;
 use gecko_runtime::{
-    ConnectionOpts, ConnectionSource, GeckoRuntime, NoopObserver, Observer, QueryOpts, RebuildOpts,
+    ConnectionOpts, GeckoRuntime, NoopObserver, Observer, OwnerFiles, QueryOpts, RebuildOpts,
     RunOpts, RuntimeError, TlsMode,
 };
 
@@ -169,8 +169,8 @@ enum Commands {
         #[arg(long)]
         args: Option<String>,
         /// Run it with your own authority: what it asserts is yours, and it may end what a
-        /// person stated. It then uses no connection of the network. Without this a playbook
-        /// runs as an agent, whoever starts it.
+        /// person stated. It then uses no connection of the network and no folder. Without this
+        /// a playbook runs as an agent, whoever starts it.
         #[arg(long)]
         as_human: bool,
     },
@@ -222,6 +222,7 @@ enum DoctorCheckArg {
     Index,
     Embedder,
     Connections,
+    Folders,
 }
 
 impl From<DoctorCheckArg> for DoctorCheck {
@@ -234,6 +235,7 @@ impl From<DoctorCheckArg> for DoctorCheck {
             DoctorCheckArg::Index => DoctorCheck::Index,
             DoctorCheckArg::Embedder => DoctorCheck::Embedder,
             DoctorCheckArg::Connections => DoctorCheck::Connections,
+            DoctorCheckArg::Folders => DoctorCheck::Folders,
         }
     }
 }
@@ -428,10 +430,10 @@ async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<ExitCode, Runtim
     } else {
         Arc::new(CliObserver)
     };
-    let source = ConnectionSource::files(&cli.config, &PathEnv::from_process())
+    let source = OwnerFiles::files(&cli.config, &PathEnv::from_process())
         .map_err(|e| RuntimeError::internal("finding gecko.toml", e))?;
     let rt = GeckoRuntime::builder(cfg, connection_opts(cli))
-        .with_connections(source)
+        .with_owner_files(source)
         .build()
         .with_observer(observer);
     let json = cli.json;

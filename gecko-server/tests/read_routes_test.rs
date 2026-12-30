@@ -66,10 +66,11 @@ async fn playbook_filters_narrow_over_http() {
         "playbooks/extract_beliefs",
         "playbooks/hello_js",
         "playbooks/mem_recall_demo",
+        "playbooks/read_folder",
     ];
     for (tail, want) in [
         ("playbooks?prefix=playbooks/hello", &all[1..2]),
-        ("playbooks?q=RECALL", &all[2..]),
+        ("playbooks?q=RECALL", &all[2..3]),
         ("playbooks?okf_status=deprecated", &[][..]),
         ("playbooks?stale=true", &[][..]),
         ("playbooks?okf_status=stable", &all[..]),

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use common::*;
 use gecko_runtime::{
-    BeliefListOpts, Cited, ConnectionSource, Database, GeckoRuntime, RunOpts, RunOutcome, Tier,
+    BeliefListOpts, Cited, Database, GeckoRuntime, OwnerFiles, RunOpts, RunOutcome, Tier,
 };
 use gecko_semantic_index::StubEmbedder;
 use serde_json::{Value, json};
@@ -107,7 +107,7 @@ impl Rig {
         );
         std::fs::write(files.path().join("gecko.toml"), table).unwrap();
         let rt = GeckoRuntime::builder(config(meaning.then_some("stub")), conn(LIVE))
-            .with_connections(ConnectionSource::Files {
+            .with_owner_files(OwnerFiles::Files {
                 config: files.path().join("gecko.toml"),
                 dir: Ok(files.path().join("own")),
             })

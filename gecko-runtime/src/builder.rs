@@ -8,11 +8,11 @@ use gecko_extension_api::{ExtensionCallback, GeckoExtension, GraphReader, RunCon
 
 use crate::config::GeckoConfig;
 use crate::error::RuntimeError;
-use crate::{ConnectionOpts, ConnectionSource, GeckoRuntime};
+use crate::{ConnectionOpts, GeckoRuntime, OwnerFiles};
 
 /// The extension keys this crate resolves itself; a registered extension cannot
 /// take one, whatever features are compiled.
-const RESERVED_EXTENSION_KEYS: &[&str] = &["mem", "cyber", "http"];
+const RESERVED_EXTENSION_KEYS: &[&str] = &["mem", "cyber", "http", "files"];
 
 /// Builds a registered extension each time the extensions are assembled.
 pub(crate) type ExtensionFactory = Arc<dyn Fn() -> Box<dyn GeckoExtension> + Send + Sync>;
@@ -64,7 +64,7 @@ pub struct GeckoRuntimeBuilder {
     conn: ConnectionOpts,
     extensions: Vec<(String, ExtensionFactory)>,
     layers: Vec<BridgeLayer>,
-    connections: ConnectionSource,
+    owner_files: OwnerFiles,
     own_port: Option<u16>,
 }
 
@@ -75,7 +75,7 @@ impl GeckoRuntimeBuilder {
             conn,
             extensions: Vec::new(),
             layers: Vec::new(),
-            connections: ConnectionSource::None,
+            owner_files: OwnerFiles::None,
             own_port: None,
         }
     }
@@ -150,11 +150,11 @@ impl GeckoRuntimeBuilder {
         self
     }
 
-    /// Lets playbooks use the connections of `source`, each off for a playbook until a
-    /// person turns it on. Without a source there are none. The files are read each time
+    /// Lets playbooks use the connections and folders of `source`, each off for a playbook
+    /// until a person turns it on. Without a source there are none. The files are read each time
     /// they are needed, so a change needs no restart.
-    pub fn with_connections(mut self, source: ConnectionSource) -> Self {
-        self.connections = source;
+    pub fn with_owner_files(mut self, source: OwnerFiles) -> Self {
+        self.owner_files = source;
         self
     }
 
@@ -171,7 +171,7 @@ impl GeckoRuntimeBuilder {
             self.conn,
             self.extensions,
             self.layers,
-            self.connections,
+            self.owner_files,
             self.own_port,
         )
     }
@@ -205,7 +205,7 @@ mod tests {
 
     #[test]
     fn registering_a_reserved_name_panics() {
-        for name in ["mem", "cyber", "http"] {
+        for name in ["mem", "cyber", "http", "files"] {
             assert!(
                 panics(|| builder().with_extension(name, substrate)),
                 "{name} is reserved"

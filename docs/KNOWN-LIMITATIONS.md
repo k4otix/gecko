@@ -38,7 +38,23 @@ Short, load-bearing caveats, so that nothing is taken as doing more than it does
   approved or not: an answer that nobody has read would be written with that person's authority.
   Run the playbook without it, and promote what you agree with.
 - **An approval is per computer.** `approvals.json` is in this computer's config directory, not
-  in the database. A person must approve a connection on each computer where its playbook runs.
+  in the database. A person must approve a connection or a folder on each computer where its
+  playbook runs.
+
+## Folders for playbooks
+
+- **Read only, on macOS and Linux only.** A playbook cannot write a file, and on Windows no folder
+  is ready.
+- **Text of at most 4 MiB.** A longer file, or one that is not UTF-8, is refused, and no part of it
+  can be read.
+- **A hard link looks like any file.** An account that can write to a folder can link another file
+  into it, which a playbook with that folder can then read.
+- **Another process's directories are not known.** A folder is refused when it holds this process's
+  config directory or cache, not when it holds those that another process was given by its
+  environment.
+- **A run as human uses no folder**, for the same reason that it uses no connection.
+- **A drive that does not answer** leaves one thread behind for each call that was waiting for it,
+  until the system ends the call.
 
 ## Sync guard
 
