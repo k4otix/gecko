@@ -278,6 +278,28 @@ fn cli_json_sync_sensors_without_a_database_is_invalid_input() {
     assert_eq!(envelope.field.as_deref(), Some("database"), "{envelope:?}");
 }
 
+/// catches: a command that falls back to the database named `gecko`.
+#[cfg(feature = "cyber")]
+#[test]
+fn cli_json_intel_without_a_database_is_invalid_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(
+        dir.path(),
+        &format!("[typedb]\nendpoint = \"{UNREACHABLE}\"\n[extensions]\nenabled = [\"cyber\"]\n"),
+    );
+    for command in [
+        &["sync-intel", "absent.json", "--source", "a"][..],
+        &["intel-sources"],
+        &["remove-intel", "a"],
+    ] {
+        let args = [&["--json", "--config", &config], command].concat();
+        let envelope = error_envelope(&gecko(&args));
+        assert_eq!(envelope.code, ErrorCode::InvalidInput, "{envelope:?}");
+        assert_eq!(envelope.field.as_deref(), Some("database"), "{envelope:?}");
+        assert!(envelope.message.contains(command[0]), "{envelope:?}");
+    }
+}
+
 #[test]
 fn cli_json_blank_actor_in_config_emits_config_error() {
     let dir = tempfile::tempdir().unwrap();
@@ -619,4 +641,43 @@ fn cli_json_sync_stix_and_sensors_roundtrip() {
 
     let dropped: DropOutcome = rig.ok(name, &["drop", name]);
     assert_eq!(dropped.database, name);
+}
+
+/// catches: an intel command that prints text, or another command's outcome, under `--json`.
+#[cfg(feature = "cyber")]
+#[test]
+fn cli_json_intel_round_trip() {
+    use gecko_runtime::{
+        IntelSourcesOutcome, RemoveIntelOutcome, SyncIntelOutcome, SyncStixOutcome,
+    };
+
+    let db = TestDb::new("gecko_test_cli_json_intel");
+    let rig = Rig::new("[\"cyber\"]");
+    let name = db.name.as_str();
+    let write = |file: &str, text: String| {
+        let path = rig.tmp.path().join(file);
+        std::fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let stix = write("attack.json", attack::fixture_json().to_string());
+    let _: SyncStixOutcome = rig.ok(name, &["sync-stix", &stix]);
+
+    let report = "report--99000000-0000-4000-8000-000000000001";
+    let object = serde_json::json!({ "type": "report", "id": report, "name": "Winter" });
+    let bundle = serde_json::json!({ "type": "bundle", "objects": [object] });
+    let file = write("report.json", bundle.to_string());
+    let loaded: SyncIntelOutcome = rig.ok(name, &["sync-intel", &file, "--source", "winter"]);
+    let counts = (loaded.source.as_str(), loaded.records);
+    assert_eq!((loaded.database.as_str(), counts), (name, ("winter", 1)));
+
+    let listed: IntelSourcesOutcome = rig.ok(name, &["intel-sources"]);
+    let names: Vec<&str> = listed.sources.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["winter"]);
+    let removed: RemoveIntelOutcome = rig.ok(name, &["remove-intel", "winter"]);
+    assert_eq!(
+        (removed.source.as_str(), removed.retired),
+        ("winter", false)
+    );
+    let listed: IntelSourcesOutcome = rig.ok(name, &["intel-sources"]);
+    assert_eq!(listed.sources, []);
 }

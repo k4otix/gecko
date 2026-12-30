@@ -42,8 +42,8 @@ struct Cli {
     address: Option<String>,
 
     /// TypeDB database name. Defaults to the bundle's declared name for
-    /// `schema-init`/`sync`/`sync-stix`, otherwise "gecko"; `sync-sensors` requires
-    /// it. One database per bundle by default; pass the same `--database` to sync
+    /// `schema-init`/`sync`/`sync-stix`, otherwise "gecko"; `sync-sensors` and the
+    /// commands for intelligence sources require it. One database per bundle by default; pass the same `--database` to sync
     /// several bundles into one.
     #[arg(long, global = true)]
     database: Option<String>,
@@ -145,6 +145,30 @@ enum Commands {
         /// previous one.
         #[arg(long)]
         bundle_name: Option<String>,
+    },
+
+    #[cfg(feature = "cyber")]
+    /// Load one intelligence source, a STIX file such as a report or a MISP event, into the
+    /// ATT&CK database named by `--database`, which must already exist
+    SyncIntel {
+        /// Path to the STIX JSON file
+        file: PathBuf,
+        /// The source's name: letters, digits, `.`, `_` and `-`. Loading under a name again
+        /// replaces what that source said.
+        #[arg(long)]
+        source: String,
+    },
+
+    #[cfg(feature = "cyber")]
+    /// List the intelligence sources of the database named by `--database`
+    IntelSources,
+
+    #[cfg(feature = "cyber")]
+    /// Remove one intelligence source, with all it says, from the database named by
+    /// `--database`
+    RemoveIntel {
+        /// The source's name
+        source: String,
     },
 
     /// Run an ad-hoc TypeQL read query
@@ -367,6 +391,15 @@ fn render_doctor(report: &DoctorReport, json: bool, quiet: bool) -> Result<(), R
     Ok(())
 }
 
+/// The `--database` of `command`, which has no bundle to name one.
+#[cfg(feature = "cyber")]
+fn required_db(database: &Option<String>, command: &str) -> Result<String, RuntimeError> {
+    database.clone().ok_or_else(|| RuntimeError::InvalidInput {
+        field: "database".to_string(),
+        message: format!("{command} needs --database: the database holding the ATT&CK bundle"),
+    })
+}
+
 /// Resolves the target database: an explicit `--database` wins; otherwise the
 /// bundle's declared name (when there is a bundle context); otherwise "gecko".
 fn resolve_db(explicit: &Option<String>, derived: Option<&str>) -> String {
@@ -493,21 +526,43 @@ async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<ExitCode, Runtim
         }
         #[cfg(feature = "cyber")]
         Commands::SyncSensors { file, bundle_name } => {
-            let database = cli
-                .database
-                .clone()
-                .ok_or_else(|| RuntimeError::InvalidInput {
-                    field: "database".to_string(),
-                    message: "sync-sensors needs --database: the database holding the ATT&CK \
-                              bundle"
-                        .to_string(),
-                })?;
+            let database = required_db(&cli.database, "sync-sensors")?;
             let outcome = rt
                 .database(database)
                 .sync_sensors(file, bundle_name.as_deref())
                 .await?;
             if json {
                 render::json(&outcome)?;
+            }
+        }
+        #[cfg(feature = "cyber")]
+        Commands::SyncIntel { file, source } => {
+            let db = rt.database(required_db(&cli.database, "sync-intel")?);
+            let outcome = db.sync_intel(file, &source).await?;
+            if json {
+                render::json(&outcome)?;
+            } else {
+                render::sync_intel(&outcome);
+            }
+        }
+        #[cfg(feature = "cyber")]
+        Commands::IntelSources => {
+            let db = rt.database(required_db(&cli.database, "intel-sources")?);
+            let outcome = db.intel_sources().await?;
+            if json {
+                render::json(&outcome)?;
+            } else {
+                render::intel_sources(&outcome);
+            }
+        }
+        #[cfg(feature = "cyber")]
+        Commands::RemoveIntel { source } => {
+            let db = rt.database(required_db(&cli.database, "remove-intel")?);
+            let outcome = db.remove_intel(&source).await?;
+            if json {
+                render::json(&outcome)?;
+            } else {
+                render::remove_intel(&outcome);
             }
         }
         Commands::Query { query_str, limit } => {
