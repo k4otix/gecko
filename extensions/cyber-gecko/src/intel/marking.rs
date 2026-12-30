@@ -1,6 +1,6 @@
 //! With whom a file may be shared: the most restrictive marking anywhere in it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use serde_json::Value;
 
@@ -31,12 +31,20 @@ const MAX_SHOWN: usize = 100;
 /// and labels that could not be read. One of those makes the marking at least `Unknown`.
 pub(crate) fn marking(objects: &[Value]) -> (Option<Marking>, BTreeSet<String>) {
     let mut found = Found::default();
+    let mut definitions: Definitions<'_> = HashMap::new();
+    for obj in objects {
+        if get_str(obj, "type") == Some("marking-definition")
+            && let Some(id) = get_str(obj, "id")
+        {
+            definitions.entry(id).or_default().push(obj);
+        }
+    }
     for obj in objects {
         match obj.get("object_marking_refs") {
             None | Some(Value::Null) => {}
             Some(Value::Array(refs)) => {
                 for reference in refs {
-                    found.reference(objects, reference);
+                    found.reference(&definitions, reference);
                 }
             }
             Some(_) => found.unread("object_marking_refs"),
@@ -46,7 +54,7 @@ pub(crate) fn marking(objects: &[Value]) -> (Option<Marking>, BTreeSet<String>) 
             Some(Value::Array(entries)) => {
                 for entry in entries {
                     match entry.get("marking_ref") {
-                        Some(reference) => found.reference(objects, reference),
+                        Some(reference) => found.reference(&definitions, reference),
                         // An entry may give the language of a part of the object instead.
                         None if entry.get("lang").is_some() => {}
                         None => found.unread("granular_markings"),
@@ -71,6 +79,9 @@ pub(crate) fn marking(objects: &[Value]) -> (Option<Marking>, BTreeSet<String>) 
     (found.highest, found.unread)
 }
 
+/// The marking definitions a file holds, by id.
+type Definitions<'a> = HashMap<&'a str, Vec<&'a Value>>;
+
 #[derive(Default)]
 struct Found {
     highest: Option<Marking>,
@@ -87,8 +98,8 @@ impl Found {
         self.unread.insert(what.chars().take(MAX_SHOWN).collect());
     }
 
-    /// Reads a reference to a marking definition: a known one, or one that `objects` holds.
-    fn reference(&mut self, objects: &[Value], reference: &Value) {
+    /// Reads a reference to a marking definition: a known one, or one that the file holds.
+    fn reference(&mut self, held: &Definitions<'_>, reference: &Value) {
         let Some(id) = reference.as_str() else {
             return self.unread("a reference that is not text");
         };
@@ -99,14 +110,9 @@ impl Found {
         if let Some((_, level)) = KNOWN.iter().find(|(known, _)| uuid == Some(known)) {
             return self.level(*level);
         }
-        let mut definitions = objects
-            .iter()
-            .filter(|o| get_str(o, "type") == Some("marking-definition"))
-            .filter(|o| get_str(o, "id") == Some(id))
-            .peekable();
-        if definitions.peek().is_none() {
+        let Some(definitions) = held.get(id) else {
             return self.unread(id);
-        }
+        };
         for definition in definitions {
             match defined(definition) {
                 Defined::Level(level) => self.level(level),
@@ -211,6 +217,12 @@ mod tests {
                 [label("tlp:amber+strict"), vec![marked(undefined)]].concat(),
                 Some(AmberStrict),
                 undefined,
+            ),
+            // Two definitions with one id: both count.
+            (
+                [own(tlp_1("white")), own(tlp_1("red"))].concat(),
+                Some(Red),
+                &[],
             ),
             // Statements say nothing of sharing.
             (

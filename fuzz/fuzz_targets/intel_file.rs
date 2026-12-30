@@ -13,6 +13,8 @@ use libfuzzer_sys::fuzz_target;
 /// The most characters of a file's text in a key of `left_out`, with what precedes it, and
 /// in an entry of `unread_markings`.
 const MAX_SHOWN: usize = 100;
+/// The most keys of `left_out`: a hundred, and `(others)` for each thing that is counted.
+const MAX_COUNTS: usize = 110;
 
 fuzz_target!(|data: &[u8]| {
     let Ok(content) = convert(&String::from_utf8_lossy(data)) else {
@@ -26,6 +28,7 @@ fuzz_target!(|data: &[u8]| {
     for (naming, named) in &content.mentions {
         assert!(records.contains_key(naming) && records.contains_key(named));
     }
+    assert!(content.left_out.len() <= MAX_COUNTS, "{}", content.left_out.len());
     let shown: BTreeSet<&String> = content
         .left_out
         .keys()

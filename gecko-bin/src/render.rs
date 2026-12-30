@@ -44,11 +44,13 @@ fn clear_model_progress() {
     }
 }
 
-/// Text an untrusted playbook wrote, made safe to print on one line: every control
+/// Text from an untrusted playbook or file, made safe to print on one line: every control
 /// character but tab is shown escaped (`\u{1b}`, `\r`, `\n`), so the text cannot move
-/// the cursor, restyle or retitle the terminal, or forge or overwrite another line.
+/// the cursor, restyle or retitle the terminal, or forge or overwrite another line. So is
+/// every character that changes the direction of the text, which could show it out of order.
 fn terminal_safe(text: &str) -> Cow<'_, str> {
-    let unsafe_char = |c: char| c.is_control() && c != '\t';
+    let turns = |c: char| matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let unsafe_char = |c: char| (c.is_control() && c != '\t') || turns(c);
     if !text.chars().any(unsafe_char) {
         return Cow::Borrowed(text);
     }
@@ -972,6 +974,11 @@ mod tests {
 
     #[test]
     fn guest_text_reaches_the_terminal_with_its_controls_escaped() {
+        // A character that turns the text around would hide what a line says.
+        assert_eq!(
+            terminal_safe("a\u{202e}b\u{2066}c\u{200f}d\u{61c}e\u{200d}f"),
+            "a\\u{202e}b\\u{2066}c\\u{200f}d\\u{61c}e\u{200d}f"
+        );
         assert_eq!(
             terminal_safe("a\u{1b}[31mb\tc\u{9b}d\re\u{7f}"),
             "a\\u{1b}[31mb\tc\\u{9b}d\\re\\u{7f}"

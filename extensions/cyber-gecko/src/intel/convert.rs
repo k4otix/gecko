@@ -1,6 +1,6 @@
 //! A STIX file as [`Content`]: what is stored, and a count of all that is not.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -10,8 +10,8 @@ use super::marking::marking;
 use super::{Content, MAX_MENTIONS, MAX_OBJECTS, Record, Statement};
 use crate::stix::{get_str, sco_ioc};
 
-/// STIX 2.1's domain objects and observables, which become records.
-const RECORD_KINDS: [&str; 37] = [
+/// STIX 2.1's domain objects, which become records.
+const DOMAIN_KINDS: [&str; 19] = [
     "attack-pattern",
     "campaign",
     "course-of-action",
@@ -31,7 +31,10 @@ const RECORD_KINDS: [&str; 37] = [
     "threat-actor",
     "tool",
     "vulnerability",
-    // Observables.
+];
+
+/// STIX 2.1's observables, which become records too.
+const OBSERVABLE_KINDS: [&str; 18] = [
     "artifact",
     "autonomous-system",
     "directory",
@@ -57,6 +60,9 @@ const ATTACK_VERBS: [&str; 3] = ["subtechnique-of", "revoked-by", "detects"];
 
 /// The longest name from a file that is used as written in a key of `left_out`.
 const MAX_NAME: usize = 64;
+/// The most keys of `left_out` that name what they count. What comes after is counted under
+/// `(others)`, so that a file cannot fill the reply with names of its own.
+const MAX_LEFT_OUT: usize = 100;
 
 /// What the STIX file `json` says. An error names an object by its id or, when that is
 /// malformed, by its position, and holds nothing else from the file.
@@ -155,6 +161,10 @@ impl<'a> File<'a> {
             };
             let mut other_names = strings(obj, id, "aliases")?;
             other_names.extend(strings(obj, id, "x_mitre_aliases")?);
+            let observable = sco_ioc(kind, obj);
+            if observable.is_none() && OBSERVABLE_KINDS.contains(&kind) {
+                self.left_out("value: ", kind);
+            }
             let record = Record {
                 kind: kind.to_string(),
                 stub: false,
@@ -166,7 +176,7 @@ impl<'a> File<'a> {
                 other_names,
                 pattern: text(obj, id, "pattern")?,
                 valid_until: date(obj, id, "valid_until")?,
-                observable: sco_ioc(kind, obj),
+                observable,
                 author: None,
                 published: date(obj, id, "published")?,
             };
@@ -276,6 +286,14 @@ impl<'a> File<'a> {
     /// so the one on an attribute of an event is tied to that attribute; any other label has
     /// no record to name from, and is counted.
     fn labels(&mut self, held: &BTreeMap<&str, &Value>) -> Result<(), String> {
+        // The keys of the records with an ATT&CK id, by that id and its [`id_kind`].
+        let mut with_id: HashMap<(String, Option<&str>), Vec<String>> = HashMap::new();
+        for (key, record) in &self.content.records {
+            if let Some(attack_id) = &record.attack_id {
+                let named = (attack_id.clone(), id_kind(&record.kind));
+                with_id.entry(named).or_default().push(key.clone());
+            }
+        }
         for (&id, &obj) in held {
             let is_record = self.content.records.contains_key(id);
             for label in strings(obj, id, "labels")? {
@@ -294,7 +312,20 @@ impl<'a> File<'a> {
                         attack_id,
                         name,
                         ..
-                    }) => self.with_attack_id(kind, attack_id, name),
+                    }) => with_id
+                        .entry((attack_id.clone(), id_kind(kind)))
+                        .or_insert_with(|| {
+                            let key = format!("{kind}:{attack_id}");
+                            let record = Record {
+                                kind: kind.to_string(),
+                                attack_id: Some(attack_id),
+                                title: Some(name),
+                                ..Record::default()
+                            };
+                            self.content.records.insert(key.clone(), record);
+                            vec![key]
+                        })
+                        .clone(),
                     Some(Named::Name { kind, galaxy, name }) => {
                         let key = format!("galaxy:{galaxy}:{name}");
                         self.content
@@ -310,32 +341,10 @@ impl<'a> File<'a> {
                 };
                 let mentions = keys.into_iter().map(|key| (id.to_string(), key));
                 self.content.mentions.extend(mentions);
+                self.check_size()?;
             }
         }
         Ok(())
-    }
-
-    /// The keys of the records with `attack_id` and `kind`'s [`id_kind`], or of a new one.
-    fn with_attack_id(&mut self, kind: &str, attack_id: String, name: String) -> Vec<String> {
-        let records = &mut self.content.records;
-        let keys: Vec<String> = records
-            .iter()
-            .filter(|(_, r)| r.attack_id.as_ref() == Some(&attack_id))
-            .filter(|(_, r)| id_kind(&r.kind) == id_kind(kind))
-            .map(|(key, _)| key.clone())
-            .collect();
-        if !keys.is_empty() {
-            return keys;
-        }
-        let key = format!("{kind}:{attack_id}");
-        let record = Record {
-            kind: kind.to_string(),
-            attack_id: Some(attack_id),
-            title: Some(name),
-            ..Record::default()
-        };
-        records.insert(key.clone(), record);
-        vec![key]
     }
 
     /// Stores that the record `id` names the object `named`, unless that is a relationship
@@ -359,7 +368,7 @@ impl<'a> File<'a> {
             self.content
                 .mentions
                 .insert((id.to_string(), named.to_string()));
-            // Checked here too, so that a long list is refused before all of it is kept.
+            // Checked at each, so that a long list is refused before all of it is kept.
             self.check_size()?;
         } else {
             self.left_out("reference: ", "object_refs");
@@ -418,11 +427,15 @@ pub(super) fn count(left_out: &mut BTreeMap<String, usize>, what: &str, name: &s
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
     let name = if plain { name } else { "(unreadable name)" };
-    *left_out.entry(format!("{what}{name}")).or_default() += 1;
+    let mut key = format!("{what}{name}");
+    if left_out.len() >= MAX_LEFT_OUT && !left_out.contains_key(&key) {
+        key = format!("{what}(others)");
+    }
+    *left_out.entry(key).or_default() += 1;
 }
 
 fn is_record_kind(kind: &str) -> bool {
-    RECORD_KINDS.contains(&kind)
+    DOMAIN_KINDS.contains(&kind) || OBSERVABLE_KINDS.contains(&kind)
 }
 
 /// The type of a STIX id, `<type>--<uuid>`, or `None` when it is not one.
@@ -649,6 +662,7 @@ mod tests {
                 .collect(),
             statements: [(id("relationship", 11), statement)].into(),
             mentions: [(id("note", 3), malware), (id("report", 9), group)].into(),
+            left_out: left_out(&[("value: network-traffic", 1)]),
             objects: 11,
             ..Content::default()
         };
@@ -671,10 +685,40 @@ mod tests {
             assert_eq!(got.left_out, left_out(&[(kind, 1)]));
             assert!(got.records.is_empty(), "{kind}");
         }
-        for kind in RECORD_KINDS {
-            let got = read(&[obj(kind, 1, json!({}))]);
-            assert_eq!(got.records[&id(kind, 1)].kind, kind);
-            assert!(got.left_out.is_empty(), "{kind}: {:?}", got.left_out);
+        for kind in DOMAIN_KINDS.into_iter().chain(OBSERVABLE_KINDS) {
+            let given = json!({ "value": "x", "name": "x", "key": "x", "hashes": { "MD5": "x" } });
+            assert_eq!(
+                read(&[obj(kind, 1, given)]).records[&id(kind, 1)].kind,
+                kind
+            );
+        }
+    }
+
+    /// catches: an observable said to be stored when its value is not.
+    #[test]
+    fn an_observable_without_its_value_is_counted() {
+        for (kind, given, lost) in [
+            ("ipv4-addr", json!({ "value": "192.0.2.1" }), false),
+            ("ipv4-addr", json!({}), true),
+            ("mac-addr", json!({ "value": "00:00:5e:00:53:01" }), true),
+            ("file", json!({ "hashes": { "MD5": "ABCD" } }), false),
+            (
+                "file",
+                json!({ "name": "a.exe", "hashes": { "SSDEEP": "3:a:b" } }),
+                true,
+            ),
+            ("x509-certificate", json!({ "serial_number": "1" }), true),
+            ("tool", json!({}), false),
+        ] {
+            let got = read(&[obj(kind, 1, given)]);
+            assert!(got.records.contains_key(&id(kind, 1)), "{kind}");
+            let key = format!("value: {kind}");
+            let want = if lost {
+                left_out(&[(&key, 1)])
+            } else {
+                left_out(&[])
+            };
+            assert_eq!(got.left_out, want, "{kind}");
         }
     }
 
@@ -808,6 +852,7 @@ mod tests {
                 ("misp-object", 1),
                 ("reference: object_refs", 4),
                 ("relationship: detects", 1),
+                ("value: file", 1),
             ];
             assert_eq!(got.left_out, left_out(&want), "{kind}");
         }
@@ -835,6 +880,7 @@ mod tests {
             ("reference: created_by_ref", 2),
             ("reference: encapsulates_refs", 2),
             ("reference: src_ref", 1),
+            ("value: network-traffic", 1),
         ];
         assert_eq!(got.left_out, left_out(&want));
 
@@ -870,6 +916,17 @@ mod tests {
             ("relationship: (unreadable name)", 1),
         ];
         assert_eq!(got.left_out, left_out(&want));
+    }
+
+    /// catches: a file that fills the reply with names that are each unlike the others.
+    #[test]
+    fn the_names_past_the_first_hundred_are_counted_together() {
+        let fields: serde_json::Map<String, Value> = (0..300)
+            .map(|n| (format!("x{n}_ref"), json!("x")))
+            .collect();
+        let got = read(&[obj("tool", 1, Value::Object(fields))]);
+        assert_eq!(got.left_out.len(), 101);
+        assert_eq!(got.left_out["reference: (others)"], 200);
     }
 
     /// catches: a report taken for the technique it cites.

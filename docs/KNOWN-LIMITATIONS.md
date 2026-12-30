@@ -1006,7 +1006,7 @@ settings parses `gecko.toml`, or its own file, itself.
   Split it to keep them apart.
 - **Some fields are not kept,** such as a report's `confidence`, an indicator's
   `valid_from` and the file's own JSON. Nothing says which fields those are, only which
-  objects and references were left out. Load the file again if a later version keeps more.
+  objects, references and values of observables were left out. Load the file again if a later version keeps more.
 - **A report, not a feed.** A file is refused above 5,000 objects, held or named, or 20,000
   mentions.
 - **A feed that `sync-stix` loaded earlier stays as it is.** If it holds a report, it can

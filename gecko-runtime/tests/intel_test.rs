@@ -382,9 +382,13 @@ async fn the_reply_says_what_was_kept_left_out_and_not_recognised() {
         records: 6,
         statements: 1,
         mentions: 2,
-        left_out: [("misp-object", 1), ("reference: dst_ref", 1)]
-            .map(|(what, n)| (what.to_string(), n))
-            .into(),
+        left_out: [
+            ("misp-object", 1),
+            ("reference: dst_ref", 1),
+            ("value: network-traffic", 1),
+        ]
+        .map(|(what, n)| (what.to_string(), n))
+        .into(),
         recognised: Recognised {
             unknown_attack_ids: listed(&["T9999"]),
             retired_attack_ids: 1,
@@ -768,6 +772,11 @@ async fn refusals() {
     let (plain, _plain) = common::fresh(&runtime(&["cyber"]), "gecko_intel_plain").await;
     assert_eq!(
         refused(loading(&plain, "a", &[]).await),
+        invalid("database")
+    );
+    // A file that is wrong too: the database is what to put right first.
+    assert_eq!(
+        refused(loading(&plain, "a", &[json!({ "type": "tool", "id": "tool--1" })]).await),
         invalid("database")
     );
 

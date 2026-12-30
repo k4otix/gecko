@@ -120,6 +120,7 @@ retired and without its content.
 | A MISP galaxy label with an ATT&CK id | A mention of the record with that id |
 | A `threat-actor`, `malpedia` or similar label without an id | A mention of a record with only a name |
 | `x-mitre-*` objects, Attack Flow, sightings, revoked objects, any other type or reference | Nothing; the reply counts them |
+| An observable that has no value gecko reads, such as a MAC address, a certificate or a file with only an SSDEEP hash | A record without its value; the reply counts it as `value: <type>` |
 
 An object is matched to ATT&CK's by its STIX id, or by its ATT&CK id and kind, and never by
 its name. The reply says which ATT&CK ids are unknown, retired (with what replaced them) or
@@ -133,7 +134,9 @@ for what a marking does not do yet.
 
 It refuses a database without ATT&CK techniques, a name that is not letters, digits, `.`,
 `_` and `-` beginning with a letter or digit, a bundle of that name that holds anything
-else, an object without a valid STIX id, a date or a confidence that cannot be read, more
+else, an object without a valid STIX id, a relationship without two ends and a type, a
+name, description, alias, label or reference that is not what STIX says it is, a date or a
+confidence that cannot be read, more
 than 5,000 objects held or named, and more than 20,000 mentions. `sync-stix` refuses a file
 that holds a report, a grouping or an Attack Flow, and names `sync-intel`.
 

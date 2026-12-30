@@ -79,6 +79,14 @@ impl Database {
         self.require_database("; sync the ATT&CK bundle into it first")
             .await?;
 
+        // Before the file is read: the wrong database is what to put right first.
+        let graph = self.unchecked_reader(doing).await?;
+        resolve::check_attack(&graph).await.map_err(refused)?;
+        resolve::check_bundle(&graph, source)
+            .await
+            .map_err(refused)?;
+        drop(graph);
+
         self.observer.event(RuntimeEvent::ParsingBundle {
             kind: BundleKind::Intel,
             path: file.path().to_path_buf(),
@@ -99,12 +107,6 @@ impl Database {
             message,
         })?;
 
-        let graph = self.unchecked_reader(doing).await?;
-        resolve::check_attack(&graph).await.map_err(refused)?;
-        resolve::check_bundle(&graph, source)
-            .await
-            .map_err(refused)?;
-        drop(graph);
         apply_all_schemas(&mut db, &extensions, None)
             .await
             .map_err(|e| {
