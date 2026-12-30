@@ -6,9 +6,10 @@ use gecko_engine::sandbox::observe::digest;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::http::config::{Connection, Connections, Found, HttpMethod};
+use crate::http::layer::HTTP;
+
 use super::approvals::{Approvals, Subject};
-use super::config::{Connection, Connections, Found, HttpMethod};
-use super::layer::HTTP;
 
 /// The connection that `scope` names, when it is one of the network's.
 pub(crate) fn connection_of(scope: &str) -> Option<&str> {

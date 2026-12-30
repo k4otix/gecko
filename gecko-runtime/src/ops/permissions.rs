@@ -11,12 +11,12 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::error::RuntimeError;
-use crate::http::approvals::Approvals;
 use crate::http::config::Connection;
-use crate::http::decision::{
+use crate::ops::non_blank;
+use crate::owner::approvals::Approvals;
+use crate::owner::decision::{
     ConnectionInfo, Network, PermissionReason, Program, connection_of, server_name,
 };
-use crate::ops::non_blank;
 use crate::{Database, OwnerFiles, RuntimeInner};
 
 /// One scope a playbook declares, and whether its runs may use it.

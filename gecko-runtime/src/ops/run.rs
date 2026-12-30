@@ -17,13 +17,13 @@ use typedb_driver::concept::Value;
 use typedb_driver::given::{GivenRowEntry, GivenRows};
 
 use crate::error::RuntimeError;
-use crate::http::decision::server_name;
 use crate::http::layer::{HttpRun, http_layer};
 use crate::observer::{Observer, RuntimeEvent};
 use crate::ops::build_host_bridge;
 use crate::ops::knowledge::{datetime, optional_str};
 use crate::ops::permissions::{Off, decide, revoked_scopes};
 use crate::ops::playbooks::{PlaybookLifecycle, check_retired, first_program, sorted_list};
+use crate::owner::decision::server_name;
 use crate::{Database, RuntimeInner};
 use gecko_engine::sandbox::{LogSink, RunControl};
 

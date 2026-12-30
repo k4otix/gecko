@@ -1,7 +1,6 @@
 //! The `[connection.<name>]` tables: the addresses the owner lets playbooks use.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gecko_extension_api::is_scope_part;
@@ -9,11 +8,7 @@ use serde::{Deserialize, Serialize};
 use ureq::http::{HeaderName, HeaderValue};
 use url::Url;
 
-use crate::config::PathEnv;
-
-use super::approvals::Approvals;
 use super::credentials::Credentials;
-use super::decision::Network;
 use super::origin::Origin;
 
 /// The longest `timeout_secs`, which is also the longest a run lasts.
@@ -191,19 +186,27 @@ pub(crate) enum Found<'a> {
 }
 
 impl Connections {
-    pub(crate) fn parse(config: &str, credentials: &Result<Credentials, String>) -> Connections {
-        let unreadable = |why: String| Connections {
+    /// None can be used, and why.
+    pub(crate) fn unreadable(why: String) -> Connections {
+        Connections {
             by_name: BTreeMap::new(),
             unreadable: Some(why),
-        };
+        }
+    }
+
+    pub(crate) fn parse(config: &str, credentials: &Result<Credentials, String>) -> Connections {
         let table: toml::Table = match toml::from_str(config) {
             Ok(table) => table,
-            Err(e) => return unreadable(format!("gecko.toml is not valid TOML: {e}")),
+            Err(e) => return Connections::unreadable(format!("gecko.toml is not valid TOML: {e}")),
         };
         let tables = match table.get("connection") {
             None => return Connections::default(),
             Some(toml::Value::Table(tables)) => tables,
-            Some(_) => return unreadable("`connection` in gecko.toml is not a table".to_string()),
+            Some(_) => {
+                return Connections::unreadable(
+                    "`connection` in gecko.toml is not a table".to_string(),
+                );
+            }
         };
         let none = Credentials::default();
         let by_name = tables.iter().map(|(name, value)| {
@@ -256,70 +259,10 @@ impl Connections {
     }
 }
 
-/// Where the connections, their keys and the approvals are read from, each time they are
-/// needed.
-#[derive(Debug, Clone, Default)]
-pub enum OwnerFiles {
-    /// There are none.
-    #[default]
-    None,
-    /// The `[connection.<name>]` tables of a `gecko.toml`, and the private files of a
-    /// config directory.
-    Files {
-        /// The absolute path of `gecko.toml`.
-        config: PathBuf,
-        /// The config directory, or why none resolves.
-        dir: Result<PathBuf, String>,
-    },
-}
-
-impl OwnerFiles {
-    /// The connections of the `gecko.toml` at `config`, with the credentials and approvals
-    /// of the config directory that `env` names. A relative path is made absolute now, so
-    /// that a later read finds the same file.
-    pub fn files(config: &Path, env: &PathEnv) -> std::io::Result<Self> {
-        Ok(OwnerFiles::Files {
-            config: std::path::absolute(config)?,
-            dir: env.config_dir(),
-        })
-    }
-
-    /// Reads everything as it is now. Does file I/O, so async callers run it off the async
-    /// workers.
-    pub(crate) fn load(&self) -> Network {
-        let OwnerFiles::Files { config, dir } = self else {
-            return Network {
-                connections: Connections::default(),
-                approvals: Ok(Approvals::default()),
-            };
-        };
-        let credentials = dir.clone().and_then(|dir| Credentials::read(&dir));
-        let connections = match std::fs::read_to_string(config) {
-            Ok(text) => Connections::parse(&text, &credentials),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Connections::default(),
-            Err(e) => Connections {
-                by_name: BTreeMap::new(),
-                unreadable: Some(format!("`{}` cannot be read: {e}", config.display())),
-            },
-        };
-        Network {
-            connections,
-            approvals: dir.clone().and_then(|dir| Approvals::read(&dir)),
-        }
-    }
-
-    /// The directory that holds the approvals.
-    pub(crate) fn dir(&self) -> Result<&Path, String> {
-        match self {
-            OwnerFiles::None => Err("this host reads no connections".to_string()),
-            OwnerFiles::Files { dir, .. } => dir.as_deref().map_err(Clone::clone),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::owner::source::OwnerFiles;
 
     fn parse(config: &str) -> Connections {
         Connections::parse(config, &Ok(Credentials::default()))

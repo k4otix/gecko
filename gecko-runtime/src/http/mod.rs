@@ -5,11 +5,9 @@
 //! used, so that a change needs no restart.
 
 pub(crate) mod address;
-pub(crate) mod approvals;
 pub(crate) mod client;
 pub(crate) mod config;
 pub(crate) mod credentials;
-pub(crate) mod decision;
 pub(crate) mod layer;
 pub(crate) mod origin;
 pub(crate) mod request;

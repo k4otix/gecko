@@ -24,6 +24,7 @@ pub mod logging;
 pub mod observer;
 pub(crate) mod ops;
 pub mod orchestrator;
+pub(crate) mod owner;
 pub mod policy;
 pub mod private_file;
 #[cfg(test)]
@@ -96,8 +97,7 @@ pub use gecko_ledger::reads::{
 };
 pub use gecko_ledger::reads::{ObservationPage, ObservationSummary, ObservationView};
 pub use gecko_ledger::{EmbeddingRebuild, EmbeddingStatus};
-pub use http::config::{HttpMethod, OwnerFiles};
-pub use http::decision::{ConnectionInfo, PermissionReason};
+pub use http::config::HttpMethod;
 pub use observer::{BundleKind, NoopObserver, Observer, RuntimeEvent, RuntimeEventView};
 pub use ops::audit::{
     AnomalyListOpts, AnomalyListOutcome, DEFAULT_AUDIT_PAGE, DiffOpts, DiffOutcome, MAX_AUDIT_PAGE,
@@ -168,6 +168,8 @@ pub use ops::sync::{
     PreparedOkfSync, STIX_DEFAULT_BUNDLE_NAME, SyncOkfOutcome, SyncSensorsOutcome, SyncStixOutcome,
 };
 pub use ops::watermark::Watermark;
+pub use owner::decision::{ConnectionInfo, PermissionReason};
+pub use owner::source::OwnerFiles;
 #[cfg(feature = "schema")]
 pub use schema::{
     KebabActorClass, KebabAudience, KebabBeliefState, KebabCallOutcome, KebabMethod, KebabTier,
