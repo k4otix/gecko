@@ -11,7 +11,7 @@ use common::cyber::{
 };
 use common::{Cleanup, rows, unique};
 use gecko_runtime::{
-    Audience, ClaimOpts, Database, DetectionOpts, ErrorCode, MatrixOpts, MemSession,
+    Audience, ClaimOpts, Database, DetectionOpts, ErrorCode, FindingsOpts, MatrixOpts, MemSession,
     NeighborhoodOpts, ProceduresOpts, PromoteClaimOpts, RunOpts, TelemetryMapOpts,
 };
 use serde_json::{Value, json};
@@ -591,6 +591,22 @@ async fn the_sample_procedures_sync_beside_the_sample_detections() {
     }
     assert_eq!(
         ids(&listed(&db, Some("T1053.005")).await),
+        [
+            "procedures/register_scheduled_task",
+            "procedures/schtasks_create"
+        ]
+    );
+    let of_the_hunt = FindingsOpts {
+        hunt: Some("hunts/scheduled_tasks".into()),
+        ..FindingsOpts::default()
+    };
+    let hunted = db.cyber_findings(of_the_hunt).await.expect("the hunt");
+    let hunted = serde_json::to_value(hunted).expect("json");
+    assert!(hunted["hunt"]["hypothesis"].is_string(), "{hunted}");
+    let without = hunted["without_findings"].as_array().expect("a list");
+    let without: Vec<_> = without.iter().map(|w| &w["concept_id"]).collect();
+    assert_eq!(
+        without,
         [
             "procedures/register_scheduled_task",
             "procedures/schtasks_create"

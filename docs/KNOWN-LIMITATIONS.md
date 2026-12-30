@@ -688,8 +688,9 @@ run's actor, MCP as the configured actor, and the server as the configured actor
 
 When `[extensions] enabled` lists `"cyber"` (and the build has the `cyber` feature),
 `gecko-mcp` lists `cyber_coverage_gaps`, `cyber_blinded`, `cyber_recommend_sources`,
-`cyber_precision` and `cyber_procedures`, and with `[mcp] allow_writes` also `cyber_claim`,
-`cyber_promote_claim`, `cyber_disposition` and `cyber_revise_disposition`. They run cyber-gecko's detect operations directly, on the server's
+`cyber_precision`, `cyber_procedures` and `cyber_findings`, and with `[mcp] allow_writes` also
+`cyber_claim`, `cyber_promote_claim`, `cyber_disposition`, `cyber_revise_disposition`,
+`cyber_record_finding` and `cyber_revise_finding`. They run cyber-gecko's detect operations directly, on the server's
 `MemSession` for the writes, so a claim or verdict citing evidence the session recalled is
 linked to that recall. None takes a `method`: an agent's claim or verdict is `tool-derived`
 when its evidence cites a successful observation and `llm` otherwise.
@@ -711,7 +712,8 @@ when its evidence cites a successful observation and `llm` otherwise.
   that fit, with `<list>_truncated`, `<list>_total` and a note, and cut the second list
   the same way if that is not enough. When the second list alone is over the limit it is
   cut first, so a short main list stays whole. `cyber_procedures` is cut the same way,
-  along both its lists, `procedures` and `unspecified_claims`. Enterprise ATT&CK fits well
+  along both its lists, `procedures` and `unspecified_claims`. `cyber_findings` is cut along
+  `findings` and `without_findings`. Enterprise ATT&CK fits well
   under the limit.
 - **The sample playbooks run over MCP are an agent's.** They name no `method`; a playbook
   that does fails in an agent's run. An agent cannot withdraw a claim or verdict above
@@ -1028,6 +1030,23 @@ settings parses `gecko.toml`, or its own file, itself.
   matrix and the gaps as any claim does.
 - A database last synced by an earlier version lacks `claim-procedure`: a rule's detail, the
   procedures and promoting a claim answer `SCHEMA_MISSING` until `gecko schema-init` or a sync.
+
+## cyber-gecko hunts and findings
+
+- The sensor file is the present one. A finding of a past period is judged by today's sensors,
+  not by the sensors that were in place then.
+- One sensor that declares a data component lifts the refusal of a `not-observed` finding for
+  its whole platform. The finding is accepted and its text says it was not checked against
+  sensors.
+- A sync that retypes the procedures of one bundle drops the links to them from the hunts of
+  another bundle, until the hunts' bundle is synced again. Meanwhile those hunts take no
+  `not-observed` or `inconclusive` finding on them.
+- A procedure whose file moved is another procedure. Its findings stay with the old id, and a
+  read by technique lists them under the technique's ATT&CK id.
+- A database last synced by an earlier version answers `SCHEMA_MISSING` for the procedures, the
+  findings and recording one, until `gecko schema-init` or a sync.
+- "Today" is today in UTC, for the end of a period and for `age_days`. East of UTC, a period
+  that ends on the local date is refused until that date starts in UTC.
 
 ## cyber-gecko telemetry map
 

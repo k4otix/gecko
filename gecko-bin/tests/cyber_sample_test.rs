@@ -176,6 +176,11 @@ impl Cli {
 
     /// Runs `command` as the README writes it.
     async fn start(&self, command: &RunCommand) -> Value {
+        run_output(&self.attempt(command).await)
+    }
+
+    /// Runs `command` as the README writes it, whether or not it succeeds.
+    async fn attempt(&self, command: &RunCommand) -> Output {
         let mut args = vec!["run", &command.concept_id];
         if command.as_human {
             args.push("--as-human");
@@ -183,7 +188,7 @@ impl Cli {
         if let Some(run_args) = &command.args {
             args.extend(["--args", run_args]);
         }
-        run_output(&self.gecko(&args).await)
+        self.gecko(&args).await
     }
 }
 
@@ -264,6 +269,8 @@ async fn the_readme_walkthrough_runs() {
             "playbooks/detection_precision",
             "playbooks/withdraw_claim",
             "playbooks/withdraw_claim",
+            "hunts/scheduled_tasks",
+            "hunts/scheduled_tasks",
         ],
         "the walkthrough's gecko run commands"
     );
@@ -394,6 +401,24 @@ async fn the_readme_walkthrough_runs() {
         ["T1053", "T1053.005", "T1059", "T1059.001"],
         "both claims are withdrawn"
     );
+
+    // No sensor collects the Security log, so a search of it alone shows nothing.
+    let refused = cli.attempt(&commands[7]).await;
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(
+        text(&refused).contains("no live sensor there collects WinEventLog:Security"),
+        "{}",
+        text(&refused)
+    );
+    let clean = cli.start(&commands[8]).await;
+    assert_eq!(keys(&clean), ["belief_id", "sensor_check", "text"]);
+    assert_eq!(clean["sensor_check"], "collected", "{clean}");
+    let said = clean["text"].as_str().expect("a text");
+    let opening = "Not observed: Scheduled task created with schtasks.exe \
+                   (procedures/schtasks_create, T1053.005) on Windows, ";
+    assert!(said.starts_with(opening), "{said}");
+    let gap = "Not searched, though it can show this: WinEventLog:Security.";
+    assert!(said.contains(gap), "{said}");
 }
 
 /// A synced walkthrough database with one claim on the PowerShell detection.
