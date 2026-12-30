@@ -56,6 +56,26 @@ Short, load-bearing caveats, so that nothing is taken as doing more than it does
 - **A drive that does not answer** leaves one thread behind for each call that was waiting for it,
   until the system ends the call.
 
+## Editing playbook files
+
+- **A save gives the file a different inode.** It renames a temporary file over the old one, so a
+  hard link to the old file keeps the old text. Extended attributes and ACLs are not carried over;
+  only the mode bits are.
+- **Another program can lose its text.** The check of the `revision` and the rename are separate
+  steps. A program that saves the file between them has its text replaced. The lock a save holds
+  covers only the saves of this process.
+- **A preview is a forecast.** It reads the whole bundle and every concept of the database, as a
+  sync does. The files and the database can change before the sync. Neither an extension that
+  fails inside the sync's transaction nor a schema that TypeDB refuses is in it. With ATT&CK in
+  the database, a preview took 0.2 s for a bundle of 30 files and 0.7 s for one of 4,882 (a
+  release build on a laptop).
+- **A sync moves the bundle's path.** A sync from any copy of a bundle, an agent's over MCP
+  included, sets the path that the database has for the bundle to that copy. The editor then reads
+  and writes that copy, if it lies in an editable root, and refuses the bundle if it does not.
+- **Files are not edited on Windows.** A save of a file that does not
+  exist yet needs a disk with hard links.
+- **The MCP server has no editing tool.**
+
 ## Sync guard
 
 - **Same-count residual.** `sync_bundle` fingerprints the belief tier (instance,

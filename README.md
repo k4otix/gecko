@@ -222,10 +222,13 @@ token_file = "/abs/path/to/token"
 allowed_origins = []         # exact `scheme://host[:port]`; none by default, so browsers are refused
 allow_query = false          # true enables the admin read-only TypeQL route
 allowed_roots = []           # absolute directories sync routes may read; empty refuses every sync
+editable_roots = []          # directories where a playbook's file is edited; empty refuses every edit
 max_concurrent_runs = 4      # playbook runs executing at once; the rest wait queued
 ```
 
 `--allow-root <dir>` (repeatable) adds to `allowed_roots`. With none configured every sync route is `403 FEATURE_DISABLED`; with some, a path outside them (or one that does not exist) is one uniform `400 INVALID_INPUT`. `GET /api/v1/health` lists the effective roots, canonicalized, as `allowed_roots`; an empty list means sync is disabled.
+
+Each of `editable_roots` lies in an allowed root. With none, every editor route is `403 FEATURE_DISABLED`, and on Windows too. The editor routes are `GET /api/v1/db/{db}/bundles/editable`; `GET /api/v1/db/{db}/concept/file?bundle=&id=`, the file as it is on disk; `POST …/concept/file/preview?id=`; and `POST …/concept/file?id=`, the save, which writes the file and syncs nothing.
 
 ### Jobs
 
