@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::labels::{Named, attack_id, cve_id, galaxy_label, id_kind};
 use super::marking::marking;
-use super::{Content, MAX_OBJECTS, Record, Statement};
+use super::{Content, MAX_MENTIONS, MAX_OBJECTS, Record, Statement};
 use crate::stix::{get_str, sco_ioc};
 
 /// STIX 2.1's domain objects and observables, which become records.
@@ -92,6 +92,7 @@ pub fn convert(json: &str) -> Result<Content, String> {
     file.statements(&held)?;
     file.references(&held)?;
     file.labels(&held)?;
+    file.check_size()?;
     Ok(file.content)
 }
 
@@ -358,8 +359,28 @@ impl<'a> File<'a> {
             self.content
                 .mentions
                 .insert((id.to_string(), named.to_string()));
+            // Checked here too, so that a long list is refused before all of it is kept.
+            self.check_size()?;
         } else {
             self.left_out("reference: ", "object_refs");
+        }
+        Ok(())
+    }
+
+    /// Refuses a file that names more than one source may have: what it only names is stored
+    /// too.
+    fn check_size(&self) -> Result<(), String> {
+        if self.content.records.len() > MAX_OBJECTS {
+            return Err(format!(
+                "the file holds and names more than {MAX_OBJECTS} objects, which is the most one \
+                 source may have"
+            ));
+        }
+        if self.content.mentions.len() > MAX_MENTIONS {
+            return Err(format!(
+                "the file's objects name others more than {MAX_MENTIONS} times, which is the \
+                 most one source may have"
+            ));
         }
         Ok(())
     }
@@ -943,6 +964,30 @@ mod tests {
                 "{kind} {name}"
             );
         }
+    }
+
+    /// catches: one report whose list of names fills the database with stubs.
+    #[test]
+    fn what_a_file_names_counts_towards_its_limits() {
+        let naming = |kind: &str, n: usize, urls: std::ops::Range<usize>| {
+            let refs: Vec<String> = urls.map(|n| id("url", n)).collect();
+            obj(kind, n, json!({ "object_refs": refs }))
+        };
+        let most = read(&[naming("report", 1, 1..MAX_OBJECTS)]);
+        assert_eq!(most.records.len(), MAX_OBJECTS);
+        let err = convert(&file(&[naming("report", 1, 0..MAX_OBJECTS)])).unwrap_err();
+        assert!(
+            err.contains("holds and names more than 5000 objects"),
+            "{err}"
+        );
+
+        let reports = |n: usize| -> Vec<Value> {
+            let each = |n| naming("report", n, 0..MAX_MENTIONS / 10);
+            (0..n).map(each).collect()
+        };
+        assert_eq!(read(&reports(10)).mentions.len(), MAX_MENTIONS);
+        let err = convert(&file(&reports(11))).unwrap_err();
+        assert!(err.contains("more than 20000 times"), "{err}");
     }
 
     /// catches: a bad value stored as none, or a file's own text in an error.

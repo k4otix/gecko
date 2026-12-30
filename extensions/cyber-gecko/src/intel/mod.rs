@@ -22,8 +22,12 @@ use gecko_extension_api::okf::{OkfBundle, OkfConcept, TypedAttrValue, TypedAttri
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// The most objects a file may hold: a report or an event, not a feed of indicators.
+/// The most objects a file may hold, and the most it may hold and name together: a report or
+/// an event, not a feed of indicators.
 pub const MAX_OBJECTS: usize = 5_000;
+/// The most mentions a file may have: a MISP event names each object once for the event and
+/// again for each attribute it is part of.
+pub const MAX_MENTIONS: usize = 20_000;
 
 /// Changes when a file would be stored otherwise than before.
 const INTEL_MAPPING_VERSION: &str = "1";
