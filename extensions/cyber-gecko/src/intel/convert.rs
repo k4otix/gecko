@@ -1,6 +1,6 @@
 //! A STIX file as [`Content`]: what is stored, and a count of all that is not.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -247,6 +247,7 @@ impl<'a> File<'a> {
             for (field, value) in obj.as_object().into_iter().flatten() {
                 match field.as_str() {
                     "object_marking_refs" => {}
+                    _ if value.is_null() => {}
                     "source_ref" | "target_ref" if is_statement => {}
                     "object_refs" if !is_statement => {
                         for named in strings(obj, id, field)? {
@@ -267,7 +268,7 @@ impl<'a> File<'a> {
                             }
                         }
                     }
-                    _ if field.ends_with("_ref") && !value.is_null() => {
+                    _ if field.ends_with("_ref") => {
                         self.left_out("reference: ", field);
                     }
                     _ if field.ends_with("_refs") => {
@@ -296,6 +297,8 @@ impl<'a> File<'a> {
         }
         for (&id, &obj) in held {
             let is_record = self.content.records.contains_key(id);
+            // Labels that differ only in the name beside an id name the same records.
+            let mut ids_named = HashSet::new();
             for label in strings(obj, id, "labels")? {
                 let keys = match galaxy_label(&label) {
                     None => continue,
@@ -312,9 +315,12 @@ impl<'a> File<'a> {
                         attack_id,
                         name,
                         ..
-                    }) => with_id
-                        .entry((attack_id.clone(), id_kind(kind)))
-                        .or_insert_with(|| {
+                    }) => {
+                        let named = (attack_id.clone(), id_kind(kind));
+                        if !ids_named.insert(named.clone()) {
+                            continue;
+                        }
+                        let new = || {
                             let key = format!("{kind}:{attack_id}");
                             let record = Record {
                                 kind: kind.to_string(),
@@ -324,8 +330,9 @@ impl<'a> File<'a> {
                             };
                             self.content.records.insert(key.clone(), record);
                             vec![key]
-                        })
-                        .clone(),
+                        };
+                        with_id.entry(named).or_insert_with(new).clone()
+                    }
                     Some(Named::Name { kind, galaxy, name }) => {
                         let key = format!("galaxy:{galaxy}:{name}");
                         self.content
@@ -916,6 +923,13 @@ mod tests {
             ("relationship: (unreadable name)", 1),
         ];
         assert_eq!(got.left_out, left_out(&want));
+    }
+
+    /// catches: a reference that is not there counted as one left out.
+    #[test]
+    fn a_reference_that_is_null_is_none() {
+        let fields = json!({ "created_by_ref": null, "sample_refs": null, "object_refs": null });
+        assert_eq!(read(&[obj("report", 1, fields)]).left_out, left_out(&[]));
     }
 
     /// catches: a file that fills the reply with names that are each unlike the others.

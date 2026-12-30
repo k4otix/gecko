@@ -1,6 +1,6 @@
 //! With whom a file may be shared: the most restrictive marking anywhere in it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -83,12 +83,14 @@ pub(crate) fn marking(objects: &[Value]) -> (Option<Marking>, BTreeSet<String>) 
 type Definitions<'a> = HashMap<&'a str, Vec<&'a Value>>;
 
 #[derive(Default)]
-struct Found {
+struct Found<'a> {
+    /// The references that were read already: one says the same each time.
+    read: HashSet<&'a str>,
     highest: Option<Marking>,
     unread: BTreeSet<String>,
 }
 
-impl Found {
+impl<'a> Found<'a> {
     fn level(&mut self, level: Marking) {
         self.highest = self.highest.max(Some(level));
     }
@@ -99,11 +101,11 @@ impl Found {
     }
 
     /// Reads a reference to a marking definition: a known one, or one that the file holds.
-    fn reference(&mut self, held: &Definitions<'_>, reference: &Value) {
+    fn reference(&mut self, held: &Definitions<'_>, reference: &'a Value) {
         let Some(id) = reference.as_str() else {
             return self.unread("a reference that is not text");
         };
-        if id == MITRE_STATEMENT {
+        if id == MITRE_STATEMENT || !self.read.insert(id) {
             return;
         }
         let uuid = id.strip_prefix("marking-definition--");
