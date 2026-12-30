@@ -83,3 +83,232 @@ fn is_cve(id: &str) -> bool {
 fn all_digits(text: &str) -> bool {
     text.bytes().all(|b| b.is_ascii_digit())
 }
+
+/// What a MISP galaxy label names.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Named {
+    /// An object of ATT&CK's, by its id. `name` is what the label says before the id.
+    Id {
+        kind: &'static str,
+        galaxy: String,
+        attack_id: String,
+        name: String,
+    },
+    /// Something known only by a name in one galaxy.
+    Name {
+        kind: &'static str,
+        galaxy: String,
+        name: String,
+    },
+    /// A galaxy that is not read, or an id that does not have its form.
+    LeftOut { galaxy: String },
+}
+
+impl Named {
+    pub(crate) fn galaxy(&self) -> &str {
+        match self {
+            Named::Id { galaxy, .. } | Named::Name { galaxy, .. } | Named::LeftOut { galaxy } => {
+                galaxy
+            }
+        }
+    }
+}
+
+/// Reads `misp-galaxy:<galaxy>="<value>"`, or `None` when `label` is not a galaxy label.
+pub(crate) fn galaxy_label(label: &str) -> Option<Named> {
+    let rest = label.strip_prefix("misp-galaxy:")?;
+    let (galaxy, value) = rest.split_once('=').unwrap_or((rest, ""));
+    let left_out = || Named::LeftOut {
+        galaxy: galaxy.to_string(),
+    };
+    let Some(value) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
+        return Some(left_out());
+    };
+    if let Some(kind) = attack_galaxy(galaxy) {
+        let named = value.rsplit_once(" - ").and_then(|(name, id)| {
+            fits(id_kind(kind)?, id).then(|| Named::Id {
+                kind,
+                galaxy: galaxy.to_string(),
+                attack_id: id.to_string(),
+                name: name.to_string(),
+            })
+        });
+        return Some(named.unwrap_or_else(left_out));
+    }
+    let kind = match galaxy {
+        "threat-actor" | "microsoft-activity-group" => "threat-actor",
+        "malpedia" | "rat" | "backdoor" => "malware",
+        "tool" => "tool",
+        _ => return Some(left_out()),
+    };
+    if value.is_empty() {
+        return Some(left_out());
+    }
+    Some(Named::Name {
+        kind,
+        galaxy: galaxy.to_string(),
+        name: value.to_string(),
+    })
+}
+
+/// The STIX type of the objects in one of MISP's galaxies of ATT&CK, whose names have the
+/// domain in the middle or not: `mitre-malware`, `mitre-enterprise-attack-malware`.
+fn attack_galaxy(galaxy: &str) -> Option<&'static str> {
+    let rest = galaxy.strip_prefix("mitre-")?;
+    let rest = [
+        "enterprise-attack-",
+        "mobile-attack-",
+        "pre-attack-",
+        "ics-attack-",
+    ]
+    .iter()
+    .find_map(|domain| rest.strip_prefix(domain))
+    .unwrap_or(rest);
+    [
+        "attack-pattern",
+        "intrusion-set",
+        "malware",
+        "tool",
+        "course-of-action",
+        "campaign",
+    ]
+    .into_iter()
+    .find(|kind| *kind == rest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn galaxy(text: &str) -> Option<Named> {
+        galaxy_label(&format!("misp-galaxy:{text}"))
+    }
+
+    /// catches: a real label not read because of its prefix; a producer read as an actor;
+    /// text stored as an ATT&CK id.
+    #[test]
+    fn galaxy_labels() {
+        for (label, kind, name, id) in [
+            (
+                r#"mitre-attack-pattern="Phishing - T1566""#,
+                "attack-pattern",
+                "Phishing",
+                "T1566",
+            ),
+            (
+                r#"mitre-attack-pattern="Malicious File - T1204.002""#,
+                "attack-pattern",
+                "Malicious File",
+                "T1204.002",
+            ),
+            (
+                r#"mitre-enterprise-attack-intrusion-set="DragonOK - G0017""#,
+                "intrusion-set",
+                "DragonOK",
+                "G0017",
+            ),
+            (
+                r#"mitre-intrusion-set="DragonOK - G0017""#,
+                "intrusion-set",
+                "DragonOK",
+                "G0017",
+            ),
+            (
+                r#"mitre-mobile-attack-malware="A - B - S0001""#,
+                "malware",
+                "A - B",
+                "S0001",
+            ),
+            (
+                r#"mitre-tool="Mimikatz - S0002""#,
+                "tool",
+                "Mimikatz",
+                "S0002",
+            ),
+            (
+                r#"mitre-course-of-action="Old - T1060""#,
+                "course-of-action",
+                "Old",
+                "T1060",
+            ),
+            (
+                r#"mitre-campaign="RedDelta - C0047""#,
+                "campaign",
+                "RedDelta",
+                "C0047",
+            ),
+        ] {
+            let galaxy_name = label.split_once('=').unwrap().0;
+            let want = Named::Id {
+                kind,
+                galaxy: galaxy_name.into(),
+                attack_id: id.into(),
+                name: name.into(),
+            };
+            assert_eq!(galaxy(label), Some(want), "{label}");
+        }
+        for (label, kind, in_galaxy, name) in [
+            (
+                r#"threat-actor="Axiom""#,
+                "threat-actor",
+                "threat-actor",
+                "Axiom",
+            ),
+            (
+                r#"microsoft-activity-group="GALLIUM""#,
+                "threat-actor",
+                "microsoft-activity-group",
+                "GALLIUM",
+            ),
+            (
+                r#"malpedia="Gh0st = RAT""#,
+                "malware",
+                "malpedia",
+                "Gh0st = RAT",
+            ),
+            (r#"rat="QuasarRAT""#, "malware", "rat", "QuasarRAT"),
+            (r#"backdoor="X "Y"""#, "malware", "backdoor", r#"X "Y""#),
+            (r#"tool="S0002""#, "tool", "tool", "S0002"),
+        ] {
+            let want = Named::Name {
+                kind,
+                galaxy: in_galaxy.into(),
+                name: name.into(),
+            };
+            assert_eq!(galaxy(label), Some(want), "{label}");
+        }
+        for (label, in_galaxy) in [
+            (r#"producer="Microsoft""#, "producer"),
+            (r#"mitre-attack-pattern="No id""#, "mitre-attack-pattern"),
+            (
+                r#"mitre-attack-pattern="Foo - Bar""#,
+                "mitre-attack-pattern",
+            ),
+            (
+                r#"mitre-attack-pattern="APT29 - G0016""#,
+                "mitre-attack-pattern",
+            ),
+            (
+                r#"mitre-atlas-attack-pattern="Search - AML.T0000""#,
+                "mitre-atlas-attack-pattern",
+            ),
+            (r#"threat-actor="""#, "threat-actor"),
+            ("threat-actor=Axiom", "threat-actor"),
+            ("threat-actor", "threat-actor"),
+        ] {
+            let want = Named::LeftOut {
+                galaxy: in_galaxy.into(),
+            };
+            assert_eq!(galaxy(label), Some(want), "{label}");
+        }
+        for label in [
+            r#"misp:type="url""#,
+            r#"osint:certainty="50""#,
+            "tlp:amber",
+            r#"mitre-malware="Amadey - S1025""#,
+            "Threat-Report",
+        ] {
+            assert_eq!(galaxy_label(label), None, "{label}");
+        }
+    }
+}

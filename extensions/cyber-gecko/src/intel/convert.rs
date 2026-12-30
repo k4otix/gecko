@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use super::labels::{attack_id, cve_id};
+use super::labels::{Named, attack_id, cve_id, galaxy_label, id_kind};
 use super::{Content, MAX_OBJECTS, Record, Statement};
 use crate::stix::{get_str, sco_ioc};
 
@@ -87,6 +87,7 @@ pub fn convert(json: &str) -> Result<Content, String> {
     file.records(&held)?;
     file.statements(&held)?;
     file.references(&held)?;
+    file.labels(&held)?;
     Ok(file.content)
 }
 
@@ -264,6 +265,72 @@ impl<'a> File<'a> {
             }
         }
         Ok(())
+    }
+
+    /// What the galaxy labels of each object name. A label on a record is a mention by it,
+    /// so the one on an attribute of an event is tied to that attribute; any other label has
+    /// no record to name from, and is counted.
+    fn labels(&mut self, held: &BTreeMap<&str, &Value>) -> Result<(), String> {
+        for (&id, &obj) in held {
+            let is_record = self.content.records.contains_key(id);
+            for label in strings(obj, id, "labels")? {
+                let keys = match galaxy_label(&label) {
+                    None => continue,
+                    Some(named) if !is_record => {
+                        self.left_out("galaxy: ", named.galaxy());
+                        continue;
+                    }
+                    Some(Named::LeftOut { galaxy }) => {
+                        self.left_out("galaxy: ", &galaxy);
+                        continue;
+                    }
+                    Some(Named::Id {
+                        kind,
+                        attack_id,
+                        name,
+                        ..
+                    }) => self.with_attack_id(kind, attack_id, name),
+                    Some(Named::Name { kind, galaxy, name }) => {
+                        let key = format!("galaxy:{galaxy}:{name}");
+                        self.content
+                            .records
+                            .entry(key.clone())
+                            .or_insert_with(|| Record {
+                                kind: kind.to_string(),
+                                title: Some(name),
+                                ..Record::default()
+                            });
+                        vec![key]
+                    }
+                };
+                let mentions = keys.into_iter().map(|key| (id.to_string(), key));
+                self.content.mentions.extend(mentions);
+            }
+        }
+        Ok(())
+    }
+
+    /// The keys of the records with `attack_id` and `kind`'s [`id_kind`], or of a new one.
+    fn with_attack_id(&mut self, kind: &str, attack_id: String, name: String) -> Vec<String> {
+        let records = &mut self.content.records;
+        let keys: Vec<String> = records
+            .iter()
+            .filter(|(_, r)| r.attack_id.as_ref() == Some(&attack_id))
+            .filter(|(_, r)| id_kind(&r.kind) == id_kind(kind))
+            .map(|(key, _)| key.clone())
+            .collect();
+        if !keys.is_empty() {
+            return keys;
+        }
+        let key = format!("{kind}:{attack_id}");
+        let record = Record {
+            kind: kind.to_string(),
+            attack_id: Some(attack_id),
+            title: Some(name),
+            ..Record::default()
+        };
+        records.insert(key.clone(), record);
+        vec![key]
     }
 
     /// Stores that the record `id` names the object `named`, unless that is a relationship
@@ -973,6 +1040,120 @@ mod tests {
         }
     }
 
+    fn labelled(kind: &str, n: usize, labels: &[&str]) -> Value {
+        let labels: Vec<String> = labels.iter().map(|l| format!("misp-galaxy:{l}")).collect();
+        obj(kind, n, json!({ "labels": labels }))
+    }
+
+    /// catches: one group stored twice; a tool's name taken for another's id.
+    #[test]
+    fn labels_name_records() {
+        let report = id("report", 1);
+        let got = read(&[labelled(
+            "report",
+            1,
+            &[
+                r#"mitre-enterprise-attack-intrusion-set="DragonOK - G0017""#,
+                r#"mitre-intrusion-set="DragonOK - G0017""#,
+                r#"mitre-tool="Mimikatz - S0002""#,
+                r#"tool="S0002""#,
+                r#"producer="Microsoft""#,
+            ],
+        )]);
+        let some = |s: &str| Some(s.to_string());
+        let by_id = |kind: &str, attack_id: &str, title: &str| Record {
+            kind: kind.into(),
+            attack_id: some(attack_id),
+            title: some(title),
+            ..Record::default()
+        };
+        let by_name = Record {
+            kind: "tool".into(),
+            title: some("S0002"),
+            ..Record::default()
+        };
+        let mut records = got.records.clone();
+        records.remove(&report);
+        let want = [
+            (
+                "intrusion-set:G0017",
+                by_id("intrusion-set", "G0017", "DragonOK"),
+            ),
+            ("tool:S0002", by_id("tool", "S0002", "Mimikatz")),
+            ("galaxy:tool:S0002", by_name),
+        ];
+        assert_eq!(records, want.map(|(k, r)| (k.to_string(), r)).into());
+        let named = ["intrusion-set:G0017", "tool:S0002", "galaxy:tool:S0002"];
+        assert_eq!(
+            got.mentions,
+            named.map(|k| (report.clone(), k.to_string())).into()
+        );
+        assert_eq!(got.left_out, left_out(&[("galaxy: producer", 1)]));
+    }
+
+    /// catches: a second record beside the object the file ships.
+    #[test]
+    fn a_label_names_the_object_the_file_ships() {
+        let malware = |n| {
+            obj(
+                "malware",
+                n,
+                json!({ "external_references": attack("S1025") }),
+            )
+        };
+        let got = read(&[
+            labelled("report", 1, &[r#"mitre-tool="Amadey - S1025""#]),
+            malware(2),
+            malware(3),
+        ]);
+        assert_eq!(got.records.len(), 3);
+        let by = |n| (id("report", 1), id("malware", n));
+        assert_eq!(got.mentions, [by(2), by(3)].into());
+    }
+
+    /// catches: software named only on an event's attributes lost.
+    #[test]
+    fn a_label_on_an_attribute_ties_it_to_its_file() {
+        let mut seen = labelled("observed-data", 2, &[r#"mitre-malware="Amadey - S1025""#]);
+        seen["object_refs"] = json!([id("file", 3)]);
+        let got = read(&[
+            obj(
+                "report",
+                1,
+                json!({ "object_refs": [id("observed-data", 2)] }),
+            ),
+            seen,
+            obj("file", 3, json!({})),
+        ]);
+        let seen = id("observed-data", 2);
+        let want = [
+            (id("report", 1), seen.clone()),
+            (seen.clone(), "malware:S1025".into()),
+            (seen, id("file", 3)),
+        ];
+        assert_eq!(got.mentions, want.into());
+    }
+
+    /// catches: a silent loss.
+    #[test]
+    fn a_label_on_an_object_that_is_left_out_is_counted() {
+        let label = &[r#"threat-actor="Axiom""#];
+        let mut verb = labelled("relationship", 2, label);
+        let a = id("tool", 3);
+        verb["source_ref"] = json!(a);
+        verb["target_ref"] = json!(a);
+        verb["relationship_type"] = json!("uses");
+        let got = read(&[
+            labelled("misp-object", 1, label),
+            verb,
+            obj("tool", 3, json!({})),
+        ]);
+        assert_eq!(got.records.len(), 1);
+        assert_eq!(got.statements.len(), 1);
+        let want = [("galaxy: threat-actor", 2), ("misp-object", 1)];
+        assert_eq!(got.left_out, left_out(&want));
+    }
+
     mod everything {
         use proptest::prelude::*;
 
@@ -989,6 +1170,14 @@ mod tests {
             "sighting",
             "file",
         ];
+        const LABELS: [&str; 5] = [
+            r#"misp-galaxy:mitre-malware="Amadey - S1025""#,
+            r#"misp-galaxy:mitre-malware="no id""#,
+            r#"misp-galaxy:threat-actor="Axiom""#,
+            r#"misp-galaxy:producer="Microsoft""#,
+            "osint:certainty=\"50\"",
+        ];
+
         fn any_id() -> impl Strategy<Value = String> {
             let relationship = (0..4usize).prop_map(|n| id("relationship", n));
             let object = (prop::sample::select(&KINDS[..]), 0..3usize);
@@ -996,14 +1185,17 @@ mod tests {
         }
 
         fn any_object() -> impl Strategy<Value = Value> {
+            let labels = prop::sample::subsequence(&LABELS[..], 0..=3);
             let ordinary = (
                 prop::sample::select(&KINDS[..]),
                 0..3usize,
                 prop::collection::vec(any_id(), 0..4),
                 any::<bool>(),
+                labels.clone(),
             )
-                .prop_map(|(kind, n, refs, revoked)| {
-                    let fields = json!({ "object_refs": refs, "revoked": revoked });
+                .prop_map(|(kind, n, refs, revoked, labels)| {
+                    let fields =
+                        json!({ "object_refs": refs, "revoked": revoked, "labels": labels });
                     obj(kind, n, fields)
                 });
             let relationship = (
@@ -1012,9 +1204,11 @@ mod tests {
                 prop::sample::select(vec!["uses", "detects", "drops"]),
                 any_id(),
                 any::<bool>(),
+                labels,
             )
-                .prop_map(|(n, from, verb, to, revoked)| {
-                    with(rel(n, &from, verb, &to), "revoked", json!(revoked))
+                .prop_map(|(n, from, verb, to, revoked, labels)| {
+                    let r = with(rel(n, &from, verb, &to), "revoked", json!(revoked));
+                    with(r, "labels", json!(labels))
                 });
             prop_oneof![3 => ordinary, 2 => relationship]
         }
@@ -1022,7 +1216,7 @@ mod tests {
         proptest! {
             #![proptest_config(prop_config(256))]
 
-            /// catches: an object or a reference that is dropped without a count.
+            /// catches: an object, a reference or a galaxy label that is dropped without a count.
             #[test]
             fn everything_is_stored_or_counted(objects in prop::collection::vec(any_object(), 0..30)) {
                 let got = read(&objects);
@@ -1037,7 +1231,7 @@ mod tests {
                 // Of each id, the last object stands: none here has a `modified`.
                 let held: BTreeMap<&str, &Value> =
                     objects.iter().map(|o| (o["id"].as_str().unwrap(), o)).collect();
-                let mut refs = 0;
+                let (mut refs, mut labels) = (0, 0);
                 for (id, obj) in &held {
                     let is_record = got.records.get(*id).is_some_and(|r| !r.stub);
                     let named: BTreeSet<&str> = obj.get("object_refs").and_then(Value::as_array)
@@ -1048,11 +1242,21 @@ mod tests {
                             refs += 1;
                         }
                     }
+                    for label in obj["labels"].as_array().unwrap().iter().filter_map(Value::as_str) {
+                        let names = |key: &str| got.mentions.contains(&(id.to_string(), key.to_string()));
+                        let stored = is_record && match label {
+                            l if l == LABELS[0] => names("malware:S1025"),
+                            l if l == LABELS[2] => names("galaxy:threat-actor:Axiom"),
+                            _ => false,
+                        };
+                        labels += usize::from(!stored && label.starts_with("misp-galaxy:"));
+                    }
                 }
                 let counted = |prefix: &str| -> usize {
                     got.left_out.iter().filter(|(k, _)| k.starts_with(prefix)).map(|(_, n)| n).sum()
                 };
                 prop_assert_eq!(refs, counted("reference: object_refs"));
+                prop_assert_eq!(labels, counted("galaxy: "));
                 for key in got.statements.values().flat_map(|s| [&s.subject, &s.object])
                     .chain(got.mentions.iter().flat_map(|(a, b)| [a, b])) {
                     prop_assert!(got.records.contains_key(key), "no record {}", key);
