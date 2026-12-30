@@ -1443,6 +1443,26 @@ async fn a_newer_clean_finding_leaves_the_sighting() {
     assert_eq!(refused.to_envelope().code, ErrorCode::NotFound);
 }
 
+/// catches: a technique's history lost to a newer finding on what the file lists now.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_finding_still_ties_its_technique() {
+    let (db, _cleanup) = seeded("gecko_findings_older", &walkthrough::bundle()).await;
+    let ann = common::agent(&db, "ann");
+    let mut ids = Vec::new();
+    for (technique, to) in [("[T1053.005]", "2026-11-10"), ("[T1059.001]", "2026-11-20")] {
+        let files = [("h.md", hunt("[p]")), ("p.md", on(technique))];
+        sync(&db, &files).await.expect("sync");
+        let mut opts = finding("p", FindingOutcome::Observed, &[SECURITY]);
+        opts.fields.to = to.into();
+        ids.push(recorded(&ann, opts).await.belief_id);
+    }
+    let of = procedures(&common::as_actor(&db, "ann"), Some("T1053.005")).await;
+    assert_eq!(of[0]["concept_id"], "p", "{of}");
+    let latest = &of[0]["latest_findings"];
+    assert_eq!(latest.as_array().map(Vec::len), Some(1), "{latest}");
+    assert_eq!(latest[0]["belief_id"], ids[1].as_str());
+}
+
 /// catches: an existing write or read that needs the types of hunts and findings on a
 /// database last synced by a version without them.
 #[tokio::test(flavor = "multi_thread")]
