@@ -13,6 +13,8 @@ use gecko_extension_api::{ExtensionCallback, RunContext};
 use serde_json::{Value, json};
 use tracing::info;
 
+use crate::patience::{self, GaveUp};
+
 use super::address::Judge;
 use super::client::{Answer, SendError, send};
 use super::config::Connection;
@@ -23,9 +25,6 @@ pub(crate) const HTTP: &str = "http";
 
 /// The most calls one run makes, each counted whether it was answered or not.
 const MAX_CALLS: u32 = 100;
-
-/// How often a waiting call looks at the run's cancel, which is a flag.
-const CANCEL_POLL: Duration = Duration::from_millis(20);
 
 /// What one run may use of the network, fixed when it starts.
 pub(crate) struct HttpRun {
@@ -108,9 +107,8 @@ pub(crate) fn http_layer(run: HttpRun, next: ExtensionCallback) -> ExtensionCall
     })
 }
 
-/// Sends `request` on a thread of its own, and waits for the answer, the run's deadline or its
-/// cancel, whichever is first. A request left behind ends by its own timeout; the thread is no
-/// task of the runtime, whose shutdown would wait for it.
+/// Sends `request`, and waits for the answer, the run's deadline or its cancel, whichever is
+/// first. A request left behind ends by its own timeout.
 async fn wait(
     request: Prepared,
     judge: Judge,
@@ -118,32 +116,15 @@ async fn wait(
     deadline: Instant,
     control: &RunControl,
 ) -> Result<Answer, SendError> {
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        return Err(SendError::NotSent("the run is out of time".to_string()));
-    }
-    let (answered, mut answer) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("gecko-http".to_string())
-        .spawn(move || {
-            // Nobody listens any more once the run has stopped.
-            let _ = answered.send(send(&request, judge, timeout.min(left)));
-        })
-        .map_err(|e| SendError::NotSent(format!("no thread to send it: {e}")))?;
+    let timeout = timeout.min(deadline.saturating_duration_since(Instant::now()));
+    let sent = patience::wait(control, deadline, move || send(&request, judge, timeout)).await;
     let lost = |why: &str| Err(SendError::MaybeSent(why.to_string()));
-    let mut poll = tokio::time::interval(CANCEL_POLL);
-    loop {
-        tokio::select! {
-            answer = &mut answer => {
-                return answer.unwrap_or_else(|_| lost("the request ended without one"));
-            }
-            () = tokio::time::sleep_until(deadline.into()) => return lost("the run is out of time"),
-            _ = poll.tick() => {
-                if control.is_requested() {
-                    return lost("the run was cancelled");
-                }
-            }
-        }
+    match sent {
+        Ok(answer) => answer,
+        Err(GaveUp::NotStarted(why)) => Err(SendError::NotSent(why)),
+        Err(GaveUp::OutOfTime) => lost("the run is out of time"),
+        Err(GaveUp::Cancelled) => lost("the run was cancelled"),
+        Err(GaveUp::Died) => lost("the request ended without one"),
     }
 }
 

@@ -25,6 +25,7 @@ pub mod observer;
 pub(crate) mod ops;
 pub mod orchestrator;
 pub(crate) mod owner;
+pub(crate) mod patience;
 pub mod policy;
 pub mod private_file;
 #[cfg(test)]
