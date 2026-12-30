@@ -1,7 +1,7 @@
 //! The documents of an OKF bundle that the loaded extensions define the type of: typed
 //! before the sync, checked against the graph, and linked in its transaction.
 
-use gecko_engine::okf::types::OkfBundle;
+use gecko_engine::okf::types::{OkfBundle, OkfConcept};
 use gecko_extension_api::{
     DocumentCheck, EpistemicError, GeckoExtension, GraphReader, GraphWrite, SyncHook,
 };
@@ -15,37 +15,48 @@ pub(crate) fn type_documents(
     bundle: &mut OkfBundle,
     extensions: &[Box<dyn GeckoExtension>],
 ) -> Result<Vec<String>, RuntimeError> {
-    let (mut refusals, mut warnings) = (Vec::new(), Vec::new());
+    let mut said = DocumentCheck::default();
     for doc in &mut bundle.concepts {
-        let mut claimed = None;
-        for ext in extensions {
-            match ext.document_type(doc) {
-                Ok(None) => {}
-                Err(problem) => refusals.push(format!("{}: {problem}", doc.source_path)),
-                Ok(Some(typed)) => match claimed {
-                    None => claimed = Some((ext.name(), typed)),
-                    Some((first, _)) => refusals.push(format!(
-                        "{}: both '{first}' and '{}' define the type '{}'",
-                        doc.source_path,
-                        ext.name(),
-                        doc.concept_type
-                    )),
-                },
-            }
-        }
-        if let Some((_, typed)) = claimed {
-            doc.type_hint = Some(typed.type_hint);
-            doc.typed_attributes = typed.typed_attributes;
-            warnings.extend(
-                typed
-                    .warnings
-                    .iter()
-                    .map(|w| format!("{}: {w}", doc.source_path)),
-            );
+        type_document(doc, extensions, &mut said);
+    }
+    refuse(said.refusals)?;
+    Ok(said.warnings)
+}
+
+/// [`type_documents`] for one document, which adds to `said` what is wrong with it.
+pub(crate) fn type_document(
+    doc: &mut OkfConcept,
+    extensions: &[Box<dyn GeckoExtension>],
+    said: &mut DocumentCheck,
+) {
+    let mut claimed = None;
+    for ext in extensions {
+        match ext.document_type(doc) {
+            Ok(None) => {}
+            Err(problem) => said
+                .refusals
+                .push(format!("{}: {problem}", doc.source_path)),
+            Ok(Some(typed)) => match claimed {
+                None => claimed = Some((ext.name(), typed)),
+                Some((first, _)) => said.refusals.push(format!(
+                    "{}: both '{first}' and '{}' define the type '{}'",
+                    doc.source_path,
+                    ext.name(),
+                    doc.concept_type
+                )),
+            },
         }
     }
-    refuse(refusals)?;
-    Ok(warnings)
+    if let Some((_, typed)) = claimed {
+        doc.type_hint = Some(typed.type_hint);
+        doc.typed_attributes = typed.typed_attributes;
+        said.warnings.extend(
+            typed
+                .warnings
+                .iter()
+                .map(|w| format!("{}: {w}", doc.source_path)),
+        );
+    }
 }
 
 /// Every extension's check of `bundle` against `graph`, as one.

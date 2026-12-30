@@ -15,11 +15,9 @@ use rustix::fs::{
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 
+use super::{EditError, FileText, Folders, MAX_TEXT_LEN};
 use crate::files::request::parts as parts_of;
 use crate::opendir::{self, identity, listed, step};
-
-/// The longest file that is read or written, in bytes.
-pub(crate) const MAX_TEXT_LEN: usize = 512 * 1024;
 
 /// The most folders that are listed.
 pub(crate) const MAX_FOLDERS: usize = 1000;
@@ -36,41 +34,6 @@ fn digest(bytes: &[u8]) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
-}
-
-/// Why a file is not read or not written.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum EditError {
-    /// The bundle cannot be edited, whatever the file.
-    #[error("{0}")]
-    Bundle(String),
-    /// The file cannot be edited, by its place or by what is there.
-    #[error("{0}")]
-    Id(String),
-    #[error("there is no such file")]
-    NotFound,
-    /// The file is not the one its writer read, or one is there that they did not expect.
-    #[error("the file changed since it was read")]
-    Changed,
-    /// Any other failure of the system, in its words.
-    #[error("the system failed: {0}")]
-    Failed(String),
-}
-
-/// One file, whole.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FileText {
-    pub(crate) text: String,
-    pub(crate) revision: String,
-}
-
-/// The folders a new file can go in.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Folders {
-    /// Sorted, the bundle's own first, as the empty name.
-    pub(crate) names: Vec<String>,
-    /// Whether there are more.
-    pub(crate) truncated: bool,
 }
 
 /// A bundle's directory as it was opened, held whatever happens to its path.

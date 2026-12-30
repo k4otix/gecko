@@ -16,6 +16,7 @@ use crate::openapi::ApiRouter;
 pub mod check;
 #[cfg(feature = "cyber")]
 pub mod cyber;
+pub mod editor;
 pub mod jobs;
 pub mod knowledge;
 pub mod lifecycle;
@@ -66,6 +67,7 @@ pub fn api() -> ApiRouter {
     let r = system::routes(ApiRouter::new());
     let r = playbooks::routes(r);
     let r = knowledge::routes(r);
+    let r = editor::routes(r);
     let r = query::routes(r);
     let r = memory_read::routes(r);
     let r = memory_audit::routes(r);

@@ -80,6 +80,10 @@ pub use cyber_gecko::detect::{
     ThreatProcedure, ThreatRef, ThreatRow, ThreatSoftware, ThreatSource, ThreatTechnique,
     ThreatUse, Threats, UsedBy,
 };
+pub use editor::{
+    ConceptFile, EditableBundle, EditableBundlesOutcome, FileEdit, FilePreview, PermissionForecast,
+    SavedFile, SyncForecast, SyncedConcept,
+};
 pub use error::{ErrorCode, ErrorEnvelope, RuntimeError};
 pub use gecko_engine::db::router::TlsMode;
 pub use gecko_engine::db::surface::BeliefTierChange;
