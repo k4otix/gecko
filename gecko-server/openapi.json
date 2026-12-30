@@ -4270,6 +4270,96 @@
           }
         ]
       },
+      "FindingsBasis": {
+        "description": "What each part of a list of findings was read at: the findings move in time, while the\ndocuments and ATT&CK are always as currently synced.",
+        "properties": {
+          "attack": {
+            "$ref": "#/components/schemas/ReferenceBasis"
+          },
+          "documents": {
+            "$ref": "#/components/schemas/ReferenceBasis"
+          },
+          "findings": {
+            "$ref": "#/components/schemas/ClaimsBasis"
+          }
+        },
+        "required": [
+          "findings",
+          "documents",
+          "attack"
+        ],
+        "type": "object"
+      },
+      "FindingsOutcome": {
+        "description": "The findings of one procedure, technique or hunt that the actor sees at the point.",
+        "properties": {
+          "actor": {
+            "description": "The actor the read ran as.",
+            "type": "string"
+          },
+          "as_of": {
+            "description": "The world time asked for, if any.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "basis": {
+            "$ref": "#/components/schemas/FindingsBasis"
+          },
+          "database": {
+            "type": "string"
+          },
+          "findings": {
+            "description": "By procedure, and the latest period first in each.",
+            "items": {
+              "$ref": "#/components/schemas/Finding"
+            },
+            "type": "array"
+          },
+          "hunt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HuntShown"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null unless the findings are of one hunt."
+          },
+          "known_at": {
+            "description": "The recorded time asked for, if any.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "without_findings": {
+            "description": "The procedures that the technique or the hunt has now and that lack a finding here: of\na technique, those with none; of a hunt, those with a platform the hunt has none on.\nNull when the findings are of one procedure.",
+            "items": {
+              "$ref": "#/components/schemas/WithoutFindings"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "as_of",
+          "known_at",
+          "basis",
+          "hunt",
+          "findings",
+          "without_findings"
+        ],
+        "type": "object"
+      },
       "GraphEdge": {
         "description": "One edge of a neighborhood, in its canonical direction.",
         "oneOf": [
@@ -4552,6 +4642,37 @@
           "POST"
         ],
         "type": "string"
+      },
+      "HuntShown": {
+        "description": "The hunt whose findings were asked for, as it is now.",
+        "properties": {
+          "concept_id": {
+            "type": "string"
+          },
+          "hypothesis": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retired": {
+            "description": "Whether its file is gone from its bundle; it then has no title and no hypothesis.",
+            "type": "boolean"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "concept_id",
+          "title",
+          "hypothesis",
+          "retired"
+        ],
+        "type": "object"
       },
       "IngestBody": {
         "additionalProperties": false,
@@ -7759,6 +7880,150 @@
           }
         ]
       },
+      "RecordFindingBody": {
+        "additionalProperties": false,
+        "description": "A search for a procedure and what it found, in a stated scope.",
+        "properties": {
+          "confidence": {
+            "description": "How sure the writer is, in `[0, 1]`.",
+            "format": "double",
+            "type": "number"
+          },
+          "evidence": {
+            "description": "The memory ids the finding is derived from, each named once; empty when absent.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "from": {
+            "description": "The start of the period searched: `YYYY-MM-DD`, or an RFC 3339 time.",
+            "type": "string"
+          },
+          "hunt_id": {
+            "description": "The concept id of the hunt that made the search; required unless the outcome is `observed`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "inconclusive_because": {
+            "description": "Why nothing can be said either way; required for `inconclusive` and refused otherwise.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "location": {
+            "description": "Which part of the estate was searched, in words.",
+            "type": "string"
+          },
+          "log_sources": {
+            "description": "What was searched, at least one log source.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "method": {
+            "description": "How the finding was established.",
+            "enum": [
+              "human-assertion",
+              "external-tool",
+              "llm-synthesis"
+            ],
+            "type": "string"
+          },
+          "not_examined": {
+            "description": "What was left out, in words; required for `not-observed`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/FindingOutcome",
+            "description": "What the search found: `observed`, `not-observed` or `inconclusive`."
+          },
+          "platform": {
+            "description": "One of the platforms the procedure lists, which the search covered.",
+            "type": "string"
+          },
+          "procedure_id": {
+            "description": "The concept id of the procedure that was searched for.",
+            "type": "string"
+          },
+          "to": {
+            "description": "The end of the period searched, in the same forms; a date means the end of that day.",
+            "type": "string"
+          },
+          "visibility": {
+            "description": "Who may see the finding; `private` when absent.",
+            "enum": [
+              "private",
+              "team",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "procedure_id",
+          "platform",
+          "outcome",
+          "from",
+          "to",
+          "location",
+          "log_sources",
+          "method",
+          "confidence"
+        ],
+        "type": "object"
+      },
+      "RecordFindingOutcome": {
+        "description": "A committed finding, stamped with the session's run.",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "belief_id": {
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "sensor_check": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SensorCheck"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null unless the outcome is `not-observed`, the only one that is checked."
+          },
+          "text": {
+            "description": "The finding's text, which GECKO writes from its fields and what they leave out.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "run_id",
+          "belief_id",
+          "text",
+          "sensor_check"
+        ],
+        "type": "object"
+      },
       "ReferenceBasis": {
         "description": "The basis of the data a sync overwrites.",
         "oneOf": [
@@ -8364,6 +8629,186 @@
           "edge_id",
           "logic_id",
           "verdict"
+        ],
+        "type": "object"
+      },
+      "ReviseFindingBody": {
+        "additionalProperties": false,
+        "description": "A finding to replace by a revised one.",
+        "properties": {
+          "belief_id": {
+            "description": "The current finding to replace.",
+            "type": "string"
+          },
+          "confidence": {
+            "description": "How sure the writer is, in `[0, 1]`.",
+            "format": "double",
+            "type": "number"
+          },
+          "evidence": {
+            "description": "The memory ids the revised finding is derived from, each named once; empty when absent.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "from": {
+            "description": "The start of the period searched: `YYYY-MM-DD`, or an RFC 3339 time.",
+            "type": "string"
+          },
+          "hunt_id": {
+            "description": "Adds a hunt, by its concept id, to a finding without one; another than the finding's own\nis refused. A finding keeps its hunt when this is absent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "inconclusive_because": {
+            "description": "Why nothing can be said either way; required for `inconclusive` and refused otherwise.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "location": {
+            "description": "Which part of the estate was searched, in words.",
+            "type": "string"
+          },
+          "log_sources": {
+            "description": "What was searched, at least one log source.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "method": {
+            "description": "How the revised finding was established.",
+            "enum": [
+              "human-assertion",
+              "external-tool",
+              "llm-synthesis"
+            ],
+            "type": "string"
+          },
+          "not_examined": {
+            "description": "What was left out, in words; required for `not-observed`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/FindingOutcome",
+            "description": "What the search found: `observed`, `not-observed` or `inconclusive`."
+          },
+          "platform": {
+            "description": "One of the platforms the procedure lists, which the search covered.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why the finding is revised, not why it is inconclusive; required and not blank.",
+            "type": "string"
+          },
+          "to": {
+            "description": "The end of the period searched, in the same forms; a date means the end of that day.",
+            "type": "string"
+          },
+          "visibility": {
+            "description": "Who may see the revised finding; the replaced finding's visibility when absent.",
+            "enum": [
+              "private",
+              "team",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "belief_id",
+          "platform",
+          "outcome",
+          "from",
+          "to",
+          "location",
+          "log_sources",
+          "method",
+          "confidence",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "ReviseFindingOutcome": {
+        "description": "A committed revision of a finding, stamped with the session's run.",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "belief_id": {
+            "description": "The successor belief.",
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "edge_id": {
+            "description": "The ending that replaced it.",
+            "type": "string"
+          },
+          "replaced": {
+            "description": "The replaced finding.",
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "sensor_check": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SensorCheck"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null unless the outcome is `not-observed`, the only one that is checked."
+          },
+          "text": {
+            "description": "The successor's text, which GECKO writes from its fields and what they leave out.",
+            "type": "string"
+          },
+          "undermined": {
+            "description": "The visible beliefs that directly cite or assume what ended; `null` when they could\nnot be read.",
+            "items": {
+              "$ref": "#/components/schemas/UndermineRef"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "undermined_error": {
+            "description": "Why they could not be read.",
+            "type": "string"
+          },
+          "undermined_more": {
+            "description": "Whether there are more than the ones listed.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "run_id",
+          "belief_id",
+          "replaced",
+          "edge_id",
+          "text",
+          "sensor_check",
+          "undermined",
+          "undermined_more"
         ],
         "type": "object"
       },
@@ -11444,6 +11889,41 @@
           "undermined_more"
         ],
         "type": "object"
+      },
+      "WithoutFindings": {
+        "description": "A procedure with no finding in the reply, on the platforms named.",
+        "properties": {
+          "concept_id": {
+            "type": "string"
+          },
+          "platforms": {
+            "description": "The platforms it lists that no finding in the reply is on, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "status": {
+            "description": "Its lifecycle status as its file writes it; absent means stable.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "concept_id",
+          "title",
+          "status",
+          "platforms"
+        ],
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -13566,6 +14046,445 @@
           }
         },
         "summary": "Revise a verdict on a detection's alert",
+        "tags": [
+          "cyber"
+        ]
+      }
+    },
+    "/api/v1/db/{db}/cyber/finding": {
+      "post": {
+        "operationId": "cyberRecordFinding",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecordFindingBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordFindingOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT, INVALID_JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFLICT, ENTRENCHMENT_VIOLATION, LEDGER_CONTENDED, SCHEMA_MISSING"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, SCHEMA_ERROR, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Record what a search for a procedure found, in a stated scope",
+        "tags": [
+          "cyber"
+        ]
+      }
+    },
+    "/api/v1/db/{db}/cyber/finding/revise": {
+      "post": {
+        "operationId": "cyberReviseFinding",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReviseFindingBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviseFindingOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT, INVALID_JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFLICT, ENTRENCHMENT_VIOLATION, LEDGER_CONTENDED, SCHEMA_MISSING"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, SCHEMA_ERROR, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Revise a recorded finding, replacing it by a corrected one",
+        "tags": [
+          "cyber"
+        ]
+      }
+    },
+    "/api/v1/db/{db}/cyber/findings": {
+      "get": {
+        "operationId": "cyberFindings",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Reads the findings holding at this world time; the documents and ATT&CK are always as\ncurrently synced.",
+            "in": "query",
+            "name": "as_of",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The concept id of a hunt: the findings that it made.",
+            "in": "query",
+            "name": "hunt",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Reads the findings as recorded at this time; alone, also the world time.",
+            "in": "query",
+            "name": "known_at",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The concept id of a procedure whose findings are read.",
+            "in": "query",
+            "name": "procedure",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "An ATT&CK id, live or retired: the findings made on it, whatever its procedures list at\npresent.",
+            "in": "query",
+            "name": "technique",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FindingsOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "The findings on one procedure, on a technique, or of a hunt, as the reader sees them at a point, with the procedures that a technique or hunt has none for",
         "tags": [
           "cyber"
         ]

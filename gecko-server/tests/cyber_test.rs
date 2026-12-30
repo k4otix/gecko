@@ -1482,3 +1482,160 @@ async fn a_refused_procedure_fails_its_sync_job() {
     assert!(error.message.contains("p.md"), "{error:?}");
     assert!(error.message.contains("'T9999'"), "{error:?}");
 }
+
+/// Syncs the sample procedures, and a bundle of one hunt, `look`, over the way with
+/// `schtasks.exe`.
+async fn sync_hunt(db: &gecko_runtime::Database) {
+    db.sync_okf(&repo("extensions/cyber-gecko/sample-procedures"))
+        .await
+        .expect("sync the sample procedures");
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("bundle.json"), r#"{"name":"looks"}"#).expect("write");
+    let hunt = "---\ntype: threat-hunt\ntitle: A look\nhypothesis: Someone persists this way\n\
+                procedures: [procedures/schtasks_create]\n---\nWhere to look.\n";
+    std::fs::write(dir.path().join("look.md"), hunt).expect("write");
+    db.sync_okf(dir.path()).await.expect("sync the hunt");
+}
+
+/// `finding` holds every field of `sent` that a read shows under the same name.
+fn assert_says(finding: &Value, sent: &Value) {
+    for field in [
+        "platform",
+        "outcome",
+        "location",
+        "log_sources",
+        "not_examined",
+        "inconclusive_because",
+        "confidence",
+        "visibility",
+    ] {
+        assert_eq!(finding[field], sent[field], "{field}: {finding}");
+    }
+    assert_eq!(finding["hunt"]["concept_id"], sent["hunt_id"], "{finding}");
+    let day = |date: &Value, time: &str| json!(format!("{}{time}", date.as_str().expect("a date")));
+    assert_eq!(
+        finding["from"],
+        day(&sent["from"], "T00:00:00Z"),
+        "{finding}"
+    );
+    assert_eq!(
+        finding["to"],
+        day(&sent["to"], "T23:59:59.999Z"),
+        "{finding}"
+    );
+}
+
+/// The belief ids of the findings in `list`.
+fn found(list: &Value) -> Vec<&str> {
+    let findings = list["findings"].as_array().expect("findings").iter();
+    findings
+        .map(|f| f["belief_id"].as_str().expect("an id"))
+        .collect()
+}
+
+/// catches: an argument of a finding, a revision or a read parsed and not passed on.
+#[tokio::test(flavor = "multi_thread")]
+async fn findings_over_http() {
+    let db = seeded().await;
+    sync_hunt(&cyber_runtime().database(db.0.clone())).await;
+    let way = "procedures/schtasks_create";
+    let post =
+        async |tail: &str, body: &Value| cyber(Method::POST, &db.0, tail, Some(body.clone())).await;
+    let read = async |query: &str| {
+        let (status, body) = cyber(Method::GET, &db.0, &format!("findings?{query}"), None).await;
+        assert_eq!(status, 200, "{query}: {body}");
+        body
+    };
+
+    let clean = json!({
+        "procedure_id": way, "hunt_id": "look", "platform": "Windows",
+        "outcome": "not-observed", "from": "2026-11-01", "to": "2026-11-30",
+        "location": "servers", "log_sources": ["WinEventLog:Sysmon"],
+        "not_examined": "workstations", "method": "external-tool", "confidence": 0.9,
+        "evidence": [], "visibility": "team",
+    });
+    let (status, recorded) = post("finding", &clean).await;
+    assert_eq!(status, 200, "{recorded}");
+    assert_eq!(recorded["sensor_check"], "collected", "{recorded}");
+    let clean_id = recorded["belief_id"].as_str().expect("an id");
+    for filter in [
+        format!("procedure={way}"),
+        "technique=T1053.005".to_string(),
+        "hunt=look".to_string(),
+    ] {
+        let list = read(&format!("{filter}&view_as=nobody")).await;
+        assert_eq!(found(&list), [clean_id], "{filter}: {list}");
+        assert_eq!(list["actor"], "nobody");
+        assert_says(&list["findings"][0], &clean);
+        assert_eq!(list["findings"][0]["method"], "external-tool");
+        assert_eq!(list["findings"][0]["text"], recorded["text"]);
+    }
+
+    let mut seen = clean.clone();
+    seen["outcome"] = json!("observed");
+    seen["visibility"] = json!("private");
+    for field in ["hunt_id", "not_examined"] {
+        seen.as_object_mut().expect("an object").remove(field);
+    }
+    let (status, sighting) = post("finding", &seen).await;
+    assert_eq!(status, 200, "{sighting}");
+    let sighting = sighting["belief_id"].as_str().expect("an id");
+    let between = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.6fZ");
+    let mut revision = json!({
+        "belief_id": sighting, "hunt_id": "look", "platform": "Windows",
+        "outcome": "inconclusive", "from": "2026-11-02", "to": "2026-11-29",
+        "location": "domain controllers",
+        "log_sources": ["WinEventLog:Security", "WinEventLog:Sysmon"],
+        "not_examined": "laptops", "inconclusive_because": "the log was cut",
+        "method": "human-assertion", "confidence": 0.7, "evidence": [], "visibility": "team",
+        "reason": "the log was cut on the 3rd",
+    });
+    let (status, revised) = post("finding/revise", &revision).await;
+    assert_eq!(status, 200, "{revised}");
+    assert_eq!(revised["replaced"], sighting, "{revised}");
+    let now = read("hunt=look&view_as=nobody").await;
+    let revised = revised["belief_id"].as_str().expect("an id");
+    assert_eq!(found(&now), [clean_id, revised], "{now}");
+    assert_says(&now["findings"][1], &revision);
+    assert_eq!(now["findings"][1]["method"], "human-assertion");
+    let then = read(&format!("procedure={way}&known_at={between}")).await;
+    let mut ids = found(&then);
+    ids.sort_unstable();
+    let mut before = [clean_id, sighting];
+    before.sort_unstable();
+    assert_eq!(ids, before, "{then}");
+    let long_ago = read(&format!("procedure={way}&as_of=2026-01-01T00:00:00Z")).await;
+    assert_eq!(found(&long_ago), Vec::<&str>::new(), "{long_ago}");
+
+    revision["belief_id"] = json!(clean_id);
+    revision["method"] = json!("human-assertion");
+    for (tail, body) in [("finding", &clean), ("finding/revise", &revision)] {
+        let mut extra = body.clone();
+        extra["searched"] = json!("everything");
+        let mut unnamed = body.clone();
+        unnamed.as_object_mut().expect("an object").remove("method");
+        for body in [extra, unnamed] {
+            let (status, refused) = post(tail, &body).await;
+            assert_eq!(status, 400, "{tail}: {refused}");
+            assert_eq!(
+                refused["error"]["code"], "INVALID_JSON",
+                "{tail}: {refused}"
+            );
+        }
+        let mut uncited = body.clone();
+        uncited["evidence"] = json!(["mem/bel/absent"]);
+        let (status, refused) = post(tail, &uncited).await;
+        assert_ne!(status, 200, "{tail}: {refused}");
+        assert!(
+            refused.to_string().contains("mem/bel/absent"),
+            "{tail}: {refused}"
+        );
+    }
+    let mut blank = revision.clone();
+    blank["reason"] = json!(" ");
+    let (_, refused) = post("finding/revise", &blank).await;
+    assert_eq!(refused["error"]["field"], "reason", "{refused}");
+    let (status, refused) = cyber(Method::GET, &db.0, "findings", None).await;
+    assert_eq!(status, 400, "{refused}");
+    assert_eq!(refused["error"]["field"], "procedure", "{refused}");
+}

@@ -11,11 +11,13 @@ use chrono::{DateTime, Utc};
 use gecko_runtime::{
     Audience, BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DetectionOpts,
     DetectionOutcome, DetectionVerdict, DetectionsOutcome, DispositionOpts, DispositionOutcome,
-    KebabAudience, KebabMethod, MatrixOpts, MatrixOutcome, Method, NavigatorLayer,
-    NeighborhoodOpts, NeighborhoodOutcome, PrecisionOpts, PrecisionOutcome, PrecisionWindow,
-    ProceduresOpts, ProceduresOutcome, PromoteClaimOpts, PromoteClaimOutcome, ProvenanceSource,
-    ReviseDispositionOpts, ReviseDispositionOutcome, SensorsOutcome, SourceRecommendationOutcome,
-    StixCatalogOpts, StixCatalogOutcome, TelemetryMapOpts, TelemetryMapOutcome, kebab,
+    FindingFields, FindingOutcome, FindingsOpts, FindingsOutcome, KebabAudience, KebabMethod,
+    MatrixOpts, MatrixOutcome, Method, NavigatorLayer, NeighborhoodOpts, NeighborhoodOutcome,
+    PrecisionOpts, PrecisionOutcome, PrecisionWindow, ProceduresOpts, ProceduresOutcome,
+    PromoteClaimOpts, PromoteClaimOutcome, ProvenanceSource, RecordFindingOpts,
+    RecordFindingOutcome, ReviseDispositionOpts, ReviseDispositionOutcome, ReviseFindingOpts,
+    ReviseFindingOutcome, SensorsOutcome, SourceRecommendationOutcome, StixCatalogOpts,
+    StixCatalogOutcome, TelemetryMapOpts, TelemetryMapOutcome, kebab,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -159,6 +161,36 @@ impl From<ProceduresQuery> for ProceduresOpts {
     }
 }
 
+/// The findings read: one procedure's, one technique's or one hunt's, and the point they are
+/// read at. Exactly one of `procedure`, `technique` and `hunt` names what is read.
+#[derive(Deserialize, JsonSchema)]
+pub struct FindingsQuery {
+    /// The concept id of a procedure whose findings are read.
+    pub procedure: Option<String>,
+    /// An ATT&CK id, live or retired: the findings made on it, whatever its procedures list at
+    /// present.
+    pub technique: Option<String>,
+    /// The concept id of a hunt: the findings that it made.
+    pub hunt: Option<String>,
+    /// Reads the findings holding at this world time; the documents and ATT&CK are always as
+    /// currently synced.
+    pub as_of: Option<DateTime<Utc>>,
+    /// Reads the findings as recorded at this time; alone, also the world time.
+    pub known_at: Option<DateTime<Utc>>,
+}
+
+impl From<FindingsQuery> for FindingsOpts {
+    fn from(q: FindingsQuery) -> Self {
+        FindingsOpts {
+            procedure: q.procedure,
+            technique: q.technique,
+            hunt: q.hunt,
+            as_of: q.as_of,
+            known_at: q.known_at,
+        }
+    }
+}
+
 /// What the STIX catalog lists: the filters, the page size and the page to resume at.
 #[derive(Deserialize, JsonSchema)]
 pub struct StixQuery {
@@ -282,6 +314,87 @@ pub struct ClaimBody {
     #[serde(default, with = "kebab::option")]
     #[schemars(with = "Option<KebabAudience>")]
     pub visibility: Option<Audience>,
+}
+
+/// A search for a procedure and what it found, in a stated scope.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RecordFindingBody {
+    /// The concept id of the procedure that was searched for.
+    pub procedure_id: String,
+    /// The concept id of the hunt that made the search; required unless the outcome is `observed`.
+    pub hunt_id: Option<String>,
+    /// One of the platforms the procedure lists, which the search covered.
+    pub platform: String,
+    /// What the search found: `observed`, `not-observed` or `inconclusive`.
+    pub outcome: FindingOutcome,
+    /// The start of the period searched: `YYYY-MM-DD`, or an RFC 3339 time.
+    pub from: String,
+    /// The end of the period searched, in the same forms; a date means the end of that day.
+    pub to: String,
+    /// Which part of the estate was searched, in words.
+    pub location: String,
+    /// What was searched, at least one log source.
+    pub log_sources: Vec<String>,
+    /// What was left out, in words; required for `not-observed`.
+    pub not_examined: Option<String>,
+    /// Why nothing can be said either way; required for `inconclusive` and refused otherwise.
+    pub inconclusive_because: Option<String>,
+    /// How the finding was established.
+    #[serde(with = "kebab")]
+    #[schemars(with = "KebabMethod")]
+    pub method: Method,
+    /// How sure the writer is, in `[0, 1]`.
+    pub confidence: f64,
+    /// The memory ids the finding is derived from, each named once; empty when absent.
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    /// Who may see the finding; `private` when absent.
+    #[serde(default, with = "kebab::option")]
+    #[schemars(with = "Option<KebabAudience>")]
+    pub visibility: Option<Audience>,
+}
+
+/// A finding to replace by a revised one.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReviseFindingBody {
+    /// The current finding to replace.
+    pub belief_id: String,
+    /// Adds a hunt, by its concept id, to a finding without one; another than the finding's own
+    /// is refused. A finding keeps its hunt when this is absent.
+    pub hunt_id: Option<String>,
+    /// One of the platforms the procedure lists, which the search covered.
+    pub platform: String,
+    /// What the search found: `observed`, `not-observed` or `inconclusive`.
+    pub outcome: FindingOutcome,
+    /// The start of the period searched: `YYYY-MM-DD`, or an RFC 3339 time.
+    pub from: String,
+    /// The end of the period searched, in the same forms; a date means the end of that day.
+    pub to: String,
+    /// Which part of the estate was searched, in words.
+    pub location: String,
+    /// What was searched, at least one log source.
+    pub log_sources: Vec<String>,
+    /// What was left out, in words; required for `not-observed`.
+    pub not_examined: Option<String>,
+    /// Why nothing can be said either way; required for `inconclusive` and refused otherwise.
+    pub inconclusive_because: Option<String>,
+    /// How the revised finding was established.
+    #[serde(with = "kebab")]
+    #[schemars(with = "KebabMethod")]
+    pub method: Method,
+    /// How sure the writer is, in `[0, 1]`.
+    pub confidence: f64,
+    /// The memory ids the revised finding is derived from, each named once; empty when absent.
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    /// Who may see the revised finding; the replaced finding's visibility when absent.
+    #[serde(default, with = "kebab::option")]
+    #[schemars(with = "Option<KebabAudience>")]
+    pub visibility: Option<Audience>,
+    /// Why the finding is revised, not why it is inconclusive; required and not blank.
+    pub reason: String,
 }
 
 /// A verdict on a detection's alert.
@@ -416,6 +529,16 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         procedures,
     )
     .get(
+        "/api/v1/db/{db}/cyber/findings",
+        Op {
+            id: "cyberFindings",
+            summary: "The findings on one procedure, on a technique, or of a hunt, as the reader sees them at a point, with the procedures that a technique or hunt has none for",
+            tag: TAG,
+            errors: &JUDGED_READ_ERRORS,
+        },
+        findings,
+    )
+    .get(
         "/api/v1/db/{db}/cyber/matrix",
         Op {
             id: "cyberMatrix",
@@ -525,6 +648,26 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         },
         revise_disposition,
     )
+    .post(
+        "/api/v1/db/{db}/cyber/finding",
+        Op {
+            id: "cyberRecordFinding",
+            summary: "Record what a search for a procedure found, in a stated scope",
+            tag: TAG,
+            errors: &WRITE_ERRORS,
+        },
+        record_finding,
+    )
+    .post(
+        "/api/v1/db/{db}/cyber/finding/revise",
+        Op {
+            id: "cyberReviseFinding",
+            summary: "Revise a recorded finding, replacing it by a corrected one",
+            tag: TAG,
+            errors: &WRITE_ERRORS,
+        },
+        revise_finding,
+    )
 }
 
 /// Admits a request only when the config enables the cyber extension, else `403
@@ -598,6 +741,14 @@ async fn procedures(
     ApiQuery(q): ApiQuery<ProceduresQuery>,
 ) -> ApiResult<ProceduresOutcome> {
     Ok(ApiJson(db.cyber_procedures(q.into()).await?))
+}
+
+async fn findings(
+    _: CyberEnabled,
+    ReadDb { db, .. }: ReadDb,
+    ApiQuery(q): ApiQuery<FindingsQuery>,
+) -> ApiResult<FindingsOutcome> {
+    Ok(ApiJson(db.cyber_findings(q.into()).await?))
 }
 
 async fn matrix(
@@ -763,4 +914,65 @@ async fn revise_disposition(
     };
     let session = db.session();
     run_held(guard, async move { session.revise_disposition(opts).await }).await
+}
+
+async fn record_finding(
+    _: CyberEnabled,
+    State(state): State<AppState>,
+    db: WriteDb,
+    ApiJson(body): ApiJson<RecordFindingBody>,
+) -> ApiResult<RecordFindingOutcome> {
+    let guard = hold(&state, &db)?;
+    let opts = RecordFindingOpts {
+        procedure_id: body.procedure_id,
+        hunt_id: body.hunt_id,
+        fields: FindingFields {
+            platform: body.platform,
+            outcome: body.outcome,
+            from: body.from,
+            to: body.to,
+            location: body.location,
+            log_sources: body.log_sources,
+            not_examined: body.not_examined,
+            inconclusive_because: body.inconclusive_because,
+        },
+        method: Some(body.method),
+        confidence: body.confidence,
+        evidence: body.evidence,
+        visibility: body.visibility.unwrap_or(Audience::Private),
+        source: ProvenanceSource::Manual,
+    };
+    let session = db.session();
+    run_held(guard, async move { session.record_finding(opts).await }).await
+}
+
+async fn revise_finding(
+    _: CyberEnabled,
+    State(state): State<AppState>,
+    db: WriteDb,
+    ApiJson(body): ApiJson<ReviseFindingBody>,
+) -> ApiResult<ReviseFindingOutcome> {
+    let guard = hold(&state, &db)?;
+    let opts = ReviseFindingOpts {
+        belief_id: body.belief_id,
+        hunt_id: body.hunt_id,
+        fields: FindingFields {
+            platform: body.platform,
+            outcome: body.outcome,
+            from: body.from,
+            to: body.to,
+            location: body.location,
+            log_sources: body.log_sources,
+            not_examined: body.not_examined,
+            inconclusive_because: body.inconclusive_because,
+        },
+        method: Some(body.method),
+        confidence: body.confidence,
+        evidence: body.evidence,
+        visibility: body.visibility,
+        reason: body.reason,
+        source: ProvenanceSource::Manual,
+    };
+    let session = db.session();
+    run_held(guard, async move { session.revise_finding(opts).await }).await
 }
