@@ -14,7 +14,7 @@ An agent on `gecko-mcp` reaches the same operations as the tools `cyber_claim`,
 `cyber_coverage_gaps`, `cyber_blinded`, `cyber_recommend_sources`, `cyber_precision` and
 `cyber_procedures`, `cyber_findings`, `cyber_record_finding` and `cyber_revise_finding` (the
 writes only with `[mcp] allow_writes`; an agent names no `method`). The
-[worked example](#worked-example) walks through all of them but the two revisions, the
+[worked example](#worked-example) walks through all of them but the three revisions, the
 procedures and `findings`. The extension contract it follows is [`extensions/README.md`](../README.md); its caveats
 are in [`docs/KNOWN-LIMITATIONS.md`](../../docs/KNOWN-LIMITATIONS.md).
 
@@ -237,8 +237,9 @@ the platform (one the procedure lists, spelled as ATT&CK spells it), the outcome
 writes the text from these fields. It adds each gap that the typed data shows: a log source
 that can show the procedure and was not searched, the other platforms of the procedure, the
 searched log sources that no live sensor on the platform collects, and whether the sensor file
-could check the search. A field whose words repeat one of the sentences GECKO writes into a
-text is refused.
+could check the search. A field that holds the opening of one of
+GECKO's own sentences, such as `Not observed:`, is refused. `location`, `not_examined` and
+`inconclusive_because` are otherwise in the words of whoever recorded the finding.
 
 A finding is refused when:
 

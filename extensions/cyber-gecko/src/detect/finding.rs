@@ -18,6 +18,9 @@ use super::{
 };
 use crate::sensors::{Named, spelling_error};
 
+const OBSERVED: &str = "Observed:";
+const NOT_OBSERVED: &str = "Not observed:";
+const INCONCLUSIVE: &str = "Inconclusive:";
 const NOTHING_SAID: &str = "Nothing can be said:";
 const NOT_EXAMINED: &str = "Not examined:";
 const NOT_SEARCHED: &str = "Not searched, though it can show this:";
@@ -38,6 +41,9 @@ pub(super) fn quoted(text: &str) -> String {
 pub(super) fn own_sentence(text: &str) -> Option<&'static str> {
     let text = quoted(text).to_lowercase();
     [
+        NOT_OBSERVED,
+        OBSERVED,
+        INCONCLUSIVE,
         NOTHING_SAID,
         NOT_EXAMINED,
         NOT_SEARCHED,
@@ -149,8 +155,10 @@ fn shown(at: DateTime, whole_day: bool) -> String {
     }
 }
 
+/// The names of `sources` as a finding's text lists them, their white space collapsed.
 fn names(sources: &[Named]) -> String {
-    let names: Vec<&str> = sources.iter().map(|s| s.name.as_str()).collect();
+    let names = sources.iter().map(|s| s.name.split_whitespace());
+    let names: Vec<String> = names.map(|w| w.collect::<Vec<_>>().join(" ")).collect();
     names.join(", ")
 }
 
@@ -158,9 +166,9 @@ fn names(sources: &[Named]) -> String {
 /// typed data shows.
 fn text(scope: &Scope) -> String {
     let outcome = match scope.outcome {
-        FindingOutcome::Observed => "Observed",
-        FindingOutcome::NotObserved => "Not observed",
-        FindingOutcome::Inconclusive => "Inconclusive",
+        FindingOutcome::Observed => OBSERVED,
+        FindingOutcome::NotObserved => NOT_OBSERVED,
+        FindingOutcome::Inconclusive => INCONCLUSIVE,
     };
     let id = &scope.procedure_id;
     let techniques = scope.techniques.join(", ");
@@ -171,7 +179,7 @@ fn text(scope: &Scope) -> String {
     let start = scope.from.date_naive().and_time(NaiveTime::MIN).and_utc();
     let end = scope.to.date_naive().and_time(NaiveTime::MIN).and_utc() + day_end();
     let mut out = format!(
-        "{outcome}: {procedure} on {}, {}, {} to {}, in {}.",
+        "{outcome} {procedure} on {}, {}, {} to {}, in {}.",
         scope.platform,
         quoted(&scope.location),
         shown(scope.from, scope.from == start),
@@ -866,6 +874,13 @@ mod tests {
              WinEventLog:Sysmon, WinEventLog:Security. Not examined: workstations. No sensor is \
              listed as collecting: WinEventLog:Security."
         );
+
+        let broken_name = Scope {
+            searched: named(&["proxy\n  log"]),
+            ..clean()
+        };
+        let said = text(&broken_name);
+        assert!(said.contains(", in proxy log. Not examined:"), "{said}");
     }
 
     fn fields() -> FindingFields {
@@ -934,7 +949,7 @@ mod tests {
         request(seen).expect("a sighting leaves nothing to explain");
     }
 
-    /// catches: a false gap sentence ahead of the true one.
+    /// catches: a false gap sentence ahead of the true one, and an outcome that GECKO refused.
     #[test]
     fn free_text_cannot_pass_for_geckos_own() {
         type Edit = fn(&mut FindingFields, String);
@@ -955,6 +970,9 @@ mod tests {
                 "Other platforms of this procedure, not covered here: none",
                 "No sensor is listed as collecting: x",
                 "Not checked against sensors: x",
+                "Observed: a way",
+                "Not\nobserved: a way",
+                "inconclusive: a way",
             ] {
                 let mut forged = fields();
                 edit(&mut forged, format!("nothing. {own}"));
