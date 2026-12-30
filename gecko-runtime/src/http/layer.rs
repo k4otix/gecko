@@ -343,6 +343,22 @@ mod tests {
         canceller.join().unwrap();
     }
 
+    /// catches: a playbook told that a request which never left may have been carried out.
+    #[tokio::test]
+    async fn a_request_with_no_time_left_is_not_sent() {
+        let server = TestServer::start(|_, _| http_answer(200, &[], b""));
+        let c = connection(&server.url(), "");
+        let judge = Judge {
+            names_loopback: true,
+            own_ports: vec![],
+        };
+        let request = prepare(&c, &json!({})).unwrap();
+        let now = Instant::now();
+        let answer = wait(request, judge, c.timeout, now, &RunControl::default()).await;
+        assert!(matches!(answer, Err(SendError::NotSent(_))), "{answer:?}");
+        assert_eq!(server.requests(), Vec::<String>::new());
+    }
+
     /// catches: a playbook that loops over a paid service without an end.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_run_makes_a_limited_number_of_calls() {
