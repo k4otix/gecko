@@ -29,7 +29,8 @@ use gecko_semantic_index::fetch;
 use crate::config::{self, GeckoConfig, PathEnv, TypedbMode};
 use crate::ops::blocking;
 use crate::orchestrator::PINNED_TYPEDB;
-use crate::{ConnectionOpts, ConnectionSource};
+use crate::owner::decision::HostScope;
+use crate::{ConnectionOpts, OwnerFiles};
 
 /// The precondition checks `gecko doctor` can run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +42,7 @@ pub enum DoctorCheck {
     Index,
     Embedder,
     Connections,
+    Folders,
 }
 
 impl DoctorCheck {
@@ -54,6 +56,7 @@ impl DoctorCheck {
             DoctorCheck::Index => "index",
             DoctorCheck::Embedder => "embedder",
             DoctorCheck::Connections => "connections",
+            DoctorCheck::Folders => "folders",
         }
     }
 }
@@ -690,11 +693,11 @@ fn check_embedder() -> CheckResult {
 /// and never a key. Never FAILs: nothing but a playbook that uses one stops.
 fn check_connections(config: &Path, env: &PathEnv) -> CheckResult {
     const NAME: &str = "connections";
-    let source = match ConnectionSource::files(config, env) {
+    let source = match OwnerFiles::files(config, env) {
         Ok(source) => source,
         Err(e) => return CheckResult::warn(NAME, format!("no path to gecko.toml: {e}"), None),
     };
-    let network = source.load();
+    let network = source.load(None, |named| matches!(named, HostScope::Connection(_)));
     let ready: Vec<String> = network
         .connections
         .ready()
@@ -720,6 +723,52 @@ fn check_connections(config: &Path, env: &PathEnv) -> CheckResult {
             Some(
                 "correct [connection.<name>] in gecko.toml, or the file named, which only you may read",
             ),
+        ),
+    }
+}
+
+/// `folders`: WARN when a folder that `gecko.toml` names cannot be read by a playbook, or when a
+/// directory that no folder may reach is not known. Never FAILs: nothing but a playbook that
+/// uses one stops.
+fn check_folders(config: &Path, env: &PathEnv, cache_root: Result<PathBuf, String>) -> CheckResult {
+    const NAME: &str = "folders";
+    let source = match OwnerFiles::files(config, env) {
+        Ok(source) => source,
+        Err(e) => return CheckResult::warn(NAME, format!("no path to gecko.toml: {e}"), None),
+    };
+    let unknown = [
+        ("config directory", env.config_dir().err()),
+        ("cache", cache_root.as_ref().err().cloned()),
+    ];
+    let owned = source.load(cache_root.ok(), |named| {
+        matches!(named, HostScope::Folder(_))
+    });
+    let ready: Vec<String> = owned
+        .folders
+        .ready()
+        .map(|folder| format!("{} ({})", folder.name, folder.path))
+        .collect();
+    let mut problems = owned.folders.problems();
+    if ready.is_empty() && problems.is_empty() {
+        return CheckResult::ok(NAME, "gecko.toml names no folder");
+    }
+    for (what, why) in unknown {
+        if let Some(why) = why {
+            problems.push(format!(
+                "GECKO's {what} is not known, and no folder is kept from it: {why}"
+            ));
+        }
+    }
+    let detail = match ready.as_slice() {
+        [] => "no folder is ready".to_string(),
+        ready => format!("ready: {}", ready.join(", ")),
+    };
+    match problems.as_slice() {
+        [] => CheckResult::ok(NAME, detail),
+        problems => CheckResult::warn(
+            NAME,
+            format!("{detail}; {}", problems.join("; ")),
+            Some("correct [folder.<name>] in gecko.toml, or what is named"),
         ),
     }
 }
@@ -801,6 +850,12 @@ pub async fn run(opts: &DoctorOpts) -> DoctorReport {
         let check = move || check_connections(&path, &PathEnv::from_process());
         checks.push(off_thread("connections", check).await);
     }
+    if want("folders") {
+        let path = opts.config_path.clone();
+        let cache_root = config::cache_root(cfg).map_err(|e| e.to_string());
+        let check = move || check_folders(&path, &PathEnv::from_process(), cache_root);
+        checks.push(off_thread("folders", check).await);
+    }
 
     DoctorReport::from_checks(checks)
 }
@@ -856,6 +911,54 @@ mod tests {
         assert!(report.detail.contains("a key is set"), "{report:?}");
         assert!(report.detail.contains("connection `b`"), "{report:?}");
         assert!(!format!("{report:?}").contains("SECRET"), "{report:?}");
+    }
+
+    /// catches: a folder that is off with no way to learn why; one said to be ready that a run
+    /// refuses; a directory of secrets that nothing keeps folders from, unsaid.
+    #[cfg(unix)]
+    #[test]
+    fn folders_are_reported_with_what_keeps_them_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().canonicalize().unwrap();
+        let config = at.join("gecko.toml");
+        let env = PathEnv {
+            gecko_config_dir: Some(at.join("own").display().to_string()),
+            ..PathEnv::default()
+        };
+        let cache = || Ok(at.join("cache"));
+        std::fs::create_dir(at.join("notes")).unwrap();
+        std::fs::create_dir(at.join("cache")).unwrap();
+        let folder = |name: &str| format!("[folder.{name}]\npath = {:?}\n", at.join(name));
+
+        std::fs::write(&config, folder("notes")).unwrap();
+        let report = check_folders(&config, &env, cache());
+        let ready = format!("ready: notes ({})", at.join("notes").display());
+        assert_eq!(report.status, Status::Ok, "{report:?}");
+        assert!(report.detail.contains(&ready), "{report:?}");
+
+        std::fs::write(&config, folder("notes") + &folder("cache")).unwrap();
+        let report = check_folders(&config, &env, cache());
+        assert_eq!(report.status, Status::Warn, "{report:?}");
+        assert!(report.detail.contains(&ready), "{report:?}");
+        assert!(report.detail.contains("folder `cache`"), "{report:?}");
+
+        std::fs::write(&config, folder("notes")).unwrap();
+        let nowhere = PathEnv {
+            gecko_config_dir: Some("relative".to_string()),
+            ..PathEnv::default()
+        };
+        for (env, cache) in [(&nowhere, cache()), (&env, Err("no cache".to_string()))] {
+            let report = check_folders(&config, env, cache);
+            assert_eq!(report.status, Status::Warn, "{report:?}");
+            assert!(
+                report.detail.contains("no folder is kept from it"),
+                "{report:?}"
+            );
+        }
+
+        std::fs::write(&config, "").unwrap();
+        let report = check_folders(&config, &nowhere, cache());
+        assert_eq!(report.status, Status::Ok, "no folder, no worry: {report:?}");
     }
 
     #[test]

@@ -121,11 +121,49 @@ const r = http.get("virustotal", ["files", gecko.args.sha256]);
 ({ status: r.status, body: r.status === 200 ? JSON.parse(r.body) : null });
 ```
 
+## The `files` object
+
+`files` reads a folder that the owner named in `gecko.toml` (see the folders section of
+[INSTALL.md](INSTALL.md)). Each function is a host call to the extension `files`, granted by the
+scope `files:<folder>`. The playbook declares that scope in its frontmatter, and a person must turn
+it on for the playbook; otherwise the call is refused. It is always refused in a run with a human's
+authority.
+
+| Guest | Returns |
+|---|---|
+| `files.list(folder, path?)` | `{ entries: [{ name, kind, size, modified }], skipped }` |
+| `files.read(folder, path)` | `{ text, size, modified }` |
+
+- **Path.** `path` is relative to the folder, and is cut at each `/`. No part may be empty or start
+  with `.`, and it may not hold `\` or a control character, or be over 1,024 bytes. Without one, or
+  with `""`, `list` lists the folder itself. Each part is the very name that `list` gives, in the
+  same case and the same Unicode form, whatever the filesystem would also accept.
+- **Lists.** One level, by name. `kind` is `file` or `folder`; `size`, in bytes, is given for a file
+  alone, and `modified` is an RFC 3339 time. `skipped` counts what is left out and not hidden:
+  links, special files, and names that no path can hold. A level with over 10,000 entries is an
+  error.
+- **Files.** A whole file of at most 4 MiB, in UTF-8. No part of a longer one is given.
+- **Errors.** A failed call throws. Its message holds the path that was given and one of: bad path,
+  not found, not a file, not a folder, too long, not text, not permitted, no answer, the folder
+  cannot be opened, or "the system failed" with the system's reason. A link is "not
+  a file", or "not a folder" within a path. A hidden name is a bad path, whether or not it exists.
+- **Limits.** A run makes at most 10,000 calls, those that fail included. A call waits for the rest
+  of the run at most. A call looks each part of its path up in its folder's list, so reading every
+  file of a folder of many thousands takes seconds.
+- **Evidence.** A `read` is kept as an observation that a belief can cite as a tool's fact only when
+  the folder has `evidence = true`. Its summary holds the folder's name and the path. A `list` is
+  never kept.
+
+```js
+const { entries } = files.list("notes", "2026");
+const texts = entries.filter((e) => e.kind === "file").map((e) => files.read("notes", `2026/${e.name}`).text);
+```
+
 ## Observations
 
 The host records each call that an extension other than `mem` serviced, whether it
-succeeded or failed, except an `http` call, which is recorded only as [the `http` object](#the-http-object)
-says: the extension and function, the outcome, the SHA-256 digest of the
+succeeded or failed, except an `http` or a `files` call, which is recorded only as
+[the `http` object](#the-http-object) and [the `files` object](#the-files-object) say: the extension and function, the outcome, the SHA-256 digest of the
 arguments, the digest and size of the reply, and a small summary if the extension supplies
 one. The digests are of the JSON text that crossed the boundary, or of an error's text. A
 reply over 16 MiB is recorded as the success it was, though the guest gets an error for it. A

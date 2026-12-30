@@ -507,6 +507,14 @@ mode = "orchestrated"
 # evidence = false                               # true: a 2xx answer may be cited as a tool's fact
 # timeout_secs = 30                              # 1 to 600
 # allow_http = false                             # true allows http to another computer, unencrypted
+
+# A folder is a directory whose files a playbook may list and read, by its name; it writes
+# none. None is readable by default: a person turns each on for one playbook. Hidden files and
+# links are left out. Read each time it is used, so no restart.
+# [folder.notes]
+# path = "/abs/path/to/notes"   # not your home directory: a folder that holds GECKO's own files is refused
+# description = "Daily notes"   # optional; shown to whoever decides
+# evidence = false              # true: a file may be cited as a tool's fact
 "#
 }
 
@@ -581,10 +589,14 @@ pub(crate) fn build_extensions(
 
     let mut named: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
     for (extension, key) in extensions.iter().zip(&keys) {
-        if extension.name() == crate::http::layer::HTTP {
+        let hosts = [
+            (crate::http::layer::HTTP, "connections'"),
+            (crate::files::layer::FILES, "folders'"),
+        ];
+        if let Some((name, whose)) = hosts.iter().find(|(name, _)| *name == extension.name()) {
             return Err(RuntimeError::config_message(
                 Some("extensions.enabled"),
-                format!("extension '{key}' has the name `http`, which is the connections'"),
+                format!("extension '{key}' has the name `{name}`, which is the {whose}"),
             ));
         }
         if let Some(first) = named.insert(extension.name(), key) {
@@ -1059,13 +1071,18 @@ mod tests {
         }
     }
 
-    /// catches: an extension whose scopes read as connections, which a person's approval of
-    /// an address would then turn on.
+    /// catches: an extension whose scopes read as connections or folders, which a person's
+    /// approval of an address or a path would then turn on.
     #[test]
-    fn an_extension_cannot_take_the_connections_name() {
-        let (custom, _) = registered("x", "http");
-        let message = config_error(build_extensions(&cfg_with(&["x"]), &[custom]));
-        assert!(message.contains("which is the connections'"), "{message}");
+    fn an_extension_cannot_take_a_name_of_the_hosts() {
+        for (name, whose) in [("http", "connections'"), ("files", "folders'")] {
+            let (custom, _) = registered("x", name);
+            let message = config_error(build_extensions(&cfg_with(&["x"]), &[custom]));
+            assert!(
+                message.contains(&format!("which is the {whose}")),
+                "{message}"
+            );
+        }
     }
 
     #[test]

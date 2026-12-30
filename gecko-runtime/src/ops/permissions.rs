@@ -1,6 +1,6 @@
 //! What a person lets a playbook call: the scopes it declares. Each is on unless a person
-//! turned it off in this database, but for a connection of the network, which is off until a
-//! person turns it on, on this computer, for the program as it is.
+//! turned it off in this database, but for a connection of the network and a folder, which
+//! are off until a person turns them on, on this computer, for the program as it is.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,13 +11,12 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::error::RuntimeError;
-use crate::http::approvals::Approvals;
-use crate::http::config::Connection;
-use crate::http::decision::{
-    ConnectionInfo, Network, PermissionReason, Program, connection_of, server_name,
-};
 use crate::ops::non_blank;
-use crate::{ConnectionSource, Database, RuntimeInner};
+use crate::owner::approvals::Approvals;
+use crate::owner::decision::{
+    ConnectionInfo, FolderInfo, HostScope, Owned, PermissionReason, Program, Target, server_name,
+};
+use crate::{Database, OwnerFiles, RuntimeInner};
 
 /// One scope a playbook declares, and whether its runs may use it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,19 +25,22 @@ pub struct PlaybookPermission {
     /// The declared scope, as in `mem:assert`.
     pub scope: String,
     /// Whether a run may make the call. False when a person turned it off, or, for a
-    /// connection, `http:<name>`, when nobody turned it on.
+    /// connection, `http:<name>`, or a folder, `files:<name>`, when nobody turned it on.
     pub allowed: bool,
     /// What the call does, when a loaded extension says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// Why a connection is not allowed.
+    /// Why a connection or a folder is not allowed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<PermissionReason>,
     /// Where a connection leads, when `gecko.toml` has a valid one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<ConnectionInfo>,
-    /// Stands for all that turning a connection on approves: the program, its scopes and
-    /// the connection. The request that turns it on repeats it.
+    /// Where a folder is, when `gecko.toml` has one that can be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<FolderInfo>,
+    /// Stands for all that turning a connection or a folder on approves: the program, its
+    /// scopes and the connection or folder. The request that turns it on repeats it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<String>,
 }
@@ -48,10 +50,10 @@ pub struct PlaybookPermission {
 pub(crate) enum Off {
     /// A person turned it off.
     Revoked,
-    /// It is a connection, and may not be used.
-    Network(PermissionReason),
-    /// It is a connection, and the run has a person's authority: an answer nobody has read
-    /// would be written as what that person says, which no agent can end.
+    /// It is a connection or a folder, and may not be used.
+    Unapproved(PermissionReason),
+    /// It is a connection or a folder, and the run has a person's authority: what nobody has
+    /// read would be written as what that person says, which no agent can end.
     AsHuman,
 }
 
@@ -60,9 +62,10 @@ impl Off {
     pub(crate) fn refusal(self, scope: &str) -> String {
         match self {
             Off::Revoked => format!("scope '{scope}' is turned off for this playbook"),
-            Off::Network(reason) => reason.refusal(scope),
+            Off::Unapproved(reason) => reason.refusal(scope),
             Off::AsHuman => format!(
-                "scope '{scope}' is off for this run: a playbook run as human uses no connection"
+                "scope '{scope}' is off for this run: a playbook run as human uses no {}",
+                HostScope::of(scope).map_or("connection", HostScope::noun)
             ),
         }
     }
@@ -74,8 +77,8 @@ pub(crate) struct ScopeState<'a> {
     pub(crate) scope: &'a str,
     /// Why a run may not use it; `None` when it may.
     pub(crate) off: Option<Off>,
-    /// The connection it names and the review of it.
-    pub(crate) connection: Option<(&'a Connection, String)>,
+    /// What it names of the host's and the review of that.
+    pub(crate) target: Option<(Target<'a>, String)>,
 }
 
 /// Decides every scope `program` declares, in their order. A run and every view of the
@@ -83,24 +86,24 @@ pub(crate) struct ScopeState<'a> {
 pub(crate) fn decide<'a>(
     program: &Program<'a>,
     revoked: &BTreeSet<String>,
-    network: &'a Network,
+    owned: &'a Owned,
 ) -> Vec<ScopeState<'a>> {
     let scopes = program.scopes.iter();
     scopes
-        .map(|scope| match connection_of(scope) {
+        .map(|scope| match HostScope::of(scope) {
             // Whoever writes the database has no say here.
-            Some(name) => {
-                let decision = network.decide(program, scope, name);
+            Some(named) => {
+                let decision = owned.decide(program, scope, named);
                 ScopeState {
                     scope,
-                    off: decision.reason.map(Off::Network),
-                    connection: decision.connection,
+                    off: decision.reason.map(Off::Unapproved),
+                    target: decision.target,
                 }
             }
             None => ScopeState {
                 scope,
                 off: revoked.contains(scope).then_some(Off::Revoked),
-                connection: None,
+                target: None,
             },
         })
         .collect()
@@ -199,32 +202,42 @@ impl RuntimeInner {
             .collect()
     }
 
-    /// Reads the connections and approvals that `scopes` need, once, off the async workers:
-    /// nothing is read when none names a connection.
-    pub(crate) async fn network(&self, scopes: &[String]) -> Result<Network, RuntimeError> {
-        let needed = scopes.iter().any(|scope| connection_of(scope).is_some());
+    /// Reads the connections, folders and approvals that `scopes` need, once, off the async
+    /// workers: nothing is read when none names one.
+    pub(crate) async fn owned(&self, scopes: &[String]) -> Result<Owned, RuntimeError> {
+        let mut named: Vec<String> = scopes.to_vec();
+        named.retain(|scope| HostScope::of(scope).is_some());
+        named.sort();
+        let needed = !named.is_empty();
         let source = if needed {
-            self.connections.clone()
+            self.owner_files.clone()
         } else {
-            ConnectionSource::None
+            OwnerFiles::None
         };
-        let network = tokio::task::spawn_blocking(move || source.load())
-            .await
-            .map_err(|e| RuntimeError::internal("reading the connections", e))?;
+        let cache_root = crate::config::cache_root(&self.cfg).ok();
+        let (owned, named) = tokio::task::spawn_blocking(move || {
+            let owned = source.load(cache_root, |it: HostScope<'_>| {
+                named.iter().any(|scope| HostScope::of(scope) == Some(it))
+            });
+            (owned, named)
+        })
+        .await
+        .map_err(|e| RuntimeError::internal("reading the connections and folders", e))?;
         if needed {
-            let problems = network.problems();
-            let mut last = self
-                .network_problems
+            let problems = owned.problems();
+            let mut known = self
+                .owned_problems
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let last = known.entry(named).or_default();
             if *last != problems {
                 for problem in &problems {
-                    warn!(problem, "a playbook's connection cannot be used");
+                    warn!(problem, "a playbook's connection or folder cannot be used");
                 }
                 *last = problems;
             }
         }
-        Ok(network)
+        Ok(owned)
     }
 }
 
@@ -276,22 +289,28 @@ impl Database {
             Ok(extensions) => descriptions(&extensions),
             Err(_) => descriptions(&[]),
         };
-        let network = self.inner.network(scopes).await?;
+        let owned = self.inner.owned(scopes).await?;
         let server = server_name(&self.inner.address);
         let program = self.program(&server, concept_id, text, scopes);
-        Ok(decide(&program, &revoked, &network)
+        Ok(decide(&program, &revoked, &owned)
             .into_iter()
             .map(|state| {
-                let (connection, review) = state.connection.unzip();
+                let (target, review) = state.target.unzip();
+                let (connection, folder) = match target {
+                    Some(Target::Connection(it)) => (Some(ConnectionInfo::from(it)), None),
+                    Some(Target::Folder(it)) => (None, Some(FolderInfo::from(it))),
+                    None => (None, None),
+                };
                 PlaybookPermission {
                     scope: state.scope.to_string(),
                     allowed: state.off.is_none(),
                     description: descriptions.get(state.scope).cloned(),
                     reason: match state.off {
-                        Some(Off::Network(reason)) => Some(reason),
+                        Some(Off::Unapproved(reason)) => Some(reason),
                         Some(Off::Revoked | Off::AsHuman) | None => None,
                     },
-                    connection: connection.map(ConnectionInfo::from),
+                    connection,
+                    folder,
                     review,
                 }
             })
@@ -302,8 +321,9 @@ impl Database {
     /// it off for them, until a person changes it again. A run already started keeps what
     /// it started with. Setting what is already set changes nothing.
     ///
-    /// Turning a connection on, `http:<name>`, takes the `review` that the caller was shown
-    /// with it: a program, its scopes or a connection that changed since is
+    /// Turning a connection or a folder on, `http:<name>` or `files:<name>`, takes the `review`
+    /// that the caller was shown with it: a program, its scopes or what it names that changed
+    /// since is
     /// [`RuntimeError::PermissionStale`], and nothing is approved. It is approved on this
     /// computer alone.
     ///
@@ -319,8 +339,8 @@ impl Database {
         review: Option<&str>,
     ) -> Result<PlaybookPermissions, RuntimeError> {
         non_blank("scope", scope)?;
-        let connection = connection_of(scope).is_some();
-        if connection && !allowed {
+        let hosts = HostScope::of(scope).is_some();
+        if hosts && !allowed {
             // Before the playbook is looked at: one that is retired, or no longer declares it,
             // would be approved again once a sync brings the old program back.
             self.write_approval(concept_id, scope, None).await?;
@@ -335,7 +355,7 @@ impl Database {
                 message: format!("`{concept_id}` does not declare the scope `{scope}`"),
             });
         };
-        if !connection {
+        if !hosts {
             self.write_permission(concept_id, scope, allowed).await?;
         } else if allowed {
             let review = approvable(shown, review)?;
@@ -350,7 +370,7 @@ impl Database {
         })
     }
 
-    /// Approves `review` for the connection `scope`, or takes its approval away.
+    /// Approves `review` for the connection or folder `scope`, or takes its approval away.
     async fn write_approval(
         &self,
         concept_id: &str,
@@ -359,7 +379,7 @@ impl Database {
     ) -> Result<(), RuntimeError> {
         let server = server_name(&self.inner.address);
         let subject = self.program(&server, concept_id, "", &[]).subject(scope);
-        let source = self.inner.connections.clone();
+        let source = self.inner.owner_files.clone();
         let allowed = review.is_some();
         tokio::task::spawn_blocking(move || {
             Approvals::change(source.dir()?, &subject, review.as_deref())
@@ -409,8 +429,8 @@ impl Database {
     }
 }
 
-/// The review to approve for the connection that `now` describes, when it is the one the
-/// person was `shown`.
+/// The review to approve for the connection or folder that `now` describes, when it is the one
+/// the person was `shown`.
 fn approvable(now: PlaybookPermission, shown: Option<&str>) -> Result<String, RuntimeError> {
     let scope = now.scope;
     let Some(review) = now.review else {
@@ -427,8 +447,9 @@ fn approvable(now: PlaybookPermission, shown: Option<&str>) -> Result<String, Ru
         }),
         Some(shown) if shown != review => Err(RuntimeError::PermissionStale {
             message: format!(
-                "the program, its scopes or the connection changed since it was shown, and \
-                 `{scope}` was not turned on; look at the playbook again"
+                "the program, its scopes or the {} changed since it was shown, and `{scope}` was \
+                 not turned on; look at the playbook again",
+                HostScope::of(&scope).map_or("connection", HostScope::noun)
             ),
         }),
         Some(_) => Ok(review),

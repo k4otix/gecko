@@ -1,19 +1,15 @@
 //! The `[connection.<name>]` tables: the addresses the owner lets playbooks use.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gecko_extension_api::is_scope_part;
 use serde::{Deserialize, Serialize};
 use ureq::http::{HeaderName, HeaderValue};
 use url::Url;
 
-use crate::config::PathEnv;
+use crate::owner::named::{Kind, Named};
 
-use super::approvals::Approvals;
 use super::credentials::Credentials;
-use super::decision::Network;
 use super::origin::Origin;
 
 /// The longest `timeout_secs`, which is also the longest a run lasts.
@@ -173,156 +169,41 @@ impl Connection {
     }
 }
 
-/// The connections as the files have them now, by name: each one, or why it cannot be used.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Connections {
-    by_name: BTreeMap<String, Result<Connection, String>>,
-    /// Why nothing at all can be known of them.
-    unreadable: Option<String>,
+impl Kind for Connection {
+    const KIND: &'static str = "connection";
 }
 
-/// What is known of one connection.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Found<'a> {
-    Ready(&'a Connection),
-    /// It cannot be used. [`Connections::problems`] says why.
-    NotReady,
-    Missing,
-}
+/// The connections as the files have them now.
+pub(crate) type Connections = Named<Connection>;
 
 impl Connections {
-    pub(crate) fn parse(config: &str, credentials: &Result<Credentials, String>) -> Connections {
-        let unreadable = |why: String| Connections {
-            by_name: BTreeMap::new(),
-            unreadable: Some(why),
-        };
-        let table: toml::Table = match toml::from_str(config) {
-            Ok(table) => table,
-            Err(e) => return unreadable(format!("gecko.toml is not valid TOML: {e}")),
-        };
-        let tables = match table.get("connection") {
-            None => return Connections::default(),
-            Some(toml::Value::Table(tables)) => tables,
-            Some(_) => return unreadable("`connection` in gecko.toml is not a table".to_string()),
-        };
+    /// The connections of `config` that `wanted` asks for by name.
+    pub(crate) fn parse(
+        config: &str,
+        credentials: &Result<Credentials, String>,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Connections {
         let none = Credentials::default();
-        let by_name = tables.iter().map(|(name, value)| {
-            let connection = if !is_scope_part(name) || name.contains('.') {
-                Err("its name is empty, or holds a `:`, a `.` or a space".to_string())
-            } else {
-                let table: Result<ConnectionTable, _> = value.clone().try_into();
-                table
-                    .map_err(|e| e.message().to_string())
-                    .and_then(|table| {
-                        Connection::new(name, table, credentials.as_ref().unwrap_or(&none))
-                    })
-            };
-            // Without its key a request would go out as somebody else's, or as nobody's.
-            let connection = connection.and_then(|c| match credentials {
-                Err(why) if !c.origin.names_loopback() => Err(why.clone()),
-                _ => Ok(c),
-            });
-            (name.clone(), connection)
-        });
-        Connections {
-            by_name: by_name.collect(),
-            unreadable: None,
-        }
-    }
-
-    pub(crate) fn find(&self, name: &str) -> Found<'_> {
-        if self.unreadable.is_some() {
-            return Found::NotReady;
-        }
-        match self.by_name.get(name) {
-            Some(Ok(connection)) => Found::Ready(connection),
-            Some(Err(_)) => Found::NotReady,
-            None => Found::Missing,
-        }
-    }
-
-    /// Each connection that can be used, by name.
-    pub(crate) fn ready(&self) -> impl Iterator<Item = &Connection> {
-        self.by_name.values().filter_map(|c| c.as_ref().ok())
-    }
-
-    /// Each connection that cannot be used, and why, in words for the log.
-    pub(crate) fn problems(&self) -> Vec<String> {
-        let each = self.by_name.iter().filter_map(|(name, connection)| {
-            let why = connection.as_ref().err()?;
-            Some(format!("connection `{name}`: {why}"))
-        });
-        self.unreadable.iter().cloned().chain(each).collect()
-    }
-}
-
-/// Where the connections, their keys and the approvals are read from, each time they are
-/// needed.
-#[derive(Debug, Clone, Default)]
-pub enum ConnectionSource {
-    /// There are none.
-    #[default]
-    None,
-    /// The `[connection.<name>]` tables of a `gecko.toml`, and the private files of a
-    /// config directory.
-    Files {
-        /// The absolute path of `gecko.toml`.
-        config: PathBuf,
-        /// The config directory, or why none resolves.
-        dir: Result<PathBuf, String>,
-    },
-}
-
-impl ConnectionSource {
-    /// The connections of the `gecko.toml` at `config`, with the credentials and approvals
-    /// of the config directory that `env` names. A relative path is made absolute now, so
-    /// that a later read finds the same file.
-    pub fn files(config: &Path, env: &PathEnv) -> std::io::Result<Self> {
-        Ok(ConnectionSource::Files {
-            config: std::path::absolute(config)?,
-            dir: env.config_dir(),
+        Named::from_config(config, wanted, |name, table: ConnectionTable| {
+            let known = credentials.as_ref().unwrap_or(&none);
+            let connection = Connection::new(name, table, known)?;
+            match credentials {
+                // Without its key a request would go out as somebody else's, or as nobody's.
+                Err(why) if !connection.origin.names_loopback() => Err(why.clone()),
+                _ => Ok(connection),
+            }
         })
-    }
-
-    /// Reads everything as it is now. Does file I/O, so async callers run it off the async
-    /// workers.
-    pub(crate) fn load(&self) -> Network {
-        let ConnectionSource::Files { config, dir } = self else {
-            return Network {
-                connections: Connections::default(),
-                approvals: Ok(Approvals::default()),
-            };
-        };
-        let credentials = dir.clone().and_then(|dir| Credentials::read(&dir));
-        let connections = match std::fs::read_to_string(config) {
-            Ok(text) => Connections::parse(&text, &credentials),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Connections::default(),
-            Err(e) => Connections {
-                by_name: BTreeMap::new(),
-                unreadable: Some(format!("`{}` cannot be read: {e}", config.display())),
-            },
-        };
-        Network {
-            connections,
-            approvals: dir.clone().and_then(|dir| Approvals::read(&dir)),
-        }
-    }
-
-    /// The directory that holds the approvals.
-    pub(crate) fn dir(&self) -> Result<&Path, String> {
-        match self {
-            ConnectionSource::None => Err("this host reads no connections".to_string()),
-            ConnectionSource::Files { dir, .. } => dir.as_deref().map_err(Clone::clone),
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::owner::named::Found;
+    use crate::owner::source::OwnerFiles;
 
     fn parse(config: &str) -> Connections {
-        Connections::parse(config, &Ok(Credentials::default()))
+        Connections::parse(config, &Ok(Credentials::default()), |_| true)
     }
 
     fn ready<'a>(connections: &'a Connections, name: &str) -> &'a Connection {
@@ -418,7 +299,7 @@ timeout_secs = 300
     /// local model stopped by the same.
     #[test]
     fn refused_credentials_stop_every_connection_but_a_local_one() {
-        let connections = Connections::parse(TWO, &Err("refused".to_string()));
+        let connections = Connections::parse(TWO, &Err("refused".to_string()), |_| true);
         assert!(matches!(connections.find("virustotal"), Found::NotReady));
         ready(&connections, "model");
     }
@@ -437,18 +318,18 @@ timeout_secs = 300
             b"[\"www.virustotal.com\"]\nx-apikey = \"k\"\n",
         )
         .unwrap();
-        let source = ConnectionSource::Files {
+        let source = OwnerFiles::Files {
             config: config.clone(),
             dir: Ok(dir.path().to_path_buf()),
         };
-        let connections = source.load().connections;
+        let connections = source.load(None, |_| true).connections;
         let vt = ready(&connections, "virustotal");
         assert!(vt.has_key);
         assert!(vt.headers.iter().any(|(n, v)| n == "x-apikey" && v == "k"));
         assert!(!ready(&connections, "model").has_key);
 
         std::fs::write(&config, TWO.replace("x-tool", "x-apikey")).unwrap();
-        let connections = source.load().connections;
+        let connections = source.load(None, |_| true).connections;
         assert!(matches!(connections.find("virustotal"), Found::NotReady));
         assert!(connections.problems()[0].contains("twice"));
     }

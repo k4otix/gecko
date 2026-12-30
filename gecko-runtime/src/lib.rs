@@ -18,12 +18,15 @@ pub mod check;
 pub mod config;
 pub mod doctor;
 pub mod error;
+pub(crate) mod files;
 pub(crate) mod http;
 #[cfg(feature = "logging")]
 pub mod logging;
 pub mod observer;
 pub(crate) mod ops;
 pub mod orchestrator;
+pub(crate) mod owner;
+pub(crate) mod patience;
 pub mod policy;
 pub mod private_file;
 #[cfg(test)]
@@ -96,8 +99,7 @@ pub use gecko_ledger::reads::{
 };
 pub use gecko_ledger::reads::{ObservationPage, ObservationSummary, ObservationView};
 pub use gecko_ledger::{EmbeddingRebuild, EmbeddingStatus};
-pub use http::config::{ConnectionSource, HttpMethod};
-pub use http::decision::{ConnectionInfo, PermissionReason};
+pub use http::config::HttpMethod;
 pub use observer::{BundleKind, NoopObserver, Observer, RuntimeEvent, RuntimeEventView};
 pub use ops::audit::{
     AnomalyListOpts, AnomalyListOutcome, DEFAULT_AUDIT_PAGE, DiffOpts, DiffOutcome, MAX_AUDIT_PAGE,
@@ -168,6 +170,8 @@ pub use ops::sync::{
     PreparedOkfSync, STIX_DEFAULT_BUNDLE_NAME, SyncOkfOutcome, SyncSensorsOutcome, SyncStixOutcome,
 };
 pub use ops::watermark::Watermark;
+pub use owner::decision::{ConnectionInfo, FolderInfo, PermissionReason};
+pub use owner::source::OwnerFiles;
 #[cfg(feature = "schema")]
 pub use schema::{
     KebabActorClass, KebabAudience, KebabBeliefState, KebabCallOutcome, KebabMethod, KebabTier,
@@ -201,12 +205,14 @@ pub(crate) struct RuntimeInner {
     pub(crate) custom_extensions: Vec<(String, builder::ExtensionFactory)>,
     /// Layers registered on the builder, in registration order.
     pub(crate) bridge_layers: Vec<builder::BridgeLayer>,
-    /// Where the connections playbooks may use are read from.
-    pub(crate) connections: ConnectionSource,
+    /// Where the connections and folders playbooks may use are read from.
+    pub(crate) owner_files: OwnerFiles,
     /// The port this process serves on, which no playbook reaches.
     pub(crate) own_port: Option<u16>,
-    /// What last kept a connection from being used, so that the log says it once.
-    pub(crate) network_problems: std::sync::Mutex<Vec<String>>,
+    /// What last kept a connection or a folder from being used, by the scopes that a playbook
+    /// declares of them, so that the log says it once.
+    pub(crate) owned_problems:
+        std::sync::Mutex<std::collections::BTreeMap<Vec<String>, Vec<String>>>,
     /// The key list cursors are sealed with, drawn on first use.
     cursor_seal: OnceLock<ops::cursor::CursorSeal>,
 }
@@ -514,7 +520,7 @@ impl GeckoRuntime {
         conn: ConnectionOpts,
         custom_extensions: Vec<(String, builder::ExtensionFactory)>,
         bridge_layers: Vec<builder::BridgeLayer>,
-        connections: ConnectionSource,
+        owner_files: OwnerFiles,
         own_port: Option<u16>,
     ) -> Self {
         let ConnectionOpts {
@@ -545,9 +551,9 @@ impl GeckoRuntime {
                 resources,
                 custom_extensions,
                 bridge_layers,
-                connections,
+                owner_files,
                 own_port,
-                network_problems: Default::default(),
+                owned_problems: Default::default(),
                 cursor_seal: OnceLock::new(),
             }),
             observer: Arc::new(NoopObserver),

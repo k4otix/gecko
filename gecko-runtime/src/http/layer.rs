@@ -13,6 +13,8 @@ use gecko_extension_api::{ExtensionCallback, RunContext};
 use serde_json::{Value, json};
 use tracing::info;
 
+use crate::patience::{self, GaveUp};
+
 use super::address::Judge;
 use super::client::{Answer, SendError, send};
 use super::config::Connection;
@@ -23,9 +25,6 @@ pub(crate) const HTTP: &str = "http";
 
 /// The most calls one run makes, each counted whether it was answered or not.
 const MAX_CALLS: u32 = 100;
-
-/// How often a waiting call looks at the run's cancel, which is a flag.
-const CANCEL_POLL: Duration = Duration::from_millis(20);
 
 /// What one run may use of the network, fixed when it starts.
 pub(crate) struct HttpRun {
@@ -108,9 +107,8 @@ pub(crate) fn http_layer(run: HttpRun, next: ExtensionCallback) -> ExtensionCall
     })
 }
 
-/// Sends `request` on a thread of its own, and waits for the answer, the run's deadline or its
-/// cancel, whichever is first. A request left behind ends by its own timeout; the thread is no
-/// task of the runtime, whose shutdown would wait for it.
+/// Sends `request`, and waits for the answer, the run's deadline or its cancel, whichever is
+/// first. A request left behind ends by its own timeout.
 async fn wait(
     request: Prepared,
     judge: Judge,
@@ -118,32 +116,15 @@ async fn wait(
     deadline: Instant,
     control: &RunControl,
 ) -> Result<Answer, SendError> {
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        return Err(SendError::NotSent("the run is out of time".to_string()));
-    }
-    let (answered, mut answer) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("gecko-http".to_string())
-        .spawn(move || {
-            // Nobody listens any more once the run has stopped.
-            let _ = answered.send(send(&request, judge, timeout.min(left)));
-        })
-        .map_err(|e| SendError::NotSent(format!("no thread to send it: {e}")))?;
+    let timeout = timeout.min(deadline.saturating_duration_since(Instant::now()));
+    let sent = patience::wait(control, deadline, move || send(&request, judge, timeout)).await;
     let lost = |why: &str| Err(SendError::MaybeSent(why.to_string()));
-    let mut poll = tokio::time::interval(CANCEL_POLL);
-    loop {
-        tokio::select! {
-            answer = &mut answer => {
-                return answer.unwrap_or_else(|_| lost("the request ended without one"));
-            }
-            () = tokio::time::sleep_until(deadline.into()) => return lost("the run is out of time"),
-            _ = poll.tick() => {
-                if control.is_requested() {
-                    return lost("the run was cancelled");
-                }
-            }
-        }
+    match sent {
+        Ok(answer) => answer,
+        Err(GaveUp::NotStarted(why)) => Err(SendError::NotSent(why)),
+        Err(GaveUp::OutOfTime) => lost("the run is out of time"),
+        Err(GaveUp::Cancelled) => lost("the run was cancelled"),
+        Err(GaveUp::Died) => lost("the request ended without one"),
     }
 }
 
@@ -170,7 +151,7 @@ fn record(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::mpsc;
 
     use gecko_engine::sandbox::engine::{ExecutionResult, FailureKind, HostImports};
@@ -181,15 +162,37 @@ mod tests {
     use crate::http::tests::{TestServer, connection, http_answer};
 
     /// What a test run ends with.
-    struct Ran {
-        result: ExecutionResult,
-        ctx: RunContext,
+    pub(crate) struct Ran {
+        pub(crate) result: ExecutionResult,
+        pub(crate) ctx: RunContext,
         /// The calls that went past the layer.
-        passed_on: Vec<String>,
+        pub(crate) passed_on: Vec<String>,
     }
 
     /// Runs `code` in the sandbox with the connection `c`.
     async fn run(c: Connection, code: &str, timeout_ms: u64, control: Arc<RunControl>) -> Ran {
+        let layer = |control, ctx, next| {
+            let run = HttpRun {
+                database: "db".to_string(),
+                concept_id: "p".to_string(),
+                connections: BTreeMap::from([("c".to_string(), c)]),
+                own_ports: vec![],
+                control,
+                ctx,
+            };
+            http_layer(run, next)
+        };
+        run_layer(layer, code, timeout_ms, control).await
+    }
+
+    /// Runs `code` in the sandbox with the callback that `layer` makes of the run's control,
+    /// its context and the next callback.
+    pub(crate) async fn run_layer(
+        layer: impl FnOnce(Arc<RunControl>, RunContext, ExtensionCallback) -> ExtensionCallback,
+        code: &str,
+        timeout_ms: u64,
+        control: Arc<RunControl>,
+    ) -> Ran {
         let ctx = RunContext::new(
             ActorId::new("ada"),
             ProvenanceSource::Manual,
@@ -206,18 +209,8 @@ mod tests {
                 Ok(json!("next"))
             })
         };
-        let layer = http_layer(
-            HttpRun {
-                database: "db".to_string(),
-                concept_id: "p".to_string(),
-                connections: BTreeMap::from([("c".to_string(), c)]),
-                own_ports: vec![],
-                control: Arc::clone(&control),
-                ctx: ctx.clone(),
-            },
-            next,
-        );
-        let scopes = ["http:c", "http:d", "x:f"].map(str::to_string);
+        let layer = layer(Arc::clone(&control), ctx.clone(), next);
+        let scopes = ["http:c", "http:d", "files:f", "files:g", "x:f"].map(str::to_string);
         let sandbox_run = SandboxRun {
             code,
             scopes: &scopes,
@@ -341,6 +334,22 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(20));
         assert!(control.stopped());
         canceller.join().unwrap();
+    }
+
+    /// catches: a playbook told that a request which never left may have been carried out.
+    #[tokio::test]
+    async fn a_request_with_no_time_left_is_not_sent() {
+        let server = TestServer::start(|_, _| http_answer(200, &[], b""));
+        let c = connection(&server.url(), "");
+        let judge = Judge {
+            names_loopback: true,
+            own_ports: vec![],
+        };
+        let request = prepare(&c, &json!({})).unwrap();
+        let now = Instant::now();
+        let answer = wait(request, judge, c.timeout, now, &RunControl::default()).await;
+        assert!(matches!(answer, Err(SendError::NotSent(_))), "{answer:?}");
+        assert_eq!(server.requests(), Vec::<String>::new());
     }
 
     /// catches: a playbook that loops over a paid service without an end.

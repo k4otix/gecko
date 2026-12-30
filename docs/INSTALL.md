@@ -226,6 +226,45 @@ timeout_secs = 300
 - Give each agent an `[identity] actor` of its own, other than the server's, so that private
   candidates stay out of its recall.
 
+## 5. Folders for playbooks (optional)
+
+A playbook reads no file unless you give it a **folder**, which you name in `gecko.toml`. A
+playbook reaches it by that name, and can list it and read the files in it and below it. It
+cannot write. A folder is off for every playbook until a person turns it on for that playbook.
+Folders need macOS or Linux.
+
+```toml
+[folder.notes]
+path        = "/Users/me/notes"
+description = "Daily notes"      # optional; shown to whoever decides
+evidence    = false              # true: a file may be cited as a tool's fact
+```
+
+- **`path`** is absolute, with no `~` or `..`. It may be a symlink: the approval is for the
+  directory that it leads to, and turns off when it leads elsewhere.
+- **Hidden files and links** are left out: nothing whose name starts with `.`, and no symlink, in
+  any part of a path.
+- **`evidence`** suits files that hold facts, such as a tool's reports. Leave it off for notes. A
+  belief that cites a file keeps the file's path in the folder, which whoever sees the belief can
+  see.
+- **Refused folders:** one that holds, or lies in, the config directory or GECKO's cache, or that
+  holds the `gecko.toml` in use or `[server] token_file`. So your home directory is refused: name
+  the folder in it that you mean. GECKO knows only the directories that its own process uses. If
+  another process has its own `GECKO_CONFIG_DIR` or cache, do not name a folder that holds them.
+- **Shared folders:** do not name a folder that another account on the computer can write to. That
+  account could put a hard link there to a file of yours that it cannot read itself.
+- **A drive that is gone** makes its folder not ready after 3 seconds. GECKO asks it again once the
+  first call has ended.
+- **With a connection too:** a playbook that has a folder and a connection can send the files to
+  that address.
+
+A folder is turned on as a connection is, with the scope `files:<name>`: in GECKO Studio, or with
+the `review` that `GET …/playbook` shows. The review stands for the playbook's program, its
+declared scopes, the directory and `evidence`. A run as human uses no folder. No restart is needed.
+`gecko doctor --check folders` lists the folders that are ready and why any is not.
+
+`sample-bundle/playbooks/read_folder.md` lists or reads a folder named `notes`.
+
 ## Reference: what's bundled vs. what's runtime
 
 | Artifact | In the release binary? | How it gets there |

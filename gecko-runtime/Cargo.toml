@@ -66,6 +66,8 @@ zip = { version = "9", default-features = false, features = ["deflate"], optiona
 # under its allowed root.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# Opens and lists directories by descriptor, without following a symlink.
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

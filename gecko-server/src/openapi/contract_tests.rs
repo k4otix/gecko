@@ -24,8 +24,8 @@ use gecko_runtime::{
     CoverageGapsOutcome, DatabasesOutcome, DerivationEdge, DetectionVerdict, DispositionOutcome,
     DispositionReply, DomainEdge, DomainEdgePlayer, DownReport, DownStatus, DropOutcome,
     EndOutcome, EndedSuccessor, EndingView, ErrorCode, ErrorEnvelope, ExecutionFailure,
-    ExecutionOutcome, FailureKind, HttpMethod, IngestOutcome, IntervalView, LinkedBelief,
-    LogSourceToAdd, Method, MissingLogSource, ModelFetchOutcome, ModelFetchStatus,
+    ExecutionOutcome, FailureKind, FolderInfo, HttpMethod, IngestOutcome, IntervalView,
+    LinkedBelief, LogSourceToAdd, Method, MissingLogSource, ModelFetchOutcome, ModelFetchStatus,
     NearDuplicateRow, NodeKind, ObservationDetail, ObservationListOutcome, ObservationPage,
     ObservationSummary, ObservationView, ObserveOutcome, Origin, OriginLink, PermissionReason,
     PlaybookDetail, PlaybookLifecycle, PlaybookListOutcome, PlaybookPermission,
@@ -222,6 +222,7 @@ fn playbook_permissions() -> Vec<PlaybookPermission> {
             description: Some("Write a new belief".into()),
             reason: None,
             connection: None,
+            folder: None,
             review: None,
         },
         PlaybookPermission {
@@ -230,6 +231,7 @@ fn playbook_permissions() -> Vec<PlaybookPermission> {
             description: None,
             reason: None,
             connection: None,
+            folder: None,
             review: None,
         },
         PlaybookPermission {
@@ -245,6 +247,7 @@ fn playbook_permissions() -> Vec<PlaybookPermission> {
                 evidence: false,
                 key: true,
             }),
+            folder: None,
             review: Some("sha256:00".into()),
         },
         PlaybookPermission {
@@ -253,6 +256,29 @@ fn playbook_permissions() -> Vec<PlaybookPermission> {
             description: None,
             reason: Some(PermissionReason::NoConnection),
             connection: None,
+            folder: None,
+            review: None,
+        },
+        PlaybookPermission {
+            scope: "files:notes".into(),
+            allowed: true,
+            description: None,
+            reason: None,
+            connection: None,
+            folder: Some(FolderInfo {
+                path: "/home/ada/notes".into(),
+                description: Some("Daily notes".into()),
+                evidence: true,
+            }),
+            review: Some("sha256:01".into()),
+        },
+        PlaybookPermission {
+            scope: "files:gone".into(),
+            allowed: false,
+            description: None,
+            reason: Some(PermissionReason::NoFolder),
+            connection: None,
+            folder: None,
             review: None,
         },
     ]
@@ -2378,6 +2404,9 @@ fn fixtures() -> Vec<(&'static str, Value)> {
         if let Some(connection) = &p.connection {
             add("ConnectionInfo", v(connection));
         }
+        if let Some(folder) = &p.folder {
+            add("FolderInfo", v(folder));
+        }
         add("PlaybookPermission", v(p));
     }
     for method in [HttpMethod::Get, HttpMethod::Post] {
@@ -2387,6 +2416,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
         PermissionReason::NotApproved,
         PermissionReason::Changed,
         PermissionReason::NoConnection,
+        PermissionReason::NoFolder,
         PermissionReason::NotReady,
     ] {
         add("PermissionReason", v(reason));
