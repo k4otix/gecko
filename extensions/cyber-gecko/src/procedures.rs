@@ -31,13 +31,13 @@ struct Fields {
     visible_in: Vec<Named>,
 }
 
-fn is_procedure(doc: &OkfConcept) -> bool {
+pub(crate) fn is_procedure(doc: &OkfConcept) -> bool {
     doc.concept_type.trim().eq_ignore_ascii_case(PROCEDURE_TYPE)
 }
 
 /// `doc`'s required list `field`, trimmed and without repeats. `example` is shown when it is
 /// missing or of another shape. The parser keeps a list as its JSON text.
-fn list(doc: &OkfConcept, field: &str, example: &str) -> Result<Vec<String>, String> {
+pub(crate) fn list(doc: &OkfConcept, field: &str, example: &str) -> Result<Vec<String>, String> {
     let Some(written) = doc.extra_metadata.get(field) else {
         return Err(format!("`{field}` is missing, a list such as {example}"));
     };
@@ -353,7 +353,7 @@ impl SyncHook for TechniqueLinks {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
 
     use gecko_extension_api::okf::TypedAttrValue;
@@ -363,7 +363,7 @@ mod tests {
     const BODY: &str = "What the adversary does.";
 
     /// A file of `ty` with `fields`, its extra keys as the parser keeps them.
-    fn doc(ty: &str, fields: &[(&str, &str)]) -> OkfConcept {
+    pub(crate) fn doc(ty: &str, fields: &[(&str, &str)]) -> OkfConcept {
         OkfConcept {
             concept_id: "procedures/p".into(),
             concept_type: ty.into(),

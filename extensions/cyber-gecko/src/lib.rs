@@ -5,6 +5,7 @@
 //! Provides domain-specific TypeDB schema types (indicators, assets, threat actors)
 //! and host-imported functions for security operations (e.g., host isolation).
 pub mod detect;
+pub mod hunts;
 pub mod procedures;
 #[cfg(test)]
 pub(crate) mod prop;
@@ -15,7 +16,7 @@ use gecko_extension_api::ledger::clauses;
 use gecko_extension_api::okf::{OkfBundle, OkfConcept};
 use gecko_extension_api::{
     AttrDecl, AttrValueType, BeliefEdgeDecl, DocumentCheck, EdgeScope, EpistemicError,
-    GeckoExtension, GraphReader, HostImportDef, RoleDecl, SyncHook, TypedDocument,
+    GeckoExtension, GraphReader, GraphWrite, HostImportDef, RoleDecl, SyncHook, TypedDocument,
 };
 
 /// The cyber-gecko TypeQL schema: cyber entities and relations subtyping the
@@ -102,8 +103,22 @@ impl Default for CyberGecko {
     }
 }
 
+/// Several hooks as the one an extension gives, their writes in order.
+struct Hooks(Vec<Box<dyn SyncHook>>);
+
+#[async_trait::async_trait]
+impl SyncHook for Hooks {
+    async fn writes(&self, graph: &dyn GraphReader) -> Result<Vec<GraphWrite>, EpistemicError> {
+        let mut writes = Vec::new();
+        for hook in &self.0 {
+            writes.extend(hook.writes(graph).await?);
+        }
+        Ok(writes)
+    }
+}
+
 /// The entity types that cyber gives OKF documents.
-pub const DOCUMENT_TYPES: &[&str] = &[procedures::PROCEDURE_TYPE];
+pub const DOCUMENT_TYPES: &[&str] = &[procedures::PROCEDURE_TYPE, hunts::HUNT_TYPE];
 
 /// Construct the cyber-gecko extension as a boxed [`GeckoExtension`], ready for
 /// the Assembler to register.
@@ -126,7 +141,10 @@ impl GeckoExtension for CyberGecko {
     }
 
     fn document_type(&self, doc: &OkfConcept) -> Result<Option<TypedDocument>, String> {
-        procedures::document_type(doc)
+        match procedures::document_type(doc)? {
+            Some(typed) => Ok(Some(typed)),
+            None => hunts::document_type(doc),
+        }
     }
 
     async fn check_documents(
@@ -134,11 +152,19 @@ impl GeckoExtension for CyberGecko {
         bundle: &OkfBundle,
         graph: &dyn GraphReader,
     ) -> Result<DocumentCheck, EpistemicError> {
-        procedures::check(bundle, graph).await
+        let mut found = procedures::check(bundle, graph).await?;
+        let of_hunts = hunts::check(bundle, graph).await?;
+        found.refusals.extend(of_hunts.refusals);
+        found.warnings.extend(of_hunts.warnings);
+        Ok(found)
     }
 
     fn document_hook(&self, bundle: &OkfBundle) -> Option<Box<dyn SyncHook>> {
-        procedures::hook(bundle)
+        let hooks: Vec<_> = [procedures::hook(bundle), hunts::hook(bundle)]
+            .into_iter()
+            .flatten()
+            .collect();
+        (!hooks.is_empty()).then(|| Box::new(Hooks(hooks)) as Box<dyn SyncHook>)
     }
 
     fn host_imports(&self) -> Vec<HostImportDef> {
@@ -212,6 +238,7 @@ mod tests {
             ("schema/cyber_functions.tql", CYBER_FUNCTIONS),
             ("src/detect/mod.rs", include_str!("detect/mod.rs")),
             ("src/stix/mod.rs", include_str!("stix/mod.rs")),
+            ("src/hunts.rs", include_str!("hunts.rs")),
             ("src/sensors.rs", include_str!("sensors.rs")),
         ] {
             let lines = deprecated_relation_lines(text);

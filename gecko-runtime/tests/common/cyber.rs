@@ -57,14 +57,32 @@ pub fn on(techniques: &str) -> String {
     procedure(techniques, "[Windows]", "[WinEventLog:Security]")
 }
 
-/// Syncs a bundle of `files`, each a name and its text, into `db`.
+/// Syncs the bundle `ways` of `files`, each a name and its text, into `db`.
 pub async fn sync(db: &Database, files: &[(&str, String)]) -> Result<SyncOkfOutcome, RuntimeError> {
+    sync_as(db, "ways", files).await
+}
+
+/// Syncs the bundle `name` of `files`, each a name and its text, into `db`.
+pub async fn sync_as(
+    db: &Database,
+    name: &str,
+    files: &[(&str, String)],
+) -> Result<SyncOkfOutcome, RuntimeError> {
     let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(dir.path().join("bundle.json"), r#"{"name":"ways"}"#).expect("write");
+    let manifest = serde_json::json!({ "name": name }).to_string();
+    std::fs::write(dir.path().join("bundle.json"), manifest).expect("write");
     for (file, text) in files {
         std::fs::write(dir.path().join(file), text).expect("write a file");
     }
     db.sync_okf(dir.path()).await
+}
+
+/// A hunt's file, its procedures as a YAML list.
+pub fn hunt(procedures: &str) -> String {
+    format!(
+        "---\ntype: threat-hunt\ntitle: A search\nhypothesis: Someone persists this way\n\
+         procedures: {procedures}\n---\nWhere to look.\n"
+    )
 }
 
 pub fn refused(result: Result<SyncOkfOutcome, RuntimeError>) -> ErrorEnvelope {
