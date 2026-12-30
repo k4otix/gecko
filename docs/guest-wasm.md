@@ -136,17 +136,20 @@ authority.
 
 - **Path.** `path` is relative to the folder, and is cut at each `/`. No part may be empty or start
   with `.`, and it may not hold `\` or a control character, or be over 1,024 bytes. Without one, or
-  with `""`, `list` lists the folder itself.
+  with `""`, `list` lists the folder itself. Each part is the very name that `list` gives, in the
+  same case and the same Unicode form, whatever the filesystem would also accept.
 - **Lists.** One level, by name. `kind` is `file` or `folder`; `size`, in bytes, is given for a file
   alone, and `modified` is an RFC 3339 time. `skipped` counts what is left out and not hidden:
   links, special files, and names that no path can hold. A level with over 10,000 entries is an
   error.
 - **Files.** A whole file of at most 4 MiB, in UTF-8. No part of a longer one is given.
 - **Errors.** A failed call throws. Its message holds the path that was given and one of: bad path,
-  not found, not a file, not a folder, too long, not text, not permitted, no answer. A link is "not
+  not found, not a file, not a folder, too long, not text, not permitted, no answer, the folder
+  cannot be opened, or "the system failed" with the system's reason. A link is "not
   a file", or "not a folder" within a path. A hidden name is a bad path, whether or not it exists.
 - **Limits.** A run makes at most 10,000 calls, those that fail included. A call waits for the rest
-  of the run at most.
+  of the run at most. A call looks each part of its path up in its folder's list, so reading every
+  file of a folder of many thousands takes seconds.
 - **Evidence.** A `read` is kept as an observation that a belief can cite as a tool's fact only when
   the folder has `evidence = true`. Its summary holds the folder's name and the path. A `list` is
   never kept.

@@ -43,6 +43,9 @@ pub(crate) enum TreeError {
     NotText,
     #[error("not permitted")]
     NotPermitted,
+    /// The folder itself, which is nothing about the path that was asked for.
+    #[error("the folder cannot be opened")]
+    Unopened,
     /// Any other failure of the system, in its words.
     #[error("the system failed: {0}")]
     Failed(String),
@@ -150,6 +153,20 @@ fn step(
     openat(from, name, flags, Mode::empty()).map_err(|e| failed(e, EntryKind::Folder))
 }
 
+/// Checks that `directory` lists the very `name`. A filesystem can open an entry by another name
+/// than its own: in another case, by a short name, or with a character it leaves out, by which
+/// some open a hidden file, or `..`. So no rule on the text of a name can stand in for this.
+#[cfg(unix)]
+fn listed(directory: &OwnedFd, name: &str, wanted: EntryKind) -> Result<(), TreeError> {
+    let broken = |e| failed(e, wanted);
+    for entry in Dir::read_from(directory).map_err(broken)? {
+        if entry.map_err(broken)?.file_name().to_bytes() == name.as_bytes() {
+            return Ok(());
+        }
+    }
+    Err(TreeError::NotFound)
+}
+
 /// Opens a directory only to go on from it, which takes no permission to read it.
 #[cfg(target_os = "linux")]
 const PASS: OFlags = OFlags::PATH;
@@ -198,6 +215,7 @@ impl Tree {
     fn folder(&self, parts: &[&str], off_limits: &OffLimits) -> Result<OwnedFd, TreeError> {
         let mut at = step(self.root.as_fd(), ".", OFlags::RDONLY)?;
         for part in parts {
+            listed(&at, part, EntryKind::Folder)?;
             at = step(at.as_fd(), *part, OFlags::RDONLY)?;
             off_limits.check(&fstat(&at).map_err(|e| failed(e, EntryKind::Folder))?)?;
         }
@@ -272,6 +290,7 @@ impl Tree {
             }
             off_limits.check(stat)
         };
+        listed(&at, name, EntryKind::File)?;
         // Looked at first, since to open a device can do something; and again once open, since
         // another can have taken its place. `NONBLOCK`: a FIFO would wait for a writer.
         is_file(&statat(&at, *name, AtFlags::SYMLINK_NOFOLLOW).map_err(broken)?)?;
@@ -545,6 +564,19 @@ mod tests {
         if fs::read(f.join("mine")).is_err() {
             assert_eq!(tree.read("mine"), Err(TreeError::NotPermitted));
         }
+    }
+
+    /// catches: a name that the filesystem reads as another one, by which a hidden file, or `..`
+    /// on some, is opened. exFAT leaves U+FEFF out of a name and HFS+ more, and no test can count
+    /// on a disk of theirs; to macOS's own, `X` is `x`.
+    #[test]
+    fn a_name_opens_only_what_is_listed_by_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = trees(tmp.path());
+        for path in ["X", "A/x", "a/X"] {
+            assert_eq!(tree.read(path), Err(TreeError::NotFound), "{path}");
+        }
+        assert_eq!(tree.list("A"), Err(TreeError::NotFound));
     }
 
     /// catches: something left out of a list unsaid, or a hidden entry given away by the count;

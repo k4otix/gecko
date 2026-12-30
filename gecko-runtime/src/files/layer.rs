@@ -172,7 +172,7 @@ async fn ask(
     let work = move || {
         let tree = match tree {
             Some(tree) => tree,
-            None => Arc::new(Tree::open(&folder)?),
+            None => Arc::new(Tree::open(&folder).map_err(|_| TreeError::Unopened)?),
         };
         let reply = if is_list {
             tree.list(&path).map(|level| json!(level))
@@ -358,6 +358,18 @@ mod tests {
             assert!(said.contains("has not answered an earlier call"), "{said}");
             assert_eq!(hold.begun(), 1, "not asked again");
         }
+    }
+
+    /// catches: a program told that its file is not there, when the folder is what is gone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_that_cannot_be_opened_is_said_to_be() {
+        let tmp = tempfile::tempdir().unwrap();
+        let replaced = tmp.path().join("f");
+        fs::write(&replaced, "").unwrap();
+        let code = call(json!({ "op": "read", "path": "x" }));
+        let ran = run(&replaced, false, &code, 30_000, Arc::default()).await;
+        let said = ran.result.output.to_string();
+        assert!(said.contains("the folder cannot be opened"), "{said}");
     }
 
     /// catches: a log without a bound, by calls that fail too.
