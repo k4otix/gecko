@@ -259,8 +259,8 @@ impl Database {
         }
     }
 
-    /// The store the permissions are read and written through.
-    async fn permission_store(&self, doing: &str) -> Result<RouterGraphStore, RuntimeError> {
+    /// The graph of this database, to read or write while `doing`.
+    pub(crate) async fn graph_store(&self, doing: &str) -> Result<RouterGraphStore, RuntimeError> {
         let mut router = self.inner.router(&self.name);
         let handle = router.graph_handle().await;
         handle
@@ -280,7 +280,7 @@ impl Database {
             return Ok(Vec::new());
         }
         let doing = "reading a playbook's permissions";
-        let store = self.permission_store(doing).await?;
+        let store = self.graph_store(doing).await?;
         let revoked = revoked_scopes(&store, concept_id)
             .await
             .map_err(|e| self.read_error(e, doing))?;
@@ -398,7 +398,7 @@ impl Database {
         allowed: bool,
     ) -> Result<(), RuntimeError> {
         let doing = "changing a playbook's permissions";
-        let store = self.permission_store(doing).await?;
+        let store = self.graph_store(doing).await?;
         let change = GraphWrite::single(
             if allowed { TURN_ON } else { TURN_OFF },
             vec!["id".to_string(), "scope".to_string()],

@@ -265,6 +265,36 @@ declared scopes, the directory and `evidence`. A run as human uses no folder. No
 
 `sample-bundle/playbooks/read_folder.md` lists or reads a folder named `notes`.
 
+## 6. Editing playbooks (optional)
+
+A person can read, preview and save a playbook's file through `gecko-server`. This works only in
+a directory that `gecko.toml` lists:
+
+```toml
+[server]
+allowed_roots  = ["/Users/me/gecko"]          # what sync routes may read
+editable_roots = ["/Users/me/gecko/bundles"]  # each lies in one of allowed_roots
+```
+
+- **Off by default.** With no `editable_roots`, every editor route answers `403 FEATURE_DISABLED`.
+  Files are not edited on Windows.
+- **Each root is an allowed root or lies inside one**, where the allowed roots are `allowed_roots`
+  and any `--allow-root`. A root outside them is refused at start.
+- **A bundle is editable** only when its directory, as the database has it, lies in one of the
+  roots.
+- **Anyone holding the server's token** can read every Markdown file of an editable bundle that is
+  not hidden, no link and at most 512 KiB, and can make any directory in an editable root a bundle
+  by syncing it. They can preview or save a text as a playbook's file. A text that is not a playbook is refused: it
+  needs frontmatter with a `type` and an `engine`, and a non-empty code block in that language.
+- **A save writes that file and nothing else.** It replaces a file only if the `revision` it was
+  read with still matches. It creates a file that does not exist yet, unless another bundle holds
+  that id. A save syncs nothing. A sync is a separate step, and the preview shows what it would do.
+- **Scopes.** A text can declare any scope. Once it is synced, a scope of GECKO's own, such as
+  `mem:assert`, is on unless a person turned it off; a connection or a folder is off until a person
+  approves it for that very program. The preview's `permissions` shows which it will be. So whoever
+  may edit and sync can also change what a playbook does to the database: list only directories
+  whose playbooks they may change.
+
 ## Reference: what's bundled vs. what's runtime
 
 | Artifact | In the release binary? | How it gets there |

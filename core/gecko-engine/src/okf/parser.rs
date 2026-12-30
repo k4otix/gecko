@@ -289,18 +289,30 @@ pub(crate) fn parse_concept(
     parse_concept_bytes(&bytes, file_path, bundle_root)
 }
 
-/// Parses `bytes` as the content of the bundle file `file_path`, without reading it.
-/// For fuzzing: the concept it yields, `None` for a file that is not a concept, or the
-/// error [`parse_concept`] would return for that content.
+/// [`parse_document`] without the warnings, for fuzzing.
 #[doc(hidden)]
 pub fn parse_concept_source(
     bytes: &[u8],
     file_path: &Path,
     bundle_root: &Path,
 ) -> Result<Option<OkfConcept>, ParseError> {
+    Ok(parse_document(bytes, file_path, bundle_root)?.0)
+}
+
+/// Parses `bytes` as the content of the bundle file `file_path`, without reading it: the
+/// concept it yields, `None` for a file that is not a concept, and the warnings about it. An
+/// error is the one [`parse_bundle`] would return for that content. What only the whole bundle
+/// can resolve is left out.
+pub fn parse_document(
+    bytes: &[u8],
+    file_path: &Path,
+    bundle_root: &Path,
+) -> Result<(Option<OkfConcept>, Vec<String>), ParseError> {
     Ok(match parse_concept_bytes(bytes, file_path, bundle_root)? {
-        ParsedFile::Concept { concept, .. } => Some(*concept),
-        ParsedFile::NotAConcept(_) => None,
+        ParsedFile::Concept {
+            concept, warnings, ..
+        } => (Some(*concept), warnings),
+        ParsedFile::NotAConcept(warning) => (None, warning.into_iter().collect()),
     })
 }
 
@@ -467,6 +479,16 @@ pub(crate) fn parse_concept_bytes(
 /// Recursively parses a directory tree into a complete `OkfBundle`, finding all OKF
 /// concepts.
 pub fn parse_bundle(bundle_root_path: &Path) -> Result<OkfBundle, ParseError> {
+    parse_bundle_with(bundle_root_path, None)
+}
+
+/// [`parse_bundle`] as if the file of one concept held other bytes: `in_place` is its ID and
+/// those bytes, and its file is not read, nor need it be there. The caller answers for the ID,
+/// which names a file a sync would read.
+pub fn parse_bundle_with(
+    bundle_root_path: &Path,
+    in_place: Option<(&str, &[u8])>,
+) -> Result<OkfBundle, ParseError> {
     let bundle_root = bundle_root_path
         .canonicalize()
         .map_err(|e| io_err(bundle_root_path, e))?;
@@ -488,6 +510,12 @@ pub fn parse_bundle(bundle_root_path: &Path) -> Result<OkfBundle, ParseError> {
 
     // Collect and sort .md files for deterministic output
     let mut md_files: Vec<_> = walk_md_files(&bundle_root, &bundle_root, &mut warnings)?;
+    let in_place = in_place.map(|(id, bytes)| (bundle_root.join(format!("{id}.md")), bytes));
+    if let Some((path, _)) = &in_place
+        && !md_files.contains(path)
+    {
+        md_files.push(path.clone());
+    }
     md_files.sort();
 
     for file_path in &md_files {
@@ -495,19 +523,24 @@ pub fn parse_bundle(bundle_root_path: &Path) -> Result<OkfBundle, ParseError> {
             continue;
         }
 
-        let (concept, concept_warnings, superseded_by, concept_sources) =
-            match parse_concept(file_path, &bundle_root)? {
-                ParsedFile::Concept {
-                    concept,
-                    warnings,
-                    superseded_by,
-                    sources,
-                } => (*concept, warnings, superseded_by, sources),
-                ParsedFile::NotAConcept(w) => {
-                    warnings.extend(w);
-                    continue;
-                }
-            };
+        let parsed = match &in_place {
+            Some((path, bytes)) if path == file_path => {
+                parse_concept_bytes(bytes, file_path, &bundle_root)
+            }
+            _ => parse_concept(file_path, &bundle_root),
+        };
+        let (concept, concept_warnings, superseded_by, concept_sources) = match parsed? {
+            ParsedFile::Concept {
+                concept,
+                warnings,
+                superseded_by,
+                sources,
+            } => (*concept, warnings, superseded_by, sources),
+            ParsedFile::NotAConcept(w) => {
+                warnings.extend(w);
+                continue;
+            }
+        };
         warnings.extend(concept_warnings);
 
         // Links, and the body-link citations of a concept without `sources`.
@@ -654,11 +687,23 @@ fn read_bundle_manifest(
         ));
         return (dir_name, None);
     }
-    let Ok(contents) = String::from_utf8(bytes) else {
-        return (dir_name, None);
-    };
+    manifest_fields(&bytes, dir_name)
+}
 
-    match serde_json::from_str::<serde_json::Value>(&contents) {
+/// The name a bundle has whose `bundle.json` holds `manifest`, in a directory named
+/// `dir_name`: the rule of [`bundle_name`], for a caller that opened the file itself. A
+/// manifest of more than [`MAX_MANIFEST_BYTES`] is not read.
+pub fn bundle_name_in(manifest: &[u8], dir_name: &str) -> String {
+    if manifest.len() as u64 > MAX_MANIFEST_BYTES {
+        return dir_name.to_string();
+    }
+    manifest_fields(manifest, dir_name.to_string()).0
+}
+
+/// The name and description a `bundle.json` of `bytes` declares; `dir_name` stands in for a
+/// name it does not.
+fn manifest_fields(bytes: &[u8], dir_name: String) -> (String, Option<String>) {
+    match serde_json::from_slice::<serde_json::Value>(bytes) {
         Ok(json) => {
             let name = json
                 .get("name")
@@ -1274,6 +1319,66 @@ fn take_scopes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// catches: a forecast that misses a file whose link now resolves, or that still reads the
+    /// file on disk, so that the one edit that repairs a bundle is refused.
+    #[test]
+    fn a_text_in_a_files_place_parses_as_that_file() {
+        const PAGE: &str = "---\ntype: Note\ntitle: T\n---\n\nBody.\n";
+        const CITES: &str = "---\ntype: Note\nsources:\n  - resource: /b/new.md\n---\n\nText.\n";
+        let bundle = |files: &[(&str, &str)]| {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("kb");
+            fs::create_dir_all(root.join("b")).unwrap();
+            for (file, text) in files {
+                fs::write(root.join(file), text).unwrap();
+            }
+            (dir, root)
+        };
+        // A path of a temporary directory differs with each run of it.
+        let told = |parsed: OkfBundle, root: &Path| {
+            format!("{parsed:#?}").replace(&*root.canonicalize().unwrap().to_string_lossy(), "")
+        };
+        for (what, before, id, text) in [
+            (
+                "an old file",
+                vec![("a.md", PAGE), ("b/z.md", PAGE)],
+                "a",
+                CITES,
+            ),
+            (
+                "a new file",
+                vec![("b/a.md", PAGE), ("b/z.md", PAGE)],
+                "b/new",
+                PAGE,
+            ),
+            (
+                "a new file that another cites",
+                vec![("a.md", CITES)],
+                "b/new",
+                PAGE,
+            ),
+            (
+                "a file the parser refuses",
+                vec![("a.md", "---\ntype: [\n---\n"), ("z.md", PAGE)],
+                "a",
+                PAGE,
+            ),
+            (
+                "one that is a concept no more",
+                vec![("a.md", CITES), ("b/new.md", PAGE)],
+                "b/new",
+                "---\nno type\n",
+            ),
+        ] {
+            let (_dir, root) = bundle(&before);
+            let in_place = parse_bundle_with(&root, Some((id, text.as_bytes())))
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            fs::write(root.join(format!("{id}.md")), text).unwrap();
+            let written = parse_bundle(&root).unwrap();
+            assert_eq!(told(in_place, &root), told(written, &root), "{what}");
+        }
+    }
 
     /// The concept a file parses to; panics when the file is not a concept.
     fn parse_concept(

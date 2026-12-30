@@ -53,6 +53,10 @@ use gecko_runtime::{
     OverlaySummary, PlatformCell, ReferenceBasis, RetiredClaim, StatusCounts,
 };
 use gecko_runtime::{
+    ConceptFile, EditableBundle, EditableBundlesOutcome, FilePreview, PermissionForecast,
+    SavedFile, SyncForecast, SyncedConcept,
+};
+use gecko_runtime::{
     ConceptStatus, RunBelief, RunConcept, RunContradiction, RunCounts, RunDetail, RunEnding,
     RunEpisode, RunFacts, RunListOutcome, RunPage, RunRestsOn, RunRetrieval, RunRow, RunView,
     RunWithdrawal, Section,
@@ -87,6 +91,7 @@ use crate::routes::cyber::{
     ClaimBody, DispositionBody, PromoteClaimBody, RecordFindingBody, ReviseDispositionBody,
     ReviseFindingBody,
 };
+use crate::routes::editor::ConceptFileBody;
 use crate::routes::jobs::JobList;
 use crate::routes::memory_read::RecallBody;
 use crate::routes::memory_write::{
@@ -2520,7 +2525,10 @@ fn fixtures() -> Vec<(&'static str, Value)> {
     );
 
     // System.
-    for allowed_roots in [vec![], strings(&["/srv/okf", "/srv/stix"])] {
+    for (allowed_roots, editable_roots) in [
+        (vec![], vec![]),
+        (strings(&["/srv/okf", "/srv/stix"]), strings(&["/srv/okf"])),
+    ] {
         add(
             "Health",
             v(Health {
@@ -2532,6 +2540,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
                 actor: actor(),
                 allow_query: false,
                 allowed_roots,
+                editable_roots,
             }),
         );
     }
@@ -2659,6 +2668,102 @@ fn fixtures() -> Vec<(&'static str, Value)> {
             permissions: playbook_permissions(),
         }),
     );
+
+    // Editing: a bundle that can be edited and one that cannot, and each state of a forecast.
+    let bundles = vec![
+        EditableBundle {
+            name: "attack".into(),
+            path: None,
+            folders: None,
+            folders_truncated: false,
+            reason: Some("it is no directory".into()),
+        },
+        EditableBundle {
+            name: "rig".into(),
+            path: Some("/abs/rig".into()),
+            folders: Some(strings(&["", "playbooks"])),
+            folders_truncated: true,
+            reason: None,
+        },
+    ];
+    for b in &bundles {
+        add("EditableBundle", v(b));
+    }
+    add(
+        "EditableBundlesOutcome",
+        v(EditableBundlesOutcome {
+            database: db(),
+            bundles,
+        }),
+    );
+    add(
+        "ConceptFile",
+        v(ConceptFile {
+            bundle: "rig".into(),
+            bundle_path: "/abs/rig".into(),
+            concept_id: "playbooks/a".into(),
+            path: "/abs/rig/playbooks/a.md".into(),
+            text: "---\ntype: playbook\n---\n".into(),
+            revision: "0".repeat(64),
+        }),
+    );
+    add(
+        "SavedFile",
+        v(SavedFile {
+            bundle_path: "/abs/rig".into(),
+            path: "/abs/rig/playbooks/a.md".into(),
+            revision: "0".repeat(64),
+        }),
+    );
+    let changed = |id: &str, playbook| SyncedConcept {
+        id: id.into(),
+        playbook,
+    };
+    add("SyncedConcept", v(changed("playbooks/b", true)));
+    let refused = |this_file| SyncForecast::Refused {
+        message: "b.md: no type".into(),
+        this_file,
+    };
+    let forecasts = [
+        SyncForecast::Known {
+            added: vec![changed("playbooks/b", true)],
+            updated: vec![changed("notes/c", false)],
+            removed: vec![changed("notes/d", false)],
+            more: 3,
+        },
+        refused(Some(false)),
+        refused(None),
+        SyncForecast::Unknown {
+            message: "the database lacks a type".into(),
+        },
+    ];
+    let permissions = [
+        ("http:web", false, Some(PermissionReason::Changed)),
+        ("mem:assert", true, None),
+    ]
+    .map(|(scope, allowed, reason)| PermissionForecast {
+        scope: scope.into(),
+        allowed,
+        reason,
+    });
+    for p in &permissions {
+        add("PermissionForecast", v(p));
+    }
+    for (forecast, file_synced) in forecasts
+        .into_iter()
+        .zip([Some(true), None, None, Some(false)])
+    {
+        add("SyncForecast", v(&forecast));
+        add(
+            "FilePreview",
+            v(FilePreview {
+                permissions: permissions.to_vec(),
+                file_synced,
+                warnings: strings(&["a.md: odd"]),
+                forecast,
+            }),
+        );
+    }
 
     // Knowledge.
     for b in bundle_infos() {
@@ -4437,6 +4542,11 @@ fn request_examples() -> Vec<(&'static str, Value, Deserializes)> {
             deserializes::<PermissionBody>,
         ),
         (
+            "ConceptFileBody",
+            json!({"bundle": "rig", "text": "---\ntype: playbook\n---\n", "revision": "0".repeat(64)}),
+            deserializes::<ConceptFileBody>,
+        ),
+        (
             "RunBody",
             json!({"args": {"logic_id": "detections/x", "limit": 3}, "as_human": true}),
             deserializes::<RunBody>,
@@ -4495,7 +4605,7 @@ fn required_names(schema: &Value) -> BTreeSet<&str> {
 fn no_optional_request_property_carries_a_default() {
     let doc = openapi().as_json().clone();
     let bodies = request_body_schemas(&doc);
-    assert_eq!(bodies.len(), 21, "request bodies: {bodies:?}");
+    assert_eq!(bodies.len(), 22, "request bodies: {bodies:?}");
     let mut offenders = Vec::new();
     for name in &bodies {
         let schema = &doc["components"]["schemas"][name];

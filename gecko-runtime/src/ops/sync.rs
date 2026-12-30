@@ -95,7 +95,7 @@ pub(crate) fn stix_collision_guidance(err: RuntimeError) -> RuntimeError {
 /// Adds to the refusal of a sync that would retype documents cyber typed, when cyber is not
 /// among `extensions`, how to enable it. Any other error passes through unchanged.
 #[cfg(feature = "cyber")]
-fn name_disabled_cyber(err: RuntimeError, extensions: &Extensions) -> RuntimeError {
+pub(crate) fn name_disabled_cyber(err: RuntimeError, extensions: &Extensions) -> RuntimeError {
     match err {
         RuntimeError::TypeChangeReferenced {
             ids,

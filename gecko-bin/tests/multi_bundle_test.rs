@@ -217,6 +217,28 @@ fn expect_collision(
     }
 }
 
+/// catches: a bundle that keeps the path of the first copy ever synced, so that an editor
+/// opens that one; two paths for one bundle.
+#[tokio::test]
+async fn a_sync_from_another_copy_moves_the_bundles_path() {
+    let db = TestDb::new("gecko_test_bundle_path_moves");
+    apply_schemas(&db).await;
+    let dir = TempDir::new().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    for copy in ["first", "second"] {
+        let copy = root.join(copy);
+        write_bundle(&copy, "alpha", ALPHA);
+        sync_dir(&db, &copy).await.expect("sync a copy");
+        let paths = strings(
+            &db,
+            r#"match $b isa bundle, has bundle-name "alpha", has bundle-path $p;
+               fetch { "a": $p };"#,
+        )
+        .await;
+        assert_eq!(paths, BTreeSet::from([copy.to_string_lossy().into_owned()]));
+    }
+}
+
 #[tokio::test]
 async fn two_bundles_share_a_database() {
     let (db, alpha, beta) = setup("gecko_test_mb_share").await;

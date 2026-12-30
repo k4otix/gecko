@@ -42,6 +42,10 @@ pub struct ServerConfig {
     /// The absolute directories sync routes may read from; empty disables them.
     #[serde(default)]
     pub allowed_roots: Vec<PathBuf>,
+    /// The absolute directories, each inside an allowed one, in which a person may write a
+    /// playbook's file through the server; empty disables that.
+    #[serde(default)]
+    pub editable_roots: Vec<PathBuf>,
     /// How many playbook runs may execute at once.
     #[serde(default = "default_max_concurrent_runs")]
     pub max_concurrent_runs: NonZeroUsize,
@@ -55,6 +59,7 @@ impl Default for ServerConfig {
             allowed_origins: Vec::new(),
             allow_query: false,
             allowed_roots: Vec::new(),
+            editable_roots: Vec::new(),
             max_concurrent_runs: default_max_concurrent_runs(),
         }
     }
@@ -76,6 +81,9 @@ impl ServerConfig {
         }
         for root in &cfg.allowed_roots {
             absolute_required("server.allowed_roots", root)?;
+        }
+        for root in &cfg.editable_roots {
+            absolute_required("server.editable_roots", root)?;
         }
         for origin in &cfg.allowed_origins {
             if !is_origin(origin) {

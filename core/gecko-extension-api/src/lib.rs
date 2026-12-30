@@ -143,6 +143,9 @@ pub trait GeckoExtension: Send + Sync {
     /// Checks the bundle's documents against the graph, before the sync's transaction and
     /// after the schemas are applied. It reads only.
     ///
+    /// A refusal or a warning about one file starts with the file, as `<source_path>: `, so
+    /// that whoever edits that file learns that it is theirs.
+    ///
     /// `graph` is as it was before this sync: it lacks a document the bundle adds, holds
     /// one under the type it had, and still holds one whose file is gone. So an id is
     /// looked up in `bundle` first, and in the graph only when the bundle does not have it.

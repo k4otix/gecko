@@ -17,12 +17,15 @@ pub(crate) mod builder;
 pub mod check;
 pub mod config;
 pub mod doctor;
+pub(crate) mod editor;
 pub mod error;
 pub(crate) mod files;
 pub(crate) mod http;
 #[cfg(feature = "logging")]
 pub mod logging;
 pub mod observer;
+#[cfg(unix)]
+pub(crate) mod opendir;
 pub(crate) mod ops;
 pub mod orchestrator;
 pub(crate) mod owner;
@@ -76,6 +79,10 @@ pub use cyber_gecko::detect::{
     PlatformCheck, RuleRef, StixCollection, Threat, ThreatBasis, ThreatClaim, ThreatCounts,
     ThreatProcedure, ThreatRef, ThreatRow, ThreatSoftware, ThreatSource, ThreatTechnique,
     ThreatUse, Threats, UsedBy,
+};
+pub use editor::{
+    ConceptFile, EditableBundle, EditableBundlesOutcome, FileEdit, FilePreview, PermissionForecast,
+    SavedFile, SyncForecast, SyncedConcept,
 };
 pub use error::{ErrorCode, ErrorEnvelope, RuntimeError};
 pub use gecko_engine::db::router::TlsMode;

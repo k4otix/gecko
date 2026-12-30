@@ -223,6 +223,64 @@ impl AllowedRoots {
     }
 }
 
+/// Canonical directories, each inside an allowed root, in which a person may write a bundle's
+/// files; none by default.
+#[derive(Debug, Clone, Default)]
+pub struct EditableRoots(Vec<PathBuf>);
+
+impl EditableRoots {
+    /// Canonicalizes `roots` as [`AllowedRoots::new`] does, and refuses one that lies in none of
+    /// `allowed`: what is saved must be able to be synced. A refusal is a configuration error
+    /// naming `field`.
+    pub fn new(
+        field: &str,
+        roots: &[PathBuf],
+        allowed: &AllowedRoots,
+    ) -> Result<Self, RuntimeError> {
+        let editable = AllowedRoots::new(field, roots)?.0;
+        for (root, written) in editable.iter().zip(roots) {
+            if !allowed.0.iter().any(|a| root.starts_with(a)) {
+                return Err(RuntimeError::config_message(
+                    Some(field),
+                    format!(
+                        "{field} entry `{}` is in no allowed root: list it, or a directory above \
+                         it, under server.allowed_roots too",
+                        written.display()
+                    ),
+                ));
+            }
+        }
+        Ok(EditableRoots(editable))
+    }
+
+    /// Whether no root is configured, so nothing may be edited.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The canonical roots.
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.0
+    }
+
+    /// The root that `path` lies in, and the names from there to it. It goes by the text alone and
+    /// touches no disk, since `path` can be any that a database holds: another machine's, or one
+    /// on a network drive that somebody else chose.
+    pub fn locate<'p>(&self, path: &'p str) -> Option<(&Path, Vec<&'p str>)> {
+        self.0.iter().find_map(|root| {
+            // Only the root of the disk ends with a `/` of its own.
+            let above = root.to_str()?.trim_end_matches('/');
+            let rest = path.strip_prefix(above)?;
+            if path == root.to_str()? {
+                return Some((root.as_path(), vec![]));
+            }
+            let parts: Vec<&str> = rest.strip_prefix('/')?.split('/').collect();
+            let names = parts.iter().all(|p| !matches!(*p, "" | "." | ".."));
+            names.then_some((root.as_path(), parts))
+        })
+    }
+}
+
 /// Refuses `path` unless its last component is, without following a symlink, of the
 /// kind `wanted` accepts.
 async fn recheck_leaf(
@@ -787,5 +845,71 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// catches: writing where reading was not allowed.
+    #[test]
+    fn an_editable_root_lies_in_an_allowed_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = tmp.path().canonicalize().unwrap();
+        for dir in ["a/b/in", "a/bc", "other"] {
+            std::fs::create_dir_all(at.join(dir)).unwrap();
+        }
+        std::fs::write(at.join("a/b/file"), "").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(at.join("other"), at.join("a/b/out")).unwrap();
+        let allowed = AllowedRoots::new("server.allowed_roots", &[at.join("a/b")]).unwrap();
+        let new = |root: PathBuf| EditableRoots::new("server.editable_roots", &[root], &allowed);
+
+        for inside in ["a/b", "a/b/in"] {
+            assert_eq!(new(at.join(inside)).unwrap().roots(), [at.join(inside)]);
+        }
+        let mut refused = vec![
+            PathBuf::from("a/b"),
+            at.join("a/b/missing"),
+            at.join("a/b/file"),
+            at.join("other"),
+            at.join("a"),
+            at.join("a/bc"),
+        ];
+        if cfg!(unix) {
+            refused.push(at.join("a/b/out"));
+        }
+        for root in refused {
+            match new(root.clone()) {
+                Err(RuntimeError::Config { field, .. }) => {
+                    assert_eq!(field.as_deref(), Some("server.editable_roots"), "{root:?}");
+                }
+                other => panic!("{root:?}: {other:?}"),
+            }
+        }
+    }
+
+    /// catches: a path taken for one inside a root.
+    #[test]
+    fn a_path_is_located_by_its_text_alone() {
+        let roots = EditableRoots(vec!["/r/mine".into(), "/s".into()]);
+        for (path, found) in [
+            ("/r/mine", Some(("/r/mine", vec![]))),
+            ("/r/mine/kb/.b", Some(("/r/mine", vec!["kb", ".b"]))),
+            ("/s/x", Some(("/s", vec!["x"]))),
+            ("/r", None),
+            ("/r/mine2/kb", None),
+            ("/r/mine/../other", None),
+            ("/r/mine/./kb", None),
+            ("/r/mine//kb", None),
+            ("/r/mine/kb/", None),
+            ("/r//mine/kb", None),
+            ("r/mine/kb", None),
+            ("sensors", None),
+            ("", None),
+        ] {
+            let found = found.map(|(root, parts)| (Path::new(root), parts));
+            assert_eq!(roots.locate(path), found, "{path}");
+        }
+        let disk = EditableRoots(vec!["/".into()]);
+        assert_eq!(disk.locate("/a/b"), Some((Path::new("/"), vec!["a", "b"])));
+        assert_eq!(disk.locate("/"), Some((Path::new("/"), vec![])));
+        assert_eq!(disk.locate(""), None);
     }
 }

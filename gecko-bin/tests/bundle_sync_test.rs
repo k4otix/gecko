@@ -3,7 +3,7 @@
 // test runs on every push, including the candle-free Tier-2 command
 // (`cargo test --test '*' --no-default-features`).
 use futures_util::StreamExt;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
@@ -17,9 +17,12 @@ use gecko_engine::extension::GeckoExtension;
 use gecko_engine::okf::parser::{is_reserved_file, parse_bundle};
 use gecko_engine::okf::types::{HierarchyEdge, OkfBundle, OkfLink, TypedAttrValue, TypedAttribute};
 use gecko_engine::sandbox::wasm_executor::MAX_TIMEOUT_MS;
-use gecko_engine::syncer::bundle::sync_bundle;
+use gecko_engine::syncer::bundle::{plan_sync_of, sync_bundle};
 use gecko_extension_api::GraphWrite;
 use gecko_ledger::TIER_ROOTS;
+use proptest::prelude::*;
+use proptest::strategy::ValueTree;
+use proptest::test_runner::{Config, RngSeed, TestRunner};
 
 #[path = "common/belief.rs"]
 mod belief;
@@ -2382,5 +2385,268 @@ async fn a_sync_stamps_synced_at_and_a_resync_moves_it() {
         "{} must be after {}",
         second[0],
         first[0]
+    );
+}
+
+/// The ids of the generated bundles. Each has something about it that a sync goes by.
+const PLANNED: [&str; 6] = [
+    "plain-1", "plain-2", "plain-3", "shared", "cited-1", "cited-2",
+];
+
+/// One file of a generated bundle: its text, and whether an extension types it.
+type PlannedFile = (&'static str, bool);
+
+/// The state of a generated bundle: what each of [`PLANNED`] is, if it is there.
+type PlannedState = [Option<PlannedFile>; 6];
+
+/// Bundle states of which most can be synced: `shared` and the cited ones, whose type cannot
+/// change, are seldom typed.
+fn planned_state() -> impl Strategy<Value = PlannedState> {
+    let file = |typed: f64| {
+        prop::option::weighted(
+            0.7,
+            (
+                prop::sample::select(vec!["A", "B"]),
+                prop::bool::weighted(typed),
+            ),
+        )
+    };
+    [
+        file(0.4),
+        file(0.4),
+        file(0.4),
+        file(0.04),
+        file(0.04),
+        file(0.04),
+    ]
+}
+
+/// The bundle `planned` in `state`.
+fn planned_bundle(state: &PlannedState) -> OkfBundle {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("bundle.json"), r#"{"name":"planned"}"#).unwrap();
+    for (id, file) in PLANNED.iter().zip(state) {
+        if let Some((text, _)) = file {
+            fs::write(
+                dir.path().join(format!("{id}.md")),
+                format!("---\ntype: Note\ntitle: {id}\n---\n\n{text}\n"),
+            )
+            .unwrap();
+        }
+    }
+    let mut bundle = parse_bundle(dir.path()).expect("parse the generated bundle");
+    for (id, file) in PLANNED.iter().zip(state) {
+        if let Some((_, true)) = file {
+            let doc = bundle.concepts.iter_mut().find(|c| c.concept_id == *id);
+            doc.expect("a parsed file").type_hint = Some(RETYPE_PROBE.to_string());
+        }
+    }
+    bundle
+}
+
+/// What the database holds of one concept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Held {
+    hash: String,
+    exact_type: String,
+    retired: bool,
+    planned: bool,
+}
+
+/// Every concept of the database, by id, as this test reads it.
+async fn held(db: &mut TypeDbRouter) -> BTreeMap<String, Held> {
+    let tx = db.begin_read().await.expect("begin read");
+    let docs: Vec<_> = tx
+        .query(
+            r#"match $c isa! $t, has concept-id $id; $t sub concept; let $l = label($t);
+               fetch { "id": $id, "type": $l, "hash": $c.file-hash, "retired": $c.retired-at,
+                       "bundles": [ match containment (container: $b, member: $c);
+                                    $b has bundle-name $n; return { $n }; ] };"#,
+        )
+        .await
+        .expect("read the concepts")
+        .into_documents()
+        .collect()
+        .await;
+    docs.into_iter()
+        .map(|doc| {
+            let doc = serde_json::to_value(doc.expect("a document").into_json()).expect("json");
+            let text = |key: &str| doc[key].as_str().unwrap_or_default().to_string();
+            let bundles = doc["bundles"].as_array().expect("bundles");
+            let held = Held {
+                hash: text("hash"),
+                exact_type: text("type"),
+                retired: !doc["retired"].is_null(),
+                planned: bundles.iter().any(|b| b == "planned"),
+            };
+            (text("id"), held)
+        })
+        .collect()
+}
+
+/// catches: a retired concept listed as removed at every sync; one whose type alone changes
+/// missed; a forecast that parts from the sync.
+#[tokio::test]
+async fn a_plan_is_what_the_sync_then_does() {
+    const STATES: usize = 40;
+    let test_db = TestDb::new("gecko_test_sync_plan");
+    let mut db = test_db.router();
+    apply_core(&mut db, true).await;
+    db.apply_schema(
+        "define entity retype-probe sub concept @doc(\"A test-only concept subtype.\");",
+    )
+    .await
+    .expect("apply the retype-probe schema");
+
+    // Every file is there at first, so that `shared` can be given a second bundle and the cited
+    // ones a belief.
+    let all = [Some(("A", false)); 6];
+    sync_bundle(&mut db, &planned_bundle(&all), &[], TIER_ROOTS)
+        .await
+        .expect("the first sync");
+    let tx = db.begin_write().await.expect("begin write");
+    tx.query(
+        r#"match $c isa concept, has concept-id "shared";
+           insert $b isa bundle, has bundle-name "other";
+                  $r isa containment, links (container: $b, member: $c);"#,
+    )
+    .await
+    .expect("a second bundle");
+    tx.commit().await.expect("commit the second bundle");
+    claim_with_belief(&mut db, "mem/bel/c1", "cited-1").await;
+    claim_with_belief(&mut db, "mem/bel/c2", "cited-2").await;
+
+    let mut runner = TestRunner::new(Config {
+        rng_seed: RngSeed::Fixed(0x6e31_3030),
+        failure_persistence: None,
+        ..Config::default()
+    });
+    let mut reached: BTreeMap<&str, usize> = BTreeMap::new();
+    for round in 0..STATES {
+        // A released file collides when it comes back, until the bundle holds it again.
+        if round % 2 == 0 {
+            let tx = db.begin_write().await.expect("begin write");
+            tx.query(
+                r#"match $c isa concept, has concept-id "shared"; $b isa bundle, has bundle-name "planned";
+                         not { $r isa containment, links (container: $b, member: $c); };
+                   insert $n isa containment, links (container: $b, member: $c);"#,
+            )
+            .await
+            .expect("hold it again");
+            tx.commit().await.expect("commit the containment");
+        }
+        let state = planned_state()
+            .new_tree(&mut runner)
+            .expect("a state")
+            .current();
+        let bundle = planned_bundle(&state);
+        let ids = |indices: &[usize]| -> BTreeSet<String> {
+            indices
+                .iter()
+                .map(|i| bundle.concepts[*i].concept_id.clone())
+                .collect()
+        };
+        let before = held(&mut db).await;
+        let plan = plan_sync_of(&mut db, &bundle, TIER_ROOTS).await;
+        let synced = sync_bundle(&mut db, &bundle, &[], TIER_ROOTS).await;
+        let after = held(&mut db).await;
+        let told = format!("round {round}: {state:?}");
+
+        let (plan, synced) = match (plan, synced) {
+            (Ok(plan), Ok(synced)) => (plan, synced),
+            (Err(planned), Err(refused)) => {
+                assert_eq!(planned.to_string(), refused.to_string(), "{told}");
+                assert_eq!(before, after, "{told}");
+                let kind = match refused {
+                    DbError::TypeChangeShared { .. } => "shared retype",
+                    DbError::TypeChangeReferenced { .. } => "referenced retype",
+                    // A file whose id only the other bundle holds by now.
+                    DbError::ConceptIdCollision { .. } => "collision",
+                    other => panic!("{told}: {other:?}"),
+                };
+                *reached.entry(kind).or_default() += 1;
+                continue;
+            }
+            (plan, synced) => panic!("{told}: planned {plan:?}, synced {synced:?}"),
+        };
+
+        let changed = |what: &dyn Fn(Option<&Held>, Option<&Held>) -> bool| -> BTreeSet<String> {
+            let ids: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+            ids.into_iter()
+                .filter(|id| what(before.get(*id), after.get(*id)))
+                .cloned()
+                .collect()
+        };
+        let own = |ids: &[String]| ids.iter().cloned().collect::<BTreeSet<_>>();
+        let lists = [
+            (
+                "insert",
+                ids(&plan.insert),
+                changed(&|b, a| b.is_none() && a.is_some()),
+            ),
+            (
+                "update",
+                ids(&plan.update),
+                changed(&|b, a| {
+                    matches!((b, a), (Some(b), Some(a))
+                        if a.exact_type == b.exact_type
+                            && (a.hash != b.hash || (b.retired && !a.retired)) && !a.retired)
+                }),
+            ),
+            (
+                "retyped",
+                ids(&plan.retyped),
+                changed(
+                    &|b, a| matches!((b, a), (Some(b), Some(a)) if a.exact_type != b.exact_type),
+                ),
+            ),
+            (
+                "delete",
+                own(&plan.delete),
+                changed(&|b, a| b.is_some() && a.is_none()),
+            ),
+            (
+                "retire",
+                own(&plan.retire),
+                changed(&|b, a| matches!((b, a), (Some(b), Some(a)) if !b.retired && a.retired)),
+            ),
+            (
+                "release",
+                own(&plan.release),
+                changed(&|b, a| matches!((b, a), (Some(b), Some(a)) if b.planned && !a.planned)),
+            ),
+        ];
+        for (list, planned, done) in lists {
+            assert_eq!(planned, done, "{list}, {told}");
+            *reached.entry(list).or_default() += planned.len();
+        }
+        assert_eq!(plan.skipped, synced.concepts_skipped, "{told}");
+        if before.values().any(|h| h.retired && h.planned)
+            && after.values().any(|h| h.retired && h.planned)
+        {
+            *reached.entry("retired before").or_default() += 1;
+        }
+        *reached.entry("synced").or_default() += 1;
+    }
+    for case in [
+        "insert",
+        "update",
+        "retyped",
+        "delete",
+        "retire",
+        "release",
+        "retired before",
+        "shared retype",
+        "referenced retype",
+        "collision",
+    ] {
+        assert!(
+            reached.contains_key(case) && reached[case] > 0,
+            "never {case}: {reached:?}"
+        );
+    }
+    assert!(
+        reached["synced"] > STATES / 2,
+        "too few synced: {reached:?}"
     );
 }

@@ -49,9 +49,18 @@ pub fn required_attributes(schema: &str) -> Result<HashMap<String, BTreeSet<Stri
 
 /// Whether `schema` defines an entity type labelled `label`.
 pub fn defines_entity(schema: &str, label: &str) -> bool {
+    defines(schema, &["entity"], label)
+}
+
+/// Whether `schema` defines an entity, relation or attribute type labelled `label`.
+pub fn defines_type(schema: &str, label: &str) -> bool {
+    defines(schema, &["entity", "relation", "attribute"], label)
+}
+
+fn defines(schema: &str, kinds: &[&str], label: &str) -> bool {
     split_top_level(schema, ';').iter().any(|statement| {
         let statement = strip_define(statement.trim());
-        let Some(body) = statement.strip_prefix("entity") else {
+        let Some(body) = kinds.iter().find_map(|kind| statement.strip_prefix(kind)) else {
             return false;
         };
         body.starts_with(char::is_whitespace)

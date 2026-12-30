@@ -4,14 +4,14 @@
 use std::{
     fs::File,
     io::Read,
-    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    os::fd::{AsFd, OwnedFd},
     path::PathBuf,
 };
 
 #[cfg(unix)]
 use chrono::{DateTime, SecondsFormat, Utc};
 #[cfg(unix)]
-use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, Stat, fstat, openat, statat};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat, fstat, openat, statat};
 #[cfg(unix)]
 use rustix::io::Errno;
 use serde::Serialize;
@@ -19,6 +19,8 @@ use serde::Serialize;
 use super::config::Folder;
 #[cfg(unix)]
 use super::request::parts;
+#[cfg(unix)]
+use crate::opendir::{self, Identity, identity, listed, step};
 
 /// The longest file that is read, in bytes.
 pub(crate) const MAX_FILE_LEN: u64 = 4 * 1024 * 1024;
@@ -98,10 +100,6 @@ pub(crate) struct Tree {
     off_limits: Vec<PathBuf>,
 }
 
-/// The device and inode of a file or a directory.
-#[cfg(unix)]
-type Identity = (u64, u64);
-
 /// What is off limits as it is now: a program that saves a file often puts a new one in its
 /// place.
 #[cfg(unix)]
@@ -140,60 +138,17 @@ fn failed(errno: Errno, wanted: EntryKind) -> TreeError {
     }
 }
 
-/// Opens the directory `name` in `from`, itself and no link to one.
-#[cfg(unix)]
-fn step(
-    from: BorrowedFd<'_>,
-    name: impl rustix::path::Arg,
-    how: OFlags,
-) -> Result<OwnedFd, TreeError> {
-    // Linux ignores all flags but these beside `PATH`, and would open a link without
-    // `DIRECTORY`.
-    let flags = how | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    openat(from, name, flags, Mode::empty()).map_err(|e| failed(e, EntryKind::Folder))
-}
-
-/// Checks that `directory` lists the very `name`. A filesystem can open an entry by another name
-/// than its own: in another case, by a short name, or with a character it leaves out, by which
-/// some open a hidden file, or `..`. So no rule on the text of a name can stand in for this.
-#[cfg(unix)]
-fn listed(directory: &OwnedFd, name: &str, wanted: EntryKind) -> Result<(), TreeError> {
-    let broken = |e| failed(e, wanted);
-    for entry in Dir::read_from(directory).map_err(broken)? {
-        if entry.map_err(broken)?.file_name().to_bytes() == name.as_bytes() {
-            return Ok(());
-        }
-    }
-    Err(TreeError::NotFound)
-}
-
-/// Opens a directory only to go on from it, which takes no permission to read it.
-#[cfg(target_os = "linux")]
-const PASS: OFlags = OFlags::PATH;
-#[cfg(target_vendor = "apple")]
-const PASS: OFlags = OFlags::from_bits_retain(libc::O_SEARCH as u32);
-#[cfg(all(unix, not(any(target_os = "linux", target_vendor = "apple"))))]
-const PASS: OFlags = OFlags::RDONLY;
-
-#[cfg(unix)]
-fn identity(stat: &Stat) -> Identity {
-    // The types differ by system.
-    #[allow(clippy::unnecessary_cast)]
-    (stat.st_dev as u64, stat.st_ino as u64)
-}
-
 #[cfg(unix)]
 impl Tree {
     /// Opens `folder` by the path that was approved, following no link that was put in it since.
     pub(crate) fn open(folder: &Folder) -> Result<Tree, TreeError> {
-        let parts: Vec<&str> = folder.path.split('/').filter(|p| !p.is_empty()).collect();
-        let (last, above) = parts.split_last().ok_or(TreeError::NotPermitted)?;
-        let mut at = step(CWD, "/", PASS)?;
-        for part in above {
-            at = step(at.as_fd(), *part, PASS)?;
+        // Never the whole disk.
+        if folder.path.split('/').all(str::is_empty) {
+            return Err(TreeError::NotPermitted);
         }
         Ok(Tree {
-            root: step(at.as_fd(), *last, OFlags::RDONLY)?,
+            root: opendir::absolute(&folder.path, OFlags::RDONLY)
+                .map_err(|e| failed(e, EntryKind::Folder))?,
             off_limits: folder.off_limits.clone(),
         })
     }
@@ -213,11 +168,12 @@ impl Tree {
 
     /// Opens the directory that `parts` lead to.
     fn folder(&self, parts: &[&str], off_limits: &OffLimits) -> Result<OwnedFd, TreeError> {
-        let mut at = step(self.root.as_fd(), ".", OFlags::RDONLY)?;
+        let broken = |e| failed(e, EntryKind::Folder);
+        let mut at = step(self.root.as_fd(), ".", OFlags::RDONLY).map_err(broken)?;
         for part in parts {
-            listed(&at, part, EntryKind::Folder)?;
-            at = step(at.as_fd(), *part, OFlags::RDONLY)?;
-            off_limits.check(&fstat(&at).map_err(|e| failed(e, EntryKind::Folder))?)?;
+            listed(&at, part).map_err(broken)?;
+            at = step(at.as_fd(), *part, OFlags::RDONLY).map_err(broken)?;
+            off_limits.check(&fstat(&at).map_err(broken)?)?;
         }
         Ok(at)
     }
@@ -290,7 +246,7 @@ impl Tree {
             }
             off_limits.check(stat)
         };
-        listed(&at, name, EntryKind::File)?;
+        listed(&at, name).map_err(broken)?;
         // Looked at first, since to open a device can do something; and again once open, since
         // another can have taken its place. `NONBLOCK`: a FIFO would wait for a writer.
         is_file(&statat(&at, *name, AtFlags::SYMLINK_NOFOLLOW).map_err(broken)?)?;

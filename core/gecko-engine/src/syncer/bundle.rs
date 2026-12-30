@@ -194,6 +194,169 @@ pub fn plan_sync(concepts: &[OkfConcept], existing: &HashMap<String, Option<Stri
     plan
 }
 
+/// What a sync of a bundle does to the concepts of one database. The indices are into the
+/// manifest's concepts; the ids are sorted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlannedSync {
+    /// Concepts the database does not hold.
+    pub insert: Vec<usize>,
+    /// Concepts whose content changed and whose type did not.
+    pub update: Vec<usize>,
+    /// Concepts whose type changed, whatever their content.
+    pub retyped: Vec<usize>,
+    /// How many concepts are as the database holds them.
+    pub skipped: usize,
+    /// Dropped concepts that go.
+    pub delete: Vec<String>,
+    /// Dropped concepts that a belief edge references. One retired before is in no list.
+    pub retire: Vec<String>,
+    /// Dropped concepts that another bundle also contains.
+    pub release: Vec<String>,
+}
+
+/// What [`sync_bundle`] of `manifest` would do now, read in one snapshot; an error is the
+/// one the sync would be refused with. Neither the extensions' writes nor the check of the
+/// belief tier before the commit is part of it.
+pub async fn plan_sync_of(
+    db: &mut TypeDbRouter,
+    manifest: &OkfBundle,
+    belief_tier_roots: &[&str],
+) -> Result<PlannedSync, DbError> {
+    let planned = async {
+        check_manifest(manifest)?;
+        let tx = db.begin_read().await?;
+        let surface = belief_tier_surface(&tx, belief_tier_roots).await?;
+        plan_in(&tx, manifest, &surface).await
+    }
+    .await;
+    planned.map_err(|e| db.observe(e))
+}
+
+/// Refuses what is wrong with `manifest` whatever the database holds.
+fn check_manifest(manifest: &OkfBundle) -> Result<(), DbError> {
+    if let Some((concept_id, value)) = manifest.concepts.iter().find_map(|c| {
+        c.timeout_ms
+            .filter(|t| !(1..=MAX_TIMEOUT_MS).contains(t))
+            .map(|t| (c.concept_id.clone(), t))
+    }) {
+        return Err(DbError::InvalidTimeout { concept_id, value });
+    }
+    // The plan keys concepts by ID.
+    let ids = duplicate_concept_ids(&manifest.concepts);
+    if !ids.is_empty() {
+        return Err(DbError::DuplicateConceptId { ids });
+    }
+    Ok(())
+}
+
+/// The plan of a sync of `manifest`, by reads of `tx` alone. Everything that refuses the sync
+/// for what the database holds, or decides which concepts it writes, is here.
+async fn plan_in(
+    tx: &Transaction,
+    manifest: &OkfBundle,
+    surface: &BeliefTierSurface,
+) -> Result<PlannedSync, DbError> {
+    let name = manifest.bundle_name.as_str();
+    let stored = fetch_stored_concepts(tx).await?;
+
+    // Refuse IDs held outside this bundle.
+    let collisions = find_collisions(name, &manifest.concepts, &stored);
+    if !collisions.is_empty() {
+        return Err(DbError::ConceptIdCollision {
+            bundle: name.to_string(),
+            ids: collisions,
+        });
+    }
+
+    // Plan against the concepts this bundle contains, and split its orphans into those it
+    // owns alone and those another bundle also contains.
+    let plan = plan_sync(&manifest.concepts, &owned_hashes(name, &stored));
+    let (gc_delete, release) = split_gc(name, &plan.to_delete, &stored);
+    // A stored concept whose exact type differs from its type_hint is retyped:
+    // deleted with every relation it plays (of any extension, including one that
+    // links it to another bundle's concept) and inserted as new, whatever its hash.
+    let retypes = retyped_concepts(tx, &manifest.concepts, &plan).await?;
+    let is_retyped = |i: &usize| retypes.contains_key(&manifest.concepts[*i].concept_id);
+    let retyped: Vec<usize> = (0..manifest.concepts.len()).filter(is_retyped).collect();
+    let (retyped_updates, update): (Vec<usize>, Vec<usize>) =
+        plan.to_update.iter().copied().partition(is_retyped);
+
+    // Refuse a type_hint outside `concept`'s closure.
+    let written: Vec<&OkfConcept> = plan
+        .to_insert
+        .iter()
+        .chain(&retyped)
+        .chain(&update)
+        .map(|&i| &manifest.concepts[i])
+        .collect();
+    check_type_hints(tx, &written).await?;
+    // Refuse to retype a concept another bundle also contains: replacing it would
+    // drop that bundle's containment.
+    let with_types = |ids: BTreeSet<&str>| -> Vec<(String, String, String)> {
+        ids.into_iter()
+            .map(|id| {
+                let (from, to) = retypes[id].clone();
+                (id.to_string(), from, to)
+            })
+            .collect()
+    };
+    let shared: BTreeSet<&str> = retypes
+        .keys()
+        .map(String::as_str)
+        .filter(|id| {
+            stored
+                .get(*id)
+                .is_some_and(|s| s.bundles.iter().any(|b| b != name))
+        })
+        .collect();
+    if !shared.is_empty() {
+        return Err(DbError::TypeChangeShared {
+            ids: with_types(shared),
+        });
+    }
+    // Refuse to retype a concept a belief edge references: the edge cannot follow.
+    let retyped_ids: Vec<&str> = retypes.keys().map(String::as_str).collect();
+    let referenced = belief_edge_references(tx, &retyped_ids, surface).await?;
+    if !referenced.is_empty() {
+        return Err(DbError::TypeChangeReferenced {
+            ids: with_types(referenced.iter().map(|(id, _)| id.as_str()).collect()),
+        });
+    }
+
+    // Of the orphans this bundle owns alone, those that a belief edge references are retired
+    // (unless already retired) and the rest are deleted.
+    let referenced: HashSet<String> = belief_edge_references(tx, &strs(&gc_delete), surface)
+        .await?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let (mut retire, delete): (Vec<String>, Vec<String>) = gc_delete
+        .into_iter()
+        .partition(|id| referenced.contains(id));
+    retire.retain(|id| !stored.get(id).is_some_and(|s| s.retired));
+
+    let planned = PlannedSync {
+        insert: plan.to_insert,
+        skipped: plan.skipped - (retyped.len() - retyped_updates.len()),
+        update,
+        retyped,
+        delete,
+        retire,
+        release,
+    };
+    debug!(
+        insert = planned.insert.len(),
+        update = planned.update.len(),
+        retyped = planned.retyped.len(),
+        skip = planned.skipped,
+        delete = planned.delete.len(),
+        retire = planned.retire.len(),
+        release = planned.release.len(),
+        "Computed sync plan"
+    );
+    Ok(planned)
+}
+
 /// Syncs an OKF bundle into TypeDB within a single write transaction. The
 /// `extension_writes` run in that same transaction after the core writes, so a
 /// failing extension write rolls back the whole sync. A manifest concept ID that
@@ -265,167 +428,54 @@ async fn sync_in_one_transaction(
 ) -> Result<SyncResult, DbError> {
     // One instant stamps the bundle's `synced-at` and any retirement in this sync.
     let now = Utc::now();
-    // Refuse an out-of-range timeout before opening the transaction.
-    if let Some((concept_id, value)) = manifest.concepts.iter().find_map(|c| {
-        c.timeout_ms
-            .filter(|t| !(1..=MAX_TIMEOUT_MS).contains(t))
-            .map(|t| (c.concept_id.clone(), t))
-    }) {
-        return Err(DbError::InvalidTimeout { concept_id, value });
-    }
-    // Refuse a repeated concept ID before opening the transaction: the plan keys
-    // concepts by ID.
-    let ids = duplicate_concept_ids(&manifest.concepts);
-    if !ids.is_empty() {
-        return Err(DbError::DuplicateConceptId { ids });
-    }
+    check_manifest(manifest)?;
     let tx = db.begin_write().await?;
     let name = manifest.bundle_name.as_str();
 
-    // 0. Fingerprint the belief tier before anything is read or written.
+    // 1. Fingerprint the belief tier before anything is read or written.
     let surface = belief_tier_surface(&tx, belief_tier_roots).await?;
     let before = belief_tier_fingerprint(&tx, &surface).await?;
 
-    // 1. Read every stored concept with its hash and containing bundles.
-    let stored = fetch_stored_concepts(&tx).await?;
+    // 2. Plan. Returning drops the transaction uncommitted, so a refusal writes nothing.
+    let plan = plan_in(&tx, manifest, &surface).await?;
+    let concepts = |indices: &[usize]| -> Vec<&OkfConcept> {
+        indices.iter().map(|&i| &manifest.concepts[i]).collect()
+    };
+    let ids = |indices: &[usize]| -> Vec<&str> {
+        indices
+            .iter()
+            .map(|&i| manifest.concepts[i].concept_id.as_str())
+            .collect()
+    };
+    let new_concepts = [concepts(&plan.insert), concepts(&plan.retyped)].concat();
+    let write_concepts = [new_concepts.clone(), concepts(&plan.update)].concat();
 
-    // 2. Refuse IDs held outside this bundle. Returning drops the transaction
-    //    uncommitted, so nothing is written.
-    let collisions = find_collisions(name, &manifest.concepts, &stored);
-    if !collisions.is_empty() {
-        return Err(DbError::ConceptIdCollision {
-            bundle: name.to_string(),
-            ids: collisions,
-        });
-    }
-
-    // 3. Plan against the concepts this bundle contains, and split its orphans
-    //    into those it owns alone and those another bundle also contains.
-    let plan = plan_sync(&manifest.concepts, &owned_hashes(name, &stored));
-    let (gc_delete, gc_release) = split_gc(name, &plan.to_delete, &stored);
-    debug!(
-        insert = plan.to_insert.len(),
-        update = plan.to_update.len(),
-        skip = plan.skipped,
-        delete = gc_delete.len(),
-        release = gc_release.len(),
-        "Computed sync plan"
-    );
-    // A stored concept whose exact type differs from its type_hint is retyped:
-    // deleted with every relation it plays (of any extension, including one that
-    // links it to another bundle's concept) and inserted as new, whatever its hash.
-    let retyped = retyped_concepts(&tx, &manifest.concepts, &plan).await?;
-    let (retyped_updates, kept_updates): (Vec<usize>, Vec<usize>) = plan
-        .to_update
-        .iter()
-        .copied()
-        .partition(|i| retyped.contains_key(&manifest.concepts[*i].concept_id));
-    let insert_idx: Vec<usize> = plan
-        .to_insert
-        .iter()
-        .copied()
-        .chain(
-            manifest
-                .concepts
-                .iter()
-                .enumerate()
-                .filter_map(|(i, c)| retyped.contains_key(&c.concept_id).then_some(i)),
-        )
-        .collect();
-    let new_concepts: Vec<&OkfConcept> =
-        insert_idx.iter().map(|&i| &manifest.concepts[i]).collect();
-    let write_concepts: Vec<&OkfConcept> = insert_idx
-        .iter()
-        .chain(kept_updates.iter())
-        .map(|&i| &manifest.concepts[i])
-        .collect();
-    // Refuse a type_hint outside `concept`'s closure before anything is written.
-    check_type_hints(&tx, &write_concepts).await?;
-    // Refuse to retype a concept another bundle also contains: replacing it would
-    // drop that bundle's containment.
-    let shared_retypes: BTreeSet<&String> = retyped
-        .keys()
-        .filter(|id| {
-            stored
-                .get(*id)
-                .is_some_and(|s| s.bundles.iter().any(|b| b != name))
-        })
-        .collect();
-    if !shared_retypes.is_empty() {
-        let ids = shared_retypes
-            .into_iter()
-            .map(|id| {
-                let (from, to) = retyped[id].clone();
-                (id.clone(), from, to)
-            })
-            .collect();
-        return Err(DbError::TypeChangeShared { ids });
-    }
-    // Refuse to retype a concept a belief edge references: the edge cannot follow.
-    let retyped_ids: Vec<&str> = retyped.keys().map(String::as_str).collect();
-    let referenced_retypes: BTreeSet<String> = belief_edge_references(&tx, &retyped_ids, &surface)
-        .await?
-        .into_iter()
-        .map(|(id, _)| id)
-        .collect();
-    if !referenced_retypes.is_empty() {
-        let ids = referenced_retypes
-            .into_iter()
-            .map(|id| {
-                let (from, to) = retyped[&id].clone();
-                (id, from, to)
-            })
-            .collect();
-        return Err(DbError::TypeChangeReferenced { ids });
-    }
-
-    // 4. Ensure the bundle entity and its metadata.
+    // 3. Ensure the bundle entity and its metadata.
     upsert_bundle(&tx, manifest, now).await?;
 
-    // 5. Garbage-collect orphans: retire those this bundle owns alone that a
-    //    belief edge references (unless already retired), delete the rest it owns
-    //    alone (with every relation they play, so none dangle), and release shared ones
-    //    from this bundle.
-    let gc_ids: Vec<&str> = gc_delete.iter().map(String::as_str).collect();
-    let referenced: HashSet<String> = belief_edge_references(&tx, &gc_ids, &surface)
-        .await?
-        .into_iter()
-        .map(|(id, _)| id)
-        .collect();
-    let (referenced_ids, delete_ids): (Vec<&str>, Vec<&str>) = gc_ids
-        .iter()
-        .copied()
-        .partition(|id| referenced.contains(*id));
-    let retire_ids: Vec<&str> = referenced_ids
-        .into_iter()
-        .filter(|id| !stored.get(*id).is_some_and(|s| s.retired))
-        .collect();
-    if !retire_ids.is_empty() {
+    // 4. Garbage-collect the orphans: retire, delete (with every relation they play, so none
+    //    dangle), or release them from this bundle.
+    if !plan.retire.is_empty() {
         // Only a retirement needs the schema: it keeps the attributes each concept's
         // type requires, including those of extension subtypes.
         let required = required_attributes(&db.database_schema().await?)?;
-        retire_concepts(&tx, &retire_ids, &surface, &required, now).await?;
+        retire_concepts(&tx, &strs(&plan.retire), &surface, &required, now).await?;
     }
-    delete_concepts_gc(&tx, &delete_ids, &surface).await?;
-    // Retyped concepts go the same way, to be inserted under their new type in 6.
-    delete_concepts_gc(&tx, &retyped_ids, &surface).await?;
-    let release_ids: Vec<&str> = gc_release.iter().map(String::as_str).collect();
-    release_containment(&tx, name, &release_ids).await?;
+    delete_concepts_gc(&tx, &strs(&plan.delete), &surface).await?;
+    // Retyped concepts go the same way, to be inserted under their new type in 5.
+    delete_concepts_gc(&tx, &ids(&plan.retyped), &surface).await?;
+    release_containment(&tx, name, &strs(&plan.release)).await?;
 
-    // 6. Reconcile new, retyped and changed concepts. Retyped concepts were
+    // 5. Reconcile new, retyped and changed concepts. Retyped concepts were
     //    deleted above and are inserted as new. Changed concepts are updated IN
     //    PLACE: the entity is preserved (keeping containment, hierarchy, incoming
     //    links, and extension relations) and only file-derived content is refreshed.
-    let update_ids: Vec<&str> = kept_updates
-        .iter()
-        .map(|&i| manifest.concepts[i].concept_id.as_str())
-        .collect();
-    clear_concept_content(&tx, &update_ids).await?;
+    clear_concept_content(&tx, &ids(&plan.update)).await?;
 
     insert_concept_entities(&tx, &new_concepts).await?;
     attach_concept_content(&tx, &write_concepts).await?;
 
-    // 7. Containment of written concepts in this bundle. The not-exists guard
+    // 6. Containment of written concepts in this bundle. The not-exists guard
     //    makes this a no-op for updated concepts, whose containment was preserved.
     let write_ids: Vec<&str> = write_concepts
         .iter()
@@ -433,13 +483,13 @@ async fn sync_in_one_transaction(
         .collect();
     create_containment(&tx, name, &write_ids).await?;
 
-    // 8. Hierarchy, links, citations (idempotent via not-exists guards).
+    // 7. Hierarchy, links, citations (idempotent via not-exists guards).
     create_hierarchy(&tx, manifest).await?;
     let links_attempted = create_links(&tx, manifest).await?;
     let citations_attempted = create_citations(&tx, manifest).await?;
     let supersessions_attempted = create_supersessions(&tx, manifest).await?;
 
-    // 9. Extension writes share the transaction, so they commit or roll back with it.
+    // 8. Extension writes share the transaction, so they commit or roll back with it.
     run_writes(&tx, extension_writes)
         .await
         .map_err(|e| e.into_db_error("extension write"))?;
@@ -451,8 +501,8 @@ async fn sync_in_one_transaction(
     }
     collect_unlinked_external_resources(&tx).await?;
 
-    // 10. Refuse to commit any change to the belief tier. Returning drops the
-    //     transaction uncommitted.
+    // 9. Refuse to commit any change to the belief tier. Returning drops the
+    //    transaction uncommitted.
     let after = belief_tier_fingerprint(&tx, &surface).await?;
     let changes = before.changes_to(&after);
     if !changes.is_empty() {
@@ -462,12 +512,12 @@ async fn sync_in_one_transaction(
     tx.commit().await?;
 
     let result = SyncResult {
-        concepts_inserted: plan.to_insert.len(),
-        concepts_updated: kept_updates.len() + retyped.len(),
-        concepts_skipped: plan.skipped - (retyped.len() - retyped_updates.len()),
-        concepts_deleted: delete_ids.len(),
-        concepts_released: gc_release.len(),
-        concepts_retired: retire_ids.len(),
+        concepts_inserted: plan.insert.len(),
+        concepts_updated: plan.update.len() + plan.retyped.len(),
+        concepts_skipped: plan.skipped,
+        concepts_deleted: plan.delete.len(),
+        concepts_released: plan.release.len(),
+        concepts_retired: plan.retire.len(),
         links_attempted,
         citations_attempted,
         supersessions_attempted,
@@ -488,6 +538,10 @@ async fn sync_in_one_transaction(
 }
 
 // ── TypeQL helpers ───────────────────────────────────────────────────────────
+
+fn strs(ids: &[String]) -> Vec<&str> {
+    ids.iter().map(String::as_str).collect()
+}
 
 fn str_entry(s: &str) -> GivenRowEntry {
     GivenRowEntry::Value(Value::String(s.to_string()))
@@ -524,8 +578,8 @@ async fn run_rows(
     Ok(())
 }
 
-/// Ensures this sync's bundle entity exists (keyed on bundle-name), sets its
-/// `bundle-path` once (machine-local provenance), and replaces its `title`,
+/// Ensures this sync's bundle entity exists (keyed on bundle-name), and replaces its
+/// `bundle-path` with the place this sync read (machine-local provenance), and its `title`,
 /// `description`, `okf-version` and `okf-license` with the values the bundle declares
 /// now. It also replaces `synced-at` with `now`, so every sync leaves exactly one stamp.
 async fn upsert_bundle(
@@ -541,28 +595,14 @@ async fn upsert_bundle(
     )
     .await?;
 
-    // Set bundle-path if not already recorded (set-once provenance).
-    run_rows(
-        tx,
-        "given $name: string, $path: string; \
-         match $b isa bundle, has bundle-name $bn; $bn == $name; \
-               not { $b has bundle-path $existing; }; \
-         insert $b has bundle-path == $path;",
-        &["name", "path"],
-        vec![vec![
-            str_entry(&manifest.bundle_name),
-            str_entry(&manifest.bundle_path),
-        ]],
-    )
-    .await?;
-
     for (attr, value) in [
-        ("title", &manifest.bundle_title),
-        ("description", &manifest.bundle_description),
-        ("okf-version", &manifest.okf_version),
-        ("okf-license", &manifest.bundle_license),
+        ("bundle-path", Some(manifest.bundle_path.as_str())),
+        ("title", manifest.bundle_title.as_deref()),
+        ("description", manifest.bundle_description.as_deref()),
+        ("okf-version", manifest.okf_version.as_deref()),
+        ("okf-license", manifest.bundle_license.as_deref()),
     ] {
-        replace_bundle_attr(tx, &manifest.bundle_name, attr, value.as_deref()).await?;
+        replace_bundle_attr(tx, &manifest.bundle_name, attr, value).await?;
     }
 
     run_rows(

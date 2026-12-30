@@ -80,6 +80,17 @@ pub struct Health {
     /// The directories sync routes may read from, canonicalized; empty when every
     /// sync route is refused.
     pub allowed_roots: Vec<String>,
+    /// The directories, each inside an allowed one, in which a playbook's file may be written,
+    /// canonicalized; empty when every such route is refused.
+    pub editable_roots: Vec<String>,
+}
+
+/// Each of `roots` as text.
+fn shown(roots: &[std::path::PathBuf]) -> Vec<String> {
+    roots
+        .iter()
+        .map(|root| root.to_string_lossy().into_owned())
+        .collect()
 }
 
 /// Adds the system and database routes to `r`.
@@ -166,12 +177,8 @@ async fn health(State(state): State<AppState>) -> ApiResult<Health> {
         embedder: cfg.semantic_index.embedder.clone(),
         actor: cfg.identity.actor.to_string(),
         allow_query: state.cfg.allow_query,
-        allowed_roots: state
-            .roots
-            .roots()
-            .iter()
-            .map(|root| root.to_string_lossy().into_owned())
-            .collect(),
+        allowed_roots: shown(state.roots.roots()),
+        editable_roots: shown(state.editable.roots()),
     }))
 }
 

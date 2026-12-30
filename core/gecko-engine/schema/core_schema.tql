@@ -67,7 +67,8 @@ define
 
   # ── Concrete operational types ──────────────────────────────
   # Several bundles may share a database; each is keyed on its declared name
-  # (from bundle.json). bundle-path is machine-local provenance, not identity.
+  # (from bundle.json). bundle-path is machine-local provenance, not identity:
+  # each sync replaces it with the place it read.
   entity bundle @doc("An OKF documentation bundle synced into this database, keyed by its declared name and containing its concepts; several bundles may share a database, and bundle-path is machine-local provenance, not identity."),
     owns bundle-name @key,
     owns bundle-path @card(0..1),

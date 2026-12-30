@@ -89,8 +89,13 @@ impl Server {
     /// Starts the server on an ephemeral port with the test token and waits for its
     /// listening line.
     fn start(setup: &Setup) -> Server {
+        Server::start_with(setup, &[])
+    }
+
+    /// [`Server::start`], with `flags` too.
+    fn start_with(setup: &Setup, flags: &[&str]) -> Server {
         let mut child = setup
-            .command(&["--port", "0"], Some(TOKEN))
+            .command(&[&["--port", "0"], flags].concat(), Some(TOKEN))
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -356,6 +361,42 @@ fn an_unusable_root_fails_startup_naming_its_source() {
         out.stderr.contains("server.allowed_roots"),
         "{}",
         out.stderr
+    );
+}
+
+/// catches: a server that writes where it may not read; reading allowed taken for writing allowed.
+#[test]
+fn an_editable_root_is_inside_an_allowed_one_and_not_implied_by_it() {
+    let root = tempfile::tempdir().unwrap();
+    let (kb, other) = (root.path().join("kb"), root.path().join("other"));
+    std::fs::create_dir(&kb).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let setup = Setup::new(
+        false,
+        &format!("[server]\nallowed_roots = [{kb:?}]\neditable_roots = [{other:?}]\n"),
+    );
+    let out = run_bounded(setup.command(&["--port", "0"], Some(TOKEN)));
+    assert!(!out.status.success(), "{}", out.stderr);
+    assert!(
+        out.stderr.contains("server.editable_roots"),
+        "{}",
+        out.stderr
+    );
+
+    let shown = |extra: &str, flags: &[&str]| {
+        let setup = Setup::new(false, extra);
+        let server = Server::start_with(&setup, flags);
+        let (status, body) = get(&server, "/api/v1/health");
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str::<Value>(&body).unwrap()["editable_roots"].clone()
+    };
+    let allowed = format!("[server]\nallowed_roots = [{kb:?}]\n");
+    assert_eq!(shown(&allowed, &[]), json!([]));
+    // A root that a flag allows counts.
+    let editable = format!("[server]\neditable_roots = [{kb:?}]\n");
+    assert_eq!(
+        shown(&editable, &["--allow-root", kb.to_str().unwrap()]),
+        json!([kb.canonicalize().unwrap()])
     );
 }
 

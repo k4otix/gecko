@@ -1305,7 +1305,7 @@
             "type": "string"
           },
           "path": {
-            "description": "The path the bundle was synced from: machine-local provenance.",
+            "description": "The path of its last sync: machine-local provenance, which a sync from another copy moves.",
             "type": "string"
           },
           "retired_concepts": {
@@ -1376,7 +1376,7 @@
             "type": "string"
           },
           "path": {
-            "description": "The path the bundle was synced from, when one was recorded.",
+            "description": "The path of its last sync, when one was recorded.",
             "type": "string"
           }
         },
@@ -2433,6 +2433,68 @@
           "parents",
           "children",
           "children_truncated"
+        ],
+        "type": "object"
+      },
+      "ConceptFile": {
+        "description": "The file of one concept as it is on disk.",
+        "properties": {
+          "bundle": {
+            "type": "string"
+          },
+          "bundle_path": {
+            "description": "The bundle's directory.",
+            "type": "string"
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "path": {
+            "description": "The file's own path.",
+            "type": "string"
+          },
+          "revision": {
+            "description": "Stands for those bytes. A save repeats it.",
+            "type": "string"
+          },
+          "text": {
+            "description": "The file's bytes and nothing else: a byte order mark and the line ends are as they are.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "bundle",
+          "bundle_path",
+          "concept_id",
+          "path",
+          "text",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "ConceptFileBody": {
+        "additionalProperties": false,
+        "description": "What a playbook's file is to hold.",
+        "properties": {
+          "bundle": {
+            "description": "The bundle the file is in.",
+            "type": "string"
+          },
+          "revision": {
+            "description": "The `revision` the file was read with. Absent for a new file, which must not be there.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "description": "The whole text of the file, byte for byte; at most 512 KiB.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "bundle",
+          "text"
         ],
         "type": "object"
       },
@@ -3588,6 +3650,59 @@
         ],
         "type": "object"
       },
+      "EditableBundle": {
+        "description": "One bundle of a database, and whether its files can be edited.",
+        "properties": {
+          "folders": {
+            "description": "The folders a new file can go in, sorted, the bundle's own as the empty name. Present when\nits files can be edited.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "folders_truncated": {
+            "default": false,
+            "description": "Whether the bundle has more folders than are listed.",
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "description": "The bundle's directory. Present when its files can be edited.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why its files cannot be edited. Present when they cannot.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "folders_truncated"
+        ],
+        "type": "object"
+      },
+      "EditableBundlesOutcome": {
+        "description": "The bundles of a database, for a person who wants to edit one.",
+        "properties": {
+          "bundles": {
+            "description": "By name.",
+            "items": {
+              "$ref": "#/components/schemas/EditableBundle"
+            },
+            "type": "array"
+          },
+          "database": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "database",
+          "bundles"
+        ],
+        "type": "object"
+      },
       "EndBody": {
         "additionalProperties": false,
         "description": "The ending of the belief named by `?id=`.",
@@ -3938,6 +4053,7 @@
           "ENTRENCHMENT_VIOLATION",
           "LEDGER_CONTENDED",
           "PERMISSION_STALE",
+          "FILE_CHANGED",
           "TYPE_CHANGE_REFERENCED",
           "TYPE_CHANGE_SHARED",
           "INVALID_TIMEOUT",
@@ -4063,6 +4179,38 @@
             "type": "string"
           }
         ]
+      },
+      "FilePreview": {
+        "description": "What saving a text and syncing its bundle would do. Nothing is written for it.",
+        "properties": {
+          "file_synced": {
+            "description": "Whether the file, as it is on disk now, is what the database holds; absent when another\nfile of the bundle cannot be read, so that nothing can tell.",
+            "type": "boolean"
+          },
+          "forecast": {
+            "$ref": "#/components/schemas/SyncForecast"
+          },
+          "permissions": {
+            "description": "One for each scope the text declares, by scope.",
+            "items": {
+              "$ref": "#/components/schemas/PermissionForecast"
+            },
+            "type": "array"
+          },
+          "warnings": {
+            "description": "What the sync would warn about, this file's first; at most 100.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "permissions",
+          "warnings",
+          "forecast"
+        ],
+        "type": "object"
       },
       "Finding": {
         "description": "A finding holding at the point: what a search for one procedure found, in the scope it\nstates.",
@@ -4624,6 +4772,13 @@
             "description": "Whether this build includes the cyber extension.",
             "type": "boolean"
           },
+          "editable_roots": {
+            "description": "The directories, each inside an allowed one, in which a playbook's file may be written,\ncanonicalized; empty when every such route is refused.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "embedder": {
             "description": "The configured embedder: `stub` or `candle`.",
             "type": "string"
@@ -4652,7 +4807,8 @@
           "embedder",
           "actor",
           "allow_query",
-          "allowed_roots"
+          "allowed_roots",
+          "editable_roots"
         ],
         "type": "object"
       },
@@ -6772,6 +6928,26 @@
           },
           "scope": {
             "description": "The scope to change, one that the playbook declares, as in `mem:assert`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope",
+          "allowed"
+        ],
+        "type": "object"
+      },
+      "PermissionForecast": {
+        "description": "One scope that the text declares, and whether a run may use it once the text is synced.",
+        "properties": {
+          "allowed": {
+            "type": "boolean"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/PermissionReason",
+            "description": "Why a connection or a folder is not allowed."
+          },
+          "scope": {
             "type": "string"
           }
         },
@@ -10270,6 +10446,29 @@
           }
         ]
       },
+      "SavedFile": {
+        "description": "A file that was written.",
+        "properties": {
+          "bundle_path": {
+            "description": "The bundle's directory: what a sync of what was saved takes.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The file's own path.",
+            "type": "string"
+          },
+          "revision": {
+            "description": "The revision of what was written.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "bundle_path",
+          "path",
+          "revision"
+        ],
+        "type": "object"
+      },
       "ScheduledEnding": {
         "description": "The ending of a belief that still holds: it takes effect later than the point read.",
         "properties": {
@@ -10971,6 +11170,91 @@
         ],
         "type": "object"
       },
+      "SyncForecast": {
+        "description": "What syncing the bundle would do, if nothing else changed first.",
+        "oneOf": [
+          {
+            "description": "It would go through. The lists hold the other concepts it changes, each by id and with at\nmost 100.",
+            "properties": {
+              "added": {
+                "items": {
+                  "$ref": "#/components/schemas/SyncedConcept"
+                },
+                "type": "array"
+              },
+              "more": {
+                "description": "How many the lists leave out.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "removed": {
+                "description": "Those that are deleted, retired by this sync, or left to another bundle.",
+                "items": {
+                  "$ref": "#/components/schemas/SyncedConcept"
+                },
+                "type": "array"
+              },
+              "state": {
+                "const": "known",
+                "type": "string"
+              },
+              "updated": {
+                "items": {
+                  "$ref": "#/components/schemas/SyncedConcept"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "state",
+              "added",
+              "updated",
+              "removed",
+              "more"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "It would be refused.",
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "state": {
+                "const": "refused",
+                "type": "string"
+              },
+              "this_file": {
+                "description": "Whether it is this file that it would be refused for: `false` when it names others\nalone, absent when it names none.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "state",
+              "message"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Nothing can tell before a sync has added to the database's schema.",
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "state": {
+                "const": "unknown",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "message"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "SyncOkfOutcome": {
         "description": "The result of syncing an OKF bundle.",
         "properties": {
@@ -11138,6 +11422,23 @@
           "typed_relations",
           "analytic_requirements",
           "result"
+        ],
+        "type": "object"
+      },
+      "SyncedConcept": {
+        "description": "Another concept that the sync would change.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "playbook": {
+            "description": "Whether it has a program: a new scope in one that is added or updated starts on.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "playbook"
         ],
         "type": "object"
       },
@@ -13118,6 +13419,127 @@
         ]
       }
     },
+    "/api/v1/db/{db}/bundles/editable": {
+      "get": {
+        "operationId": "listEditableBundles",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EditableBundlesOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Every bundle of the database, with its folders or why its files cannot be edited",
+        "tags": [
+          "editor"
+        ]
+      }
+    },
     "/api/v1/db/{db}/check": {
       "post": {
         "operationId": "runCheck",
@@ -13395,6 +13817,423 @@
         "summary": "One concept in full, retired or not, with the linked beliefs the actor can see",
         "tags": [
           "knowledge"
+        ]
+      }
+    },
+    "/api/v1/db/{db}/concept/file": {
+      "get": {
+        "operationId": "readConceptFile",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The bundle the file is in.",
+            "in": "query",
+            "name": "bundle",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The concept's id: the file's path in the bundle, without `.md`.",
+            "in": "query",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConceptFile"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL, IO_ERROR, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "The file of one concept as it is on disk now",
+        "tags": [
+          "editor"
+        ]
+      },
+      "post": {
+        "operationId": "saveConceptFile",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The record's identifier.",
+            "in": "query",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConceptFileBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SavedFile"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT, INVALID_JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FILE_CHANGED, SCHEMA_MISSING"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, IO_ERROR, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Write a playbook's file, whole or not at all, without syncing it",
+        "tags": [
+          "editor"
+        ]
+      }
+    },
+    "/api/v1/db/{db}/concept/file/preview": {
+      "post": {
+        "operationId": "previewConceptFile",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The record's identifier.",
+            "in": "query",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConceptFileBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FilePreview"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT, INVALID_JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FILE_CHANGED, SCHEMA_MISSING"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, IO_ERROR, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "What saving a playbook's text and syncing its bundle would do, writing nothing",
+        "tags": [
+          "editor"
         ]
       }
     },

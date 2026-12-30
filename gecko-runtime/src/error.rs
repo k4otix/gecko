@@ -37,6 +37,7 @@ pub enum ErrorCode {
     EntrenchmentViolation,
     LedgerContended,
     PermissionStale,
+    FileChanged,
     TypeChangeReferenced,
     TypeChangeShared,
     InvalidTimeout,
@@ -72,6 +73,7 @@ impl ErrorCode {
             | ErrorCode::EntrenchmentViolation
             | ErrorCode::LedgerContended
             | ErrorCode::PermissionStale
+            | ErrorCode::FileChanged
             | ErrorCode::TypeChangeReferenced
             | ErrorCode::TypeChangeShared
             | ErrorCode::SchemaMissing => 409,
@@ -303,6 +305,11 @@ pub enum RuntimeError {
     /// changed after they were shown it. Nothing was approved.
     #[error("{message}")]
     PermissionStale { message: String },
+
+    /// A file is not the one its writer read, or one is there that they did not expect; nothing
+    /// was written.
+    #[error("{message}")]
+    FileChanged { message: String },
 
     /// A read or write against the graph failed.
     #[error("{message}")]
@@ -595,6 +602,9 @@ impl RuntimeError {
             E::PermissionStale { message } => E::PermissionStale {
                 message: wrap(message),
             },
+            E::FileChanged { message } => E::FileChanged {
+                message: wrap(message),
+            },
             E::ReservedDatabase {
                 database,
                 context,
@@ -871,6 +881,7 @@ impl RuntimeError {
             }
             RuntimeError::LedgerContended { .. } => (ErrorCode::LedgerContended, None, None),
             RuntimeError::PermissionStale { .. } => (ErrorCode::PermissionStale, None, None),
+            RuntimeError::FileChanged { .. } => (ErrorCode::FileChanged, None, None),
             RuntimeError::Storage { .. } => (ErrorCode::StorageError, None, None),
             RuntimeError::Io { .. } => (ErrorCode::IoError, None, None),
             RuntimeError::Internal { .. } => (ErrorCode::Internal, None, None),
@@ -1321,6 +1332,7 @@ mod tests {
             (EntrenchmentViolation, 409),
             (LedgerContended, 409),
             (PermissionStale, 409),
+            (FileChanged, 409),
             (TypeChangeReferenced, 409),
             (TypeChangeShared, 409),
             (SchemaMissing, 409),

@@ -8,7 +8,7 @@ use crate::error::RuntimeError;
 use crate::ops::query::{document_json, drain_limited};
 
 /// The bundles synced into the database.
-const STATUS_QUERY: &str =
+pub(crate) const STATUS_QUERY: &str =
     r#"match $b isa bundle, has bundle-name $name; fetch {"name": $name, "path": $b.bundle-path};"#;
 
 /// One synced bundle.
@@ -16,7 +16,7 @@ const STATUS_QUERY: &str =
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BundleStatus {
     pub name: String,
-    /// The path the bundle was synced from, when one was recorded.
+    /// The path of its last sync, when one was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
 }
@@ -30,7 +30,7 @@ pub struct StatusOutcome {
 }
 
 /// A bundle document of the status query as a [`BundleStatus`].
-fn bundle_status(doc: Json) -> Result<BundleStatus, RuntimeError> {
+pub(crate) fn bundle_status(doc: Json) -> Result<BundleStatus, RuntimeError> {
     let malformed = || RuntimeError::Internal {
         message: format!("unexpected bundle document: {doc}"),
         source: None,
