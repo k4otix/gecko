@@ -2,6 +2,9 @@
 //! names that delete themselves, and one-line memory operations.
 #![allow(dead_code)]
 
+#[cfg(feature = "cyber")]
+pub mod cyber;
+
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
