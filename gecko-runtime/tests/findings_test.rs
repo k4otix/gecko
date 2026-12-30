@@ -874,6 +874,60 @@ async fn a_sighting_becomes_clean_only_with_a_hunt() {
     }
 }
 
+/// catches: a hunt that nobody accepted bearing out a finding, new or revised; a retired one
+/// added by a revision; and a finding that cannot be corrected once its hunt is a draft again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_hunt_makes_no_new_finding() {
+    use FindingOutcome::{Inconclusive, NotObserved, Observed};
+    let (db, _cleanup) = seeded("gecko_findings_draft_hunt", &walkthrough::bundle()).await;
+    let draft = hunt("[p]").replace("title: A search", "title: A search\nstatus: Draft");
+    assert!(draft.contains("status: Draft"));
+    let files = |h: &str| {
+        [
+            ("h.md", h.to_string()),
+            ("p.md", on("[T1053.005]")),
+            ("gone.md", hunt("[p]")),
+        ]
+    };
+    sync(&db, &files(&draft)).await.expect("sync");
+    let session = common::agent(&db, "hunter");
+    let of = |outcome| finding("p", outcome, &[SECURITY]);
+    // A finding refers to `gone`, so a sync without its file retires it.
+    let mut of_gone = of(Observed);
+    of_gone.hunt_id = Some("gone".into());
+    recorded(&session, of_gone).await;
+    sync(&db, &files(&draft)[..2])
+        .await
+        .expect("sync without `gone`");
+    let mut alone = of(Observed);
+    alone.hunt_id = None;
+    let alone = recorded(&session, alone).await.belief_id;
+
+    let before = beliefs(&db).await;
+    let mut refused = Vec::new();
+    for outcome in [Observed, NotObserved, Inconclusive] {
+        refused.push((refusal(&session, of(outcome)).await, "is a draft"));
+        for (hunt, why) in [("h", "is a draft"), ("gone", "is retired")] {
+            let given = revising(&alone, Some(hunt), of(outcome));
+            refused.push((revision_refusal(&session, given).await, why));
+        }
+    }
+    for (envelope, why) in refused {
+        assert_eq!(envelope.code, ErrorCode::InvalidInput, "{envelope:?}");
+        assert_eq!(envelope.field.as_deref(), Some("hunt_id"), "{envelope:?}");
+        assert!(envelope.message.contains(why), "{envelope:?}");
+    }
+    assert_eq!(beliefs(&db).await, before);
+
+    sync(&db, &files(&hunt("[p]"))[..2]).await.expect("accept");
+    let clean = recorded(&session, of(NotObserved)).await.belief_id;
+    sync(&db, &files(&draft)[..2]).await.expect("a draft again");
+    let corrected = revising(&clean, None, of(Inconclusive));
+    let corrected = session.revise_finding(corrected).await;
+    let id = corrected.expect("a revision").reply.belief_id;
+    assert_eq!(hunts_of(&db, &id).await, json!([{ "id": "h" }]));
+}
+
 /// catches: a hidden finding given away by the words of a refusal, and an agent that takes
 /// back what a person found.
 #[tokio::test(flavor = "multi_thread")]
