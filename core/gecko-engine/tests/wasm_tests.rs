@@ -1157,6 +1157,48 @@ async fn http_functions_send_what_they_are_given() {
     }
 }
 
+/// catches: a `read` that lists; a path left out or converted on the way; a mistake that
+/// reaches the host.
+#[tokio::test]
+async fn files_functions_send_what_they_are_given() {
+    for (code, want) in [
+        (r#"files.list("f")"#, json!({ "op": "list" })),
+        (
+            r#"files.list("f", "a/b")"#,
+            json!({ "op": "list", "path": "a/b" }),
+        ),
+        (
+            r#"files.read("f", "a/x")"#,
+            json!({ "op": "read", "path": "a/x" }),
+        ),
+    ] {
+        let (cb, calls) = recording(|_| Ok(json!({ "it": "is" })));
+        let (ok, out, err) = run(code, &["files:f"], cb).await;
+        assert!(ok, "{code}: {err}");
+        assert_eq!(out, json!({ "it": "is" }), "{code}");
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "{code}");
+        assert_eq!((calls[0].0.as_str(), calls[0].1.as_str()), ("files", "f"));
+        assert_eq!(calls[0].2, want, "{code}");
+    }
+    for (code, needle) in [
+        ("files.list()", "folder"),
+        ("files.read(1, \"x\")", "folder"),
+        (r#"files.read("f")"#, "path"),
+        (r#"files.read("f", ["a", "x"])"#, "path"),
+        (r#"files.list("f", 1)"#, "path"),
+    ] {
+        let (cb, count) = counting(Ok(json!({})));
+        let (ok, _, err) = run(code, &["files:f"], cb).await;
+        assert!(!ok, "{code}");
+        assert!(
+            err.contains("TypeError") && err.contains(needle),
+            "{code}: {err}"
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 0, "{code}: no host call");
+    }
+}
+
 /// catches: a mistake in a request that is sent without what it says.
 #[tokio::test]
 async fn http_functions_refuse_what_they_do_not_know() {
