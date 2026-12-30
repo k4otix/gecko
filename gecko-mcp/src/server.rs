@@ -62,21 +62,24 @@ pub const WRITE_TOOLS: [&str; 7] = [
 ];
 
 /// The cyber detection reads offered when the config enables cyber.
-pub const CYBER_READ_TOOLS: [&str; 5] = [
+pub const CYBER_READ_TOOLS: [&str; 6] = [
     "cyber_coverage_gaps",
     "cyber_blinded",
     "cyber_recommend_sources",
     "cyber_precision",
     "cyber_procedures",
+    "cyber_findings",
 ];
 
 /// The cyber detection writes offered when the config enables cyber and
 /// `[mcp] allow_writes` is set.
-pub const CYBER_WRITE_TOOLS: [&str; 4] = [
+pub const CYBER_WRITE_TOOLS: [&str; 6] = [
     "cyber_claim",
     "cyber_disposition",
     "cyber_promote_claim",
     "cyber_revise_disposition",
+    "cyber_record_finding",
+    "cyber_revise_finding",
 ];
 
 /// The tools a server lists under `policy`, with the cyber tools when `cyber`: the
@@ -873,7 +876,9 @@ impl GeckoMcp {
                  `cyber_procedures` lists the procedures the team has written down, each one \
                  observable way to perform a technique, with the claims on it; with `technique` \
                  also `unspecified_claims`, the claims that name no procedure. The list is never \
-                 every way there is.",
+                 every way there is. `cyber_findings` lists what searches for a procedure, \
+                 technique or hunt found, each with its scope; a clean finding covers only its \
+                 stated scope.",
             );
         }
         if self.offered.contains(&CYBER_WRITE_TOOLS[0]) {
@@ -884,7 +889,9 @@ impl GeckoMcp {
                  session's run, and a claim or verdict citing evidence this session recalled \
                  is linked to that recall. `cyber_promote_claim` and \
                  `cyber_revise_disposition` replace a claim or verdict in one write, keeping \
-                 its lineage, and `end` with a `successor` refuses them.",
+                 its lineage, and `end` with a `successor` refuses them. `cyber_record_finding` \
+                 records what a search for a procedure found, in a stated scope, and \
+                 `cyber_revise_finding` replaces such a finding in one write.",
             );
         }
         if !self.policy.sync_roots().is_empty() {

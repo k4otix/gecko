@@ -1,9 +1,10 @@
-//! The cyber detection tools: five reads and four writes over the cyber-gecko
+//! The cyber detection tools: six reads and six writes over the cyber-gecko
 //! detect operations, listed when the config enables cyber.
 
 use gecko_runtime::{
-    Audience, ClaimOpts, DetectionVerdict, DispositionOpts, MAX_WINDOW_SECONDS, PrecisionOpts,
-    PrecisionWindow, ProceduresOpts, PromoteClaimOpts, ReviseDispositionOpts, RuntimeError,
+    Audience, ClaimOpts, DetectionVerdict, DispositionOpts, FindingFields, FindingOutcome,
+    FindingsOpts, MAX_WINDOW_SECONDS, PrecisionOpts, PrecisionWindow, ProceduresOpts,
+    PromoteClaimOpts, RecordFindingOpts, ReviseDispositionOpts, ReviseFindingOpts, RuntimeError,
 };
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::handler::server::wrapper::Parameters;
@@ -23,6 +24,9 @@ const BLINDED_LISTS: [&str; 2] = ["blinded_detections", "stale_sensor_components
 const RECOMMENDATION_LISTS: [&str; 2] = ["steps", "unfixable"];
 /// The lists `cyber_procedures` cuts to the result limit, main list first.
 const PROCEDURE_LISTS: [&str; 2] = ["procedures", "unspecified_claims"];
+/// The lists `cyber_findings` cuts to the result limit, main list first. A null
+/// `without_findings` is skipped by the cut.
+const FINDING_LISTS: [&str; 2] = ["findings", "without_findings"];
 
 /// The arguments of the cyber reports that take none.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -150,6 +154,126 @@ pub(crate) struct CyberProceduresInput {
     pub(crate) known_at: Option<String>,
 }
 
+/// The arguments of `cyber_findings`, with exactly one of `procedure`, `technique` and `hunt`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CyberFindingsInput {
+    /// A procedure's concept id, from `cyber_procedures`.
+    #[serde(default)]
+    pub(crate) procedure: Option<String>,
+    /// An ATT&CK id, live or retired: the findings made on it, whatever its procedures list
+    /// at present.
+    #[serde(default)]
+    pub(crate) technique: Option<String>,
+    /// A hunt's concept id: the findings that the hunt made.
+    #[serde(default)]
+    pub(crate) hunt: Option<String>,
+    /// RFC 3339: reads the findings holding at this world time.
+    #[serde(default)]
+    pub(crate) as_of: Option<String>,
+    /// RFC 3339: reads them as recorded at this time; alone, also the world time.
+    #[serde(default)]
+    pub(crate) known_at: Option<String>,
+}
+
+/// The arguments of `cyber_record_finding`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CyberRecordFindingInput {
+    /// The procedure searched for, a concept id from `cyber_procedures`.
+    pub(crate) procedure_id: String,
+    /// The hunt that made the search, a concept id that lists the procedure; required
+    /// unless the outcome is observed.
+    #[serde(default)]
+    pub(crate) hunt_id: Option<String>,
+    /// One of the platforms the procedure lists.
+    pub(crate) platform: String,
+    /// What the search found.
+    #[schemars(extend("enum" = ["observed", "not-observed", "inconclusive"]))]
+    pub(crate) outcome: String,
+    /// The start of the period searched: `YYYY-MM-DD`, or an RFC 3339 time.
+    pub(crate) from: String,
+    /// The end of the period searched, in the same forms; a date means the end of that day.
+    pub(crate) to: String,
+    /// Which part of the estate was searched, in words.
+    pub(crate) location: String,
+    /// What was searched, at least one log source.
+    pub(crate) log_sources: Vec<String>,
+    /// What was left out, in words; required for a not-observed finding.
+    #[serde(default)]
+    pub(crate) not_examined: Option<String>,
+    /// Why nothing can be said; required for an inconclusive finding, and for it alone.
+    #[serde(default)]
+    pub(crate) inconclusive_because: Option<String>,
+    /// How sure, in [0, 1]; below 1 unless the evidence cites a successful call.
+    pub(crate) confidence: f64,
+    /// Memory ids the finding is derived from, each named once.
+    #[serde(default)]
+    pub(crate) evidence: Option<Vec<String>>,
+    /// Who may see it: `private` (the default) or `team`.
+    #[serde(default)]
+    #[schemars(extend("enum" = ["private", "team", null]))]
+    pub(crate) visibility: Option<String>,
+}
+
+/// The arguments of `cyber_revise_finding`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CyberReviseFindingInput {
+    /// The current finding to replace.
+    pub(crate) belief_id: String,
+    /// Adds a hunt, by its concept id, to a finding without one; another than the finding's
+    /// own is refused.
+    #[serde(default)]
+    pub(crate) hunt_id: Option<String>,
+    /// One of the platforms the procedure lists.
+    pub(crate) platform: String,
+    /// What the search found.
+    #[schemars(extend("enum" = ["observed", "not-observed", "inconclusive"]))]
+    pub(crate) outcome: String,
+    /// The start of the period searched: `YYYY-MM-DD`, or an RFC 3339 time.
+    pub(crate) from: String,
+    /// The end of the period searched, in the same forms; a date means the end of that day.
+    pub(crate) to: String,
+    /// Which part of the estate was searched, in words.
+    pub(crate) location: String,
+    /// What was searched, at least one log source.
+    pub(crate) log_sources: Vec<String>,
+    /// What was left out, in words; required for a not-observed finding.
+    #[serde(default)]
+    pub(crate) not_examined: Option<String>,
+    /// Why nothing can be said; required for an inconclusive finding, and for it alone.
+    #[serde(default)]
+    pub(crate) inconclusive_because: Option<String>,
+    /// How sure, in [0, 1]; below 1 unless the evidence cites a successful call.
+    pub(crate) confidence: f64,
+    /// Memory ids the revised finding is derived from, each named once.
+    #[serde(default)]
+    pub(crate) evidence: Option<Vec<String>>,
+    /// Who may see it: `private` or `team`; the replaced finding's visibility when
+    /// absent.
+    #[serde(default)]
+    #[schemars(extend("enum" = ["private", "team", null]))]
+    pub(crate) visibility: Option<String>,
+    /// Why the finding is revised; required and not blank.
+    pub(crate) reason: String,
+}
+
+/// The outcome an agent names, refused by name when unknown.
+fn finding_outcome(raw: String) -> Result<FindingOutcome, RuntimeError> {
+    FindingOutcome::from_str(&raw).ok_or_else(|| {
+        let names: Vec<&str> = FindingOutcome::ALL.iter().map(|o| o.as_str()).collect();
+        RuntimeError::InvalidInput {
+            field: "outcome".to_string(),
+            message: format!(
+                "outcome must be one of {}, got {}",
+                names.join(", "),
+                gecko_runtime::shown(&serde_json::Value::String(raw))
+            ),
+        }
+    })
+}
+
 /// The verdict an agent names, refused by name when unknown.
 fn verdict(raw: String) -> Result<DetectionVerdict, RuntimeError> {
     DetectionVerdict::from_str(&raw).ok_or_else(|| RuntimeError::InvalidInput {
@@ -271,7 +395,7 @@ impl GeckoMcp {
 
     /// Lists the procedures the team has written down: each is one observable way to
     /// perform an ATT&CK technique, with the platforms it runs on and the log sources
-    /// that can show it, with the detection claims on it that you may see. With
+    /// that can show it, with the detection claims on it and its latest findings that you may see. With
     /// `technique`, only that technique's, with `unspecified_claims`, the claims that name
     /// no procedure, and `other_ways` is `unknown`: the list is never every way to perform it.
     #[tool(
@@ -299,6 +423,41 @@ impl GeckoMcp {
         };
         Ok(match self.db.cyber_procedures(opts).await {
             Ok(outcome) => report(&outcome, &PROCEDURE_LISTS),
+            Err(e) => err_result(&e, vec![]),
+        })
+    }
+
+    /// Lists what searches found, for exactly one of `procedure`, `technique` or `hunt`,
+    /// each finding with its scope and `age_days`. By `technique` or `hunt`, also
+    /// `without_findings`, the procedures that lack one. A clean finding speaks for its
+    /// stated scope only, never for a whole technique, and is not detection coverage.
+    #[tool(
+        input_schema = schema_for_type::<CyberFindingsInput>(),
+        annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
+    )]
+    async fn cyber_findings(
+        &self,
+        Parameters(args): Parameters<JsonObject>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let input = match parse_input::<CyberFindingsInput>(args) {
+            Ok(input) => input,
+            Err(e) => return Ok(err_result(&e, vec![])),
+        };
+        let parsed = super::rfc3339("as_of", input.as_of)
+            .and_then(|as_of| Ok((as_of, super::rfc3339("known_at", input.known_at)?)));
+        let (as_of, known_at) = match parsed {
+            Ok(parsed) => parsed,
+            Err(e) => return Ok(err_result(&e, vec![])),
+        };
+        let opts = FindingsOpts {
+            procedure: input.procedure,
+            technique: input.technique,
+            hunt: input.hunt,
+            as_of,
+            known_at,
+        };
+        Ok(match self.db.cyber_findings(opts).await {
+            Ok(outcome) => report(&outcome, &FINDING_LISTS),
             Err(e) => err_result(&e, vec![]),
         })
     }
@@ -441,6 +600,105 @@ impl GeckoMcp {
         };
         Ok(match self.session.revise_disposition(opts).await {
             Ok(outcome) => ok_result(&outcome),
+            Err(e) => err_result(&e, vec![]),
+        })
+    }
+
+    /// Records what a search for one procedure found, on one platform, in a stated
+    /// scope; GECKO writes the text from the fields and adds each gap they show. A
+    /// finding that is not-observed or inconclusive needs a hunt that lists the
+    /// procedure, and that hunt must be synced first. not-observed is refused when the
+    /// searched log sources could not have shown the procedure, or when the sensor file
+    /// says that nothing collects them; record it as inconclusive then. Say why in
+    /// `inconclusive_because`, not in `reason`.
+    #[tool(
+        input_schema = schema_for_type::<CyberRecordFindingInput>(),
+        annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = false)
+    )]
+    async fn cyber_record_finding(
+        &self,
+        Parameters(args): Parameters<JsonObject>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let input = match parse_input::<CyberRecordFindingInput>(args) {
+            Ok(input) => input,
+            Err(e) => return Ok(err_result(&e, vec![])),
+        };
+        let parsed = finding_outcome(input.outcome)
+            .and_then(|outcome| Ok((outcome, visibility(input.visibility)?)));
+        let (outcome, visibility) = match parsed {
+            Ok(parsed) => parsed,
+            Err(e) => return Ok(err_result(&e, vec![])),
+        };
+        let opts = RecordFindingOpts {
+            procedure_id: input.procedure_id,
+            hunt_id: input.hunt_id,
+            fields: FindingFields {
+                platform: input.platform,
+                outcome,
+                from: input.from,
+                to: input.to,
+                location: input.location,
+                log_sources: input.log_sources,
+                not_examined: input.not_examined,
+                inconclusive_because: input.inconclusive_because,
+            },
+            method: None,
+            confidence: input.confidence,
+            evidence: input.evidence.unwrap_or_default(),
+            visibility,
+            source: super::tool("cyber_record_finding"),
+        };
+        Ok(match self.session.record_finding(opts).await {
+            Ok(outcome) => written_result(&outcome),
+            Err(e) => err_result(&e, vec![]),
+        })
+    }
+
+    /// Replaces a finding about the same search in one write, with every field given
+    /// again; it keeps the procedure, the hunt and the assumptions you can see. A search
+    /// made again is a finding of its own. `reason` says why the finding is revised,
+    /// `inconclusive_because` why nothing can be said. `end` with a successor refuses a
+    /// finding.
+    #[tool(
+        input_schema = schema_for_type::<CyberReviseFindingInput>(),
+        annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = false)
+    )]
+    async fn cyber_revise_finding(
+        &self,
+        Parameters(args): Parameters<JsonObject>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let input = match parse_input::<CyberReviseFindingInput>(args) {
+            Ok(input) => input,
+            Err(e) => return Ok(err_result(&e, vec![])),
+        };
+        let parsed = finding_outcome(input.outcome)
+            .and_then(|outcome| Ok((outcome, mcp_visibility(input.visibility)?)));
+        let (outcome, visibility) = match parsed {
+            Ok(parsed) => parsed,
+            Err(e) => return Ok(err_result(&e, vec![])),
+        };
+        let opts = ReviseFindingOpts {
+            belief_id: input.belief_id,
+            hunt_id: input.hunt_id,
+            fields: FindingFields {
+                platform: input.platform,
+                outcome,
+                from: input.from,
+                to: input.to,
+                location: input.location,
+                log_sources: input.log_sources,
+                not_examined: input.not_examined,
+                inconclusive_because: input.inconclusive_because,
+            },
+            method: None,
+            confidence: input.confidence,
+            evidence: input.evidence.unwrap_or_default(),
+            visibility,
+            reason: input.reason,
+            source: super::tool("cyber_revise_finding"),
+        };
+        Ok(match self.session.revise_finding(opts).await {
+            Ok(outcome) => written_result(&outcome),
             Err(e) => err_result(&e, vec![]),
         })
     }
