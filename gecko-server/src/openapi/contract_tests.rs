@@ -62,10 +62,11 @@ use gecko_runtime::{
     StixKind, StixRow, Truncation,
 };
 use gecko_runtime::{
-    MapPlatform, MapRule, MapStart, MapTechnique, ReachCounts, TelemetryMap, TelemetryMapOutcome,
+    Finding, FindingHunt, FindingOutcome, OtherWays, ProcedureClaim, ProcedureRow, Procedures,
+    ProceduresBasis, ProceduresOutcome, SensorCheck,
 };
 use gecko_runtime::{
-    OtherWays, ProcedureClaim, ProcedureRow, Procedures, ProceduresBasis, ProceduresOutcome,
+    MapPlatform, MapRule, MapStart, MapTechnique, ReachCounts, TelemetryMap, TelemetryMapOutcome,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -3014,6 +3015,68 @@ fn fixtures() -> Vec<(&'static str, Value)> {
         definition_changed: true,
     };
     add("ProcedureClaim", v(on_procedure.clone()));
+    for outcome in FindingOutcome::ALL {
+        add("FindingOutcome", v(outcome));
+    }
+    for check in SensorCheck::ALL {
+        add("SensorCheck", v(check));
+    }
+    let clean = Finding {
+        belief_id: "mem/bel/3".into(),
+        text: "Not observed: Remote scheduled task".into(),
+        procedure: ClaimProcedure {
+            concept_id: "procedures/schtasks-remote".into(),
+            title: Some("Remote scheduled task".into()),
+            retired: false,
+            definition_changed: false,
+        },
+        techniques: vec!["T1053.005".into()],
+        platform: "Windows".into(),
+        outcome: FindingOutcome::NotObserved,
+        hunt: Some(FindingHunt {
+            concept_id: "hunts/tasks".into(),
+            title: Some("Scheduled tasks".into()),
+            retired: false,
+        }),
+        from: at("2026-11-01T00:00:00Z"),
+        to: at("2026-11-30T23:59:59.999Z"),
+        age_days: 2,
+        location: "servers".into(),
+        log_sources: vec!["WinEventLog:Security".into()],
+        not_examined: Some("workstations".into()),
+        inconclusive_because: None,
+        sensor_check: Some(SensorCheck::Collected),
+        entrenchment: Tier::UserStated,
+        confidence: Some(0.8),
+        visibility: Audience::Team,
+        owners: vec!["ann".into()],
+        method: Method::HumanAssertion,
+        ending: Some(ScheduledEnding {
+            edge_id: "mem/edge/3".into(),
+            effective_at: at("2027-01-01T00:00:00Z"),
+        }),
+    };
+    add("FindingHunt", v(clean.hunt.clone()));
+    add(
+        "FindingHunt",
+        v(FindingHunt {
+            concept_id: "hunts/gone".into(),
+            title: None,
+            retired: true,
+        }),
+    );
+    add("Finding", v(clean.clone()));
+    let unclear = Finding {
+        outcome: FindingOutcome::Inconclusive,
+        hunt: None,
+        not_examined: None,
+        inconclusive_because: Some("the log was cut".into()),
+        sensor_check: None,
+        confidence: None,
+        ending: None,
+        ..clean.clone()
+    };
+    add("Finding", v(unclear.clone()));
     let procedure = ProcedureRow {
         concept_id: "procedures/schtasks-remote".into(),
         title: Some("Remote scheduled task".into()),
@@ -3023,6 +3086,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
         platforms: vec!["Windows".into()],
         log_sources: vec!["WinEventLog:Security".into()],
         claims: vec![on_procedure.clone()],
+        latest_findings: vec![clean, unclear],
     };
     add("ProcedureRow", v(procedure.clone()));
     let retired = ProcedureRow {
@@ -3034,6 +3098,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
         platforms: vec![],
         log_sources: vec![],
         claims: vec![on_procedure],
+        latest_findings: vec![],
     };
     add("ProcedureRow", v(retired.clone()));
     add("OtherWays", v(OtherWays::Unknown));

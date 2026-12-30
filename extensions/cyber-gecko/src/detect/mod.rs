@@ -81,8 +81,8 @@
 //! - `precision` counts the visible dispositions in a time window and computes
 //!   true-positive precision host-side.
 //! - `procedures` lists the stored procedures, or those of one technique, live or retired,
-//!   each with the visible claims on it at a point; the procedures themselves are always as
-//!   currently synced. A technique's list also holds the claims on it that name no
+//!   each with the visible claims on it and its latest visible findings at a point; the
+//!   procedures themselves are always as currently synced. A technique's list also holds the claims on it that name no
 //!   procedure, and says that its other ways are unknown: it holds what was written down.
 //! - `findings` lists the visible findings of one procedure, technique or hunt at a point,
 //!   each with its scope and its age. A technique's are those made on it, whatever its

@@ -8,9 +8,10 @@ use chrono::{Days, Utc};
 use common::cyber::{documents, hunt, on, refused, rule, seeded, sync, sync_as, walkthrough};
 use common::cyber::{procedure, repo, sync_attack, text_of};
 use gecko_runtime::{
-    Audience, ClaimOpts, Database, ErrorCode, FindingFields, FindingOutcome, FindingsOpts,
-    MemSession, Method, PlaybookListOpts, RecordFindingOpts, RecordFindingReply, ReviseFindingOpts,
-    RunOpts, SensorCheck,
+    Audience, ClaimOpts, Database, DetectionOpts, ErrorCode, FindingFields, FindingOutcome,
+    FindingsOpts, MatrixOpts, MemSession, Method, NeighborhoodOpts, PlaybookListOpts,
+    ProceduresOpts, PromoteClaimOpts, RecordFindingOpts, RecordFindingReply, ReviseFindingOpts,
+    RunOpts, SensorCheck, TelemetryMapOpts,
 };
 use serde_json::{Value, json};
 
@@ -1288,4 +1289,223 @@ async fn findings_as_of_an_earlier_time() {
     let mut after = by_procedure("p");
     after.as_of = Some(tomorrow + Days::new(1));
     assert!(listed(&read(&hunter, after).await).is_empty());
+}
+
+/// A claim of the rule `d` on T1053.005, through `p` when `procedure` says so.
+fn claim_of_d(procedure: Option<&str>) -> ClaimOpts {
+    ClaimOpts {
+        logic_id: "d".into(),
+        technique_id: "T1053.005".into(),
+        procedure_id: procedure.map(str::to_string),
+        method: None,
+        confidence: 0.8,
+        evidence: vec![],
+        visibility: Audience::Private,
+        source: common::tool("cyber_claim"),
+    }
+}
+
+/// The procedures, or those of `technique`, as JSON.
+async fn procedures(db: &Database, technique: Option<&str>) -> Value {
+    let opts = ProceduresOpts {
+        technique: technique.map(str::to_string),
+        ..ProceduresOpts::default()
+    };
+    let out = db.cyber_procedures(opts).await.expect("procedures");
+    serde_json::to_value(out).expect("json")["procedures"].clone()
+}
+
+/// catches: a newer clean finding that hides a sighting, and a hidden one that hides both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_clean_finding_leaves_the_sighting() {
+    use FindingOutcome::{Inconclusive, NotObserved, Observed};
+    let (db, _cleanup) = seeded("gecko_findings_latest", &walkthrough::bundle()).await;
+    let way = |techniques| procedure(techniques, "[Windows, Linux]", "[WinEventLog:Security]");
+    let files = |p| {
+        [
+            ("h.md", hunt("[p, q]")),
+            ("q.md", on("[T1059.001]")),
+            ("p.md", p),
+        ]
+    };
+    sync(&db, &files(way("[T1053.005]"))).await.expect("sync");
+    let (ann, bob) = (common::agent(&db, "ann"), common::agent(&db, "bob"));
+    let mut ids = Vec::new();
+    for (session, platform, outcome, to) in [
+        (&ann, "Windows", Observed, "2026-11-02"),
+        (&ann, "Windows", NotObserved, "2026-11-20"),
+        (&ann, "Windows", NotObserved, "2026-11-10"),
+        (&ann, "Windows", Inconclusive, "2026-11-05"),
+        (&ann, "Linux", Observed, "2026-11-01"),
+        (&bob, "Windows", NotObserved, "2026-11-30"),
+        (&bob, "Windows", Observed, "2026-11-30"),
+    ] {
+        let mut opts = finding("p", outcome, &[SECURITY]);
+        opts.fields.platform = platform.into();
+        opts.fields.to = to.into();
+        ids.push(recorded(session, opts).await.belief_id);
+    }
+    let latest = |row: &Value| -> Vec<String> {
+        let findings = row["latest_findings"].as_array().expect("a list");
+        let ids = findings.iter().map(|f| f["belief_id"].as_str());
+        ids.map(|id| id.expect("an id").to_string()).collect()
+    };
+    let expected = [4, 0, 1, 3].map(|i: usize| ids[i].clone());
+    let ann = common::as_actor(&db, "ann");
+    let all = procedures(&ann, None).await;
+    assert_eq!(all[0]["concept_id"], "p");
+    assert_eq!(latest(&all[0]), expected);
+    assert_eq!(latest(&all[1]), Vec::<String>::new());
+    let same = read(&ann, by_procedure("p")).await;
+    let whole = same["findings"].as_array().expect("a list").iter();
+    let whole = whole.clone().find(|f| f["belief_id"] == ids[1].as_str());
+    assert_eq!(Some(&all[0]["latest_findings"][2]), whole);
+
+    // Its findings keep it under the technique they were made on, and in the list once its
+    // file is gone.
+    sync(&db, &files(way("[T1059.001]")))
+        .await
+        .expect("p moves");
+    let of = procedures(&ann, Some("T1053.005")).await;
+    assert_eq!(of.as_array().map(Vec::len), Some(1), "{of}");
+    assert_eq!(latest(&of[0]), expected);
+    let q = [("q.md", on("[T1059.001]"))];
+    sync(&db, &q).await.expect("sync without p");
+    sync_attack(&db, &attack_without("T1053.005")).await;
+    for technique in [None, Some("T1053.005")] {
+        let of = procedures(&ann, technique).await;
+        assert_eq!(of[0]["concept_id"], "p", "{technique:?}");
+        assert_eq!(of[0]["retired"], true);
+        assert_eq!(latest(&of[0]), expected);
+    }
+    let stranger = common::as_actor(&db, "stranger");
+    let left = procedures(&stranger, None).await;
+    assert_eq!(left.as_array().map(Vec::len), Some(1), "{left}");
+    let opts = ProceduresOpts {
+        technique: Some("T1053.005".into()),
+        ..ProceduresOpts::default()
+    };
+    let refused = stranger.cyber_procedures(opts).await.expect_err("hidden");
+    assert_eq!(refused.to_envelope().code, ErrorCode::NotFound);
+}
+
+/// catches: an existing write or read that needs the types of hunts and findings on a
+/// database last synced by a version without them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_without_findings_still_works() {
+    let (db, _cleanup) = seeded("gecko_findings_earlier", &walkthrough::bundle()).await;
+    let files = [("d.md", rule()), ("p.md", on("[T1053.005]"))];
+    sync(&db, &files).await.expect("sync");
+    let session = common::agent(&db, "hunter");
+    let hunter = common::as_actor(&db, "hunter");
+    let earlier = "undefine\n\
+                   plays procedure-finding:examined-procedure from attack-procedure;\n\
+                   plays hunt-procedure:hunted-procedure from attack-procedure;\n\
+                   plays procedure-finding:finding from belief;\n\
+                   plays finding-source:sourced-finding from belief;\n\
+                   plays finding-technique:technique-finding from belief;\n\
+                   plays finding-hunt:hunt-finding from belief;\n\
+                   procedure-finding; finding-source; finding-technique; finding-hunt;\n\
+                   hunt-procedure; threat-hunt; hunt-hypothesis; finding-outcome;\n\
+                   searched-from; searched-to; searched-location; not-examined;\n\
+                   inconclusive-because; sensor-check; finding-attack-id;";
+    let mut router = common::shared().router(db.name());
+    let undefined = router.apply_schema(earlier).await;
+    undefined.expect("the earlier schema");
+
+    let claim = session.claim(claim_of_d(Some("p"))).await.expect("a claim");
+    let promote = PromoteClaimOpts {
+        belief_id: claim.reply.belief_id,
+        procedure_id: None,
+        method: None,
+        confidence: 0.9,
+        evidence: vec![],
+        visibility: None,
+        reason: "checked".into(),
+        source: common::tool("cyber_promote_claim"),
+    };
+    session.promote_claim(promote).await.expect("a promotion");
+    let detail = hunter.cyber_detection("d", DetectionOpts::default()).await;
+    detail.expect("a rule's detail");
+    hunter.coverage_gaps().await.expect("coverage");
+    let sighting = || {
+        let mut opts = finding("p", FindingOutcome::Observed, &[SECURITY]);
+        opts.hunt_id = None;
+        opts
+    };
+    let listed = hunter.cyber_procedures(ProceduresOpts::default()).await;
+    for (what, result) in [
+        ("the procedures", listed.map(drop)),
+        (
+            "the findings",
+            hunter.cyber_findings(by_procedure("p")).await.map(drop),
+        ),
+        (
+            "a finding",
+            session.record_finding(sighting()).await.map(drop),
+        ),
+    ] {
+        let envelope = result.expect_err(what).to_envelope();
+        assert_eq!(
+            envelope.code,
+            ErrorCode::SchemaMissing,
+            "{what}: {envelope:?}"
+        );
+    }
+
+    db.schema_init(None).await.expect("schema-init");
+    recorded(&session, sighting()).await;
+    assert_eq!(
+        read(&hunter, by_procedure("p")).await["findings"][0]["platform"],
+        "Windows"
+    );
+    procedures(&hunter, None).await;
+}
+
+/// catches: a clean hunt, or a sighting, counted as detection coverage.
+#[tokio::test(flavor = "multi_thread")]
+async fn findings_leave_coverage_as_it_was() {
+    let (db, _cleanup) = seeded("gecko_findings_coverage", &walkthrough::bundle()).await;
+    sync_sample_sensors(&db).await;
+    let way = |techniques| procedure(techniques, "[Windows]", "[WinEventLog:Sysmon]");
+    let files = [
+        ("d.md", rule()),
+        ("h.md", hunt("[gap, p]")),
+        ("p.md", way("[T1053.005]")),
+        ("gap.md", way("[T1059.001]")),
+    ];
+    sync(&db, &files).await.expect("sync");
+    let session = common::agent(&db, "hunter");
+    let hunter = common::as_actor(&db, "hunter");
+    session.claim(claim_of_d(None)).await.expect("a claim");
+    let coverage = || async {
+        let gaps = hunter.coverage_gaps().await.expect("gaps").report;
+        let blinded = hunter.blinded().await.expect("blinded").report;
+        let sources = hunter.recommend_sources().await.expect("sources").report;
+        let matrix = hunter.cyber_matrix(MatrixOpts::default()).await;
+        let map = hunter
+            .cyber_telemetry_map(TelemetryMapOpts::default())
+            .await;
+        let rules = hunter.cyber_detections(DetectionOpts::default()).await;
+        let around = hunter
+            .cyber_neighborhood("d", NeighborhoodOpts::default())
+            .await;
+        json!({
+            "gaps": gaps, "blinded": blinded, "sources": sources,
+            "matrix": matrix.expect("the matrix"), "map": map.expect("the map"),
+            "rules": rules.expect("the rules"), "around": around.expect("the neighborhood"),
+        })
+    };
+    let before = coverage().await;
+    let gaps = before["gaps"].to_string();
+    assert!(gaps.contains("T1059.001"), "{gaps}");
+    for procedure in ["gap", "p"] {
+        for outcome in FindingOutcome::ALL {
+            recorded(&session, finding(procedure, outcome, &[SYSMON])).await;
+        }
+    }
+    let after = coverage().await;
+    for (part, was) in before.as_object().expect("an object") {
+        assert_eq!(&after[part], was, "{part}");
+    }
 }

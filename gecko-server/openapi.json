@@ -4064,6 +4064,212 @@
           }
         ]
       },
+      "Finding": {
+        "description": "A finding holding at the point: what a search for one procedure found, in the scope it\nstates.",
+        "properties": {
+          "age_days": {
+            "description": "The calendar days in UTC from the end of the period to the time asked about, 0 at the\nleast: a period that ended yesterday is 1 day old all of today.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "belief_id": {
+            "type": "string"
+          },
+          "confidence": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "ending": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScheduledEnding"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its ending in force at the point, which takes effect later; `None` when it has none."
+          },
+          "entrenchment": {
+            "enum": [
+              "llm",
+              "tool-derived",
+              "user-stated"
+            ],
+            "type": "string"
+          },
+          "from": {
+            "description": "The period searched, in UTC.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "hunt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FindingHunt"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null for a sighting that no hunt made."
+          },
+          "inconclusive_because": {
+            "description": "Null unless the outcome is `inconclusive`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "location": {
+            "type": "string"
+          },
+          "log_sources": {
+            "description": "The log sources searched, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "method": {
+            "description": "How it came about.",
+            "enum": [
+              "human-assertion",
+              "external-tool",
+              "llm-synthesis"
+            ],
+            "type": "string"
+          },
+          "not_examined": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/FindingOutcome"
+          },
+          "owners": {
+            "description": "Its owners' agent ids, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "platform": {
+            "type": "string"
+          },
+          "procedure": {
+            "$ref": "#/components/schemas/ClaimProcedure",
+            "description": "The procedure looked for, as it is now."
+          },
+          "sensor_check": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SensorCheck"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null unless the outcome is `not-observed`, the only one that is checked."
+          },
+          "techniques": {
+            "description": "The ATT&CK ids of the procedure's techniques when the finding was made, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "text": {
+            "description": "Written by GECKO from the fields, with what they leave out.",
+            "type": "string"
+          },
+          "to": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "visibility": {
+            "enum": [
+              "private",
+              "team"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "belief_id",
+          "text",
+          "procedure",
+          "techniques",
+          "platform",
+          "outcome",
+          "hunt",
+          "from",
+          "to",
+          "age_days",
+          "location",
+          "log_sources",
+          "not_examined",
+          "inconclusive_because",
+          "sensor_check",
+          "entrenchment",
+          "confidence",
+          "visibility",
+          "owners",
+          "method",
+          "ending"
+        ],
+        "type": "object"
+      },
+      "FindingHunt": {
+        "description": "The hunt that made a finding.",
+        "properties": {
+          "concept_id": {
+            "type": "string"
+          },
+          "retired": {
+            "description": "Whether its file is gone from its bundle.",
+            "type": "boolean"
+          },
+          "title": {
+            "description": "Null when the hunt is retired.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "concept_id",
+          "title",
+          "retired"
+        ],
+        "type": "object"
+      },
+      "FindingOutcome": {
+        "description": "What a search for a procedure found, matching the schema's `finding-outcome\n@values(...)`.",
+        "oneOf": [
+          {
+            "const": "observed",
+            "description": "The behavior was seen.",
+            "type": "string"
+          },
+          {
+            "const": "not-observed",
+            "description": "It was not seen in the stated scope.",
+            "type": "string"
+          },
+          {
+            "const": "inconclusive",
+            "description": "Nothing can be said either way.",
+            "type": "string"
+          }
+        ]
+      },
       "GraphEdge": {
         "description": "One edge of a neighborhood, in its canonical direction.",
         "oneOf": [
@@ -6899,6 +7105,13 @@
           "concept_id": {
             "type": "string"
           },
+          "latest_findings": {
+            "description": "Of the visible findings on it holding at the point, the one with the latest period for\neach platform and outcome, sorted by platform and then as the outcomes are listed.",
+            "items": {
+              "$ref": "#/components/schemas/Finding"
+            },
+            "type": "array"
+          },
           "log_sources": {
             "description": "The log sources that can show it.",
             "items": {
@@ -6913,7 +7126,7 @@
             "type": "array"
           },
           "retired": {
-            "description": "Whether its file is gone from its bundle. It is then listed only while a claim on it\nholds, without a title, a status, techniques, platforms or log sources.",
+            "description": "Whether its file is gone from its bundle. It is then listed only while a claim or a\nfinding on it holds, without a title, a status, techniques, platforms or log sources.",
             "type": "boolean"
           },
           "status": {
@@ -6945,7 +7158,8 @@
           "techniques",
           "platforms",
           "log_sources",
-          "claims"
+          "claims",
+          "latest_findings"
         ],
         "type": "object"
       },
@@ -9599,6 +9813,31 @@
           "schema"
         ],
         "type": "object"
+      },
+      "SensorCheck": {
+        "description": "How far the sensor file bears out that a clean search had the data it needed, matching the\nschema's `sensor-check @values(...)`.",
+        "oneOf": [
+          {
+            "const": "collected",
+            "description": "A live sensor on the platform collects a searched log source that can show the\nprocedure.",
+            "type": "string"
+          },
+          {
+            "const": "no-sensor-file",
+            "description": "No sensor file was synced.",
+            "type": "string"
+          },
+          {
+            "const": "platform-not-declared",
+            "description": "The sensor file does not declare the platform.",
+            "type": "string"
+          },
+          {
+            "const": "components-declared",
+            "description": "A live sensor on the platform declares data components, which may stand for a log\nsource under another name.",
+            "type": "string"
+          }
+        ]
       },
       "SensorRef": {
         "description": "A live sensor by concept id and title.",

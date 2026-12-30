@@ -63,13 +63,14 @@ pub(super) async fn read_findings(
         .read(
             graph,
             &format!(
-                "match $f isa procedure-finding, links (finding: $b, examined-procedure: $p); \
+                "match $f isa procedure-finding, links (finding: $b, examined-procedure: $p), \
+                         has procedure-hash $ph; \
                        {selected} {} {} \
                  fetch {{ \
                    \"belief_id\": $b.concept-id, \"text\": $b.title, \
                    \"confidence\": $b.confidence, {BELIEF_FETCH}, {}, \
                    \"concept_id\": $p.concept-id, \"title\": $p.title, \
-                   \"retired_at\": $p.retired-at, \"claimed_hash\": $f.procedure-hash, \
+                   \"retired_at\": $p.retired-at, \"claimed_hash\": $ph, \
                    \"definition_hash\": $p.definition-hash, \
                    \"outcome\": $f.finding-outcome, \"platform\": $f.platform, \
                    \"from\": $f.searched-from, \"to\": $f.searched-to, \

@@ -858,8 +858,8 @@ pub struct ProcedureRow {
     pub title: Option<String>,
     /// Its lifecycle status as its file writes it; absent means stable.
     pub status: Option<String>,
-    /// Whether its file is gone from its bundle. It is then listed only while a claim on it
-    /// holds, without a title, a status, techniques, platforms or log sources.
+    /// Whether its file is gone from its bundle. It is then listed only while a claim or a
+    /// finding on it holds, without a title, a status, techniques, platforms or log sources.
     pub retired: bool,
     /// Every technique it is a way to perform, by concept id.
     pub techniques: Vec<TechniqueRef>,
@@ -869,6 +869,9 @@ pub struct ProcedureRow {
     /// The visible claims holding at the point that name it, strongest first. A rule with two
     /// claims is there twice.
     pub claims: Vec<ProcedureClaim>,
+    /// Of the visible findings on it holding at the point, the one with the latest period for
+    /// each platform and outcome, sorted by platform and then as the outcomes are listed.
+    pub latest_findings: Vec<Finding>,
 }
 
 /// A detection claim on a procedure.
