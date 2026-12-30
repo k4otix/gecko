@@ -752,7 +752,7 @@ mod tests {
             ),
         ];
         for (relationship, counted) in cases {
-            let got = read(&[&held[..], &[relationship.clone()]].concat());
+            let got = read(&[&held[..], std::slice::from_ref(&relationship)].concat());
             let mut want = left_out(&base);
             want.extend(counted.map(|verb| (format!("relationship: {verb}"), 1)));
             assert_eq!(got.left_out, want, "{relationship}");

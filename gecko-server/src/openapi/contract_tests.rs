@@ -4072,7 +4072,7 @@ fn job_fixtures() -> Vec<(&'static str, Value)> {
         JobResult::SyncSensors(sensors),
         JobResult::PlaybookRun(Box::new(run)),
         JobResult::Check(checks[0].clone()),
-        JobResult::SyncIntel(intel),
+        JobResult::SyncIntel(Box::new(intel)),
     ];
     for result in &results {
         add("JobResult", v(result));

@@ -692,7 +692,7 @@ async fn refusals() {
         db.intel_sources().await.expect_err("refused").to_envelope()
     }
 
-    let missing = runtime(&["cyber"]).database(&common::unique("gecko_intel_nowhere"));
+    let missing = runtime(&["cyber"]).database(common::unique("gecko_intel_nowhere"));
     let _none = common::Cleanup(missing.name().into());
     for envelope in [
         loading(&missing, "a", &[]).await,

@@ -278,7 +278,7 @@ pub enum JobResult {
     SyncStix(SyncStixOutcome),
     SyncSensors(SyncSensorsOutcome),
     #[cfg(feature = "cyber")]
-    SyncIntel(SyncIntelOutcome),
+    SyncIntel(Box<SyncIntelOutcome>),
     PlaybookRun(Box<RunOutcome>),
     /// A check's receipt, which holds nothing the command printed.
     Check(CheckOutcome),

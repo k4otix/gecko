@@ -538,7 +538,7 @@ async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<ExitCode, Runtim
         #[cfg(feature = "cyber")]
         Commands::SyncIntel { file, source } => {
             let db = rt.database(required_db(&cli.database, "sync-intel")?);
-            let outcome = db.sync_intel(file, &source).await?;
+            let outcome = db.sync_intel(file, source).await?;
             if json {
                 render::json(&outcome)?;
             } else {
@@ -558,7 +558,7 @@ async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<ExitCode, Runtim
         #[cfg(feature = "cyber")]
         Commands::RemoveIntel { source } => {
             let db = rt.database(required_db(&cli.database, "remove-intel")?);
-            let outcome = db.remove_intel(&source).await?;
+            let outcome = db.remove_intel(source).await?;
             if json {
                 render::json(&outcome)?;
             } else {

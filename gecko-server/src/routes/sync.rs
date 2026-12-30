@@ -316,7 +316,7 @@ mod cyber {
         db.with_observer(obs)
             .sync_intel(opened, &source)
             .await
-            .map(JobResult::SyncIntel)
+            .map(|outcome| JobResult::SyncIntel(Box::new(outcome)))
     }
 
     async fn sync_stix(
