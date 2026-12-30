@@ -17,7 +17,7 @@ use crate::http::decision::{
     ConnectionInfo, Network, PermissionReason, Program, connection_of, server_name,
 };
 use crate::ops::non_blank;
-use crate::{ConnectionSource, Database, RuntimeInner};
+use crate::{Database, OwnerFiles, RuntimeInner};
 
 /// One scope a playbook declares, and whether its runs may use it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,9 +204,9 @@ impl RuntimeInner {
     pub(crate) async fn network(&self, scopes: &[String]) -> Result<Network, RuntimeError> {
         let needed = scopes.iter().any(|scope| connection_of(scope).is_some());
         let source = if needed {
-            self.connections.clone()
+            self.owner_files.clone()
         } else {
-            ConnectionSource::None
+            OwnerFiles::None
         };
         let network = tokio::task::spawn_blocking(move || source.load())
             .await
@@ -359,7 +359,7 @@ impl Database {
     ) -> Result<(), RuntimeError> {
         let server = server_name(&self.inner.address);
         let subject = self.program(&server, concept_id, "", &[]).subject(scope);
-        let source = self.inner.connections.clone();
+        let source = self.inner.owner_files.clone();
         let allowed = review.is_some();
         tokio::task::spawn_blocking(move || {
             Approvals::change(source.dir()?, &subject, review.as_deref())

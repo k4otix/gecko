@@ -850,9 +850,9 @@ async fn a_running_process_sees_a_new_connection_and_never_tells_its_key() {
         gecko_config_dir: Some(rig.config_dir().display().to_string()),
         ..Default::default()
     };
-    let source = gecko_runtime::ConnectionSource::files(&rig.config, &env).expect("a source");
+    let source = gecko_runtime::OwnerFiles::files(&rig.config, &env).expect("a source");
     gecko_runtime::GeckoRuntime::builder(rig.runtime().config().clone(), common::live_conn())
-        .with_connections(source)
+        .with_owner_files(source)
         .build()
         .database(db.name.clone())
         .set_playbook_permission(

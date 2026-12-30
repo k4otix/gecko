@@ -23,7 +23,7 @@ use gecko_runtime::config::{GeckoConfig, PathEnv};
 use gecko_runtime::doctor::{self, DoctorCheck, DoctorOpts, DoctorReport, Status};
 use gecko_runtime::logging::carries_no_payload;
 use gecko_runtime::{
-    ConnectionOpts, ConnectionSource, GeckoRuntime, NoopObserver, Observer, QueryOpts, RebuildOpts,
+    ConnectionOpts, GeckoRuntime, NoopObserver, Observer, OwnerFiles, QueryOpts, RebuildOpts,
     RunOpts, RuntimeError, TlsMode,
 };
 
@@ -428,10 +428,10 @@ async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<ExitCode, Runtim
     } else {
         Arc::new(CliObserver)
     };
-    let source = ConnectionSource::files(&cli.config, &PathEnv::from_process())
+    let source = OwnerFiles::files(&cli.config, &PathEnv::from_process())
         .map_err(|e| RuntimeError::internal("finding gecko.toml", e))?;
     let rt = GeckoRuntime::builder(cfg, connection_opts(cli))
-        .with_connections(source)
+        .with_owner_files(source)
         .build()
         .with_observer(observer);
     let json = cli.json;

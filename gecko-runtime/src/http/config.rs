@@ -259,7 +259,7 @@ impl Connections {
 /// Where the connections, their keys and the approvals are read from, each time they are
 /// needed.
 #[derive(Debug, Clone, Default)]
-pub enum ConnectionSource {
+pub enum OwnerFiles {
     /// There are none.
     #[default]
     None,
@@ -273,12 +273,12 @@ pub enum ConnectionSource {
     },
 }
 
-impl ConnectionSource {
+impl OwnerFiles {
     /// The connections of the `gecko.toml` at `config`, with the credentials and approvals
     /// of the config directory that `env` names. A relative path is made absolute now, so
     /// that a later read finds the same file.
     pub fn files(config: &Path, env: &PathEnv) -> std::io::Result<Self> {
-        Ok(ConnectionSource::Files {
+        Ok(OwnerFiles::Files {
             config: std::path::absolute(config)?,
             dir: env.config_dir(),
         })
@@ -287,7 +287,7 @@ impl ConnectionSource {
     /// Reads everything as it is now. Does file I/O, so async callers run it off the async
     /// workers.
     pub(crate) fn load(&self) -> Network {
-        let ConnectionSource::Files { config, dir } = self else {
+        let OwnerFiles::Files { config, dir } = self else {
             return Network {
                 connections: Connections::default(),
                 approvals: Ok(Approvals::default()),
@@ -311,8 +311,8 @@ impl ConnectionSource {
     /// The directory that holds the approvals.
     pub(crate) fn dir(&self) -> Result<&Path, String> {
         match self {
-            ConnectionSource::None => Err("this host reads no connections".to_string()),
-            ConnectionSource::Files { dir, .. } => dir.as_deref().map_err(Clone::clone),
+            OwnerFiles::None => Err("this host reads no connections".to_string()),
+            OwnerFiles::Files { dir, .. } => dir.as_deref().map_err(Clone::clone),
         }
     }
 }
@@ -437,7 +437,7 @@ timeout_secs = 300
             b"[\"www.virustotal.com\"]\nx-apikey = \"k\"\n",
         )
         .unwrap();
-        let source = ConnectionSource::Files {
+        let source = OwnerFiles::Files {
             config: config.clone(),
             dir: Ok(dir.path().to_path_buf()),
         };

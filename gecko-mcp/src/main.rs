@@ -10,9 +10,7 @@ use clap::Parser;
 use gecko_mcp::{GeckoMcp, McpConfig, validate_database_name, validate_startup};
 use gecko_runtime::config::PathEnv;
 use gecko_runtime::logging::init_subscriber;
-use gecko_runtime::{
-    ConnectionOpts, ConnectionSource, GeckoConfig, GeckoRuntime, RuntimeError, TlsMode,
-};
+use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime, OwnerFiles, RuntimeError, TlsMode};
 use rmcp::ServiceExt;
 
 #[derive(Parser)]
@@ -126,10 +124,7 @@ async fn serve(cli: Cli) -> Result<(), Box<dyn Error + Send + Sync>> {
             tls: tls_mode(cli.tls, cli.ca_cert.as_deref()),
         },
     )
-    .with_connections(ConnectionSource::files(
-        &cli.config,
-        &PathEnv::from_process(),
-    )?)
+    .with_owner_files(OwnerFiles::files(&cli.config, &PathEnv::from_process())?)
     .build();
     let server = GeckoMcp::new(rt.database(db_name.clone()), policy);
     let tools = server.offered().join(", ");

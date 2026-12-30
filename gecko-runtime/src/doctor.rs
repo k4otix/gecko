@@ -29,7 +29,7 @@ use gecko_semantic_index::fetch;
 use crate::config::{self, GeckoConfig, PathEnv, TypedbMode};
 use crate::ops::blocking;
 use crate::orchestrator::PINNED_TYPEDB;
-use crate::{ConnectionOpts, ConnectionSource};
+use crate::{ConnectionOpts, OwnerFiles};
 
 /// The precondition checks `gecko doctor` can run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -690,7 +690,7 @@ fn check_embedder() -> CheckResult {
 /// and never a key. Never FAILs: nothing but a playbook that uses one stops.
 fn check_connections(config: &Path, env: &PathEnv) -> CheckResult {
     const NAME: &str = "connections";
-    let source = match ConnectionSource::files(config, env) {
+    let source = match OwnerFiles::files(config, env) {
         Ok(source) => source,
         Err(e) => return CheckResult::warn(NAME, format!("no path to gecko.toml: {e}"), None),
     };

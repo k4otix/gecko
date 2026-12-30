@@ -1350,14 +1350,14 @@ impl Desk {
     fn new(name: &str) -> Desk {
         let dir = tempfile::tempdir().unwrap();
         let db = GeckoRuntime::builder(GeckoConfig::default(), conn_opts())
-            .with_connections(Self::files(&dir))
+            .with_owner_files(Self::files(&dir))
             .build()
             .database(name);
         Desk { dir, db }
     }
 
-    fn files(dir: &tempfile::TempDir) -> gecko_runtime::ConnectionSource {
-        gecko_runtime::ConnectionSource::Files {
+    fn files(dir: &tempfile::TempDir) -> gecko_runtime::OwnerFiles {
+        gecko_runtime::OwnerFiles::Files {
             config: dir.path().join("gecko.toml"),
             dir: Ok(dir.path().join("own")),
         }
@@ -1531,7 +1531,7 @@ async fn no_connection_reaches_typedb_or_the_host_itself() {
     let web = Web::start(200);
     let mut desk = Desk::new(&name);
     desk.db = GeckoRuntime::builder(GeckoConfig::default(), conn_opts())
-        .with_connections(Desk::files(&desk.dir))
+        .with_owner_files(Desk::files(&desk.dir))
         .with_own_port(web.port)
         .build()
         .database(&name);

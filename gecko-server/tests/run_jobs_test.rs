@@ -214,12 +214,12 @@ async fn a_connection_is_turned_on_with_the_review_that_was_shown() {
     .unwrap();
     let config = dir.path().join("gecko.toml");
     std::fs::write(&config, "[connection.web]\nurl = \"https://a.example/\"\n").unwrap();
-    let source = gecko_runtime::ConnectionSource::Files {
+    let source = gecko_runtime::OwnerFiles::Files {
         config,
         dir: Ok(dir.path().join("own")),
     };
     let rt = gecko_runtime::GeckoRuntime::builder(Default::default(), common::conn())
-        .with_connections(source)
+        .with_owner_files(source)
         .build();
     rt.database(db.0.clone())
         .sync_okf(&okf)
