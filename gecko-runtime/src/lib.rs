@@ -18,6 +18,7 @@ pub mod check;
 pub mod config;
 pub mod doctor;
 pub mod error;
+pub(crate) mod files;
 pub(crate) mod http;
 #[cfg(feature = "logging")]
 pub mod logging;

@@ -104,7 +104,7 @@ pub struct CheckedDir {
 }
 
 /// The `(device, inode)` of `meta`, where the platform has one.
-fn identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+pub(crate) fn identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
