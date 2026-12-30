@@ -10,8 +10,8 @@ use cyber_gecko::detect::{
     MatrixRequest, NavigatorLayer, NeighborhoodBasis, NeighborhoodRequest, Precision,
     PrecisionRequest, PrecisionWindow, Procedures, ProceduresRequest, PromoteClaimReply,
     PromoteClaimRequest, RecordFindingReply, RecordFindingRequest, ReviseDispositionReply,
-    ReviseDispositionRequest, RuleSummary, Sensors, SourceRecommendation, StixRow, TelemetryMap,
-    TelemetryMapRequest, Truncation,
+    ReviseDispositionRequest, ReviseFindingReply, ReviseFindingRequest, RuleSummary, Sensors,
+    SourceRecommendation, StixRow, TelemetryMap, TelemetryMapRequest, Truncation,
 };
 use gecko_extension_api::ledger::{Audience, Method};
 use gecko_extension_api::{ActorId, BitemporalPoint, ProvenanceSource};
@@ -86,6 +86,39 @@ pub struct RecordFindingOutcome {
     pub run_id: String,
     #[serde(flatten)]
     pub reply: RecordFindingReply,
+}
+
+/// The arguments of [`MemSession::revise_finding`].
+#[derive(Debug, Clone)]
+pub struct ReviseFindingOpts {
+    /// The current finding to revise.
+    pub belief_id: String,
+    /// The hunt the revised finding names, which a finding without one gains. `None` keeps
+    /// the one it has.
+    pub hunt_id: Option<String>,
+    pub fields: FindingFields,
+    /// As in [`BeliefDraft`](crate::BeliefDraft).
+    pub method: Option<Method>,
+    /// In `[0.0, 1.0]`, below 1.0 for a probabilistic method.
+    pub confidence: f64,
+    /// Ids of the beliefs or episodes the revised finding is derived from.
+    pub evidence: Vec<String>,
+    /// Who may see the revised finding; `None` keeps the replaced finding's visibility.
+    pub visibility: Option<Audience>,
+    /// Why the finding is revised; required and non-blank.
+    pub reason: String,
+    pub source: ProvenanceSource,
+}
+
+/// A committed revision of a finding, stamped with the session's run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ReviseFindingOutcome {
+    pub database: String,
+    pub actor: String,
+    pub run_id: String,
+    #[serde(flatten)]
+    pub reply: ReviseFindingReply,
 }
 
 /// The arguments of [`MemSession::disposition`].
@@ -238,6 +271,51 @@ impl MemSession {
             let reply = result.map_err(|e| db.detect_error(e, doing))?;
             let (database, actor, run_id) = self.stamp();
             Ok(RecordFindingOutcome {
+                database,
+                actor,
+                run_id,
+                reply,
+            })
+        })
+        .await
+    }
+
+    /// Revises a current finding the session's actor may see: ends it as a correction, with a
+    /// successor on the same procedure that keeps the ATT&CK ids and the definition the
+    /// finding was made with, and rests on each of its assumptions that the actor may see. A
+    /// finding on a retired procedure, or with an ending in force, also one still to come, is
+    /// refused on `belief_id`.
+    pub async fn revise_finding(
+        &self,
+        opts: ReviseFindingOpts,
+    ) -> Result<ReviseFindingOutcome, RuntimeError> {
+        self.logged("revise_finding", self.run_id(), async {
+            let doing = "revising a finding";
+            let db = self.database();
+            require_cyber(&db.inner.extensions()?)?;
+            let derived = Derived {
+                method: opts.method,
+                confidence: opts.confidence,
+                evidence: mem_ids(opts.evidence),
+            };
+            let req = ReviseFindingRequest::new(
+                opts.belief_id,
+                opts.hunt_id,
+                opts.fields,
+                derived,
+                opts.visibility,
+                opts.reason,
+            )
+            .map_err(|e| db.detect_error(e, doing))?;
+            let (store, edges) = self.cyber_writer(doing).await?;
+            let ctx = self.context(opts.source);
+            let result = detect::revise_finding(store.as_ref(), edges.as_ref(), &ctx, req).await;
+            let reply = result.map_err(|e| {
+                db.detect_error(e, doing)
+                    .with_field_renamed("id", "belief_id")
+            })?;
+            let (database, actor, run_id) = self.stamp();
+            Ok(ReviseFindingOutcome {
                 database,
                 actor,
                 run_id,

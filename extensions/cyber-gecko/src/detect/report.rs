@@ -87,6 +87,25 @@ pub struct RecordFindingReply {
     pub sensor_check: Option<SensorCheck>,
 }
 
+/// A revised finding: the successor belief and the finding it replaced.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ReviseFindingReply {
+    /// The successor belief.
+    pub belief_id: String,
+    /// The replaced finding.
+    pub replaced: String,
+    /// The ending that replaced it.
+    pub edge_id: String,
+    /// The successor's text, which GECKO writes from its fields and what they leave out.
+    pub text: String,
+    /// Null unless the outcome is `not-observed`, the only one that is checked.
+    pub sensor_check: Option<SensorCheck>,
+    /// The beliefs that rested on the finding and not on its successor.
+    #[serde(flatten)]
+    pub undermined: UnderminedList,
+}
+
 /// A revised detection claim: the successor belief and the claim it replaced.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

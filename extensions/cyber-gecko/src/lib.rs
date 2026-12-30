@@ -251,6 +251,12 @@ impl GeckoExtension for CyberGecko {
                         .to_string(),
             },
             HostImportDef {
+                name: "revise_finding".to_string(),
+                description:
+                    "Correct a current finding about the same search, with everything it says given again"
+                        .to_string(),
+            },
+            HostImportDef {
                 name: "coverage_gaps".to_string(),
                 description: "List undetected techniques".to_string(),
             },

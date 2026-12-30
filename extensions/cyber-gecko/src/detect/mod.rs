@@ -9,14 +9,15 @@
 //! edges, and the host-minted [`RunContext`]. `coverage_gaps`, `blinded`,
 //! `recommend_sources`, `precision` and `procedures` each answer from one snapshot per
 //! call, so a sync landing mid-call is not half seen; `claim`, `promote_claim`,
-//! `disposition`, `revise_disposition` and `record_finding` read the store.
+//! `disposition`, `revise_disposition`, `record_finding` and `revise_finding` read the
+//! store.
 //! Every write is a belief committed atomically with its edges; the bridge holds no
 //! raw graph write path.
 //!
 //! The same functions are a typed API for a host that calls them directly: each
 //! takes a request checked before any I/O ([`ClaimRequest`], [`PromoteClaimRequest`],
 //! [`DispositionRequest`], [`ReviseDispositionRequest`], [`RecordFindingRequest`],
-//! [`PrecisionRequest`]) and returns a serde report or a [`DetectError`]. The bridge
+//! [`ReviseFindingRequest`], [`PrecisionRequest`]) and returns a serde report or a [`DetectError`]. The bridge
 //! parses a playbook's JSON into those requests and returns the reports as JSON.
 //!
 //! - `claim` asserts a detection belief with a `technique-detection` edge to its
@@ -41,6 +42,9 @@
 //!   is written from the typed fields, with every gap they show. A finding other than a
 //!   sighting needs a hunt that lists the procedure, and a clean one a log source that can
 //!   show it and that the sensor file does not say is missing.
+//! - `revise_finding` revises a current finding the caller may see: it ends the finding with
+//!   a successor on the same procedure, with the ATT&CK ids and the definition hash the
+//!   finding was made with. It can name a hunt for a finding without one.
 //! - A human's run names the method of what it writes. The host decides an agent's from
 //!   the evidence, so a method in an agent's run is refused.
 //! - The reads count only the claims and verdicts the reading actor may see: those
@@ -107,7 +111,7 @@ pub use catalog::stix_catalog;
 use claim_procedure::{Claimable, PROCEDURE_FETCH};
 pub use detections::{MAX_DISPOSITIONS, MAX_ENDED_CLAIMS, detection, detections};
 pub use error::DetectError;
-pub use finding::record_finding;
+pub use finding::{record_finding, revise_finding};
 pub use matrix::{MatrixRequest, matrix};
 pub use navigator::{
     LAYER_VERSION, NAVIGATOR_VERSION, NavigatorFilters, NavigatorLayer, NavigatorLegendItem,
@@ -122,7 +126,8 @@ pub use request::{
     EdgeKind, FindingFields, FindingOutcome, Hops, MAX_MAX_EDGES, MAX_MAX_NODES, MAX_SEED_ID_LEN,
     MAX_STIX_PAGE, MAX_STIX_TEXT, MAX_WINDOW_SECONDS, MIN_MAX_NODES, NeighborhoodRequest,
     PrecisionRequest, PrecisionWindow, ProceduresRequest, PromoteClaimRequest,
-    RecordFindingRequest, ReviseDispositionRequest, StixKind, TelemetryMapRequest,
+    RecordFindingRequest, ReviseDispositionRequest, ReviseFindingRequest, StixKind,
+    TelemetryMapRequest,
 };
 pub use sensors_read::sensors;
 use telemetry::{
@@ -147,12 +152,13 @@ use serde_json::Value;
 const CYBER_EXT: &str = "cyber-gecko";
 /// The detect functions a playbook may call through the bridge.
 #[doc(hidden)]
-pub const DETECT_FNS: [&str; 10] = [
+pub const DETECT_FNS: [&str; 11] = [
     "claim",
     "promote_claim",
     "disposition",
     "revise_disposition",
     "record_finding",
+    "revise_finding",
     "coverage_gaps",
     "blinded",
     "recommend_sources",
@@ -197,6 +203,7 @@ enum DetectCall {
     Disposition(DispositionRequest),
     ReviseDisposition(ReviseDispositionRequest),
     RecordFinding(RecordFindingRequest),
+    ReviseFinding(ReviseFindingRequest),
     CoverageGaps,
     Blinded,
     RecommendSources,
@@ -257,6 +264,23 @@ pub fn detect_arg_names(func: &str) -> Option<&'static [&'static str]> {
             "evidence",
             "visibility",
         ],
+        "revise_finding" => &[
+            "belief_id",
+            "hunt_id",
+            "platform",
+            "outcome",
+            "from",
+            "to",
+            "location",
+            "log_sources",
+            "not_examined",
+            "inconclusive_because",
+            "method",
+            "confidence",
+            "evidence",
+            "visibility",
+            "reason",
+        ],
         "precision" => &["logic_id", "window"],
         "procedures" => &["technique", "as_of", "known_at"],
         "coverage_gaps" | "blinded" | "recommend_sources" => &[],
@@ -276,6 +300,7 @@ fn decode_detect_call(func: &str, args: &Value) -> Result<DetectCall, String> {
         "disposition" => DetectCall::Disposition(disposition_request(args)?),
         "revise_disposition" => DetectCall::ReviseDisposition(revise_disposition_request(args)?),
         "record_finding" => DetectCall::RecordFinding(record_finding_request(args)?),
+        "revise_finding" => DetectCall::ReviseFinding(revise_finding_request(args)?),
         "precision" => DetectCall::Precision(precision_request(args)?),
         "procedures" => DetectCall::Procedures {
             req: ProceduresRequest::new(opt_id(args, "technique")?).map_err(|e| e.to_string())?,
@@ -344,6 +369,7 @@ async fn dispatch(
             to_json(revise_disposition(graph, edges, ctx, req).await)
         }
         DetectCall::RecordFinding(req) => to_json(record_finding(graph, edges, ctx, req).await),
+        DetectCall::ReviseFinding(req) => to_json(revise_finding(graph, edges, ctx, req).await),
         DetectCall::CoverageGaps => {
             let snap = snapshot(graph).await?;
             to_json(coverage_gaps(snap.as_ref(), actor, now).await)
@@ -470,6 +496,19 @@ fn record_finding_request(args: &Value) -> Result<RecordFindingRequest, String> 
         finding_fields(args)?,
         derived(args)?,
         opt_visibility(args)?,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// `revise_finding`'s sandbox arguments; an absent `visibility` keeps the replaced finding's.
+fn revise_finding_request(args: &Value) -> Result<ReviseFindingRequest, String> {
+    ReviseFindingRequest::new(
+        req_id(args, "belief_id")?,
+        opt_id(args, "hunt_id")?,
+        finding_fields(args)?,
+        derived(args)?,
+        opt_visibility_inherit(args)?,
+        req_str(args, "reason")?,
     )
     .map_err(|e| e.to_string())
 }

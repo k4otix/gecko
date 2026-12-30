@@ -382,6 +382,8 @@ impl FindingFields {
                 "log_sources is empty; name at least one log source that was searched",
             ));
         }
+        // The text joins them, and two harmless ones can spell an opening together.
+        own_words("log_sources", &log_sources.join(", "))?;
         let not_examined = optional("not_examined", self.not_examined)?;
         let inconclusive_because = optional("inconclusive_because", self.inconclusive_because)?;
         if self.outcome == FindingOutcome::NotObserved && not_examined.is_none() {
@@ -461,6 +463,48 @@ impl RecordFindingRequest {
             fields: fields.checked()?,
             derived,
             visibility,
+        })
+    }
+}
+
+/// A revision of a current finding: the same procedure and search, with what it says given
+/// again.
+#[derive(Debug, Clone)]
+pub struct ReviseFindingRequest {
+    pub(crate) belief_id: String,
+    /// The hunt the revised finding names; `None` keeps the one it has, if any.
+    pub(crate) hunt_id: Option<String>,
+    pub(crate) fields: FindingFields,
+    pub(crate) derived: Derived,
+    /// Who may see the revised finding; `None` keeps the replaced finding's visibility.
+    pub(crate) visibility: Option<Audience>,
+    /// Why the finding is revised, recorded on the ending.
+    pub(crate) reason: String,
+}
+
+impl ReviseFindingRequest {
+    /// A revision, refused on a blank `reason` and as [`RecordFindingRequest::new`] refuses.
+    pub fn new(
+        belief_id: String,
+        hunt_id: Option<String>,
+        fields: FindingFields,
+        derived: Derived,
+        visibility: Option<Audience>,
+        reason: String,
+    ) -> Result<ReviseFindingRequest, DetectError> {
+        non_blank("belief_id", &belief_id)?;
+        if let Some(id) = &hunt_id {
+            non_blank("hunt_id", id)?;
+        }
+        non_blank("reason", &reason)?;
+        derived.check("revise_finding")?;
+        Ok(ReviseFindingRequest {
+            belief_id,
+            hunt_id,
+            fields: fields.checked()?,
+            derived,
+            visibility,
+            reason,
         })
     }
 }

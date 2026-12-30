@@ -4,15 +4,17 @@
 use std::collections::BTreeSet;
 
 use chrono::{Duration, NaiveDate, NaiveTime, SecondsFormat, Utc};
-use gecko_extension_api::ledger::{Draft, LedgerEdgeWriter};
-use gecko_extension_api::{BeliefEdge, DateTime, GraphReader, GraphValue, RunContext};
+use gecko_extension_api::ledger::{Draft, EdgedEnd, LedgerEdgeWriter};
+use gecko_extension_api::visibility::visible_to_actor;
+use gecko_extension_api::{ActorId, BeliefEdge, DateTime, GraphReader, GraphValue, RunContext};
 
 use super::claim_procedure::{Usable, usable};
 use super::detections::list;
 use super::telemetry::{LiveSensor, declared_platforms, live_sensors};
 use super::{
     Derived, DetectError, FindingFields, FindingOutcome, RecordFindingReply, RecordFindingRequest,
-    SensorCheck, drafted_method, field, read,
+    ReviseFindingReply, ReviseFindingRequest, SensorCheck, drafted_method, field, one_edge_row,
+    read, revision, successor_of,
 };
 use crate::sensors::{Named, spelling_error};
 
@@ -574,6 +576,175 @@ pub async fn record_finding(
     })
 }
 
+/// What a revision keeps of a finding: the search it was about.
+struct About {
+    procedure_id: String,
+    procedure_retired: bool,
+    /// The procedure's definition hash when the finding was made.
+    hash: String,
+    /// The ATT&CK ids of its techniques when the finding was made, sorted.
+    techniques: Vec<String>,
+    hunt_id: Option<String>,
+}
+
+impl About {
+    /// That of the finding `belief_id` that `actor` may see, whether or not it has an ending,
+    /// which is the ledger's to refuse.
+    async fn read(
+        graph: &dyn GraphReader,
+        actor: &ActorId,
+        belief_id: &str,
+    ) -> Result<About, DetectError> {
+        let rows = read(
+            graph,
+            &format!(
+                "given $bid: string, $actor: string; \
+                 match $b isa belief, has concept-id $bc; $bc == $bid; \
+                       $f isa procedure-finding, links (finding: $b, examined-procedure: $p), \
+                         has procedure-hash $h; \
+                       {} \
+                 fetch {{ \"concept_id\": $p.concept-id, \"retired_at\": $p.retired-at, \
+                         \"hash\": $h, \
+                         \"techniques\": [ \
+                           match $t isa finding-technique, links (technique-finding: $b), \
+                                 has finding-attack-id $a; \
+                           fetch {{ \"id\": $a }}; ], \
+                         \"hunts\": [ \
+                           match $s isa finding-hunt, links (hunt-finding: $b, searching-hunt: $x); \
+                           fetch {{ \"id\": $x.concept-id }}; ] }};",
+                visible_to_actor("$b", "c", "actor")
+            ),
+            &["bid", "actor"],
+            &[belief_id, actor.0.as_str()],
+        )
+        .await?;
+        let row = one_edge_row(
+            &rows,
+            "finding",
+            belief_id,
+            "procedure-finding",
+            "no finding '{belief_id}': the belief is absent, not visible to this actor, or not a \
+             finding",
+        )?;
+        let ids = |name: &str| {
+            let ids = list(row, name)?.iter().map(|i| field(i, "id"));
+            ids.collect::<Result<BTreeSet<_>, _>>()
+        };
+        let hunts = ids("hunts")?;
+        if hunts.len() > 1 {
+            return Err(DetectError::Malformed(format!(
+                "finding '{belief_id}' names {} hunts, not one: {row}",
+                hunts.len()
+            )));
+        }
+        Ok(About {
+            procedure_id: field(row, "concept_id")?,
+            procedure_retired: !row["retired_at"].is_null(),
+            hash: field(row, "hash")?,
+            techniques: ids("techniques")?.into_iter().collect(),
+            hunt_id: hunts.into_iter().next(),
+        })
+    }
+}
+
+/// Revises the finding `belief_id` that the caller may see: ends it with a successor about the
+/// same search, which has the finding's procedure, its hunt, its ATT&CK ids and the
+/// definition hash it was made with, and keeps its visible assumptions. Everything else is
+/// given again, and checked as for a new finding against the procedure as it is now, which
+/// may be a draft or deprecated.
+///
+/// A request may name a hunt for a finding without one, or the finding's own. That hunt is
+/// judged only when the successor is not a sighting: it may since have been retired, or have
+/// dropped the procedure.
+///
+/// Refuses when the belief is absent, hidden from the caller, or not a finding; when its
+/// procedure is retired, since its platforms and log sources are gone; when the request names
+/// another hunt than the finding's; and then, by the ledger, when it has an ending in force,
+/// also one still to come.
+pub async fn revise_finding(
+    graph: &dyn GraphReader,
+    edges: &dyn LedgerEdgeWriter,
+    ctx: &RunContext,
+    req: ReviseFindingRequest,
+) -> Result<ReviseFindingReply, DetectError> {
+    let ReviseFindingRequest {
+        belief_id,
+        hunt_id,
+        fields,
+        derived:
+            Derived {
+                method,
+                confidence,
+                evidence,
+            },
+        visibility,
+        reason,
+    } = req;
+    let method = drafted_method(ctx, method, None)?;
+    let period = period(&fields.from, &fields.to, Utc::now())?;
+    let about = About::read(graph, &ctx.actor, &belief_id).await?;
+    if about.procedure_retired {
+        return Err(DetectError::invalid(
+            "belief_id",
+            format!(
+                "finding '{belief_id}' cannot be revised: its procedure '{}' is retired, and what \
+                 it lists is gone with its file. End the finding with mem.end if it is wrong",
+                about.procedure_id
+            ),
+        ));
+    }
+    let procedure = usable(graph, &about.procedure_id).await?;
+    listed_platform(&procedure, &fields.platform)?;
+    if let (Some(own), Some(named)) = (&about.hunt_id, &hunt_id)
+        && own != named
+    {
+        return Err(DetectError::invalid(
+            "hunt_id",
+            format!(
+                "finding '{belief_id}' is of hunt '{own}', and a revision cannot change it; end \
+                 this finding and record a new one"
+            ),
+        ));
+    }
+    let sighting = fields.outcome == FindingOutcome::Observed;
+    let hunt = match about.hunt_id.as_ref().or(hunt_id.as_ref()) {
+        Some(id) if about.hunt_id.is_none() || !sighting => Some(Hunt::read(graph, id).await?),
+        _ => None,
+    };
+    if let Some(hunt) = &hunt {
+        hunt.current()?;
+    }
+    intended(fields.outcome, hunt.as_ref(), &about.procedure_id)?;
+
+    let techniques = about.techniques;
+    let found = finding(graph, procedure, fields, period, &about.hash, techniques).await?;
+    let mut written = found.edges;
+    let added = hunt.filter(|_| about.hunt_id.is_none());
+    written.extend(added.as_ref().map(Hunt::edge));
+    let belief = Draft {
+        text: found.text.clone(),
+        method,
+        confidence: Some(confidence),
+        evidence,
+        visibility,
+        ..Draft::default()
+    };
+    // What is not written, its techniques and its hunt, the ledger copies.
+    let end = EdgedEnd {
+        keep_others: true,
+        ..revision(&belief_id, belief, written, false, reason)
+    };
+    let ended = edges.end_with_edges(ctx, end).await?;
+    Ok(ReviseFindingReply {
+        belief_id: successor_of(&ended)?,
+        replaced: belief_id,
+        edge_id: ended.edge.0,
+        text: found.text,
+        sensor_check: found.sensor_check,
+        undermined: ended.undermined.into(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use gecko_extension_api::ledger::Audience;
@@ -785,6 +956,22 @@ mod tests {
                 edit(&mut forged, format!("nothing. {own}"));
                 assert_eq!(refused(request(forged)).0, field, "{own}");
             }
+        }
+    }
+
+    /// catches: an opening that two log sources spell only once the text joins them.
+    #[test]
+    fn a_list_of_log_sources_cannot_spell_geckos_own() {
+        for (first, second) in [
+            ("Sysmon. Not searched", "though it can show this: none"),
+            (
+                "Sysmon. Other platforms of this procedure",
+                "not covered here: none",
+            ),
+        ] {
+            let mut forged = fields();
+            forged.log_sources = vec![first.into(), second.into()];
+            assert_eq!(refused(request(forged)).0, "log_sources", "{first}");
         }
     }
 

@@ -8,7 +8,8 @@ use common::cyber::{documents, hunt, on, refused, rule, seeded, sync, sync_as, w
 use common::cyber::{procedure, repo, sync_attack, text_of};
 use gecko_runtime::{
     Audience, ClaimOpts, Database, ErrorCode, FindingFields, FindingOutcome, MemSession, Method,
-    PlaybookListOpts, RecordFindingOpts, RecordFindingReply, RunOpts, SensorCheck,
+    PlaybookListOpts, RecordFindingOpts, RecordFindingReply, ReviseFindingOpts, RunOpts,
+    SensorCheck,
 };
 use serde_json::{Value, json};
 
@@ -71,6 +72,34 @@ async fn refusal(s: &MemSession, opts: RecordFindingOpts) -> gecko_runtime::Erro
     let what = format!("{opts:?}");
     let refused = s.record_finding(opts).await.map(|o| o.reply);
     refused.expect_err(&what).to_envelope()
+}
+
+/// A revision of `belief_id` into `new`, which names a hunt only when `hunt` does.
+fn revising(belief_id: &str, hunt: Option<&str>, new: RecordFindingOpts) -> ReviseFindingOpts {
+    ReviseFindingOpts {
+        belief_id: belief_id.into(),
+        hunt_id: hunt.map(str::to_string),
+        fields: new.fields,
+        method: new.method,
+        confidence: new.confidence,
+        evidence: new.evidence,
+        visibility: None,
+        reason: "looked again".into(),
+        source: common::tool("cyber_revise_finding"),
+    }
+}
+
+/// The refusal of a revision.
+async fn revision_refusal(s: &MemSession, opts: ReviseFindingOpts) -> gecko_runtime::ErrorEnvelope {
+    let what = format!("{opts:?}");
+    let refused = s.revise_finding(opts).await.map(|o| o.reply);
+    refused.expect_err(&what).to_envelope()
+}
+
+/// The hunts that the finding `id` is linked to.
+async fn hunts_of(db: &Database, id: &str) -> Value {
+    let all = stored(db).await;
+    all.iter().find(|f| f["id"] == id).expect("stored")["hunts"].clone()
 }
 
 async fn sync_sensor_file(db: &Database, text: &str) {
@@ -640,4 +669,207 @@ async fn an_agent_names_no_method() {
         .expect("run");
     let id = run.execution.output["belief_id"].as_str().expect("an id");
     assert_eq!(method_of(id.to_string()).await, "external-tool");
+}
+
+/// catches: a revision that loses a log source or the procedure, or that takes the present
+/// definition for the one that was searched for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revised_finding_keeps_what_it_was_about() {
+    let (db, _cleanup) = seeded("gecko_findings_revised", &walkthrough::bundle()).await;
+    let way = |techniques| {
+        let visible_in = "[WinEventLog:Sysmon, WinEventLog:Security]";
+        procedure(techniques, "[Windows]", visible_in)
+    };
+    let files = |p: String| [("d.md", rule()), ("h.md", hunt("[p]")), ("p.md", p)];
+    sync(&db, &files(way("[T1053.005]"))).await.expect("sync");
+    let session = common::agent(&db, "hunter");
+    let clean = finding("p", FindingOutcome::NotObserved, &[SYSMON, SECURITY]);
+    let old = recorded(&session, clean).await.belief_id;
+    let assumed = common::assert(&session, "Auditing is on", &[]).await;
+    common::rests_on(&session, &old, &assumed).await;
+    let claim = ClaimOpts {
+        logic_id: "d".into(),
+        technique_id: "T1053.005".into(),
+        procedure_id: Some("p".into()),
+        method: None,
+        confidence: 0.8,
+        evidence: vec![old.clone()],
+        visibility: Audience::Private,
+        source: common::tool("cyber_claim"),
+    };
+    let claim = session.claim(claim).await.expect("a claim").reply.belief_id;
+    let before = stored(&db).await;
+
+    let changed = way("[T1053.005, T1059.001]")
+        .replace("What it does.", "What it does now.")
+        .replace("title: A way", "title: A better way\nstatus: draft");
+    sync(&db, &files(changed)).await.expect("sync a change");
+    let seen = finding("p", FindingOutcome::Observed, &[SYSMON]);
+    let outcome = session.revise_finding(revising(&old, None, seen)).await;
+    let reply = outcome.expect("a revision").reply;
+    assert_eq!(reply.replaced, old);
+    assert_eq!(reply.sensor_check, None);
+    assert_eq!(
+        reply.text,
+        "Observed: A better way (p, T1053.005) on Windows, production servers, 2026-11-01 to \
+         2026-11-30, in WinEventLog:Sysmon. Not searched, though it can show this: \
+         WinEventLog:Security."
+    );
+    assert_eq!(text_of(&db, &reply.belief_id).await, reply.text);
+
+    let all = stored(&db).await;
+    let of = |id: &str| all.iter().find(|f| f["id"] == id).expect("stored").clone();
+    assert_eq!(of(&old), before[0]);
+    let mut expected = before[0].clone();
+    for (field, value) in [
+        ("id", json!(reply.belief_id)),
+        ("outcome", json!("observed")),
+        ("not_examined", Value::Null),
+        ("check", Value::Null),
+        (
+            "sources",
+            json!([{ "name": SYSMON, "key": "wineventlog:sysmon" }]),
+        ),
+    ] {
+        expected[field] = value;
+    }
+    assert_eq!(of(&reply.belief_id), expected);
+
+    let rests = "match $r isa rests-on, links (resting: $b, assumption: $a); \
+                 fetch { \"resting\": $b.concept-id, \"on\": $a.concept-id };";
+    let kept = json!({ "resting": reply.belief_id, "on": assumed });
+    assert!(documents(&db, rests).await.contains(&kept));
+    let undermined = serde_json::to_value(&reply.undermined).expect("json");
+    let listed = undermined["undermined"].as_array().expect("a list");
+    let ids: Vec<_> = listed.iter().map(|u| u["id"].clone()).collect();
+    assert_eq!(ids, [json!(claim)], "{undermined}");
+    assert!(!common::holds(&session, &old).await);
+}
+
+/// catches: a clean finding without a hunt, by way of a revision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sighting_becomes_clean_only_with_a_hunt() {
+    use FindingOutcome::{Inconclusive, NotObserved, Observed};
+    let (db, _cleanup) = seeded("gecko_findings_cleaned", &walkthrough::bundle()).await;
+    let files = |h: &str| {
+        [
+            ("h.md", hunt(h)),
+            ("other.md", hunt("[p, q]")),
+            ("p.md", on("[T1053.005]")),
+            ("q.md", on("[T1053.005]")),
+        ]
+    };
+    sync(&db, &files("[p]")).await.expect("sync");
+    let session = common::agent(&db, "hunter");
+    let mut seen = finding("p", Observed, &[SECURITY]);
+    seen.hunt_id = None;
+    let old = recorded(&session, seen).await.belief_id;
+    let to = |outcome| finding("p", outcome, &[SECURITY]);
+    for outcome in [NotObserved, Inconclusive] {
+        let envelope = revision_refusal(&session, revising(&old, None, to(outcome))).await;
+        assert_eq!(envelope.field.as_deref(), Some("hunt_id"), "{envelope:?}");
+    }
+    let absent = revising(&old, Some("absent"), to(Observed));
+    let envelope = revision_refusal(&session, absent).await;
+    assert_eq!(envelope.code, ErrorCode::NotFound, "{envelope:?}");
+
+    let revised = |id: &str, hunt: Option<&str>, outcome| {
+        let session = &session;
+        let opts = revising(id, hunt, to(outcome));
+        async move {
+            session
+                .revise_finding(opts)
+                .await
+                .expect("a revision")
+                .reply
+        }
+    };
+    let one = json!([{ "id": "h" }]);
+    let clean = revised(&old, Some("h"), NotObserved).await;
+    assert_eq!(clean.sensor_check, Some(SensorCheck::NoSensorFile));
+    let mut current = clean.belief_id;
+    assert_eq!(hunts_of(&db, &current).await, one);
+
+    let swapped = revising(&current, Some("other"), to(NotObserved));
+    let envelope = revision_refusal(&session, swapped).await;
+    assert_eq!(envelope.field.as_deref(), Some("hunt_id"), "{envelope:?}");
+    assert!(envelope.message.contains("hunt 'h'"), "{envelope:?}");
+    // Its own hunt, named or not, is kept, and linked once.
+    for named in [Some("h"), None] {
+        current = revised(&current, named, Inconclusive).await.belief_id;
+        assert_eq!(hunts_of(&db, &current).await, one, "{named:?}");
+    }
+
+    // A hunt that dropped the procedure, or is gone, bears out no clean finding, and leaves
+    // a sighting alone.
+    for (files, part) in [
+        (files("[q]").to_vec(), "does not list procedure 'p'"),
+        (files("[p]")[1..].to_vec(), "hunt 'h' is retired"),
+    ] {
+        sync(&db, &files).await.expect(part);
+        let clean = revising(&current, None, to(NotObserved));
+        let envelope = revision_refusal(&session, clean).await;
+        assert_eq!(envelope.field.as_deref(), Some("hunt_id"), "{envelope:?}");
+        assert!(envelope.message.contains(part), "{envelope:?}");
+        for named in [Some("h"), None] {
+            current = revised(&current, named, Observed).await.belief_id;
+            assert_eq!(hunts_of(&db, &current).await, one, "{part}: {named:?}");
+        }
+    }
+}
+
+/// catches: a hidden finding given away by the words of a refusal, and an agent that takes
+/// back what a person found.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finding_that_cannot_be_revised() {
+    let (db, _cleanup) = seeded("gecko_findings_fixed", &walkthrough::bundle()).await;
+    let files = [
+        ("h.md", hunt("[p]")),
+        ("p.md", on("[T1053.005]")),
+        ("gone.md", on("[T1053.005]")),
+    ];
+    sync(&db, &files).await.expect("sync");
+    let seen = |procedure| finding(procedure, FindingOutcome::Observed, &[SECURITY]);
+    let ann = common::person(&db, "ann");
+    let bot = common::agent(&db, "bot");
+    let mut persons = seen("p");
+    persons.method = Some(Method::HumanAssertion);
+    let hidden = recorded(&ann, persons.clone()).await.belief_id;
+    persons.visibility = Audience::Team;
+    let persons = recorded(&ann, persons).await.belief_id;
+    let plain = common::assert(&bot, "a plain belief", &[]).await;
+    let ended = recorded(&bot, seen("p")).await.belief_id;
+    common::end(&bot, &ended).await;
+    let stale = recorded(&bot, seen("gone")).await.belief_id;
+    let good = recorded(&bot, seen("p")).await.belief_id;
+    sync(&db, &files[..2]).await.expect("sync without `gone`");
+
+    let before = beliefs(&db).await;
+    let mut absent = Vec::new();
+    for id in ["mem/bel/absent", &hidden, &plain] {
+        let envelope = revision_refusal(&bot, revising(id, None, seen("p"))).await;
+        assert_eq!(envelope.code, ErrorCode::NotFound, "{envelope:?}");
+        absent.push(common::shape(envelope, id));
+    }
+    assert_eq!(absent[0], absent[1]);
+    assert_eq!(absent[0], absent[2]);
+
+    let envelope = revision_refusal(&bot, revising(&persons, None, seen("p"))).await;
+    assert_eq!(
+        envelope.code,
+        ErrorCode::EntrenchmentViolation,
+        "{envelope:?}"
+    );
+    let envelope = revision_refusal(&bot, revising(&ended, None, seen("p"))).await;
+    assert_eq!(envelope.field.as_deref(), Some("belief_id"), "{envelope:?}");
+    let envelope = revision_refusal(&bot, revising(&stale, None, seen("gone"))).await;
+    assert_eq!(envelope.field.as_deref(), Some("belief_id"), "{envelope:?}");
+    for part in ["procedure 'gone' is retired", "mem.end"] {
+        assert!(envelope.message.contains(part), "{envelope:?}");
+    }
+    let mut blank = revising(&good, None, seen("p"));
+    blank.reason = " ".into();
+    let envelope = revision_refusal(&bot, blank).await;
+    assert_eq!(envelope.field.as_deref(), Some("reason"), "{envelope:?}");
+    assert_eq!(beliefs(&db).await, before);
 }
