@@ -206,6 +206,8 @@ scopes: [cyber-gecko:record_finding]
 - `hypothesis` (required): one sentence that the hunt tests. It must be text, and not blank.
 - `procedures` (required): a non-empty list of the concept ids of the procedures the hunt looks
   for, without repeats. A procedure may be in another bundle of the database.
+- `status` is OKF's own field. `draft` marks a hunt nobody has accepted: no new finding can name
+  it. Remove the status, or change it to `stable`, to accept the hunt.
 - Any other key, such as `prompted_by`, is kept as written.
 
 A sync refuses a hunt that lists an id which is not an `attack-procedure` in its own bundle or
@@ -246,7 +248,7 @@ A finding is refused when:
 - the procedure is absent, retired, a draft, deprecated, or linked to no ATT&CK technique;
 - the platform is one the procedure does not list (a platform spelled otherwise is refused
   with the spelling ATT&CK uses);
-- it names a hunt that is absent or retired;
+- it names a hunt that is absent, retired or a draft;
 - the outcome is not `observed`, and there is no hunt or the hunt does not list the procedure;
 - the outcome is `not-observed`, and none of the log sources searched can show the procedure;
 - the outcome is `not-observed`, the sensor file declares the platform, and no live sensor there
@@ -824,6 +826,8 @@ successor, the finding it replaced, the ending, the text and `sensor_check` of t
 - A finding of a hunt that is retired, or that does not list the procedure, cannot be revised to
   `not-observed` or `inconclusive`. End it and record another. A revision to `observed` is still
   allowed.
+- A finding whose own hunt is a draft again can be revised. A hunt given to a finding without one
+  must not be a draft.
 - A finding with an ending in force, also one still to come, is refused, naming the ending, as
   for a verdict.
 - A successor whose tier would be below the finding's is refused as an entrenchment violation,

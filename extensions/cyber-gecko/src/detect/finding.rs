@@ -14,7 +14,7 @@ use super::telemetry::{LiveSensor, declared_platforms, live_sensors};
 use super::{
     Derived, DetectError, FindingFields, FindingOutcome, RecordFindingReply, RecordFindingRequest,
     ReviseFindingReply, ReviseFindingRequest, SensorCheck, drafted_method, field, one_edge_row,
-    read, revision, successor_of,
+    opt_str, read, revision, successor_of,
 };
 use crate::sensors::{Named, spelling_error};
 
@@ -252,6 +252,8 @@ fn sensor_check(
 struct Hunt {
     concept_id: String,
     retired: bool,
+    /// Whether its file says `status: draft`.
+    draft: bool,
     /// The concept ids of the procedures it is linked to.
     procedures: BTreeSet<String>,
 }
@@ -263,6 +265,7 @@ impl Hunt {
             "given $id: string; \
              match $h isa threat-hunt, has concept-id $i; $i == $id; \
              fetch { \"concept_id\": $i, \"retired_at\": $h.retired-at, \
+                     \"status\": $h.okf-status, \
                      \"procedures\": [ \
                        match $r isa hunt-procedure, links (hunt: $h, hunted-procedure: $p); \
                        fetch { \"id\": $p.concept-id }; ] };",
@@ -276,6 +279,7 @@ impl Hunt {
         Ok(Hunt {
             concept_id: field(row, "concept_id")?,
             retired: !row["retired_at"].is_null(),
+            draft: opt_str(row, "status").is_some_and(|s| s.trim().eq_ignore_ascii_case("draft")),
             procedures: list(row, "procedures")?
                 .iter()
                 .map(|p| field(p, "id"))
@@ -287,6 +291,15 @@ impl Hunt {
     fn current(&self) -> Result<(), DetectError> {
         if self.retired {
             return Err(self.refusal("is retired: its file is gone from its bundle"));
+        }
+        Ok(())
+    }
+
+    /// Refuses a hunt that a finding cannot newly name: one whose file is gone, or a draft.
+    fn accepted(&self) -> Result<(), DetectError> {
+        self.current()?;
+        if self.draft {
+            return Err(self.refusal("is a draft, which nobody has accepted yet"));
         }
         Ok(())
     }
@@ -518,10 +531,10 @@ async fn finding(
 /// each technique the procedure is linked to, and `finding-hunt` when there is a hunt.
 ///
 /// Refuses a procedure that is absent, retired, a draft, deprecated or linked to no
-/// technique, a platform it does not list, and a hunt that is absent or retired. What was
-/// observed is not judged further. Any other outcome needs a hunt that lists the procedure,
-/// and `not-observed` a log source that can show it and that the sensor file does not say is
-/// missing.
+/// technique, a platform it does not list, and a hunt that is absent, retired or a draft.
+/// What was observed is not judged further. Any other outcome needs a hunt that lists the
+/// procedure, and `not-observed` a log source that can show it and that the sensor file does
+/// not say is missing.
 pub async fn record_finding(
     graph: &dyn GraphReader,
     edges: &dyn LedgerEdgeWriter,
@@ -558,7 +571,7 @@ pub async fn record_finding(
         None => None,
     };
     if let Some(hunt) = &hunt {
-        hunt.current()?;
+        hunt.accepted()?;
     }
     intended(fields.outcome, hunt.as_ref(), &procedure_id)?;
 
@@ -665,9 +678,9 @@ impl About {
 /// given again, and checked as for a new finding against the procedure as it is now, which
 /// may be a draft or deprecated.
 ///
-/// A request may name a hunt for a finding without one, or the finding's own. That hunt is
-/// judged only when the successor is not a sighting: it may since have been retired, or have
-/// dropped the procedure.
+/// A request may name a hunt for a finding without one, which is judged as for a new finding,
+/// or the finding's own. Its own is judged only when the successor is not a sighting, since it
+/// may since have been retired or have dropped the procedure, and may be a draft again.
 ///
 /// Refuses when the belief is absent, hidden from the caller, or not a finding; when its
 /// procedure is retired, since its platforms and log sources are gone; when the request names
@@ -724,7 +737,11 @@ pub async fn revise_finding(
         _ => None,
     };
     if let Some(hunt) = &hunt {
-        hunt.current()?;
+        if about.hunt_id.is_none() {
+            hunt.accepted()?;
+        } else {
+            hunt.current()?;
+        }
     }
     intended(fields.outcome, hunt.as_ref(), &about.procedure_id)?;
 
