@@ -70,6 +70,11 @@ use gecko_runtime::{
 use gecko_runtime::{
     MapPlatform, MapRule, MapStart, MapTechnique, ReachCounts, TelemetryMap, TelemetryMapOutcome,
 };
+use gecko_runtime::{
+    PlatformCheck, RuleRef, StixCollection, Threat, ThreatBasis, ThreatClaim, ThreatCounts,
+    ThreatOutcome, ThreatProcedure, ThreatRef, ThreatRow, ThreatSoftware, ThreatSource,
+    ThreatTechnique, ThreatUse, Threats, ThreatsOutcome, UsedBy,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -1557,6 +1562,227 @@ fn detections_fixtures(add: &mut impl FnMut(&'static str, Value)) {
         }),
     );
     add("ConceptDoc", v(concept_doc(bare)));
+}
+
+/// The threat components, with both sides of each optional field; `finding` is one that a
+/// procedure shows.
+fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) {
+    let group = StixRow {
+        concept_id: "stix/intrusion-set/g0016".into(),
+        kind: StixKind::IntrusionSet,
+        attack_id: Some("G0016".into()),
+        retired_attack_id: None,
+        stix_id: None,
+        title: Some("APT29".into()),
+        also_known_as: strings(&["Cozy Bear"]),
+        matched_name: Some("Cozy Bear".into()),
+        description: None,
+        live: true,
+        revoked: false,
+        deprecated: false,
+        retired_at: None,
+        platforms: vec![],
+        tactics: vec![],
+        parent: None,
+        replaced_by: None,
+    };
+    let used_by = UsedBy {
+        direct: false,
+        campaigns: strings(&["C0024"]),
+    };
+    add("UsedBy", v(used_by.clone()));
+    let using = ThreatRow {
+        object: group.clone(),
+        used: Some(used_by.clone()),
+    };
+    add("ThreatRow", v(using.clone()));
+    let named = ThreatRow {
+        object: group.clone(),
+        used: None,
+    };
+    add("ThreatRow", v(named.clone()));
+    add(
+        "ThreatsOutcome",
+        v(ThreatsOutcome {
+            database: "d".into(),
+            threats: Threats {
+                total: 7,
+                threats: vec![using, named],
+            },
+        }),
+    );
+
+    let basis = ThreatBasis {
+        claims: ClaimsBasis::AsOf,
+        findings: ClaimsBasis::AsOf,
+        documents: ReferenceBasis::Current,
+        attack: ReferenceBasis::Current,
+        sensors: ReferenceBasis::Current,
+    };
+    add("ThreatBasis", v(basis));
+    let collection = StixCollection {
+        name: "Enterprise ATT&CK".into(),
+        version: Some("20.1".into()),
+    };
+    add("StixCollection", v(collection.clone()));
+    add(
+        "StixCollection",
+        v(StixCollection {
+            version: None,
+            ..collection.clone()
+        }),
+    );
+    let source = ThreatSource {
+        bundles: strings(&["attack"]),
+        collection: Some(collection),
+    };
+    add("ThreatSource", v(source.clone()));
+    let unsourced = ThreatSource {
+        bundles: strings(&["a", "b"]),
+        collection: None,
+    };
+    add("ThreatSource", v(unsourced.clone()));
+    let campaign = ThreatRef {
+        concept_id: "stix/campaign/c0024".into(),
+        attack_id: Some("C0024".into()),
+        title: Some("A Compromise".into()),
+    };
+    add("ThreatRef", v(campaign.clone()));
+    let unnamed = ThreatRef {
+        concept_id: "stix/threat-actor/x".into(),
+        attack_id: None,
+        title: None,
+    };
+    add("ThreatRef", v(unnamed.clone()));
+    let software = ThreatSoftware {
+        software: campaign.clone(),
+        used_by,
+    };
+    add("ThreatSoftware", v(software.clone()));
+    let used = ThreatUse {
+        direct: true,
+        campaigns: strings(&["C0024"]),
+        software: strings(&["S0154"]),
+    };
+    add("ThreatUse", v(used.clone()));
+    let check = PlatformCheck {
+        platform: "Windows".into(),
+        status: PlatformCheckStatus::Blind,
+    };
+    add("PlatformCheck", v(check.clone()));
+    let through = ThreatClaim {
+        claim: ClaimCell {
+            belief_id: "mem/bel/1".into(),
+            logic_id: "detections/x".into(),
+            entrenchment: Tier::UserStated,
+            confidence: Some(0.8),
+        },
+        procedure: Some("procedures/schtasks-remote".into()),
+        definition_changed: Some(true),
+    };
+    add("ThreatClaim", v(through.clone()));
+    let unspecified = ThreatClaim {
+        procedure: None,
+        definition_changed: None,
+        ..through.clone()
+    };
+    add("ThreatClaim", v(unspecified.clone()));
+    let technique = ThreatTechnique {
+        concept_id: "stix/attack-pattern/t1053-005".into(),
+        attack_id: Some("T1053.005".into()),
+        name: Some("Scheduled Task".into()),
+        parent: Some("stix/attack-pattern/t1053".into()),
+        used: used.clone(),
+        status: CellStatus::Blind,
+        telemetry: vec![check],
+        claims: vec![through, unspecified],
+        procedures: strings(&["procedures/schtasks-remote"]),
+    };
+    add("ThreatTechnique", v(technique.clone()));
+    let bare = ThreatTechnique {
+        attack_id: None,
+        name: None,
+        parent: None,
+        status: CellStatus::Undetected,
+        telemetry: vec![],
+        claims: vec![],
+        procedures: vec![],
+        ..technique.clone()
+    };
+    add("ThreatTechnique", v(bare.clone()));
+    let rule = RuleRef {
+        concept_id: "detections/x".into(),
+        title: Some("A rule".into()),
+    };
+    add("RuleRef", v(rule.clone()));
+    let untitled = RuleRef {
+        title: None,
+        ..rule.clone()
+    };
+    add("RuleRef", v(untitled.clone()));
+    let procedure = ThreatProcedure {
+        concept_id: "procedures/schtasks-remote".into(),
+        title: Some("Remote scheduled task".into()),
+        status: Some("draft".into()),
+        retired: false,
+        platforms: strings(&["Windows"]),
+        log_sources: strings(&["WinEventLog:Security"]),
+        latest_findings: vec![finding],
+    };
+    add("ThreatProcedure", v(procedure.clone()));
+    let gone = ThreatProcedure {
+        title: None,
+        status: None,
+        retired: true,
+        latest_findings: vec![],
+        ..procedure.clone()
+    };
+    add("ThreatProcedure", v(gone.clone()));
+    let some = StatusCounts {
+        live: 1,
+        covered: 0,
+        blind: 1,
+        unassessed: 0,
+        undetected: 0,
+    };
+    let counts = ThreatCounts {
+        direct: some,
+        campaigns: some,
+        software: some,
+    };
+    add("ThreatCounts", v(counts.clone()));
+    let threat = Threat {
+        basis,
+        threat: group,
+        source,
+        campaigns: vec![campaign],
+        attributed_to: vec![unnamed],
+        software: vec![software],
+        techniques: vec![technique, bare],
+        rules: vec![rule, untitled],
+        procedures: vec![procedure, gone],
+        counts,
+        notes: strings(&["this does not say how the threat performed a technique"]),
+    };
+    let at = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let outcome = ThreatOutcome {
+        database: "d".into(),
+        actor: "alice".into(),
+        as_of: Some(at),
+        known_at: Some(at),
+        threat,
+    };
+    add("ThreatOutcome", v(outcome.clone()));
+    add(
+        "ThreatOutcome",
+        v(ThreatOutcome {
+            as_of: None,
+            known_at: None,
+            ..outcome
+        }),
+    );
 }
 
 /// The STIX catalog and neighborhood components: every variant of each enum and both
@@ -3176,6 +3402,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
             }),
         );
     }
+    threat_fixtures(&mut add, clean.clone());
     let procedure = ProcedureRow {
         concept_id: "procedures/schtasks-remote".into(),
         title: Some("Remote scheduled task".into()),

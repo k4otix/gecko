@@ -11,8 +11,8 @@ use common::cyber::{on, rule, seeded, sync, walkthrough};
 use common::{agent, as_actor, end_opts};
 use gecko_runtime::{
     Audience, ClaimOpts, Database, ErrorCode, ErrorEnvelope, FindingFields, FindingOutcome,
-    MatrixOpts, ProceduresOpts, RecordFindingOpts, TelemetryMapOpts, ThreatOpts, ThreatOutcome,
-    ThreatsOpts, ThreatsOutcome,
+    MatrixOpts, ProceduresOpts, RecordFindingOpts, RunOpts, TelemetryMapOpts, ThreatOpts,
+    ThreatOutcome, ThreatsOpts, ThreatsOutcome,
 };
 use serde_json::{Value, json};
 
@@ -761,4 +761,55 @@ async fn an_id_that_is_not_a_threat() {
             assert_eq!(refused.field.as_deref(), Some("id"), "{id}");
         }
     }
+}
+
+/// catches: a function outside the scope gate, an argument that is not passed on, and a flag
+/// that is not a boolean read as false.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_playbook_asks_about_a_threat() {
+    let (db, _cleanup) = seeded("gecko_threats_playbook", &Attack::new().bundle()).await;
+    let playbook = |scopes: &str| {
+        format!(
+            "---\ntype: playbook\ntitle: Ask\nengine: quickjs\nscopes: [{scopes}]\n---\n\
+             ```javascript\n\
+             const ask = (f, args) => gecko.callExtension(\"cyber-gecko\", f, args);\n\
+             const refusal = (f, args) => {{ try {{ ask(f, args); return null }} catch (e) {{ return String(e) }} }};\n\
+             const found = ask(\"threats\", {{ q: \"cozy\", kinds: [\"intrusion-set\"], limit: 5 }}).threats;\n\
+             const ids = (args) => ask(\"threat\", {{ id: found[0].concept_id, ...args }}).techniques.map((t) => t.attack_id);\n\
+             ({{ ids: ids({{}}), all: ids({{ include_software_techniques: true }}),\n\
+             flag: refusal(\"threat\", {{ id: \"G0016\", include_software_techniques: \"yes\" }}),\n\
+             kinds: refusal(\"threats\", {{ q: \"cozy\", kinds: \"tool\" }}),\n\
+             limit: refusal(\"threats\", {{ q: \"cozy\", limit: -1 }}) }})\n```\n"
+        )
+    };
+    let files = [
+        (
+            "ask.md",
+            playbook("cyber-gecko:threats, cyber-gecko:threat"),
+        ),
+        ("half.md", playbook("cyber-gecko:threats")),
+    ];
+    sync(&db, &files).await.expect("sync");
+
+    let run = db.run_playbook("ask", RunOpts::cli(false)).await;
+    let output = run.expect("run").execution.output;
+    assert_eq!(output["ids"], json!(["T1059.001", "T1053.005"]), "{output}");
+    let all = json!(["T1059.001", "T1053.005", "T1105"]);
+    assert_eq!(output["all"], all, "{output}");
+    for (name, said) in [
+        ("flag", "'include_software_techniques'"),
+        ("kinds", "'kinds'"),
+        ("limit", "'limit'"),
+    ] {
+        let refused = output[name].as_str().expect("refused");
+        assert!(refused.contains(said), "{refused}");
+    }
+
+    let run = db.run_playbook("half", RunOpts::cli(false)).await;
+    let refused = match run {
+        Ok(run) => format!("{:?}", run.execution),
+        Err(e) => e.to_string(),
+    };
+    let ungranted = "scope 'cyber-gecko:threat' not granted";
+    assert!(refused.contains(ungranted), "{refused}");
 }

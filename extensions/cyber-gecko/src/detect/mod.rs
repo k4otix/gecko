@@ -7,7 +7,7 @@
 //! run time (parallel to mem's `mem.*` bridge) that captures a read-only
 //! [`GraphSnapshots`], a [`LedgerEdgeWriter`] bound to cyber-gecko's declared belief
 //! edges, and the host-minted [`RunContext`]. `coverage_gaps`, `blinded`,
-//! `recommend_sources`, `precision`, `procedures` and `findings` each answer from one
+//! `recommend_sources`, `precision`, `procedures`, `findings`, `threats` and `threat` each answer from one
 //! snapshot per call, so a sync landing mid-call is not half seen; `claim`, `promote_claim`,
 //! `disposition`, `revise_disposition`, `record_finding` and `revise_finding` read the
 //! store.
@@ -87,6 +87,11 @@
 //! - `findings` lists the visible findings of one procedure, technique or hunt at a point,
 //!   each with its scope and its age. A technique's are those made on it, whatever its
 //!   procedures list now. By technique or hunt it also names the procedures without one.
+//! - `threats` finds the groups, threat actors, campaigns and software that a name or an id
+//!   matches, or that use a technique, themselves or through a campaign attributed to them.
+//! - `threat` reads one of them: each technique it uses, how it is linked to it, the visible
+//!   claims on it at a point, what the sensors can show, and the procedures tied to it with
+//!   their findings. What only its software can do is counted, and listed when asked for.
 //!
 //! [`GeckoExtension::call_import`]: gecko_extension_api::GeckoExtension::call_import
 
@@ -162,7 +167,7 @@ use serde_json::Value;
 const CYBER_EXT: &str = "cyber-gecko";
 /// The detect functions a playbook may call through the bridge.
 #[doc(hidden)]
-pub const DETECT_FNS: [&str; 12] = [
+pub const DETECT_FNS: [&str; 14] = [
     "claim",
     "promote_claim",
     "disposition",
@@ -175,6 +180,8 @@ pub const DETECT_FNS: [&str; 12] = [
     "precision",
     "procedures",
     "findings",
+    "threats",
+    "threat",
 ];
 
 /// Wraps `base` so cyber-gecko's detect host imports reach the read-only `graph`,
@@ -228,6 +235,13 @@ enum DetectCall {
     /// As for `Procedures`.
     Findings {
         by: FindingsBy,
+        as_of: Option<DateTime>,
+        known_at: Option<DateTime>,
+    },
+    Threats(ThreatsRequest),
+    /// As for `Procedures`.
+    Threat {
+        req: ThreatRequest,
         as_of: Option<DateTime>,
         known_at: Option<DateTime>,
     },
@@ -301,6 +315,8 @@ pub fn detect_arg_names(func: &str) -> Option<&'static [&'static str]> {
         "precision" => &["logic_id", "window"],
         "procedures" => &["technique", "as_of", "known_at"],
         "findings" => &["procedure", "technique", "hunt", "as_of", "known_at"],
+        "threats" => &["q", "technique", "kinds", "include_retired", "limit"],
+        "threat" => &["id", "include_software_techniques", "as_of", "known_at"],
         "coverage_gaps" | "blinded" | "recommend_sources" => &[],
         _ => return None,
     })
@@ -330,6 +346,16 @@ fn decode_detect_call(func: &str, args: &Value) -> Result<DetectCall, String> {
                 opt_id(args, "procedure")?,
                 opt_id(args, "technique")?,
                 opt_id(args, "hunt")?,
+            )
+            .map_err(|e| e.to_string())?,
+            as_of: opt_time(args, "as_of")?,
+            known_at: opt_time(args, "known_at")?,
+        },
+        "threats" => DetectCall::Threats(threats_request(args)?),
+        "threat" => DetectCall::Threat {
+            req: ThreatRequest::new(
+                req_id(args, "id")?,
+                opt_flag(args, "include_software_techniques")?,
             )
             .map_err(|e| e.to_string())?,
             as_of: opt_time(args, "as_of")?,
@@ -431,6 +457,19 @@ async fn dispatch(
             let point = BitemporalPoint::resolve(as_of, known_at, now);
             let snap = snapshot(graph).await?;
             to_json(findings(snap.as_ref(), actor, &point, by).await)
+        }
+        DetectCall::Threats(req) => {
+            let snap = snapshot(graph).await?;
+            to_json(threats(snap.as_ref(), &req).await)
+        }
+        DetectCall::Threat {
+            req,
+            as_of,
+            known_at,
+        } => {
+            let point = BitemporalPoint::resolve(as_of, known_at, now);
+            let snap = snapshot(graph).await?;
+            to_json(threat(snap.as_ref(), actor, &point, &req).await)
         }
     }
 }
@@ -1944,6 +1983,50 @@ fn opt_id(args: &Value, field: &str) -> Result<Option<String>, String> {
         .filter(|v| !v.is_null())
         .map(|_| req_id(args, field))
         .transpose()
+}
+
+/// The boolean `field`; absent or `null` is false.
+fn opt_flag(args: &Value, field: &str) -> Result<bool, String> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(on)) => Ok(*on),
+        Some(other) => {
+            let shown = gecko_extension_api::shown(other);
+            Err(format!(
+                "argument '{field}' must be true or false, got {shown}"
+            ))
+        }
+    }
+}
+
+/// The whole number `field`; absent or `null` is none.
+fn opt_count(args: &Value, field: &str) -> Result<Option<usize>, String> {
+    let Some(value) = args.get(field).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let count = value.as_u64().and_then(|n| usize::try_from(n).ok());
+    count.map(Some).ok_or_else(|| {
+        let shown = gecko_extension_api::shown(value);
+        format!("argument '{field}' must be a whole number, got {shown}")
+    })
+}
+
+/// The search of a `threats` call.
+fn threats_request(args: &Value) -> Result<ThreatsRequest, String> {
+    let kinds = args
+        .get("kinds")
+        .filter(|v| !v.is_null())
+        .map(|_| req_strings(args, "kinds"))
+        .transpose()?;
+    let q = opt_id(args, "q")?;
+    ThreatsRequest::new(
+        q.as_deref(),
+        opt_id(args, "technique")?,
+        kinds.as_deref(),
+        opt_flag(args, "include_retired")?,
+        opt_count(args, "limit")?,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// The RFC 3339 time `field`; absent or `null` is none.

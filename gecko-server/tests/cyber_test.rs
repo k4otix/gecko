@@ -35,12 +35,17 @@ fn cyber_runtime() -> GeckoRuntime {
 
 /// A database holding ATT&CK, the sample sensors and the sample detections.
 async fn seeded() -> Throwaway {
+    seeded_with(&walkthrough::bundle()).await
+}
+
+/// As [`seeded`], with `attack` as the ATT&CK bundle.
+async fn seeded_with(attack: &str) -> Throwaway {
     let guard = Throwaway(throwaway_name());
     let db = cyber_runtime().database(guard.0.clone());
     db.schema_init(None).await.expect("schema with cyber");
     let tmp = tempfile::tempdir().expect("tempdir");
     let stix = tmp.path().join("attack.json");
-    std::fs::write(&stix, walkthrough::bundle()).expect("write the fixture");
+    std::fs::write(&stix, attack).expect("write the fixture");
     db.sync_stix(&stix, None).await.expect("sync ATT&CK");
     db.sync_sensors(&repo("extensions/cyber-gecko/sample-sensors.yaml"), None)
         .await
@@ -1350,6 +1355,48 @@ async fn cyber_writes_name_unusable_evidence() {
             "{route}"
         );
     }
+}
+
+/// catches: a private claim shown to another reader, a reader named on a read that has none,
+/// or a parameter parsed and not passed on.
+#[tokio::test(flavor = "multi_thread")]
+async fn threats_over_http() {
+    let db = seeded_with(&walkthrough::bundle_with_group()).await;
+    let before = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.6fZ");
+    let (status, claim) = cyber(Method::POST, &db.0, "claim", Some(claim_body(None))).await;
+    assert_eq!(status, 200, "{claim}");
+    let get = async |tail: &str| cyber(Method::GET, &db.0, tail, None).await;
+
+    let (status, found) = get("threats?q=cozy").await;
+    assert_eq!(status, 200, "{found}");
+    assert_eq!(found["threats"][0]["matched_name"], "Cozy Bear", "{found}");
+    let users = "threats?technique=T1059.001&kinds=";
+    let (status, all) = get(&format!("{users}intrusion-set,malware")).await;
+    assert_eq!((status, &all["total"]), (200, &json!(1)), "{all}");
+    let (status, none) = get(&format!("{users}malware,tool")).await;
+    assert_eq!((status, &none["total"]), (200, &json!(0)), "{none}");
+    let (status, body) = get("threats?q=cozy&view_as=nobody").await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["field"], "view_as", "{body}");
+
+    let id = found["threats"][0]["concept_id"].as_str().expect("an id");
+    let claims = async |query: &str| {
+        let (status, threat) = get(&format!("threat?id={id}{query}")).await;
+        assert_eq!(status, 200, "{query}: {threat}");
+        assert_eq!(threat["techniques"][0]["attack_id"], "T1059.001");
+        threat["techniques"][0]["claims"].clone()
+    };
+    assert_eq!(claims("").await[0]["belief_id"], claim["belief_id"]);
+    for query in [
+        "&view_as=nobody".to_string(),
+        format!("&as_of={before}"),
+        format!("&known_at={before}"),
+    ] {
+        assert_eq!(claims(&query).await, json!([]), "{query}");
+    }
+    let (status, body) = get("threat?id=G9999").await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["error"]["code"], "NOT_FOUND", "{body}");
 }
 
 /// catches: a parameter parsed and not passed on, or a refused bundle whose job ends well.

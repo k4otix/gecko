@@ -6801,6 +6801,22 @@
         ],
         "type": "object"
       },
+      "PlatformCheck": {
+        "description": "A technique's telemetry status on one platform.",
+        "properties": {
+          "platform": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/PlatformCheckStatus"
+          }
+        },
+        "required": [
+          "platform",
+          "status"
+        ],
+        "type": "object"
+      },
       "PlatformCheckStatus": {
         "description": "A (technique, platform) or analytic verdict in a telemetry checklist.",
         "enum": [
@@ -8898,6 +8914,26 @@
         ],
         "type": "object"
       },
+      "RuleRef": {
+        "description": "A rule by concept id.",
+        "properties": {
+          "concept_id": {
+            "type": "string"
+          },
+          "title": {
+            "description": "Null for a retired rule, since a sync deletes its title.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "concept_id",
+          "title"
+        ],
+        "type": "object"
+      },
       "RuleStatus": {
         "description": "A detection rule's state at a point: unmapped when no claim on it holds, else\nthe roll-up of its claimed techniques on the declared platforms.",
         "oneOf": [
@@ -10655,6 +10691,25 @@
         ],
         "type": "object"
       },
+      "StixCollection": {
+        "description": "A published set of STIX objects, such as Enterprise ATT&CK 20.1.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "version"
+        ],
+        "type": "object"
+      },
       "StixKind": {
         "description": "A kind of STIX object the catalog lists, declared in display order.",
         "enum": [
@@ -11306,6 +11361,562 @@
         ],
         "type": "object"
       },
+      "ThreatBasis": {
+        "description": "What each part of a threat was read at: claims and findings move in time, while the rest is\nalways as currently synced.",
+        "properties": {
+          "attack": {
+            "$ref": "#/components/schemas/ReferenceBasis"
+          },
+          "claims": {
+            "$ref": "#/components/schemas/ClaimsBasis"
+          },
+          "documents": {
+            "$ref": "#/components/schemas/ReferenceBasis"
+          },
+          "findings": {
+            "$ref": "#/components/schemas/ClaimsBasis"
+          },
+          "sensors": {
+            "$ref": "#/components/schemas/ReferenceBasis"
+          }
+        },
+        "required": [
+          "claims",
+          "findings",
+          "documents",
+          "attack",
+          "sensors"
+        ],
+        "type": "object"
+      },
+      "ThreatClaim": {
+        "description": "A claim on a threat's technique.",
+        "properties": {
+          "belief_id": {
+            "type": "string"
+          },
+          "confidence": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "definition_changed": {
+            "description": "Whether that procedure's definition changed since; null without one.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "entrenchment": {
+            "enum": [
+              "llm",
+              "tool-derived",
+              "user-stated"
+            ],
+            "type": "string"
+          },
+          "logic_id": {
+            "type": "string"
+          },
+          "procedure": {
+            "description": "The procedure through which the rule detects the technique; null when the claim names\nnone.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "belief_id",
+          "logic_id",
+          "entrenchment",
+          "confidence",
+          "procedure",
+          "definition_changed"
+        ],
+        "type": "object"
+      },
+      "ThreatCounts": {
+        "description": "A threat's techniques by status, each counted once, at its closest link.",
+        "properties": {
+          "campaigns": {
+            "$ref": "#/components/schemas/StatusCounts",
+            "description": "Those that only campaigns attributed to it use."
+          },
+          "direct": {
+            "$ref": "#/components/schemas/StatusCounts",
+            "description": "Those it uses itself."
+          },
+          "software": {
+            "$ref": "#/components/schemas/StatusCounts",
+            "description": "Those that only its software can do, listed or not."
+          }
+        },
+        "required": [
+          "direct",
+          "campaigns",
+          "software"
+        ],
+        "type": "object"
+      },
+      "ThreatOutcome": {
+        "description": "One threat of one database, with the claims and findings the actor sees at the point.",
+        "properties": {
+          "actor": {
+            "description": "The actor the read ran as.",
+            "type": "string"
+          },
+          "as_of": {
+            "description": "The world time asked for, if any.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "attributed_to": {
+            "description": "The live groups or actors it is attributed to. Their techniques are not here.",
+            "items": {
+              "$ref": "#/components/schemas/ThreatRef"
+            },
+            "type": "array"
+          },
+          "basis": {
+            "$ref": "#/components/schemas/ThreatBasis"
+          },
+          "campaigns": {
+            "description": "The live campaigns attributed to it.",
+            "items": {
+              "$ref": "#/components/schemas/ThreatRef"
+            },
+            "type": "array"
+          },
+          "counts": {
+            "$ref": "#/components/schemas/ThreatCounts"
+          },
+          "database": {
+            "type": "string"
+          },
+          "known_at": {
+            "description": "The recorded time asked for, if any.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "notes": {
+            "description": "What limits the reply.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "procedures": {
+            "description": "The procedures tied to a listed technique, by concept id. No source says that the\nthreat uses one of them.",
+            "items": {
+              "$ref": "#/components/schemas/ThreatProcedure"
+            },
+            "type": "array"
+          },
+          "rules": {
+            "description": "The rules of the listed claims, by concept id.",
+            "items": {
+              "$ref": "#/components/schemas/RuleRef"
+            },
+            "type": "array"
+          },
+          "software": {
+            "description": "The live software that it or those campaigns use.",
+            "items": {
+              "$ref": "#/components/schemas/ThreatSoftware"
+            },
+            "type": "array"
+          },
+          "source": {
+            "$ref": "#/components/schemas/ThreatSource"
+          },
+          "techniques": {
+            "description": "What it uses itself, then what its campaigns use, then, when asked for, what only its\nsoftware can do; each in the order of the ATT&CK ids.",
+            "items": {
+              "$ref": "#/components/schemas/ThreatTechnique"
+            },
+            "type": "array"
+          },
+          "threat": {
+            "$ref": "#/components/schemas/StixRow"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "as_of",
+          "known_at",
+          "basis",
+          "threat",
+          "source",
+          "campaigns",
+          "attributed_to",
+          "software",
+          "techniques",
+          "rules",
+          "procedures",
+          "counts",
+          "notes"
+        ],
+        "type": "object"
+      },
+      "ThreatProcedure": {
+        "description": "A procedure tied to a technique of a threat. Its claims are with the technique.",
+        "properties": {
+          "concept_id": {
+            "type": "string"
+          },
+          "latest_findings": {
+            "description": "As in the list of procedures.",
+            "items": {
+              "$ref": "#/components/schemas/Finding"
+            },
+            "type": "array"
+          },
+          "log_sources": {
+            "description": "The log sources that can show it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "platforms": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "retired": {
+            "type": "boolean"
+          },
+          "status": {
+            "description": "Its lifecycle status as its file writes it; absent means stable.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "concept_id",
+          "title",
+          "status",
+          "retired",
+          "platforms",
+          "log_sources",
+          "latest_findings"
+        ],
+        "type": "object"
+      },
+      "ThreatRef": {
+        "description": "A STIX object by its ids and title.",
+        "properties": {
+          "attack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "concept_id",
+          "attack_id",
+          "title"
+        ],
+        "type": "object"
+      },
+      "ThreatRow": {
+        "description": "One group, threat actor, campaign, malware or tool, without its description.",
+        "properties": {
+          "also_known_as": {
+            "description": "Its other names, at most 50, without its title.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "attack_id": {
+            "type": "string"
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "deprecated": {
+            "type": "boolean"
+          },
+          "description": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/StixKind"
+          },
+          "live": {
+            "description": "Not revoked, not deprecated and not retired.",
+            "type": "boolean"
+          },
+          "matched_name": {
+            "description": "The first other name that matched `q`, when neither the title nor an id did.",
+            "type": "string"
+          },
+          "parent": {
+            "description": "A sub-technique's parent technique, by concept id.",
+            "type": "string"
+          },
+          "platforms": {
+            "description": "Its platforms, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "replaced_by": {
+            "description": "The object that replaced a revoked one, by concept id.",
+            "type": "string"
+          },
+          "retired_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "retired_attack_id": {
+            "type": "string"
+          },
+          "revoked": {
+            "type": "boolean"
+          },
+          "stix_id": {
+            "type": "string"
+          },
+          "tactics": {
+            "description": "The ATT&CK ids of a technique's tactics, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          },
+          "used": {
+            "$ref": "#/components/schemas/UsedBy",
+            "description": "How it uses the technique asked for; absent when none was."
+          }
+        },
+        "required": [
+          "concept_id",
+          "kind",
+          "also_known_as",
+          "live",
+          "revoked",
+          "deprecated",
+          "platforms",
+          "tactics"
+        ],
+        "type": "object"
+      },
+      "ThreatSoftware": {
+        "description": "Software, and who uses it.",
+        "properties": {
+          "attack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "used_by": {
+            "$ref": "#/components/schemas/UsedBy"
+          }
+        },
+        "required": [
+          "concept_id",
+          "attack_id",
+          "title",
+          "used_by"
+        ],
+        "type": "object"
+      },
+      "ThreatSource": {
+        "description": "Where a threat's entry comes from.",
+        "properties": {
+          "bundles": {
+            "description": "The bundles that contain it, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "collection": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StixCollection"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The one live STIX collection in those bundles; null with none or several."
+          }
+        },
+        "required": [
+          "bundles",
+          "collection"
+        ],
+        "type": "object"
+      },
+      "ThreatTechnique": {
+        "description": "A live technique of a threat.",
+        "properties": {
+          "attack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "claims": {
+            "description": "Every visible claim on it holding at the point, strongest first.",
+            "items": {
+              "$ref": "#/components/schemas/ThreatClaim"
+            },
+            "type": "array"
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent": {
+            "description": "The live parent technique's concept id.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "procedures": {
+            "description": "The procedures tied to it, by concept id.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "status": {
+            "$ref": "#/components/schemas/CellStatus",
+            "description": "The matrix's status for it over every declared platform."
+          },
+          "telemetry": {
+            "description": "Whether its analytics can run, on each declared platform that it lists and each other\none where they are covered or blind.",
+            "items": {
+              "$ref": "#/components/schemas/PlatformCheck"
+            },
+            "type": "array"
+          },
+          "used": {
+            "$ref": "#/components/schemas/ThreatUse"
+          }
+        },
+        "required": [
+          "concept_id",
+          "attack_id",
+          "name",
+          "parent",
+          "used",
+          "status",
+          "telemetry",
+          "claims",
+          "procedures"
+        ],
+        "type": "object"
+      },
+      "ThreatUse": {
+        "description": "How a threat is linked to a technique. Each list holds ATT&CK ids, or concept ids without\none, sorted.",
+        "properties": {
+          "campaigns": {
+            "description": "The campaigns attributed to the threat that use it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "direct": {
+            "description": "A source says that the threat uses it itself.",
+            "type": "boolean"
+          },
+          "software": {
+            "description": "The software of the threat or those campaigns that can do it. That does not say that\nthe threat did.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "direct",
+          "campaigns",
+          "software"
+        ],
+        "type": "object"
+      },
+      "ThreatsOutcome": {
+        "description": "The threats of one database that a search or a technique selects.",
+        "properties": {
+          "database": {
+            "type": "string"
+          },
+          "threats": {
+            "description": "Exact ids and names first, then by kind and ATT&CK id.",
+            "items": {
+              "$ref": "#/components/schemas/ThreatRow"
+            },
+            "type": "array"
+          },
+          "total": {
+            "description": "Every match, not only those listed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "database",
+          "total",
+          "threats"
+        ],
+        "type": "object"
+      },
       "TierCounts": {
         "description": "The verdicts whose belief holds one entrenchment tier.",
         "properties": {
@@ -11740,6 +12351,27 @@
             "type": "string"
           }
         ]
+      },
+      "UsedBy": {
+        "description": "Who uses something: the threat itself, campaigns attributed to it, or both.",
+        "properties": {
+          "campaigns": {
+            "description": "The live campaigns attributed to the threat that use it: their ATT&CK ids, or\nconcept ids without one, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "direct": {
+            "description": "The threat uses it itself.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "direct",
+          "campaigns"
+        ],
+        "type": "object"
       },
       "VerdictCounts": {
         "description": "Verdict counts and their precision, TP / (TP + FP); `benign_true` is counted but\nexcluded from the denominator.",
@@ -16220,6 +16852,342 @@
           }
         },
         "summary": "Detection rules, the techniques they claim, and the log sources and sensors those need, on one platform: what a start reaches, from the claims and verdicts visible to the reader at a point",
+        "tags": [
+          "cyber"
+        ]
+      }
+    },
+    "/api/v1/db/{db}/cyber/threat": {
+      "get": {
+        "operationId": "cyberThreat",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Reads the claims and findings holding at this world time; ATT&CK, the sensors and the\ndocuments are always as currently synced.",
+            "in": "query",
+            "name": "as_of",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Its concept id, STIX id or ATT&CK id.",
+            "in": "query",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Lists the techniques known only through its software too; `false` when absent. They are counted either way.",
+            "in": "query",
+            "name": "include_software_techniques",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Reads them as recorded at this time; alone, also the world time.",
+            "in": "query",
+            "name": "known_at",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreatOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "One group, threat actor, campaign or piece of software: each technique it uses, with the claims and findings the reader sees at a point, what the sensors can show, and the procedures tied to it",
+        "tags": [
+          "cyber"
+        ]
+      }
+    },
+    "/api/v1/db/{db}/cyber/threats": {
+      "get": {
+        "operationId": "cyberThreats",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Includes revoked, deprecated and retired ones; `false` when absent.",
+            "in": "query",
+            "name": "include_retired",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Comma-separated kinds to find: intrusion-set, threat-actor, campaign, malware, tool; all five when absent.",
+            "in": "query",
+            "name": "kinds",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The most rows to list, `1..=1000`; 50 when absent.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Part of any of its names, compared case-insensitively, or its ATT&CK or STIX id.",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "A live technique's ATT&CK id: those that use it, themselves or through a campaign attributed to them.",
+            "in": "query",
+            "name": "technique",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreatsOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "The groups, threat actors, campaigns and software that a name or an id matches, or that use a technique, themselves or through a campaign",
         "tags": [
           "cyber"
         ]
