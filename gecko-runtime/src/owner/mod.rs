@@ -3,4 +3,5 @@
 
 pub(crate) mod approvals;
 pub(crate) mod decision;
+pub(crate) mod named;
 pub(crate) mod source;

@@ -3,10 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use gecko_extension_api::is_scope_part;
 use serde::{Deserialize, Serialize};
 use ureq::http::{HeaderName, HeaderValue};
 use url::Url;
+
+use crate::owner::named::{Kind, Named};
 
 use super::credentials::Credentials;
 use super::origin::Origin;
@@ -168,100 +169,36 @@ impl Connection {
     }
 }
 
-/// The connections as the files have them now, by name: each one, or why it cannot be used.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Connections {
-    by_name: BTreeMap<String, Result<Connection, String>>,
-    /// Why nothing at all can be known of them.
-    unreadable: Option<String>,
+impl Kind for Connection {
+    const KIND: &'static str = "connection";
 }
 
-/// What is known of one connection.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Found<'a> {
-    Ready(&'a Connection),
-    /// It cannot be used. [`Connections::problems`] says why.
-    NotReady,
-    Missing,
-}
+/// The connections as the files have them now.
+pub(crate) type Connections = Named<Connection>;
 
 impl Connections {
-    /// None can be used, and why.
-    pub(crate) fn unreadable(why: String) -> Connections {
-        Connections {
-            by_name: BTreeMap::new(),
-            unreadable: Some(why),
-        }
-    }
-
     pub(crate) fn parse(config: &str, credentials: &Result<Credentials, String>) -> Connections {
-        let table: toml::Table = match toml::from_str(config) {
-            Ok(table) => table,
-            Err(e) => return Connections::unreadable(format!("gecko.toml is not valid TOML: {e}")),
-        };
-        let tables = match table.get("connection") {
-            None => return Connections::default(),
-            Some(toml::Value::Table(tables)) => tables,
-            Some(_) => {
-                return Connections::unreadable(
-                    "`connection` in gecko.toml is not a table".to_string(),
-                );
-            }
-        };
         let none = Credentials::default();
-        let by_name = tables.iter().map(|(name, value)| {
-            let connection = if !is_scope_part(name) || name.contains('.') {
-                Err("its name is empty, or holds a `:`, a `.` or a space".to_string())
-            } else {
-                let table: Result<ConnectionTable, _> = value.clone().try_into();
-                table
-                    .map_err(|e| e.message().to_string())
-                    .and_then(|table| {
-                        Connection::new(name, table, credentials.as_ref().unwrap_or(&none))
-                    })
-            };
-            // Without its key a request would go out as somebody else's, or as nobody's.
-            let connection = connection.and_then(|c| match credentials {
-                Err(why) if !c.origin.names_loopback() => Err(why.clone()),
-                _ => Ok(c),
-            });
-            (name.clone(), connection)
-        });
-        Connections {
-            by_name: by_name.collect(),
-            unreadable: None,
-        }
-    }
-
-    pub(crate) fn find(&self, name: &str) -> Found<'_> {
-        if self.unreadable.is_some() {
-            return Found::NotReady;
-        }
-        match self.by_name.get(name) {
-            Some(Ok(connection)) => Found::Ready(connection),
-            Some(Err(_)) => Found::NotReady,
-            None => Found::Missing,
-        }
-    }
-
-    /// Each connection that can be used, by name.
-    pub(crate) fn ready(&self) -> impl Iterator<Item = &Connection> {
-        self.by_name.values().filter_map(|c| c.as_ref().ok())
-    }
-
-    /// Each connection that cannot be used, and why, in words for the log.
-    pub(crate) fn problems(&self) -> Vec<String> {
-        let each = self.by_name.iter().filter_map(|(name, connection)| {
-            let why = connection.as_ref().err()?;
-            Some(format!("connection `{name}`: {why}"))
-        });
-        self.unreadable.iter().cloned().chain(each).collect()
+        Named::from_config(
+            config,
+            |_| true,
+            |name, table: ConnectionTable| {
+                let known = credentials.as_ref().unwrap_or(&none);
+                let connection = Connection::new(name, table, known)?;
+                match credentials {
+                    // Without its key a request would go out as somebody else's, or as nobody's.
+                    Err(why) if !connection.origin.names_loopback() => Err(why.clone()),
+                    _ => Ok(connection),
+                }
+            },
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::owner::named::Found;
     use crate::owner::source::OwnerFiles;
 
     fn parse(config: &str) -> Connections {

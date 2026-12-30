@@ -18,8 +18,9 @@ pub(crate) mod tests {
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
-    use super::config::{Connection, Connections, Found};
+    use super::config::{Connection, Connections};
     use super::credentials::Credentials;
+    use crate::owner::named::Found;
 
     /// The connection `c` to `url`, with the other lines of its table.
     pub(crate) fn connection(url: &str, table: &str) -> Connection {
