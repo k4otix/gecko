@@ -5,29 +5,31 @@
 //! (`private` when it names none). Every route is `403 FEATURE_DISABLED` unless the
 //! config enables the cyber extension.
 
-use axum::extract::{FromRequestParts, State};
+use axum::extract::{FromRequestParts, Path, State};
 use axum::http::request::Parts;
 use chrono::{DateTime, Utc};
+use gecko_runtime::policy::validate_intel_source_name;
 use gecko_runtime::{
     Audience, BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DetectionOpts,
     DetectionOutcome, DetectionVerdict, DetectionsOutcome, DispositionOpts, DispositionOutcome,
-    FindingFields, FindingOutcome, FindingsOpts, FindingsOutcome, KebabAudience, KebabMethod,
-    MatrixOpts, MatrixOutcome, Method, NavigatorLayer, NeighborhoodOpts, NeighborhoodOutcome,
-    PrecisionOpts, PrecisionOutcome, PrecisionWindow, ProceduresOpts, ProceduresOutcome,
-    PromoteClaimOpts, PromoteClaimOutcome, ProvenanceSource, RecordFindingOpts,
-    RecordFindingOutcome, ReviseDispositionOpts, ReviseDispositionOutcome, ReviseFindingOpts,
-    ReviseFindingOutcome, SensorsOutcome, SourceRecommendationOutcome, StixCatalogOpts,
-    StixCatalogOutcome, TelemetryMapOpts, TelemetryMapOutcome, ThreatOpts, ThreatOutcome,
-    ThreatsOpts, ThreatsOutcome, kebab,
+    FindingFields, FindingOutcome, FindingsOpts, FindingsOutcome, IntelSourcesOutcome,
+    KebabAudience, KebabMethod, MatrixOpts, MatrixOutcome, Method, NavigatorLayer,
+    NeighborhoodOpts, NeighborhoodOutcome, PrecisionOpts, PrecisionOutcome, PrecisionWindow,
+    ProceduresOpts, ProceduresOutcome, PromoteClaimOpts, PromoteClaimOutcome, ProvenanceSource,
+    RecordFindingOpts, RecordFindingOutcome, RemoveIntelOutcome, ReviseDispositionOpts,
+    ReviseDispositionOutcome, ReviseFindingOpts, ReviseFindingOutcome, SensorsOutcome,
+    SourceRecommendationOutcome, StixCatalogOpts, StixCatalogOutcome, TelemetryMapOpts,
+    TelemetryMapOutcome, ThreatOpts, ThreatOutcome, ThreatsOpts, ThreatsOutcome, kebab,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_json::json;
 
 use crate::db::{PlainDb, ReadDb, WriteDb};
 use crate::error::{ApiError, ServerErrorCode};
 use crate::extract::{ApiJson, ApiQuery, ApiResult};
 use crate::locks::{HoldGuard, HoldKind, Holder};
-use crate::openapi::{ApiRouter, DescribeInput, Op, Operation, Schemas};
+use crate::openapi::{ApiRouter, DescribeInput, Op, Operation, ParamIn, Schemas};
 use crate::routes::{required_id, run_held};
 use crate::state::AppState;
 
@@ -60,6 +62,56 @@ const JUDGED_READ_ERRORS: [&str; 9] = [
     "TYPEDB_AUTH_FAILED",
     "TYPEDB_CONNECTION_CONFIG",
 ];
+
+/// Errors the removal of an intelligence source can answer with.
+const REMOVE_INTEL_ERRORS: [&str; 11] = [
+    "INVALID_INPUT",
+    "DATABASE_NOT_FOUND",
+    "NOT_FOUND",
+    "FEATURE_DISABLED",
+    "CONFIG_ERROR",
+    "CONFLICT",
+    "SCHEMA_ERROR",
+    "SCHEMA_MISSING",
+    "STORAGE_ERROR",
+    "TYPEDB_AUTH_FAILED",
+    "TYPEDB_CONNECTION_CONFIG",
+];
+
+/// The `{source}` path segment, decoded and checked before the database is looked up.
+struct SourcePath(String);
+
+#[derive(Deserialize)]
+struct SourceSegment {
+    source: String,
+}
+
+impl FromRequestParts<AppState> for SourcePath {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let Path(SourceSegment { source }) =
+            Path::<SourceSegment>::from_request_parts(parts, state)
+                .await
+                .map_err(|e| ApiError::invalid_input("source", e.body_text()))?;
+        validate_intel_source_name(&source)?;
+        Ok(SourcePath(source))
+    }
+}
+
+impl DescribeInput for SourcePath {
+    fn describe(op: &mut Operation, _schemas: &mut Schemas) {
+        op.add_parameter(
+            "source",
+            ParamIn::Path,
+            true,
+            json!({"type": "string", "description": "The intelligence source's name."}),
+        );
+    }
+}
 
 /// Errors a cyber write can answer with.
 const WRITE_ERRORS: [&str; 14] = [
@@ -573,6 +625,26 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         sensors,
     )
     .get(
+        "/api/v1/db/{db}/cyber/intel-sources",
+        Op {
+            id: "cyberIntelSources",
+            summary: "The intelligence sources, each with its marking, when it was loaded and how much it says",
+            tag: TAG,
+            errors: &READ_ERRORS,
+        },
+        intel_sources,
+    )
+    .delete(
+        "/api/v1/db/{db}/cyber/intel-sources/{source}",
+        Op {
+            id: "cyberRemoveIntel",
+            summary: "Remove one intelligence source with all it says; its name stays, retired, while a belief refers to it",
+            tag: TAG,
+            errors: &REMOVE_INTEL_ERRORS,
+        },
+        remove_intel,
+    )
+    .get(
         "/api/v1/db/{db}/cyber/procedures",
         Op {
             id: "cyberProcedures",
@@ -807,6 +879,21 @@ async fn recommend_sources(
 
 async fn sensors(_: CyberEnabled, PlainDb(db): PlainDb) -> ApiResult<SensorsOutcome> {
     Ok(ApiJson(db.cyber_sensors().await?))
+}
+
+async fn intel_sources(_: CyberEnabled, PlainDb(db): PlainDb) -> ApiResult<IntelSourcesOutcome> {
+    Ok(ApiJson(db.intel_sources().await?))
+}
+
+async fn remove_intel(
+    _: CyberEnabled,
+    State(state): State<AppState>,
+    SourcePath(source): SourcePath,
+    PlainDb(db): PlainDb,
+) -> ApiResult<RemoveIntelOutcome> {
+    let holder = Holder::request(HoldKind::RemoveIntel);
+    let guard = state.locks.try_exclusive(db.name(), holder)?;
+    run_held(guard, async move { db.remove_intel(&source).await }).await
 }
 
 async fn procedures(

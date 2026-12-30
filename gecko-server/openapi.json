@@ -4931,6 +4931,99 @@
         ],
         "type": "object"
       },
+      "IntelSourceRow": {
+        "description": "One source, as `intel-sources` lists it.",
+        "properties": {
+          "imported_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "marking": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Marking"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The most restrictive marking in its file; none when the file has none."
+          },
+          "mentions": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "records": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "retired": {
+            "description": "Whether it was removed while a belief refers to it, so that only its name is left.",
+            "type": "boolean"
+          },
+          "statements": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "marking",
+          "imported_at",
+          "records",
+          "statements",
+          "mentions",
+          "retired"
+        ],
+        "type": "object"
+      },
+      "IntelSourcesOutcome": {
+        "description": "The intelligence sources of one database, by name.",
+        "properties": {
+          "database": {
+            "type": "string"
+          },
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/IntelSourceRow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "database",
+          "sources"
+        ],
+        "type": "object"
+      },
+      "IntelSyncBody": {
+        "additionalProperties": false,
+        "description": "A request to load the STIX file at `path` as an intelligence source.",
+        "properties": {
+          "path": {
+            "description": "The absolute path of the STIX JSON file, under one of the allowed roots.",
+            "type": "string"
+          },
+          "source": {
+            "description": "The source's name. What an earlier file of that name said is replaced.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "source"
+        ],
+        "type": "object"
+      },
       "IntervalView": {
         "description": "A window of world time, and the stretch of recorded time over which it was the belief's.",
         "properties": {
@@ -5075,6 +5168,7 @@
           "sync_okf",
           "sync_stix",
           "sync_sensors",
+          "sync_intel",
           "playbook_run",
           "check"
         ],
@@ -5351,6 +5445,22 @@
           {
             "properties": {
               "kind": {
+                "const": "sync_intel",
+                "type": "string"
+              },
+              "value": {
+                "$ref": "#/components/schemas/SyncIntelOutcome"
+              }
+            },
+            "required": [
+              "kind",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
                 "const": "playbook_run",
                 "type": "string"
               },
@@ -5537,6 +5647,28 @@
         ],
         "type": "object"
       },
+      "Listed": {
+        "description": "Some ids of a list, and how many it has.",
+        "properties": {
+          "count": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "first": {
+            "description": "The first 20, in order.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "count",
+          "first"
+        ],
+        "type": "object"
+      },
       "LogSourceToAdd": {
         "description": "A log source to collect.",
         "properties": {
@@ -5718,6 +5850,26 @@
           "telemetry"
         ],
         "type": "object"
+      },
+      "Marking": {
+        "description": "With whom a source may be shared, in TLP's levels, the least restrictive first.",
+        "oneOf": [
+          {
+            "enum": [
+              "clear",
+              "green",
+              "amber",
+              "amber+strict",
+              "red"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "The file has a marking that is not understood, so it counts as restricted.",
+            "type": "string"
+          }
+        ]
       },
       "MatrixBasis": {
         "description": "What each part of a matrix was read at: the claims move in time, while ATT&CK\nand the sensors are always as currently synced.",
@@ -6722,6 +6874,38 @@
         },
         "required": [
           "path"
+        ],
+        "type": "object"
+      },
+      "OnlyHere": {
+        "description": "How many of a source's objects neither ATT&CK nor another source has. An object known by a\nname alone is always among them.",
+        "properties": {
+          "actors": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "campaigns": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "software": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "techniques": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "actors",
+          "campaigns",
+          "software",
+          "techniques"
         ],
         "type": "object"
       },
@@ -8283,6 +8467,27 @@
         ],
         "type": "object"
       },
+      "RemoveIntelOutcome": {
+        "description": "The result of removing one intelligence source.",
+        "properties": {
+          "database": {
+            "type": "string"
+          },
+          "retired": {
+            "description": "Whether a belief refers to the source, so that its name was kept without its content.",
+            "type": "boolean"
+          },
+          "source": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "database",
+          "source",
+          "retired"
+        ],
+        "type": "object"
+      },
       "RemovedBelief": {
         "description": "A belief that held at `from` but not at `to`.",
         "properties": {
@@ -8687,6 +8892,26 @@
           "logic_id",
           "technique_concept_id",
           "retired_attack_id"
+        ],
+        "type": "object"
+      },
+      "RetiredId": {
+        "description": "An ATT&CK id that ATT&CK has retired.",
+        "properties": {
+          "attack_id": {
+            "type": "string"
+          },
+          "replaced_by": {
+            "description": "The live id that replaces it, when ATT&CK names one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "attack_id",
+          "replaced_by"
         ],
         "type": "object"
       },
@@ -11259,6 +11484,119 @@
             "type": "object"
           }
         ]
+      },
+      "SyncIntelOutcome": {
+        "description": "The result of loading one intelligence source.",
+        "properties": {
+          "database": {
+            "type": "string"
+          },
+          "left_out": {
+            "additionalProperties": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "description": "How many things in the file were not stored, by what they are.",
+            "type": "object"
+          },
+          "marking": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Marking"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The most restrictive marking anywhere in the file; none when it has none."
+          },
+          "mentions": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "objects_found": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "only_here": {
+            "$ref": "#/components/schemas/OnlyHere"
+          },
+          "other_kind": {
+            "$ref": "#/components/schemas/Listed",
+            "description": "ATT&CK ids that ATT&CK has only on an object of another kind."
+          },
+          "records": {
+            "description": "How many objects are stored: those the file holds, and those it only names.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "result": {
+            "$ref": "#/components/schemas/SyncResult"
+          },
+          "retired_attack_ids": {
+            "description": "How many ids are retired in ATT&CK.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "retired_first": {
+            "description": "The first 20 of those, in order.",
+            "items": {
+              "$ref": "#/components/schemas/RetiredId"
+            },
+            "type": "array"
+          },
+          "source": {
+            "type": "string"
+          },
+          "statements": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stubs_in_attack": {
+            "description": "How many objects the file names without holding them, and ATT&CK has.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unknown_attack_ids": {
+            "$ref": "#/components/schemas/Listed",
+            "description": "ATT&CK ids that this database's ATT&CK does not have."
+          },
+          "unmatched_stubs": {
+            "$ref": "#/components/schemas/Listed",
+            "description": "The STIX ids of those ATT&CK does not have."
+          },
+          "unread_markings": {
+            "$ref": "#/components/schemas/Listed",
+            "description": "The ids and labels that could not be read as a marking."
+          }
+        },
+        "required": [
+          "database",
+          "source",
+          "objects_found",
+          "records",
+          "statements",
+          "mentions",
+          "left_out",
+          "unknown_attack_ids",
+          "retired_attack_ids",
+          "retired_first",
+          "other_kind",
+          "stubs_in_attack",
+          "unmatched_stubs",
+          "only_here",
+          "marking",
+          "unread_markings",
+          "result"
+        ],
+        "type": "object"
       },
       "SyncOkfOutcome": {
         "description": "The result of syncing an OKF bundle.",
@@ -16008,6 +16346,257 @@
         ]
       }
     },
+    "/api/v1/db/{db}/cyber/intel-sources": {
+      "get": {
+        "operationId": "cyberIntelSources",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntelSourcesOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "The intelligence sources, each with its marking, when it was loaded and how much it says",
+        "tags": [
+          "cyber"
+        ]
+      }
+    },
+    "/api/v1/db/{db}/cyber/intel-sources/{source}": {
+      "delete": {
+        "operationId": "cyberRemoveIntel",
+        "parameters": [
+          {
+            "description": "The intelligence source's name.",
+            "in": "path",
+            "name": "source",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemoveIntelOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFLICT, SCHEMA_MISSING"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, SCHEMA_ERROR, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Remove one intelligence source with all it says; its name stays, retired, while a belief refers to it",
+        "tags": [
+          "cyber"
+        ]
+      }
+    },
     "/api/v1/db/{db}/cyber/matrix": {
       "get": {
         "operationId": "cyberMatrix",
@@ -17298,6 +17887,147 @@
         "summary": "The typed ego-graph around one concept, with detection edges from the claims visible to the reader at a point",
         "tags": [
           "cyber"
+        ]
+      }
+    },
+    "/api/v1/db/{db}/cyber/sync-intel": {
+      "post": {
+        "operationId": "cyberSyncIntel",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IntelSyncBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobRecord"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT, INVALID_JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFLICT"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TOO_MANY_JOBS"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SHUTTING_DOWN, TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Load one intelligence source, a STIX file such as a report or a MISP event, into a database that holds ATT&CK, as a job",
+        "tags": [
+          "sync"
         ]
       }
     },

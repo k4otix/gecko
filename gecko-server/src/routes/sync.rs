@@ -173,7 +173,7 @@ async fn sync_okf(
     })
 }
 
-/// The STIX and sensor syncs, served only when the config enables the cyber
+/// The STIX, sensor and intelligence source syncs, served only when the config enables the cyber
 /// extension.
 #[cfg(feature = "cyber")]
 mod cyber {
@@ -182,7 +182,8 @@ mod cyber {
     use crate::routes::cyber::CyberEnabled;
     use gecko_runtime::Database;
     use gecko_runtime::policy::{
-        CheckedFile, validate_sensor_bundle_name, validate_stix_bundle_name,
+        CheckedFile, validate_intel_source_name, validate_sensor_bundle_name,
+        validate_stix_bundle_name,
     };
 
     /// Errors a STIX sync answers with before its job exists.
@@ -195,8 +196,8 @@ mod cyber {
         "SHUTTING_DOWN",
     ];
 
-    /// Errors a sensor sync answers with before its job exists.
-    const SENSORS_ERRORS: [&str; 10] = [
+    /// Errors a sync into an existing database answers with before its job exists.
+    const INTO_EXISTING_ERRORS: [&str; 10] = [
         "INVALID_INPUT",
         "INVALID_JSON",
         "DATABASE_NOT_FOUND",
@@ -229,6 +230,16 @@ mod cyber {
         pub bundle_name: Option<String>,
     }
 
+    /// A request to load the STIX file at `path` as an intelligence source.
+    #[derive(Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    pub struct IntelSyncBody {
+        /// The absolute path of the STIX JSON file, under one of the allowed roots.
+        pub path: String,
+        /// The source's name. What an earlier file of that name said is replaced.
+        pub source: String,
+    }
+
     pub(super) fn routes(r: ApiRouter) -> ApiRouter {
         r.post(
             "/api/v1/db/{db}/cyber/sync-stix",
@@ -247,9 +258,20 @@ mod cyber {
                 id: "cyberSyncSensors",
                 summary: "Sync a sensor file into a database that holds ATT&CK, as a job",
                 tag: TAG,
-                errors: &SENSORS_ERRORS,
+                errors: &INTO_EXISTING_ERRORS,
             },
             sync_sensors,
+        )
+        .post(
+            "/api/v1/db/{db}/cyber/sync-intel",
+            Op {
+                id: "cyberSyncIntel",
+                summary: "Load one intelligence source, a STIX file such as a report or a MISP \
+                          event, into a database that holds ATT&CK, as a job",
+                tag: TAG,
+                errors: &INTO_EXISTING_ERRORS,
+            },
+            sync_intel,
         )
     }
 
@@ -281,6 +303,20 @@ mod cyber {
             .sync_sensors(opened, bundle_name.as_deref())
             .await
             .map(JobResult::SyncSensors)
+    }
+
+    /// An intel sync's work: opens the file under its root, then loads it into `db`.
+    async fn intel_sync_work(
+        db: Database,
+        checked: CheckedFile,
+        source: String,
+        obs: Arc<dyn Observer>,
+    ) -> Result<JobResult, RuntimeError> {
+        let opened = checked.open().await?;
+        db.with_observer(obs)
+            .sync_intel(opened, &source)
+            .await
+            .map(JobResult::SyncIntel)
     }
 
     async fn sync_stix(
@@ -317,10 +353,25 @@ mod cyber {
             sensors_sync_work(db, checked, body.bundle_name, obs)
         })
     }
+
+    async fn sync_intel(
+        _: CyberEnabled,
+        _: SyncEnabled,
+        State(state): State<AppState>,
+        PlainDb(db): PlainDb,
+        ApiJson(body): ApiJson<IntelSyncBody>,
+    ) -> Result<Accepted<JobRecord>, ApiError> {
+        let checked = state.roots.check_file(&body.path).await?;
+        validate_intel_source_name(&body.source)?;
+        let name = db.name().to_string();
+        sync_job(&state, JobKind::SyncIntel, name, move |obs| {
+            intel_sync_work(db, checked, body.source, obs)
+        })
+    }
 }
 
 #[cfg(feature = "cyber")]
-pub use cyber::{SensorsSyncBody, StixSyncBody};
+pub use cyber::{IntelSyncBody, SensorsSyncBody, StixSyncBody};
 
 #[cfg(test)]
 mod tests {
