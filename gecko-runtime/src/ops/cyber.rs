@@ -724,7 +724,7 @@ pub struct NeighborhoodOutcome {
 pub struct StixCatalogOpts {
     /// Comma-separated kinds; every kind when absent.
     pub kinds: Option<String>,
-    /// A case-insensitive substring of the title and ATT&CK id (and the retired ATT&CK id when retired rows are included); a STIX id matches exactly, or by substring when `q` contains `--`.
+    /// A case-insensitive substring of the title, another name and the ATT&CK id (and the retired ATT&CK id when retired rows are included); a STIX id matches exactly, or by substring when `q` contains `--`.
     pub q: Option<String>,
     /// A stored platform value, compared case-insensitively.
     pub platform: Option<String>,

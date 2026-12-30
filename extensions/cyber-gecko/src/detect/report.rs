@@ -1308,6 +1308,11 @@ pub struct StixRow {
     pub stix_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Its other names, at most 50, without its title.
+    pub also_known_as: Vec<String>,
+    /// The first other name that matched `q`, when neither the title nor an id did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Not revoked, not deprecated and not retired.

@@ -10,10 +10,12 @@ use chrono::NaiveDateTime;
 use gecko_extension_api::{DateTime, GraphReader};
 use serde_json::Value;
 
+use super::matrix::stored_stix_if_any;
+use super::request::{MAX_NAME_CHARS, MAX_OTHER_NAMES};
 use super::telemetry::strings;
 use super::{
-    CatalogKey, CatalogPage, CatalogRequest, DetectError, StixKind, StixRow, field, opt_str, read,
-    read_rows,
+    CatalogFilter, CatalogKey, CatalogPage, CatalogRequest, DetectError, StixKind, StixRow, field,
+    opt_str, read, read_rows,
 };
 
 /// The longest `attack_key`, in bytes.
@@ -28,7 +30,27 @@ pub async fn stix_catalog(
     graph: &dyn GraphReader,
     req: &CatalogRequest,
 ) -> Result<CatalogPage, DetectError> {
-    let filter = &req.filter;
+    let matches = matching(graph, &req.filter).await?;
+    let total = matches.len() as u64;
+    let mut rest = matches
+        .into_iter()
+        .filter(|(key, _)| req.after.as_ref().is_none_or(|after| key > after));
+    let page: Vec<(CatalogKey, StixRow)> = rest.by_ref().take(req.limit.get()).collect();
+    let more = rest.next().is_some();
+    let last = more
+        .then(|| page.last().map(|(key, _)| key.clone()))
+        .flatten();
+
+    let mut rows: Vec<StixRow> = page.into_iter().map(|(_, row)| row).collect();
+    enrich(graph, &mut rows).await?;
+    Ok(CatalogPage { total, rows, last })
+}
+
+/// Every object `filter` selects, in order, before [`enrich`].
+pub(super) async fn matching(
+    graph: &dyn GraphReader,
+    filter: &CatalogFilter,
+) -> Result<Vec<(CatalogKey, StixRow)>, DetectError> {
     let mut scanned = Vec::new();
     for kind in filter.kinds.iter().copied() {
         let rows = read(graph, &scan_query(kind), &[], &[]).await?;
@@ -47,13 +69,13 @@ pub async fn stix_catalog(
     let q = filter.q.as_deref();
     let mut matches: Vec<(CatalogKey, StixRow)> = scanned
         .into_iter()
-        .filter(|row| filter.include_retired || row.live)
-        .filter(|row| {
+        .filter(|(row, _)| filter.include_retired || row.live)
+        .filter(|(row, _)| {
             filter.platform.as_ref().is_none_or(|p| {
                 row.kind.owns_platform() && row.platforms.iter().any(|v| v.to_lowercase() == *p)
             })
         })
-        .filter(|row| {
+        .filter(|(row, _)| {
             filter.tactic.as_ref().is_none_or(|t| {
                 row.kind == StixKind::AttackPattern
                     && technique_tactics
@@ -62,24 +84,18 @@ pub async fn stix_catalog(
                         .is_some_and(|ids| ids.contains(t))
             })
         })
-        .filter(|row| q.is_none_or(|q| matches_q(row, q, filter.include_retired)))
-        .map(|row| (key_of(&row, q, filter.include_retired), row))
+        .filter_map(|(mut row, names)| {
+            if let Some(q) = q
+                && !matches_q(&row, q, filter.include_retired)
+            {
+                let name = names.iter().find(|n| n.to_lowercase().contains(q))?;
+                row.matched_name = Some(cut_chars(name, MAX_NAME_CHARS));
+            }
+            Some((key_of(&row, &names, q, filter.include_retired), row))
+        })
         .collect();
     matches.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let total = matches.len() as u64;
-    let mut rest = matches
-        .into_iter()
-        .filter(|(key, _)| req.after.as_ref().is_none_or(|after| key > after));
-    let page: Vec<(CatalogKey, StixRow)> = rest.by_ref().take(req.limit.get()).collect();
-    let more = rest.next().is_some();
-    let last = more
-        .then(|| page.last().map(|(key, _)| key.clone()))
-        .flatten();
-
-    let mut rows: Vec<StixRow> = page.into_iter().map(|(_, row)| row).collect();
-    enrich(graph, &mut rows).await?;
-    Ok(CatalogPage { total, rows, last })
+    Ok(matches)
 }
 
 /// The slim scan of `kind`'s objects. The label is a fixed schema type, never input.
@@ -89,18 +105,23 @@ fn scan_query(kind: StixKind) -> String {
     } else {
         ""
     };
+    let metadata = if kind.has_other_names() {
+        ", \"metadata\": $o.metadata-json"
+    } else {
+        ""
+    };
     format!(
         "match $o isa! {}, has concept-id $c; \
          fetch {{ \"concept_id\": $c, \"title\": $o.title, \"attack_id\": $o.attack-id, \
                  \"retired_attack_id\": $o.retired-attack-id, \"stix_id\": $o.stix-id, \
                  \"revoked\": $o.revoked, \"deprecated\": $o.deprecated, \
-                 \"retired_at\": $o.retired-at{platforms} }};",
+                 \"retired_at\": $o.retired-at{platforms}{metadata} }};",
         kind.as_str()
     )
 }
 
-/// A scanned object, before enrichment.
-fn scan_row(kind: StixKind, row: &Value) -> Result<StixRow, DetectError> {
+/// A scanned object, before enrichment, and every other name it has.
+fn scan_row(kind: StixKind, row: &Value) -> Result<(StixRow, Vec<String>), DetectError> {
     let flag = |name: &str| match row.get(name) {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(b)) => Ok(*b),
@@ -118,13 +139,25 @@ fn scan_row(kind: StixKind, row: &Value) -> Result<StixRow, DetectError> {
     } else {
         Vec::new()
     };
-    Ok(StixRow {
+    let title = opt_str(row, "title");
+    let names = if kind.has_other_names() {
+        other_names(row, title.as_deref())?
+    } else {
+        Vec::new()
+    };
+    let row = StixRow {
         concept_id: field(row, "concept_id")?,
         kind,
         attack_id: opt_str(row, "attack_id"),
         retired_attack_id: opt_str(row, "retired_attack_id"),
         stix_id: opt_str(row, "stix_id"),
-        title: opt_str(row, "title"),
+        title,
+        also_known_as: names
+            .iter()
+            .take(MAX_OTHER_NAMES)
+            .map(|n| cut_chars(n, MAX_NAME_CHARS))
+            .collect(),
+        matched_name: None,
         description: None,
         live: !revoked && !deprecated && retired_at.is_none(),
         revoked,
@@ -134,7 +167,30 @@ fn scan_row(kind: StixKind, row: &Value) -> Result<StixRow, DetectError> {
         tactics: Vec::new(),
         parent: None,
         replaced_by: None,
-    })
+    };
+    Ok((row, names))
+}
+
+/// The names of `row`'s stored STIX object other than `title`, each once ignoring case.
+/// STIX lists them under `aliases`, and ATT&CK under a key of its own for software.
+fn other_names(row: &Value, title: Option<&str>) -> Result<Vec<String>, DetectError> {
+    let Some(stix) = stored_stix_if_any(row)? else {
+        return Ok(Vec::new());
+    };
+    let mut seen: BTreeSet<String> = title.map(|t| t.trim().to_lowercase()).into_iter().collect();
+    let mut names = Vec::new();
+    for key in ["aliases", "x_mitre_aliases"] {
+        if stix.get(key).is_none() {
+            continue;
+        }
+        for name in strings(&stix, key).map_err(DetectError::Malformed)? {
+            let name = name.trim();
+            if !name.is_empty() && seen.insert(name.to_lowercase()) {
+                names.push(name.to_string());
+            }
+        }
+    }
+    Ok(names)
 }
 
 /// `row`'s datetime `name` in the driver's form (zone-less UTC, or RFC 3339).
@@ -191,8 +247,8 @@ fn matches_q(row: &StixRow, q: &str, include_retired: bool) -> bool {
         || (include_retired && has(&row.retired_attack_id))
 }
 
-/// The row's place in the order.
-fn key_of(row: &StixRow, q: Option<&str>, include_retired: bool) -> CatalogKey {
+/// The place in the order of `row`, whose other names are `names`.
+fn key_of(row: &StixRow, names: &[String], q: Option<&str>, include_retired: bool) -> CatalogKey {
     let same = |v: &Option<String>| {
         v.as_ref()
             .is_some_and(|v| Some(v.to_lowercase().as_str()) == q)
@@ -200,16 +256,14 @@ fn key_of(row: &StixRow, q: Option<&str>, include_retired: bool) -> CatalogKey {
     let rank = match q {
         None => 0,
         Some(q) => {
+            let mut called = row.title.iter().chain(names).map(|n| n.to_lowercase());
             if same(&row.attack_id)
                 || same(&row.stix_id)
                 || (include_retired && same(&row.retired_attack_id))
+                || called.clone().any(|n| n == q)
             {
                 0
-            } else if row
-                .title
-                .as_ref()
-                .is_some_and(|t| t.to_lowercase().starts_with(q))
-            {
+            } else if called.any(|n| n.starts_with(q)) {
                 1
             } else {
                 2
@@ -237,6 +291,11 @@ fn cut(s: &str, max: usize) -> &str {
         end -= 1;
     }
     &s[..end]
+}
+
+/// The first `max` characters of `s`.
+pub(super) fn cut_chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
 }
 
 /// Fills the page's rows with what the scan left out.
@@ -700,6 +759,119 @@ mod tests {
                 "{query}"
             );
         }
+    }
+
+    /// `obj` with a stored STIX object that has `extra`'s keys.
+    fn named(cid: &str, title: &str, extra: Value) -> Value {
+        let metadata = json!({ "stix-object": extra.to_string() }).to_string();
+        with(
+            obj(cid, Some(title), None, &format!("intrusion-set--{cid}")),
+            "metadata",
+            json!(metadata),
+        )
+    }
+
+    /// catches: names that are not searched, and the own name or a repeat shown.
+    #[tokio::test]
+    async fn another_name_finds_an_object() {
+        let scan = || {
+            let names = json!({ "aliases": ["APT29", " Cozy Bear ", "cozy bear", " "] });
+            vec![vec![named("a", "APT29", names)]]
+        };
+        let r = req(filter("intrusion-set", Some("COZY BEAR"), false), 10, None);
+        let page = run(scan(), 1, &r).await.expect("page");
+        assert_eq!(ids(&page), ["a"]);
+        assert_eq!(page.rows[0].also_known_as, ["Cozy Bear"]);
+        assert_eq!(page.rows[0].matched_name.as_deref(), Some("Cozy Bear"));
+
+        let r = req(filter("intrusion-set", Some("APT29"), false), 10, None);
+        let page = run(scan(), 1, &r).await.expect("page");
+        assert_eq!(page.rows[0].also_known_as, ["Cozy Bear"]);
+        assert_eq!(page.rows[0].matched_name, None);
+    }
+
+    /// catches: an exact name ranked with the names that only start like it.
+    #[tokio::test]
+    async fn an_exact_name_comes_before_a_prefix() {
+        let scan = vec![vec![
+            named("a-prefix", "Akira Tools", json!({})),
+            named("b-other", "Storm", json!({ "aliases": ["akira"] })),
+            named("c-title", "Akira", json!({})),
+            named("d-prefix", "Aaa", json!({ "aliases": ["Akira Two"] })),
+            named("e-inside", "Aab", json!({ "aliases": ["The Akira"] })),
+        ]];
+        let r = req(filter("intrusion-set", Some("akira"), false), 10, None);
+        let page = run(scan, 5, &r).await.expect("page");
+        assert_eq!(
+            ids(&page),
+            ["c-title", "b-other", "d-prefix", "a-prefix", "e-inside"]
+        );
+    }
+
+    /// catches: STIX's own key or ATT&CK's ignored.
+    #[tokio::test]
+    async fn software_names_come_from_either_key() {
+        let plat = |row| with(row, "platforms", json!([]));
+        let scan = vec![vec![
+            plat(named("s", "One", json!({ "aliases": ["Needle A"] }))),
+            plat(named(
+                "x",
+                "Two",
+                json!({ "x_mitre_aliases": ["Needle B"] }),
+            )),
+        ]];
+        let r = req(filter("malware", Some("needle"), false), 10, None);
+        let page = run(scan, 2, &r).await.expect("page");
+        assert_eq!(ids(&page), ["s", "x"]);
+    }
+
+    /// catches: one retired object, whose metadata is gone, that breaks every search.
+    #[tokio::test]
+    async fn an_object_without_metadata_has_no_other_names() {
+        let gone = with(
+            obj("gone", Some("Gone"), None, "intrusion-set--gone"),
+            "metadata",
+            Value::Null,
+        );
+        let scan = vec![vec![
+            gone,
+            named("a", "APT29", json!({ "aliases": ["Cozy Bear"] })),
+        ]];
+        let r = req(filter("intrusion-set", Some("cozy"), true), 10, None);
+        let page = run(scan, 1, &r).await.expect("page");
+        assert_eq!(ids(&page), ["a"]);
+    }
+
+    /// catches: bad data read as "it has no other names".
+    #[tokio::test]
+    async fn names_that_are_not_text_are_malformed() {
+        for bad in [json!("x"), json!([1]), json!({})] {
+            for key in ["aliases", "x_mitre_aliases"] {
+                let graph =
+                    ScriptedReader::new(vec![vec![named("a", "A", json!({ key: bad.clone() }))]]);
+                let r = req(filter("intrusion-set", Some("nothing"), false), 10, None);
+                let reply = stix_catalog(&graph, &r).await;
+                assert!(
+                    matches!(reply, Err(DetectError::Malformed(_))),
+                    "{key} {bad}: {reply:?}"
+                );
+            }
+        }
+    }
+
+    /// catches: a search cut with the list, and a cut inside a character, which panics.
+    #[tokio::test]
+    async fn a_name_past_the_cap_is_still_found() {
+        let mut names: Vec<String> = (0..50).map(|n| format!("name {n}")).collect();
+        names[0] = "é".repeat(201);
+        names.push("The Last".into());
+        let scan = vec![vec![named("a", "A", json!({ "aliases": names }))]];
+        let r = req(filter("intrusion-set", Some("the last"), false), 10, None);
+        let page = run(scan, 1, &r).await.expect("page");
+        assert_eq!(ids(&page), ["a"]);
+        assert_eq!(page.rows[0].also_known_as.len(), 50);
+        assert_eq!(page.rows[0].also_known_as[0], "é".repeat(200));
+        assert_eq!(page.rows[0].matched_name.as_deref(), Some("The Last"));
     }
 
     #[tokio::test]

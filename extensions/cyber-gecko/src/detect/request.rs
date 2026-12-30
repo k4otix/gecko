@@ -630,6 +630,18 @@ impl StixKind {
         )
     }
 
+    /// Whether the kind's objects can carry other names.
+    pub fn has_other_names(self) -> bool {
+        matches!(
+            self,
+            StixKind::IntrusionSet
+                | StixKind::ThreatActor
+                | StixKind::Campaign
+                | StixKind::Malware
+                | StixKind::Tool
+        )
+    }
+
     /// The kind whose schema label is `raw`.
     fn parse(raw: &str) -> Option<StixKind> {
         Self::ALL.into_iter().find(|k| k.as_str() == raw)
@@ -643,6 +655,12 @@ impl StixKind {
             .map_or(0, |i| i as u8)
     }
 }
+
+/// The most other names a [`StixRow`](super::StixRow) shows. A search sees every one.
+pub const MAX_OTHER_NAMES: usize = 50;
+
+/// The longest other name a row shows, in characters.
+pub(super) const MAX_NAME_CHARS: usize = 200;
 
 /// What a catalog request selects, each part checked before any I/O.
 #[derive(Debug, Clone, PartialEq, Eq)]

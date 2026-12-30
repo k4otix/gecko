@@ -10672,6 +10672,13 @@
       "StixRow": {
         "description": "One STIX object of the catalog.",
         "properties": {
+          "also_known_as": {
+            "description": "Its other names, at most 50, without its title.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "attack_id": {
             "type": "string"
           },
@@ -10690,6 +10697,10 @@
           "live": {
             "description": "Not revoked, not deprecated and not retired.",
             "type": "boolean"
+          },
+          "matched_name": {
+            "description": "The first other name that matched `q`, when neither the title nor an id did.",
+            "type": "string"
           },
           "parent": {
             "description": "A sub-technique's parent technique, by concept id.",
@@ -10733,6 +10744,7 @@
         "required": [
           "concept_id",
           "kind",
+          "also_known_as",
           "live",
           "revoked",
           "deprecated",
@@ -15437,7 +15449,7 @@
             }
           },
           {
-            "description": "A case-insensitive substring of the title and ATT&CK id (and the retired ATT&CK id when retired rows are included); a STIX id matches exactly, or by substring when `q` contains `--`.",
+            "description": "A case-insensitive substring of the title, another name and the ATT&CK id (and the retired ATT&CK id when retired rows are included); a STIX id matches exactly, or by substring when `q` contains `--`.",
             "in": "query",
             "name": "q",
             "required": false,

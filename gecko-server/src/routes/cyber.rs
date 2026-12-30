@@ -197,7 +197,7 @@ pub struct StixQuery {
     /// Comma-separated STIX kinds to list: intrusion-set, threat-actor, campaign, malware, tool, attack-pattern, course-of-action, tactic; all when absent.
     #[serde(rename = "type")]
     pub kinds: Option<String>,
-    /// A case-insensitive substring of the title and ATT&CK id (and the retired ATT&CK id when retired rows are included); a STIX id matches exactly, or by substring when `q` contains `--`.
+    /// A case-insensitive substring of the title, another name and the ATT&CK id (and the retired ATT&CK id when retired rows are included); a STIX id matches exactly, or by substring when `q` contains `--`.
     pub q: Option<String>,
     /// A stored platform value, compared case-insensitively.
     pub platform: Option<String>,

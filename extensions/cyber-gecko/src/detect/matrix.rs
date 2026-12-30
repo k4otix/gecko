@@ -331,6 +331,14 @@ fn display_key<'a>(attack_id: Option<&'a str>, concept_id: &'a str) -> (bool, &'
     (attack_id.is_none(), attack_id.unwrap_or(""), concept_id)
 }
 
+/// [`stored_stix`], or `None` for an object with no `metadata-json`, as a retired one is.
+pub(super) fn stored_stix_if_any(row: &Value) -> Result<Option<Value>, DetectError> {
+    match row.get("metadata") {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => stored_stix(row).map(Some),
+    }
+}
+
 /// The STIX object a stored object's `metadata-json` holds as a JSON string.
 fn stored_stix(row: &Value) -> Result<Value, DetectError> {
     let metadata = field(row, "metadata")?;
