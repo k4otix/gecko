@@ -1668,6 +1668,46 @@ async fn a_folder_is_read_only_as_a_person_approved_it() {
     );
 }
 
+/// catches: a sample that does not run as it ships.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sample_that_reads_a_folder_runs() {
+    const SAMPLE: &str = "playbooks/read_folder";
+    let name = unique("gecko_pb_sample_files");
+    let _cleanup = Cleanup(name.clone());
+    let desk = Desk::new(&name);
+    let notes = desk.dir.path().join("notes");
+    std::fs::create_dir_all(notes.join("2026")).unwrap();
+    std::fs::write(notes.join("2026/n.md"), "a note").unwrap();
+    let config = format!("[folder.notes]\npath = {notes:?}\n");
+    std::fs::write(desk.dir.path().join("gecko.toml"), config).unwrap();
+    let bundle = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sample-bundle");
+    desk.db.sync_okf(&bundle).await.expect("sync");
+    let shown = desk.db.playbook(SAMPLE).await.expect("open").permissions;
+    let review = shown[0].review.as_deref();
+    let on = desk
+        .db
+        .set_playbook_permission(SAMPLE, "files:notes", true, review);
+    on.await.expect("turn on");
+    for (args, at, want) in [
+        (serde_json::json!({}), "/entries/0/name", "2026"),
+        (
+            serde_json::json!({ "list": "2026" }),
+            "/entries/0/name",
+            "n.md",
+        ),
+        (
+            serde_json::json!({ "read": "2026/n.md" }),
+            "/text",
+            "a note",
+        ),
+    ] {
+        let opts = agents().with_args(args.as_object().cloned());
+        let run = desk.db.run_playbook(SAMPLE, opts).await.expect("run");
+        let output = &run.execution.output;
+        assert_eq!(output.pointer(at), Some(&want.into()), "{args}: {run:?}");
+    }
+}
+
 /// catches: a guess of a model, a redirect or an error page that becomes a tool's fact, by
 /// the call itself or by a later run that cites it; a fact that does not.
 #[tokio::test(flavor = "multi_thread")]
