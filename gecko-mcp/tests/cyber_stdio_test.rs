@@ -656,6 +656,23 @@ async fn an_agent_records_a_finding() {
         );
         assert!(refused.to_string().contains("method"), "{tool}: {refused}");
     }
+    for args in [&mut clean, &mut revision] {
+        let args = args.as_object_mut().expect("an object");
+        args.remove("method");
+        args.remove("evidence");
+    }
+    revision["reason"] = json!(" ");
+    let refused = call(&client, "cyber_revise_finding", revision).await;
+    let refused = common::error_body(&refused);
+    assert_eq!(refused["error"]["field"], "reason", "{refused}");
+    clean["outcome"] = json!("inconclusive");
+    clean["inconclusive_because"] = json!("the log was cut");
+    let unsure = success(&call(&client, "cyber_record_finding", clean).await);
+    let said = unsure["text"].as_str().expect("a text");
+    assert!(
+        said.contains("Nothing can be said: the log was cut."),
+        "{said}"
+    );
     let refused = common::error_body(&call(&client, "cyber_findings", json!({})).await);
     assert_eq!(refused["error"]["field"], "procedure", "{refused}");
     client.cancel().await.expect("client closes");

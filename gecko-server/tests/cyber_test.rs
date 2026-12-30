@@ -1635,6 +1635,15 @@ async fn findings_over_http() {
     blank["reason"] = json!(" ");
     let (_, refused) = post("finding/revise", &blank).await;
     assert_eq!(refused["error"]["field"], "reason", "{refused}");
+    let mut unsure = clean.clone();
+    unsure["outcome"] = json!("inconclusive");
+    unsure["inconclusive_because"] = json!("the log was cut");
+    let (_, unsure) = post("finding", &unsure).await;
+    let said = unsure["text"].as_str().expect("a text");
+    assert!(
+        said.contains("Nothing can be said: the log was cut."),
+        "{said}"
+    );
     let (status, refused) = cyber(Method::GET, &db.0, "findings", None).await;
     assert_eq!(status, 400, "{refused}");
     assert_eq!(refused["error"]["field"], "procedure", "{refused}");
