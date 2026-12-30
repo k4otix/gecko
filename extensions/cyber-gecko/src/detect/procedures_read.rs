@@ -90,6 +90,24 @@ impl Claims {
     }
 }
 
+/// The concept ids of the techniques that have or had the ATT&CK id `id`, or `None` when
+/// ATT&CK has none.
+pub(super) async fn techniques_of(
+    graph: &dyn GraphReader,
+    id: &str,
+) -> Result<Option<BTreeSet<String>>, DetectError> {
+    let found = resolve_techniques(graph, &BTreeSet::from([id.to_string()])).await?;
+    Ok(found.into_values().next().map(|t| t.concept_ids))
+}
+
+pub(super) fn no_technique(id: &str) -> DetectError {
+    DetectError::NotFound {
+        resource: "technique".into(),
+        id: id.to_string(),
+        message: format!("the database holds no ATT&CK technique '{id}'"),
+    }
+}
+
 /// The stored procedures that `req` selects, by concept id, with the claims on them that
 /// hold at `point` and `actor` may see. A technique selects the procedures whose files list
 /// it and those with a claim on it. A retired procedure is listed only for its claims.
@@ -102,18 +120,11 @@ pub async fn procedures(
 ) -> Result<Procedures, DetectError> {
     let wanted = match &req.technique {
         None => None,
-        Some(id) => {
-            let found = resolve_techniques(graph, &BTreeSet::from([id.clone()])).await?;
-            let technique = found
-                .into_values()
-                .next()
-                .ok_or_else(|| DetectError::NotFound {
-                    resource: "technique".into(),
-                    id: id.clone(),
-                    message: format!("the database holds no ATT&CK technique '{id}'"),
-                })?;
-            Some(technique.concept_ids)
-        }
+        Some(id) => Some(
+            techniques_of(graph, id)
+                .await?
+                .ok_or_else(|| no_technique(id))?,
+        ),
     };
 
     let mut procedures = read(graph, PROCEDURES, &[], &[])

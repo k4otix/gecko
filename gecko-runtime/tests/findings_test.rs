@@ -4,12 +4,13 @@
 
 mod common;
 
+use chrono::{Days, Utc};
 use common::cyber::{documents, hunt, on, refused, rule, seeded, sync, sync_as, walkthrough};
 use common::cyber::{procedure, repo, sync_attack, text_of};
 use gecko_runtime::{
-    Audience, ClaimOpts, Database, ErrorCode, FindingFields, FindingOutcome, MemSession, Method,
-    PlaybookListOpts, RecordFindingOpts, RecordFindingReply, ReviseFindingOpts, RunOpts,
-    SensorCheck,
+    Audience, ClaimOpts, Database, ErrorCode, FindingFields, FindingOutcome, FindingsOpts,
+    MemSession, Method, PlaybookListOpts, RecordFindingOpts, RecordFindingReply, ReviseFindingOpts,
+    RunOpts, SensorCheck,
 };
 use serde_json::{Value, json};
 
@@ -148,6 +149,65 @@ async fn stored(db: &Database) -> Vec<Value> {
         }
     }
     all
+}
+
+/// The walkthrough's ATT&CK without the technique `attack_id`.
+fn attack_without(attack_id: &str) -> String {
+    let mut attack: Value = serde_json::from_str(&walkthrough::bundle()).expect("JSON");
+    let objects = attack["objects"].as_array_mut().expect("objects");
+    let dropped = |o: &Value| o["external_references"][0]["external_id"] == attack_id;
+    let gone = objects.iter().find(|o| dropped(o)).expect(attack_id)["id"].clone();
+    objects.retain(|o| o["id"] != gone && o["source_ref"] != gone && o["target_ref"] != gone);
+    attack.to_string()
+}
+
+fn by_procedure(id: &str) -> FindingsOpts {
+    FindingsOpts {
+        procedure: Some(id.into()),
+        ..FindingsOpts::default()
+    }
+}
+
+fn by_technique(id: &str) -> FindingsOpts {
+    FindingsOpts {
+        technique: Some(id.into()),
+        ..FindingsOpts::default()
+    }
+}
+
+fn by_hunt(id: &str) -> FindingsOpts {
+    FindingsOpts {
+        hunt: Some(id.into()),
+        ..FindingsOpts::default()
+    }
+}
+
+/// The findings `opts` selects, as JSON.
+async fn read(db: &Database, opts: FindingsOpts) -> Value {
+    let what = format!("{opts:?}");
+    let out = db.cyber_findings(opts).await.expect(&what);
+    serde_json::to_value(out).expect("json")
+}
+
+/// The refusal of a read.
+async fn read_refusal(db: &Database, opts: FindingsOpts) -> gecko_runtime::ErrorEnvelope {
+    let what = format!("{opts:?}");
+    let refused = db.cyber_findings(opts).await;
+    refused.expect_err(&what).to_envelope()
+}
+
+/// The belief ids of the findings in `out`, in its order.
+fn listed(out: &Value) -> Vec<&str> {
+    let findings = out["findings"].as_array().expect("findings");
+    let ids = findings.iter().map(|f| f["belief_id"].as_str());
+    ids.map(|id| id.expect("an id")).collect()
+}
+
+/// The procedures in `out` without a finding, each with its platforms.
+fn lacking(out: &Value) -> Value {
+    let lacking = out["without_findings"].as_array().expect("a list");
+    let pair = |w: &Value| json!([w["concept_id"], w["platforms"]]);
+    lacking.iter().map(pair).collect()
 }
 
 /// Every concept's id and file hash, sorted.
@@ -392,12 +452,7 @@ async fn what_cannot_be_said_is_refused() {
     kept[1].1 = hunt("[p, draft, old, lost]");
     sync(&db, &kept).await.expect("sync without two files");
     // ATT&CK drops the one technique that `lost` is linked to.
-    let mut attack: Value = serde_json::from_str(&walkthrough::bundle()).expect("JSON");
-    let objects = attack["objects"].as_array_mut().expect("objects");
-    let dropped = |o: &Value| o["external_references"][0]["external_id"] == "T1059.001";
-    let gone = objects.iter().find(|o| dropped(o)).expect("T1059.001")["id"].clone();
-    objects.retain(|o| o["id"] != gone && o["source_ref"] != gone && o["target_ref"] != gone);
-    sync_attack(&db, &attack.to_string()).await;
+    sync_attack(&db, &attack_without("T1059.001")).await;
 
     type Edit = fn(&mut RecordFindingOpts);
     let (invalid, missing) = (ErrorCode::InvalidInput, ErrorCode::NotFound);
@@ -872,4 +927,365 @@ async fn a_finding_that_cannot_be_revised() {
     let envelope = revision_refusal(&bot, blank).await;
     assert_eq!(envelope.field.as_deref(), Some("reason"), "{envelope:?}");
     assert_eq!(beliefs(&db).await, before);
+}
+
+/// catches: a filter ignored, a field that shows another's value, and a gap left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn findings_are_read_by_one_filter() {
+    use FindingOutcome::{Inconclusive, NotObserved, Observed};
+    let (db, _cleanup) = seeded("gecko_findings_read", &walkthrough::bundle()).await;
+    let seen_in = "[WinEventLog:Security]";
+    let way = |techniques, platforms| procedure(techniques, platforms, seen_in);
+    let r = way("[T1053.005]", "[macOS, Windows]")
+        .replace("title: A way", "title: Another way\nstatus: draft");
+    let files = [
+        ("h.md", hunt("[p, q, r]")),
+        ("k.md", hunt("[q]")),
+        ("p.md", way("[T1053.005]", "[Windows, Linux]")),
+        ("q.md", way("[T1053.005, T1059.001]", "[Windows]")),
+        ("r.md", r),
+    ];
+    sync(&db, &files).await.expect("sync");
+    let hunter = common::as_actor(&db, "hunter");
+    let session = common::agent(&db, "hunter");
+    let clean = finding("p", NotObserved, &[SYSMON, SECURITY]);
+    let clean = recorded(&session, clean).await;
+    let mut later = finding("p", Observed, &[SECURITY]);
+    later.hunt_id = None;
+    later.fields.platform = "Linux".into();
+    later.fields.to = "2026-12-05".into();
+    let later = recorded(&session, later).await.belief_id;
+    let mut shorter = finding("p", Observed, &[SECURITY]);
+    shorter.hunt_id = None;
+    shorter.fields.from = "2026-11-10".into();
+    let shorter = recorded(&session, shorter).await.belief_id;
+    let mut unclear = finding("q", Inconclusive, &[SECURITY]);
+    unclear.hunt_id = Some("k".into());
+    let unclear = recorded(&session, unclear).await.belief_id;
+    let a = clean.belief_id.as_str();
+    let on_p = [later.as_str(), &shorter, a];
+
+    let out = read(&hunter, by_procedure("p")).await;
+    assert_eq!(listed(&out), on_p);
+    assert_eq!(out["hunt"], Value::Null);
+    assert_eq!(out["without_findings"], Value::Null);
+    let basis = json!({ "findings": "current", "documents": "current", "attack": "current" });
+    assert_eq!(out["basis"], basis);
+    assert_eq!(out["actor"], "hunter");
+    assert_eq!(out["findings"][0]["hunt"], Value::Null);
+    let mut whole = out["findings"][2].clone();
+    assert!(whole["age_days"].take().is_i64());
+    assert_eq!(
+        whole,
+        json!({
+            "belief_id": a, "text": clean.text,
+            "procedure": {
+                "concept_id": "p", "title": "A way", "retired": false, "definition_changed": false,
+            },
+            "techniques": ["T1053.005"], "platform": "Windows", "outcome": "not-observed",
+            "hunt": { "concept_id": "h", "title": "A search", "retired": false },
+            "from": "2026-11-01T00:00:00Z", "to": "2026-11-30T23:59:59.999Z", "age_days": null,
+            "location": "production servers", "log_sources": [SECURITY, SYSMON],
+            "not_examined": "workstations", "inconclusive_because": null,
+            "sensor_check": "no-sensor-file", "entrenchment": "llm", "confidence": 0.8,
+            "visibility": "private", "owners": ["hunter"], "method": "llm-synthesis",
+            "ending": null,
+        })
+    );
+
+    let out = read(&hunter, by_technique("T1053.005")).await;
+    assert_eq!(listed(&out), [on_p[0], on_p[1], on_p[2], &unclear]);
+    assert_eq!(
+        out["findings"][3]["inconclusive_because"],
+        "the log was cut"
+    );
+    assert_eq!(
+        out["findings"][3]["techniques"],
+        json!(["T1053.005", "T1059.001"])
+    );
+    let draft = json!({
+        "concept_id": "r", "title": "Another way", "status": "draft",
+        "platforms": ["Windows", "macOS"],
+    });
+    assert_eq!(out["without_findings"], json!([draft]));
+    let out = read(&hunter, by_technique("T1059.001")).await;
+    assert_eq!(listed(&out), [&unclear]);
+    assert_eq!(lacking(&out), json!([]));
+
+    let out = read(&hunter, by_hunt("h")).await;
+    assert_eq!(listed(&out), [a]);
+    let shown = json!({
+        "concept_id": "h", "title": "A search", "hypothesis": "Someone persists this way",
+        "retired": false,
+    });
+    assert_eq!(out["hunt"], shown);
+    // The sighting on Linux is not this hunt's.
+    let gaps = json!([
+        ["p", ["Linux"]],
+        ["q", ["Windows"]],
+        ["r", ["Windows", "macOS"]]
+    ]);
+    assert_eq!(lacking(&out), gaps);
+    let out = read(&hunter, by_hunt("k")).await;
+    assert_eq!(listed(&out), [&unclear]);
+    assert_eq!(lacking(&out), json!([]));
+
+    let both = FindingsOpts {
+        hunt: Some("h".into()),
+        ..by_procedure("p")
+    };
+    for (opts, field) in [
+        (FindingsOpts::default(), "procedure"),
+        (both, "procedure"),
+        (by_technique(" "), "technique"),
+        (by_hunt(" "), "hunt"),
+    ] {
+        let envelope = read_refusal(&hunter, opts).await;
+        assert_eq!(envelope.code, ErrorCode::InvalidInput, "{envelope:?}");
+        assert_eq!(envelope.field.as_deref(), Some(field), "{envelope:?}");
+    }
+    for opts in [by_procedure("d"), by_technique("T9999"), by_hunt("p")] {
+        let envelope = read_refusal(&hunter, opts).await;
+        assert_eq!(envelope.code, ErrorCode::NotFound, "{envelope:?}");
+    }
+}
+
+/// catches: a sighting that leaves its technique with the procedure's file or with ATT&CK, or
+/// that covers for a procedure it was not on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sighting_stays_under_its_technique() {
+    let (db, _cleanup) = seeded("gecko_findings_moved", &walkthrough::bundle()).await;
+    let n = |techniques| ("n.md", on(techniques));
+    let files = [n("[T1059.001]"), ("p.md", on("[T1053.005]"))];
+    sync(&db, &files).await.expect("sync");
+    let hunter = common::as_actor(&db, "hunter");
+    let session = common::agent(&db, "hunter");
+    let sighting = |procedure| {
+        let mut opts = finding(procedure, FindingOutcome::Observed, &[SECURITY]);
+        opts.hunt_id = None;
+        opts
+    };
+    let seen = recorded(&session, sighting("p")).await.belief_id;
+    recorded(&session, sighting("n")).await;
+
+    let both = "[T1059.001, T1053.005]";
+    let windows = |id| json!([id, ["Windows"]]);
+    for (files, without) in [
+        (
+            vec![n("[T1059.001]"), ("moved.md", on("[T1053.005]"))],
+            json!([windows("moved")]),
+        ),
+        (vec![n("[T1059.001]")], json!([])),
+        (
+            vec![n(both), ("other.md", on("[T1053.005]"))],
+            json!([windows("n"), windows("other")]),
+        ),
+    ] {
+        sync(&db, &files).await.expect("sync a change");
+        let out = read(&hunter, by_technique("T1053.005")).await;
+        assert_eq!(listed(&out), [&seen], "{without}");
+        let gone = json!({
+            "concept_id": "p", "title": null, "retired": true, "definition_changed": false,
+        });
+        assert_eq!(out["findings"][0]["procedure"], gone);
+        assert_eq!(lacking(&out), without);
+    }
+
+    sync_attack(&db, &attack_without("T1053.005")).await;
+    let out = read(&hunter, by_technique("T1053.005")).await;
+    assert_eq!(listed(&out), [&seen]);
+    let stranger = common::as_actor(&db, "stranger");
+    let envelope = read_refusal(&stranger, by_technique("T1053.005")).await;
+    assert_eq!(envelope.code, ErrorCode::NotFound, "{envelope:?}");
+}
+
+/// catches: an age counted from the day of the hunt, or in whole days since an instant.
+#[tokio::test(flavor = "multi_thread")]
+async fn age_counts_from_the_end_of_the_period() {
+    let (db, _cleanup) = seeded("gecko_findings_age", &walkthrough::bundle()).await;
+    sync(&db, &[("p.md", on("[T1053.005]"))])
+        .await
+        .expect("sync");
+    let today = Utc::now().date_naive();
+    let mut old = finding("p", FindingOutcome::Observed, &[SECURITY]);
+    old.hunt_id = None;
+    old.fields.from = (today - Days::new(50)).to_string();
+    old.fields.to = (today - Days::new(40)).to_string();
+    recorded(&common::agent(&db, "hunter"), old).await;
+    let hunter = common::as_actor(&db, "hunter");
+    let tomorrow = today + Days::new(1);
+    for (hour, minute) in [(0, 30), (23, 30)] {
+        let at = tomorrow.and_hms_opt(hour, minute, 0).expect("a time");
+        let mut opts = by_procedure("p");
+        opts.as_of = Some(at.and_utc());
+        let out = read(&hunter, opts).await;
+        assert_eq!(out["findings"][0]["age_days"], 41, "{at}");
+    }
+}
+
+/// catches: a hidden finding shown, or given away by what a read says it lacks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hidden_finding_is_not_told() {
+    let (db, _cleanup) = seeded("gecko_findings_hidden", &walkthrough::bundle()).await;
+    let files = [
+        ("d.md", rule()),
+        ("h.md", hunt("[p]")),
+        ("p.md", on("[T1053.005]")),
+    ];
+    sync(&db, &files).await.expect("sync");
+    let clean = finding("p", FindingOutcome::NotObserved, &[SECURITY]);
+    let hidden = recorded(&common::agent(&db, "ann"), clean).await.belief_id;
+    let (ann, bob) = (common::as_actor(&db, "ann"), common::as_actor(&db, "bob"));
+    let filters = [by_procedure("p"), by_technique("T1053.005"), by_hunt("h")];
+    for opts in &filters {
+        assert_eq!(listed(&read(&ann, opts.clone()).await), [&hidden]);
+        let out = read(&bob, opts.clone()).await;
+        assert!(listed(&out).is_empty(), "{out}");
+        if opts.procedure.is_none() {
+            assert_eq!(lacking(&out), json!([["p", ["Windows"]]]), "{opts:?}");
+        }
+    }
+
+    sync(&db, &files[..1]).await.expect("sync without them");
+    for (opts, absent, id) in [
+        (by_procedure("p"), by_procedure("absent"), "'p'"),
+        (by_hunt("h"), by_hunt("absent"), "'h'"),
+    ] {
+        assert_eq!(listed(&read(&ann, opts.clone()).await), [&hidden]);
+        let told = read_refusal(&bob, opts).await;
+        let absent = read_refusal(&bob, absent).await;
+        assert_eq!(told.code, ErrorCode::NotFound, "{told:?}");
+        assert_eq!(told.message.replace(id, "'absent'"), absent.message);
+    }
+    let out = read(&ann, by_hunt("h")).await;
+    let gone = json!({ "concept_id": "h", "title": null, "hypothesis": null, "retired": true });
+    assert_eq!(out["hunt"], gone);
+    assert_eq!(lacking(&out), json!([]));
+}
+
+/// catches: an argument of a sandbox function read under the wrong name, or not at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hunt_records_what_it_found() {
+    let (db, _cleanup) = seeded("gecko_findings_program", &walkthrough::bundle()).await;
+    let program = r#"
+```javascript
+const cyber = (name, args) => gecko.callExtension("cyber-gecko", name, args);
+const tick = () => { const t = Date.now(); while (Date.now() < t + 5) {} };
+cyber("procedures", {});
+const evidence = [mem.observations()[0].id];
+const to = new Date().toISOString();
+const search = { platform: "Windows", from: "2026-11-01T06:00:00Z", to, location: "servers",
+                 log_sources: ["WinEventLog:Security", "WinEventLog:Sysmon"],
+                 not_examined: "workstations", evidence };
+const first = cyber("record_finding", { ...search, procedure_id: "p", hunt_id: "h",
+                    outcome: "observed", confidence: 0.9, visibility: "private" });
+tick();
+const between = new Date().toISOString();
+tick();
+const second = cyber("revise_finding", { ...search, belief_id: first.belief_id, hunt_id: "h",
+                     outcome: "inconclusive", inconclusive_because: "the log was cut",
+                     confidence: 0.7, visibility: "team", reason: "the log was cut" });
+({ to, first, second,
+   before: cyber("findings", { procedure: "p", known_at: between }),
+   long_ago: cyber("findings", { technique: "T1053.005", as_of: "2026-01-01T00:00:00Z" }),
+   now: cyber("findings", { hunt: "h" }) })
+```
+"#;
+    let scopes = "title: A search\nengine: quickjs\nscopes: [cyber-gecko:procedures, \
+                  cyber-gecko:record_finding, cyber-gecko:revise_finding, cyber-gecko:findings, \
+                  mem:observations]";
+    let h = hunt("[p]").replace("title: A search", scopes) + program;
+    let files = [("h.md", h), ("p.md", on("[T1053.005]"))];
+    sync(&db, &files).await.expect("sync");
+    let run = db.run_playbook("h", RunOpts::cli(false)).await;
+    let out = run.expect("run").execution.output;
+    let (first, second) = (&out["first"], &out["second"]);
+    let ids = [first, second].map(|f| f["belief_id"].as_str().expect("an id"));
+    assert_eq!(second["replaced"], ids[0]);
+    assert_eq!(listed(&out["before"]), [ids[0]]);
+    assert!(listed(&out["long_ago"]).is_empty());
+    assert_eq!(listed(&out["now"]), [ids[1]]);
+
+    let to = out["to"].as_str().expect("a time").trim_end_matches('Z');
+    let all = stored(&db).await;
+    for (id, reply, read, outcome, because, visibility, confidence) in [
+        (
+            ids[0],
+            first,
+            &out["before"],
+            "observed",
+            Value::Null,
+            "private",
+            0.9,
+        ),
+        (
+            ids[1],
+            second,
+            &out["now"],
+            "inconclusive",
+            json!("the log was cut"),
+            "team",
+            0.7,
+        ),
+    ] {
+        assert_eq!(text_of(&db, id).await, reply["text"]);
+        let kept = all.iter().find(|f| f["id"] == id).expect("stored");
+        assert_eq!(kept["procedure"], "p");
+        assert_eq!(kept["platform"], "Windows");
+        assert_eq!(kept["outcome"], outcome);
+        assert_eq!(kept["from"], "2026-11-01T06:00:00.000000000");
+        assert!(
+            kept["to"].as_str().expect("a time").starts_with(to),
+            "{kept}"
+        );
+        assert_eq!(kept["location"], "servers");
+        assert_eq!(kept["not_examined"], "workstations");
+        assert_eq!(kept["because"], because);
+        assert_eq!(kept["sources"].as_array().expect("a list").len(), 2);
+        assert_eq!(kept["hunts"], json!([{ "id": "h" }]));
+        let shown = &read["findings"][0];
+        assert_eq!(shown["confidence"], confidence);
+        assert_eq!(shown["visibility"], visibility);
+        // Its evidence is a call that succeeded.
+        assert_eq!(shown["method"], "external-tool");
+    }
+}
+
+/// catches: a time parsed and not passed on, and an ending still to come that is not shown.
+#[tokio::test(flavor = "multi_thread")]
+async fn findings_as_of_an_earlier_time() {
+    let (db, _cleanup) = seeded("gecko_findings_past", &walkthrough::bundle()).await;
+    sync(&db, &[("p.md", on("[T1053.005]"))])
+        .await
+        .expect("sync");
+    let session = common::agent(&db, "hunter");
+    let hunter = common::as_actor(&db, "hunter");
+    let mut seen = finding("p", FindingOutcome::Observed, &[SECURITY]);
+    seen.hunt_id = None;
+    let ended = recorded(&session, seen.clone()).await.belief_id;
+    let before = Utc::now();
+    common::end(&session, &ended).await;
+    let closing = recorded(&session, seen).await.belief_id;
+    let tomorrow = Utc::now() + Days::new(1);
+    let mut end = common::end_opts(&closing);
+    end.effective_at = Some(tomorrow);
+    let edge = session.end(end).await.expect("end").edge_id;
+
+    let out = read(&hunter, by_procedure("p")).await;
+    assert_eq!(listed(&out), [&closing]);
+    let ending = &out["findings"][0]["ending"];
+    assert_eq!(ending["edge_id"], edge.as_str());
+    let at = ending["effective_at"].as_str().expect("a time");
+    let at: chrono::DateTime<Utc> = at.parse().expect("a time");
+    assert!((at - tomorrow).num_milliseconds().abs() < 1, "{at}");
+
+    let mut then = by_procedure("p");
+    then.known_at = Some(before);
+    let out = read(&hunter, then).await;
+    assert_eq!(listed(&out), [&ended]);
+    assert_eq!(out["findings"][0]["ending"], Value::Null);
+    assert_eq!(out["basis"]["findings"], "as-recorded");
+    let mut after = by_procedure("p");
+    after.as_of = Some(tomorrow + Days::new(1));
+    assert!(listed(&read(&hunter, after).await).is_empty());
 }

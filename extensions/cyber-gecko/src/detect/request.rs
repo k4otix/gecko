@@ -843,6 +843,40 @@ impl ProceduresRequest {
     }
 }
 
+/// Which findings to read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FindingsBy {
+    /// Those on the procedure of this concept id.
+    Procedure(String),
+    /// Those that carry this ATT&CK id.
+    Technique(String),
+    /// Those of the hunt of this concept id.
+    Hunt(String),
+}
+
+impl FindingsBy {
+    /// The one filter that is given. Refuses none, several and a blank one.
+    pub fn one_of(
+        procedure: Option<String>,
+        technique: Option<String>,
+        hunt: Option<String>,
+    ) -> Result<FindingsBy, DetectError> {
+        let (field, id, by): (_, _, fn(String) -> FindingsBy) = match (procedure, technique, hunt) {
+            (Some(id), None, None) => ("procedure", id, FindingsBy::Procedure),
+            (None, Some(id), None) => ("technique", id, FindingsBy::Technique),
+            (None, None, Some(id)) => ("hunt", id, FindingsBy::Hunt),
+            _ => {
+                return Err(DetectError::invalid(
+                    "procedure",
+                    "findings are read by exactly one of procedure, technique and hunt",
+                ));
+            }
+        };
+        non_blank(field, &id)?;
+        Ok(by(id))
+    }
+}
+
 /// The longest concept id a neighborhood or a telemetry map starts from, in bytes.
 pub const MAX_SEED_ID_LEN: usize = 1024;
 

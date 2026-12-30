@@ -6,9 +6,9 @@ use chrono::{DateTime, Utc};
 use cyber_gecko::detect::{
     self, Blinded, CatalogFilter, CatalogKey, CatalogRequest, ClaimReply, ClaimRequest,
     CoverageGaps, Derived, DetectError, DetectionBasis, DetectionDetail, DetectionVerdict,
-    DispositionReply, DispositionRequest, FindingFields, GraphEdge, GraphNode, Matrix,
-    MatrixRequest, NavigatorLayer, NeighborhoodBasis, NeighborhoodRequest, Precision,
-    PrecisionRequest, PrecisionWindow, Procedures, ProceduresRequest, PromoteClaimReply,
+    DispositionReply, DispositionRequest, FindingFields, Findings, FindingsBy, GraphEdge,
+    GraphNode, Matrix, MatrixRequest, NavigatorLayer, NeighborhoodBasis, NeighborhoodRequest,
+    Precision, PrecisionRequest, PrecisionWindow, Procedures, ProceduresRequest, PromoteClaimReply,
     PromoteClaimRequest, RecordFindingReply, RecordFindingRequest, ReviseDispositionReply,
     ReviseDispositionRequest, ReviseFindingReply, ReviseFindingRequest, RuleSummary, Sensors,
     SourceRecommendation, StixRow, TelemetryMap, TelemetryMapRequest, Truncation,
@@ -531,6 +531,37 @@ pub struct ProceduresOutcome {
     pub procedures: Procedures,
 }
 
+/// The arguments of [`Database::cyber_findings`], with exactly one of `procedure`,
+/// `technique` and `hunt`.
+#[derive(Debug, Clone, Default)]
+pub struct FindingsOpts {
+    /// A procedure's concept id.
+    pub procedure: Option<String>,
+    /// An ATT&CK id, live or retired.
+    pub technique: Option<String>,
+    /// A hunt's concept id.
+    pub hunt: Option<String>,
+    /// Reads the findings holding at this world time.
+    pub as_of: Option<DateTime<Utc>>,
+    /// Reads them as recorded at this time; alone, also the world time.
+    pub known_at: Option<DateTime<Utc>>,
+}
+
+/// The findings of one procedure, technique or hunt that the actor sees at the point.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct FindingsOutcome {
+    pub database: String,
+    /// The actor the read ran as.
+    pub actor: String,
+    /// The world time asked for, if any.
+    pub as_of: Option<DateTime<Utc>>,
+    /// The recorded time asked for, if any.
+    pub known_at: Option<DateTime<Utc>>,
+    #[serde(flatten)]
+    pub findings: Findings,
+}
+
 /// The ATT&CK matrix of one database, as the actor sees it at the requested point.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -889,6 +920,32 @@ impl Database {
             as_of: opts.as_of,
             known_at: opts.known_at,
             procedures,
+        })
+    }
+
+    /// The findings of one procedure, technique or hunt that this database's actor sees at the
+    /// point, and the procedures that lack one. A technique's findings are those made on it,
+    /// whatever its procedures list now; the documents are as currently synced.
+    pub async fn cyber_findings(
+        &self,
+        opts: FindingsOpts,
+    ) -> Result<FindingsOutcome, RuntimeError> {
+        let doing = "reading findings";
+        require_cyber(&self.inner.extensions()?)?;
+        let by = FindingsBy::one_of(opts.procedure, opts.technique, opts.hunt)
+            .map_err(|e| self.detect_error(e, doing))?;
+        let point = BitemporalPoint::resolve(opts.as_of, opts.known_at, Utc::now());
+        let actor = ActorId::new(self.actor.as_str());
+        let reader = self.snapshot(doing).await?;
+        let findings = detect::findings(&reader, &actor, &point, by)
+            .await
+            .map_err(|e| self.detect_read_error(e, doing))?;
+        Ok(FindingsOutcome {
+            database: self.name.clone(),
+            actor: self.actor.to_string(),
+            as_of: opts.as_of,
+            known_at: opts.known_at,
+            findings,
         })
     }
 

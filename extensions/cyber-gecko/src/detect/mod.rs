@@ -7,8 +7,8 @@
 //! run time (parallel to mem's `mem.*` bridge) that captures a read-only
 //! [`GraphSnapshots`], a [`LedgerEdgeWriter`] bound to cyber-gecko's declared belief
 //! edges, and the host-minted [`RunContext`]. `coverage_gaps`, `blinded`,
-//! `recommend_sources`, `precision` and `procedures` each answer from one snapshot per
-//! call, so a sync landing mid-call is not half seen; `claim`, `promote_claim`,
+//! `recommend_sources`, `precision`, `procedures` and `findings` each answer from one
+//! snapshot per call, so a sync landing mid-call is not half seen; `claim`, `promote_claim`,
 //! `disposition`, `revise_disposition`, `record_finding` and `revise_finding` read the
 //! store.
 //! Every write is a belief committed atomically with its edges; the bridge holds no
@@ -17,8 +17,9 @@
 //! The same functions are a typed API for a host that calls them directly: each
 //! takes a request checked before any I/O ([`ClaimRequest`], [`PromoteClaimRequest`],
 //! [`DispositionRequest`], [`ReviseDispositionRequest`], [`RecordFindingRequest`],
-//! [`ReviseFindingRequest`], [`PrecisionRequest`]) and returns a serde report or a [`DetectError`]. The bridge
-//! parses a playbook's JSON into those requests and returns the reports as JSON.
+//! [`ReviseFindingRequest`], [`PrecisionRequest`]) and returns a serde report or a
+//! [`DetectError`]. The bridge parses a playbook's JSON into those requests and returns the
+//! reports as JSON.
 //!
 //! - `claim` asserts a detection belief with a `technique-detection` edge to its
 //!   logic and technique. A claim on a retired technique is refused, naming the
@@ -83,6 +84,9 @@
 //!   each with the visible claims on it at a point; the procedures themselves are always as
 //!   currently synced. A technique's list also holds the claims on it that name no
 //!   procedure, and says that its other ways are unknown: it holds what was written down.
+//! - `findings` lists the visible findings of one procedure, technique or hunt at a point,
+//!   each with its scope and its age. A technique's are those made on it, whatever its
+//!   procedures list now. By technique or hunt it also names the procedures without one.
 //!
 //! [`GeckoExtension::call_import`]: gecko_extension_api::GeckoExtension::call_import
 
@@ -92,6 +96,7 @@ mod claims;
 mod detections;
 mod error;
 mod finding;
+mod findings_read;
 mod matrix;
 mod navigator;
 mod neighborhood;
@@ -112,6 +117,7 @@ use claim_procedure::{Claimable, PROCEDURE_FETCH};
 pub use detections::{MAX_DISPOSITIONS, MAX_ENDED_CLAIMS, detection, detections};
 pub use error::DetectError;
 pub use finding::{record_finding, revise_finding};
+pub use findings_read::findings;
 pub use matrix::{MatrixRequest, matrix};
 pub use navigator::{
     LAYER_VERSION, NAVIGATOR_VERSION, NavigatorFilters, NavigatorLayer, NavigatorLegendItem,
@@ -123,9 +129,9 @@ pub use report::*;
 pub use request::{
     CatalogFilter, CatalogKey, CatalogRequest, ClaimRequest, DEFAULT_MAX_EDGES, DEFAULT_MAX_NODES,
     DEFAULT_STIX_PAGE, DEFAULT_WINDOW_SECONDS, Derived, DetectionVerdict, DispositionRequest,
-    EdgeKind, FindingFields, FindingOutcome, Hops, MAX_MAX_EDGES, MAX_MAX_NODES, MAX_SEED_ID_LEN,
-    MAX_STIX_PAGE, MAX_STIX_TEXT, MAX_WINDOW_SECONDS, MIN_MAX_NODES, NeighborhoodRequest,
-    PrecisionRequest, PrecisionWindow, ProceduresRequest, PromoteClaimRequest,
+    EdgeKind, FindingFields, FindingOutcome, FindingsBy, Hops, MAX_MAX_EDGES, MAX_MAX_NODES,
+    MAX_SEED_ID_LEN, MAX_STIX_PAGE, MAX_STIX_TEXT, MAX_WINDOW_SECONDS, MIN_MAX_NODES,
+    NeighborhoodRequest, PrecisionRequest, PrecisionWindow, ProceduresRequest, PromoteClaimRequest,
     RecordFindingRequest, ReviseDispositionRequest, ReviseFindingRequest, StixKind,
     TelemetryMapRequest,
 };
@@ -152,7 +158,7 @@ use serde_json::Value;
 const CYBER_EXT: &str = "cyber-gecko";
 /// The detect functions a playbook may call through the bridge.
 #[doc(hidden)]
-pub const DETECT_FNS: [&str; 11] = [
+pub const DETECT_FNS: [&str; 12] = [
     "claim",
     "promote_claim",
     "disposition",
@@ -164,6 +170,7 @@ pub const DETECT_FNS: [&str; 11] = [
     "recommend_sources",
     "precision",
     "procedures",
+    "findings",
 ];
 
 /// Wraps `base` so cyber-gecko's detect host imports reach the read-only `graph`,
@@ -211,6 +218,12 @@ enum DetectCall {
     /// The point is that of the call when neither time is given.
     Procedures {
         req: ProceduresRequest,
+        as_of: Option<DateTime>,
+        known_at: Option<DateTime>,
+    },
+    /// As for `Procedures`.
+    Findings {
+        by: FindingsBy,
         as_of: Option<DateTime>,
         known_at: Option<DateTime>,
     },
@@ -283,6 +296,7 @@ pub fn detect_arg_names(func: &str) -> Option<&'static [&'static str]> {
         ],
         "precision" => &["logic_id", "window"],
         "procedures" => &["technique", "as_of", "known_at"],
+        "findings" => &["procedure", "technique", "hunt", "as_of", "known_at"],
         "coverage_gaps" | "blinded" | "recommend_sources" => &[],
         _ => return None,
     })
@@ -304,6 +318,16 @@ fn decode_detect_call(func: &str, args: &Value) -> Result<DetectCall, String> {
         "precision" => DetectCall::Precision(precision_request(args)?),
         "procedures" => DetectCall::Procedures {
             req: ProceduresRequest::new(opt_id(args, "technique")?).map_err(|e| e.to_string())?,
+            as_of: opt_time(args, "as_of")?,
+            known_at: opt_time(args, "known_at")?,
+        },
+        "findings" => DetectCall::Findings {
+            by: FindingsBy::one_of(
+                opt_id(args, "procedure")?,
+                opt_id(args, "technique")?,
+                opt_id(args, "hunt")?,
+            )
+            .map_err(|e| e.to_string())?,
             as_of: opt_time(args, "as_of")?,
             known_at: opt_time(args, "known_at")?,
         },
@@ -394,6 +418,15 @@ async fn dispatch(
             let point = BitemporalPoint::resolve(as_of, known_at, now);
             let snap = snapshot(graph).await?;
             to_json(procedures(snap.as_ref(), actor, &point, &req).await)
+        }
+        DetectCall::Findings {
+            by,
+            as_of,
+            known_at,
+        } => {
+            let point = BitemporalPoint::resolve(as_of, known_at, now);
+            let snap = snapshot(graph).await?;
+            to_json(findings(snap.as_ref(), actor, &point, by).await)
         }
     }
 }

@@ -278,6 +278,12 @@ impl GeckoExtension for CyberGecko {
                     "List the known procedures, ways to perform an ATT&CK technique, with the detection claims on each that the run's actor may see"
                         .to_string(),
             },
+            HostImportDef {
+                name: "findings".to_string(),
+                description:
+                    "Read what searches found, for one procedure, technique or hunt, and what has no finding"
+                        .to_string(),
+            },
         ]
     }
 

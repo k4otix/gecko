@@ -68,14 +68,18 @@ pub(super) fn claim_procedure(row: &Value) -> Result<Option<ClaimProcedure>, Det
             )));
         }
     };
-    let retired = !procedure["retired_at"].is_null();
-    Ok(Some(ClaimProcedure {
-        concept_id: field(procedure, "concept_id")?,
-        title: opt_str(procedure, "title").filter(|_| !retired),
+    named_procedure(procedure).map(Some)
+}
+
+/// The procedure in a `row` that names its columns as [`PROCEDURE_FETCH`] does.
+pub(super) fn named_procedure(row: &Value) -> Result<ClaimProcedure, DetectError> {
+    let retired = !row["retired_at"].is_null();
+    Ok(ClaimProcedure {
+        concept_id: field(row, "concept_id")?,
+        title: opt_str(row, "title").filter(|_| !retired),
         retired,
-        definition_changed: field(procedure, "claimed_hash")?
-            != field(procedure, "definition_hash")?,
-    }))
+        definition_changed: field(row, "claimed_hash")? != field(row, "definition_hash")?,
+    })
 }
 
 /// The refusal to make the claim `belief_id`, which names `current`, name another procedure.
@@ -130,6 +134,17 @@ fn refusal(id: &str, why: impl std::fmt::Display) -> DetectError {
     DetectError::invalid(PROCEDURE_ID, format!("procedure '{id}' {why}"))
 }
 
+pub(super) fn no_procedure(id: &str) -> DetectError {
+    DetectError::NotFound {
+        resource: "procedure".into(),
+        id: id.to_string(),
+        message: format!(
+            "no procedure '{id}' in the graph; a procedure is a document of type \
+             attack-procedure, synced with cyber enabled"
+        ),
+    }
+}
+
 /// The procedure `id`. Refuses one that is absent or retired.
 pub(super) async fn usable(graph: &dyn GraphReader, id: &str) -> Result<Usable, DetectError> {
     let rows = read(
@@ -150,14 +165,7 @@ pub(super) async fn usable(graph: &dyn GraphReader, id: &str) -> Result<Usable, 
     )
     .await?;
     let Some(row) = rows.first() else {
-        return Err(DetectError::NotFound {
-            resource: "procedure".into(),
-            id: id.to_string(),
-            message: format!(
-                "no procedure '{id}' in the graph; a procedure is a document of type \
-                 attack-procedure, synced with cyber enabled"
-            ),
-        });
+        return Err(no_procedure(id));
     };
     if !row["retired_at"].is_null() {
         return Err(refusal(id, "is retired: its file is gone from its bundle"));

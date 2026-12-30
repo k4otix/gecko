@@ -263,14 +263,7 @@ impl Hunt {
         )
         .await?;
         let Some(row) = rows.first() else {
-            return Err(DetectError::NotFound {
-                resource: "hunt".into(),
-                id: id.to_string(),
-                message: format!(
-                    "no hunt '{id}' in the graph; a hunt is a document of type threat-hunt, synced \
-                     with cyber enabled. Sync its bundle first"
-                ),
-            });
+            return Err(no_hunt(id));
         };
         Ok(Hunt {
             concept_id: field(row, "concept_id")?,
@@ -320,6 +313,17 @@ impl Hunt {
             )],
             attrs: vec![],
         }
+    }
+}
+
+pub(super) fn no_hunt(id: &str) -> DetectError {
+    DetectError::NotFound {
+        resource: "hunt".into(),
+        id: id.to_string(),
+        message: format!(
+            "no hunt '{id}' in the graph; a hunt is a document of type threat-hunt, synced with \
+             cyber enabled. Sync its bundle first"
+        ),
     }
 }
 
