@@ -290,6 +290,41 @@ mod tests {
         }
     }
 
+    /// catches: a review computed in another form, which would turn off every connection that
+    /// a person has on.
+    #[cfg(unix)]
+    #[test]
+    fn an_approval_made_before_is_still_found() {
+        use std::os::unix::fs::PermissionsExt;
+        const REVIEW: &str =
+            "sha256:be4679f5747400dce6b2b7d40098cdbd7ebc7193dcdab7e32ccedf98ee71fec7";
+        let table = "url = \"https://a.com/v1\"\nmethods = [\"POST\", \"GET\"]\nevidence = true\nheaders = { x-b = \"2\", x-a = \"1\" }";
+        let mut kept = network(table, None);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("gecko");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = dir.join("approvals.json");
+        let text = format!(
+            r#"{{"version": 1, "approvals": [{{"server": "localhost:1729", "database": "db",
+            "concept_id": "playbooks/p", "scope": "http:c", "review": "{REVIEW}"}}]}}"#
+        );
+        std::fs::write(&file, text).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        kept.approvals = Approvals::read(&dir);
+        let scopes = ["mem:recall", "http:c"].map(str::to_string);
+        let program = Program {
+            server: "localhost:1729",
+            database: "db",
+            concept_id: "playbooks/p",
+            text: "http.get(\"c\", \"x\")",
+            scopes: &scopes,
+        };
+        let decision = kept.decide(&program, "http:c", "c");
+        assert_eq!(decision.connection.unwrap().1, REVIEW);
+        assert_eq!(decision.reason, None);
+    }
+
     /// catches: a call let through because something could not be read.
     #[test]
     fn what_cannot_be_read_is_off() {
