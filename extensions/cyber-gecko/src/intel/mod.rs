@@ -13,6 +13,7 @@
 pub mod convert;
 mod labels;
 mod marking;
+pub mod resolve;
 pub mod write;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
