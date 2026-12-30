@@ -298,6 +298,18 @@ pub fn to_okf(bundle_json: &str) -> Result<(OkfBundle, StixRelations), String> {
         .get("objects")
         .and_then(Value::as_array)
         .ok_or_else(|| "STIX bundle has no 'objects' array".to_string())?;
+    // Loaded here, the techniques that one report names would count as ATT&CK's own.
+    let one_sources = ["report", "grouping", "attack-flow"];
+    if let Some(kind) = objects
+        .iter()
+        .filter_map(|obj| get_str(obj, "type"))
+        .find(|kind| one_sources.contains(kind))
+    {
+        return Err(format!(
+            "the file holds a {kind}, which is what one source says; load it with `gecko \
+             sync-intel`"
+        ));
+    }
 
     let mut concepts = Vec::new();
     let mut links = Vec::new();
@@ -1537,6 +1549,20 @@ mod tests {
         );
         assert_eq!(rels.requirements[0].key, "nsm:flow");
         assert_eq!(rels.requirements[1].key, "wineventlog:security");
+    }
+
+    /// catches: a report's techniques taken for ATT&CK's own.
+    #[test]
+    fn what_one_source_says_is_refused() {
+        for kind in ["report", "grouping", "attack-flow"] {
+            let object = serde_json::json!({ "type": kind, "id": format!("{kind}--1") });
+            let file = serde_json::json!({ "type": "bundle", "objects": [object] });
+            let err = to_okf(&file.to_string()).expect_err(kind);
+            assert!(
+                err.contains(kind) && err.contains("`gecko sync-intel`"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

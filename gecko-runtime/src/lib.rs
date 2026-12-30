@@ -80,6 +80,10 @@ pub use cyber_gecko::detect::{
     ThreatProcedure, ThreatRef, ThreatRow, ThreatSoftware, ThreatSource, ThreatTechnique,
     ThreatUse, Threats, UsedBy,
 };
+#[cfg(feature = "cyber")]
+pub use cyber_gecko::intel::Marking;
+#[cfg(feature = "cyber")]
+pub use cyber_gecko::intel::resolve::{IntelSourceRow, Listed, OnlyHere, Recognised, RetiredId};
 pub use editor::{
     ConceptFile, EditableBundle, EditableBundlesOutcome, FileEdit, FilePreview, PermissionForecast,
     SavedFile, SyncForecast, SyncedConcept,
@@ -136,6 +140,8 @@ pub use ops::cyber::{
     TelemetryMapOutcome, ThreatOpts, ThreatOutcome, ThreatsOpts, ThreatsOutcome,
 };
 pub use ops::embeddings::{RebuildOpts, RebuildOutcome};
+#[cfg(feature = "cyber")]
+pub use ops::intel::{IntelSourcesOutcome, RemoveIntelOutcome, SyncIntelOutcome};
 pub use ops::knowledge::{
     BundleInfo, BundleListOutcome, Citation, CitationTarget, ConceptDetail, ConceptDoc,
     ConceptLink, ConceptListOpts, ConceptListOutcome, ConceptRow, DEFAULT_CONCEPT_PAGE,

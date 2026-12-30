@@ -101,6 +101,7 @@ impl Observer for CliObserver {
                     BundleKind::Okf => "bundle",
                     BundleKind::Stix => "STIX bundle",
                     BundleKind::Sensors => "sensor file",
+                    BundleKind::Intel => "intelligence source",
                 };
                 println!("Parsing {what} at {}...", path.display());
             }
@@ -114,6 +115,7 @@ impl Observer for CliObserver {
                     BundleKind::Okf => "concepts",
                     BundleKind::Stix => "STIX concepts",
                     BundleKind::Sensors => "sensors",
+                    BundleKind::Intel => "records",
                 };
                 println!(
                     "Found {count} {what}. Syncing bundle '{bundle_name}' to database '{database}'..."

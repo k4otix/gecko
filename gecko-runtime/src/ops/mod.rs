@@ -26,6 +26,8 @@ pub(crate) mod cursor;
 pub mod cyber;
 pub(crate) mod documents;
 pub mod embeddings;
+#[cfg(feature = "cyber")]
+pub mod intel;
 pub(crate) mod knowledge;
 pub mod lifecycle;
 pub(crate) mod list_guards;

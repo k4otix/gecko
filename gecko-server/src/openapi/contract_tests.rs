@@ -4144,7 +4144,12 @@ fn job_fixtures() -> Vec<(&'static str, Value)> {
     );
     add("JobList", v(JobList { jobs: Vec::new() }));
 
-    for kind in [BundleKind::Okf, BundleKind::Stix, BundleKind::Sensors] {
+    for kind in [
+        BundleKind::Okf,
+        BundleKind::Stix,
+        BundleKind::Sensors,
+        BundleKind::Intel,
+    ] {
         add("BundleKind", v(kind));
     }
     let model = || "BAAI/bge-large-en-v1.5@abc".to_string();

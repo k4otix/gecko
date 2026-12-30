@@ -21,6 +21,8 @@ pub enum BundleKind {
     Stix,
     /// A sensors file.
     Sensors,
+    /// The STIX file of one intelligence source.
+    Intel,
 }
 
 /// One unit of progress or one non-fatal warning.
@@ -37,8 +39,8 @@ pub enum RuntimeEvent {
     },
     /// A bundle of `kind` is being parsed from `path`.
     ParsingBundle { kind: BundleKind, path: PathBuf },
-    /// A parsed bundle holds `count` items (concepts, or sensors for
-    /// [`BundleKind::Sensors`]) and is about to sync into `database`.
+    /// A parsed bundle holds `count` items (concepts, sensors for
+    /// [`BundleKind::Sensors`], or records for [`BundleKind::Intel`]) and is about to sync into `database`.
     BundleConceptsFound {
         kind: BundleKind,
         count: usize,

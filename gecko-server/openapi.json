@@ -1347,6 +1347,11 @@
             "const": "sensors",
             "description": "A sensors file.",
             "type": "string"
+          },
+          {
+            "const": "intel",
+            "description": "The STIX file of one intelligence source.",
+            "type": "string"
           }
         ]
       },

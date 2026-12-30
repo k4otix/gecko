@@ -71,6 +71,20 @@ pub fn validate_sensor_bundle_name(name: &str) -> Result<(), RuntimeError> {
     Ok(())
 }
 
+/// Refuses a name that cannot be an intelligence source's, naming the field `source`.
+#[cfg(feature = "cyber")]
+pub fn validate_intel_source_name(name: &str) -> Result<(), RuntimeError> {
+    if !cyber_gecko::intel::is_valid_source_name(name) {
+        return Err(RuntimeError::InvalidInput {
+            field: "source".to_string(),
+            message: "a source's name is letters, digits, `.`, `_` and `-`, and begins with a \
+                      letter or digit"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// The one message every path refused by [`AllowedRoots`] carries, so a refusal says
 /// nothing about what exists on disk.
 pub const PATH_REFUSED: &str =
