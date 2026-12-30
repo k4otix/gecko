@@ -630,8 +630,8 @@ impl StixKind {
         )
     }
 
-    /// Whether the kind's objects can carry other names.
-    pub fn has_other_names(self) -> bool {
+    /// Whether the kind's objects use techniques, and can carry other names.
+    pub fn uses_techniques(self) -> bool {
         matches!(
             self,
             StixKind::IntrusionSet
@@ -842,6 +842,85 @@ impl CatalogRequest {
             after,
         })
     }
+}
+
+/// The page of `threats` when a caller names no limit.
+pub const DEFAULT_THREATS: usize = 50;
+
+/// The most rows `threats` lists.
+pub const MAX_THREATS: usize = 1000;
+
+/// Which adversaries and software to list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreatsRequest {
+    pub(super) filter: CatalogFilter,
+    pub(super) technique: Option<String>,
+    pub(super) limit: NonZeroUsize,
+}
+
+impl ThreatsRequest {
+    /// Those that `q` finds by a name or an id, those that use `technique`, or those that
+    /// both select. `kinds` narrows them to some of the kinds that use techniques. Refuses
+    /// neither, a blank one, a kind that is unknown, repeated or uses no technique, and a
+    /// `limit` outside 1 to [`MAX_THREATS`].
+    pub fn new(
+        q: Option<&str>,
+        technique: Option<String>,
+        kinds: Option<&[String]>,
+        include_retired: bool,
+        limit: Option<usize>,
+    ) -> Result<ThreatsRequest, DetectError> {
+        if q.is_none() && technique.is_none() {
+            return Err(DetectError::invalid(
+                "q",
+                "threats are found by q, by technique or by both",
+            ));
+        }
+        if let Some(id) = &technique {
+            non_blank("technique", id)?;
+        }
+        let limit = NonZeroUsize::new(limit.unwrap_or(DEFAULT_THREATS))
+            .filter(|n| n.get() <= MAX_THREATS)
+            .ok_or_else(|| {
+                DetectError::invalid("limit", format!("'limit' must be from 1 to {MAX_THREATS}"))
+            })?;
+        Ok(ThreatsRequest {
+            filter: CatalogFilter {
+                kinds: threat_kinds(kinds)?,
+                ..CatalogFilter::new(None, q, None, None, include_retired)?
+            },
+            technique,
+            limit,
+        })
+    }
+}
+
+/// The kinds `named`, or every kind that uses techniques without them.
+fn threat_kinds(named: Option<&[String]>) -> Result<BTreeSet<StixKind>, DetectError> {
+    let users = || StixKind::ALL.into_iter().filter(|k| k.uses_techniques());
+    let Some(named) = named else {
+        return Ok(users().collect());
+    };
+    let refused = |why: String| {
+        let all: Vec<&str> = users().map(StixKind::as_str).collect();
+        DetectError::invalid(
+            "kinds",
+            format!("{why}; 'kinds' lists some of {}", all.join(", ")),
+        )
+    };
+    if named.is_empty() {
+        return Err(refused("'kinds' is empty".into()));
+    }
+    let mut kinds = BTreeSet::new();
+    for name in named {
+        let kind = StixKind::parse(name)
+            .filter(|k| k.uses_techniques())
+            .ok_or_else(|| refused(format!("'{}' is not such a kind", echo(name))))?;
+        if !kinds.insert(kind) {
+            return Err(refused(format!("'{name}' is named more than once")));
+        }
+    }
+    Ok(kinds)
 }
 
 /// Which procedures to list.
@@ -1168,6 +1247,38 @@ mod tests {
         let (field, message) = field_of(err);
         assert_eq!(field, "edges");
         assert!(message.len() < 400, "{}", message.len());
+    }
+
+    /// catches: a request that would answer with every threat, or with none for a typing error.
+    #[test]
+    fn threats_request_refuses_bad_input() {
+        let tool = || vec!["tool".to_string()];
+        let kinds = |k: &[&str]| k.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        let cases: [(&str, Option<&str>, Option<&str>, Vec<String>, usize); 9] = [
+            ("q", None, None, tool(), 1),
+            ("q", Some("  "), Some("T1059"), tool(), 1),
+            ("technique", Some("a"), Some(" "), tool(), 1),
+            ("kinds", Some("a"), None, vec![], 1),
+            ("kinds", Some("a"), None, kinds(&["actor"]), 1),
+            ("kinds", Some("a"), None, kinds(&["tool", "tool"]), 1),
+            ("kinds", Some("a"), None, kinds(&["attack-pattern"]), 1),
+            ("limit", Some("a"), None, tool(), 0),
+            ("limit", Some("a"), None, tool(), 1001),
+        ];
+        for (field, q, technique, kinds, limit) in cases {
+            let request = ThreatsRequest::new(
+                q,
+                technique.map(str::to_string),
+                Some(&kinds),
+                false,
+                Some(limit),
+            );
+            let what = format!("{field}: {q:?} {technique:?} {kinds:?} {limit}");
+            assert_eq!(field_of(request.expect_err(&what)).0, field, "{what}");
+        }
+        for limit in [1, 1000] {
+            ThreatsRequest::new(Some("a"), None, Some(&tool()), false, Some(limit)).expect("limit");
+        }
     }
 
     fn ids(raw: &[&str]) -> Vec<MemId> {

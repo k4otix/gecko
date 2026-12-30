@@ -111,6 +111,7 @@ mod telemetry;
 mod telemetry_map;
 #[cfg(test)]
 pub(crate) mod testing;
+mod threats;
 
 pub use catalog::stix_catalog;
 use claim_procedure::{Claimable, PROCEDURE_FETCH};
@@ -128,18 +129,19 @@ pub use procedures_read::procedures;
 pub use report::*;
 pub use request::{
     CatalogFilter, CatalogKey, CatalogRequest, ClaimRequest, DEFAULT_MAX_EDGES, DEFAULT_MAX_NODES,
-    DEFAULT_STIX_PAGE, DEFAULT_WINDOW_SECONDS, Derived, DetectionVerdict, DispositionRequest,
-    EdgeKind, FindingFields, FindingOutcome, FindingsBy, Hops, MAX_MAX_EDGES, MAX_MAX_NODES,
-    MAX_SEED_ID_LEN, MAX_STIX_PAGE, MAX_STIX_TEXT, MAX_WINDOW_SECONDS, MIN_MAX_NODES,
-    NeighborhoodRequest, PrecisionRequest, PrecisionWindow, ProceduresRequest, PromoteClaimRequest,
-    RecordFindingRequest, ReviseDispositionRequest, ReviseFindingRequest, StixKind,
-    TelemetryMapRequest,
+    DEFAULT_STIX_PAGE, DEFAULT_THREATS, DEFAULT_WINDOW_SECONDS, Derived, DetectionVerdict,
+    DispositionRequest, EdgeKind, FindingFields, FindingOutcome, FindingsBy, Hops, MAX_MAX_EDGES,
+    MAX_MAX_NODES, MAX_SEED_ID_LEN, MAX_STIX_PAGE, MAX_STIX_TEXT, MAX_THREATS, MAX_WINDOW_SECONDS,
+    MIN_MAX_NODES, NeighborhoodRequest, PrecisionRequest, PrecisionWindow, ProceduresRequest,
+    PromoteClaimRequest, RecordFindingRequest, ReviseDispositionRequest, ReviseFindingRequest,
+    StixKind, TelemetryMapRequest, ThreatsRequest,
 };
 pub use sensors_read::sensors;
 use telemetry::{
     AnalyticCheck, PairTelemetry, PlatformStatus, RequirementCheck, RequirementStatus,
 };
 pub use telemetry_map::telemetry_map;
+pub use threats::threats;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

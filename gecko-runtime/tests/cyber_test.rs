@@ -653,6 +653,14 @@ mod writes {
                 .map(drop),
             );
         }
+        for (q, technique) in [(Some("a"), None), (None, Some("T1059.001"))] {
+            let opts = gecko_runtime::ThreatsOpts {
+                q: q.map(str::to_string),
+                technique: technique.map(str::to_string),
+                ..Default::default()
+            };
+            missing("cyber_threats", db.cyber_threats(opts).await.map(drop));
+        }
         missing(
             "cyber_matrix",
             db.cyber_matrix(MatrixOpts::default()).await.map(drop),

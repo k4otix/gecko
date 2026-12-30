@@ -1343,6 +1343,38 @@ pub struct CatalogPage {
     pub last: Option<CatalogKey>,
 }
 
+/// The adversaries and software a search or a technique selects.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Threats {
+    /// Every match, not only those listed.
+    pub total: u64,
+    /// Exact ids and names first, then by kind and ATT&CK id.
+    pub threats: Vec<ThreatRow>,
+}
+
+/// One group, threat actor, campaign, malware or tool, without its description.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreatRow {
+    #[serde(flatten)]
+    pub object: StixRow,
+    /// How it uses the technique asked for; absent when none was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<UsedBy>,
+}
+
+/// Who uses something: the threat itself, campaigns attributed to it, or both.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct UsedBy {
+    /// The threat uses it itself.
+    pub direct: bool,
+    /// The live campaigns attributed to the threat that use it: their ATT&CK ids, or
+    /// concept ids without one, sorted.
+    pub campaigns: Vec<String>,
+}
+
 /// One node of a neighborhood.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

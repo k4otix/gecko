@@ -117,7 +117,7 @@ fn scan_query(kind: StixKind) -> String {
     } else {
         ""
     };
-    let metadata = if kind.has_other_names() {
+    let metadata = if kind.uses_techniques() {
         ", \"metadata\": $o.metadata-json"
     } else {
         ""
@@ -160,7 +160,7 @@ fn scan_row(kind: StixKind, row: &Value) -> Result<(StixRow, OtherNames), Detect
         Vec::new()
     };
     let title = opt_str(row, "title");
-    let names = if kind.has_other_names() {
+    let names = if kind.uses_techniques() {
         other_names(row, title.as_deref())?
     } else {
         OtherNames::default()
@@ -327,7 +327,10 @@ pub(super) fn cut_chars(s: &str, max: usize) -> String {
 }
 
 /// Fills the page's rows with what the scan left out.
-async fn enrich(graph: &dyn GraphReader, rows: &mut [StixRow]) -> Result<(), DetectError> {
+pub(super) async fn enrich(
+    graph: &dyn GraphReader,
+    rows: &mut [StixRow],
+) -> Result<(), DetectError> {
     if rows.is_empty() {
         return Ok(());
     }

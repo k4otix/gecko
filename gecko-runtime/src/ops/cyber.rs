@@ -11,7 +11,8 @@ use cyber_gecko::detect::{
     Precision, PrecisionRequest, PrecisionWindow, Procedures, ProceduresRequest, PromoteClaimReply,
     PromoteClaimRequest, RecordFindingReply, RecordFindingRequest, ReviseDispositionReply,
     ReviseDispositionRequest, ReviseFindingReply, ReviseFindingRequest, RuleSummary, Sensors,
-    SourceRecommendation, StixRow, TelemetryMap, TelemetryMapRequest, Truncation,
+    SourceRecommendation, StixRow, TelemetryMap, TelemetryMapRequest, Threats, ThreatsRequest,
+    Truncation,
 };
 use gecko_extension_api::ledger::{Audience, Method};
 use gecko_extension_api::{ActorId, BitemporalPoint, ProvenanceSource};
@@ -505,6 +506,32 @@ pub struct SensorsOutcome {
     pub sensors: Sensors,
 }
 
+/// The arguments of [`Database::cyber_threats`], with `q`, `technique` or both.
+#[derive(Debug, Clone, Default)]
+pub struct ThreatsOpts {
+    /// Finds threats as [`StixCatalogOpts::q`] does.
+    pub q: Option<String>,
+    /// A live technique's ATT&CK id: the threats that use it, themselves or through a
+    /// campaign attributed to them.
+    pub technique: Option<String>,
+    /// Some of `intrusion-set`, `threat-actor`, `campaign`, `malware` and `tool`; all five
+    /// when absent.
+    pub kinds: Option<Vec<String>>,
+    /// Includes revoked, deprecated and retired threats.
+    pub include_retired: bool,
+    /// The most rows to list, 1 to 1,000; 50 when absent.
+    pub limit: Option<usize>,
+}
+
+/// The threats of one database that a search or a technique selects.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreatsOutcome {
+    pub database: String,
+    #[serde(flatten)]
+    pub threats: Threats,
+}
+
 /// The arguments of [`Database::cyber_procedures`].
 #[derive(Debug, Clone, Default)]
 pub struct ProceduresOpts {
@@ -894,6 +921,29 @@ impl Database {
         Ok(SensorsOutcome {
             database: self.name.clone(),
             sensors,
+        })
+    }
+
+    /// The groups, threat actors, campaigns and software that a name or an id finds, that use
+    /// one technique, or both. It reads what ATT&CK or another source says, and no belief.
+    pub async fn cyber_threats(&self, opts: ThreatsOpts) -> Result<ThreatsOutcome, RuntimeError> {
+        let doing = "reading threats";
+        require_cyber(&self.inner.extensions()?)?;
+        let req = ThreatsRequest::new(
+            opts.q.as_deref(),
+            opts.technique,
+            opts.kinds.as_deref(),
+            opts.include_retired,
+            opts.limit,
+        )
+        .map_err(|e| self.detect_error(e, doing))?;
+        let reader = self.snapshot(doing).await?;
+        let threats = detect::threats(&reader, &req)
+            .await
+            .map_err(|e| self.detect_read_error(e, doing))?;
+        Ok(ThreatsOutcome {
+            database: self.name.clone(),
+            threats,
         })
     }
 

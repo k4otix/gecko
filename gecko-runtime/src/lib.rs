@@ -118,7 +118,7 @@ pub use ops::cyber::{
     PromoteClaimOutcome, RecordFindingOpts, RecordFindingOutcome, ReviseDispositionOpts,
     ReviseDispositionOutcome, ReviseFindingOpts, ReviseFindingOutcome, SensorsOutcome,
     SourceRecommendationOutcome, StixCatalogOpts, StixCatalogOutcome, TelemetryMapOpts,
-    TelemetryMapOutcome,
+    TelemetryMapOutcome, ThreatsOpts, ThreatsOutcome,
 };
 pub use ops::embeddings::{RebuildOpts, RebuildOutcome};
 pub use ops::knowledge::{
