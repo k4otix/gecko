@@ -25,7 +25,7 @@ pub(crate) mod tests {
     /// The connection `c` to `url`, with the other lines of its table.
     pub(crate) fn connection(url: &str, table: &str) -> Connection {
         let config = format!("[connection.c]\nurl = \"{url}\"\n{table}\n");
-        let connections = Connections::parse(&config, &Ok(Credentials::default()));
+        let connections = Connections::parse(&config, &Ok(Credentials::default()), |_| true);
         match connections.find("c") {
             Found::Ready(connection) => connection.clone(),
             other => panic!("{config}: {other:?}"),

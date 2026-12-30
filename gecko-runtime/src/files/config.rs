@@ -38,11 +38,8 @@ pub(crate) struct Folder {
     pub(crate) evidence: bool,
     /// The secrets, whose directories are not entered and whose files are not read by whatever
     /// name a path leads to them.
-    pub(crate) off_limits: Vec<Identity>,
+    pub(crate) off_limits: Vec<PathBuf>,
 }
-
-/// The device and inode of a file or a directory.
-pub(crate) type Identity = (u64, u64);
 
 impl Kind for Folder {
     const KIND: &'static str = "folder";
@@ -83,9 +80,10 @@ impl Folders {
                 protected: protected.clone(),
                 token_file: token_file.clone()?,
             };
+            let off_limits = secrets.paths();
             let at = path.clone();
             let found = ask_folder(&path, ANSWER_LIMIT, move || resolve(&at, &secrets));
-            let (path_now, off_limits) = found.map_err(|e| match e {
+            let resolved = found.map_err(|e| match e {
                 GaveUp::NotStarted(why) => why,
                 _ => "it did not answer".to_string(),
             })??;
@@ -93,7 +91,7 @@ impl Folders {
                 name: name.to_string(),
                 description: table.description.filter(|d| !d.trim().is_empty()),
                 configured: path,
-                path: path_now,
+                path: resolved,
                 evidence: table.evidence,
                 off_limits,
             })
@@ -121,8 +119,7 @@ struct Secrets {
 }
 
 impl Secrets {
-    /// The secrets that exist.
-    fn identities(&self) -> Vec<Identity> {
+    fn paths(&self) -> Vec<PathBuf> {
         let Protected {
             config,
             config_dir,
@@ -132,7 +129,7 @@ impl Secrets {
         all.into_iter()
             .chain([self.token_file.as_ref()])
             .flatten()
-            .filter_map(|path| identity(&path.metadata().ok()?))
+            .cloned()
             .collect()
     }
 
@@ -239,8 +236,8 @@ fn lies_inside(folder: &Path, secrets: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
-/// Where `path` leads and what is off limits there, or why no playbook may read there.
-fn resolve(path: &Path, secrets: &Secrets) -> Result<(String, Vec<Identity>), String> {
+/// Where `path` leads, or why no playbook may read there.
+fn resolve(path: &Path, secrets: &Secrets) -> Result<String, String> {
     if !cfg!(unix) {
         return Err("folders can be read on macOS and Linux only".to_string());
     }
@@ -252,7 +249,7 @@ fn resolve(path: &Path, secrets: &Secrets) -> Result<(String, Vec<Identity>), St
     std::fs::read_dir(&folder).map_err(unopened)?;
     secrets.keep_from(&folder)?;
     match folder.into_os_string().into_string() {
-        Ok(folder) => Ok((folder, secrets.identities())),
+        Ok(folder) => Ok(folder),
         Err(_) => Err("`path` leads to a name that is not UTF-8".to_string()),
     }
 }
@@ -399,6 +396,28 @@ mod tests {
             let folders = Folders::parse(&table, &protected, |_| true);
             assert_eq!(folders.problems().len(), 1, "{table}");
             assert_eq!(folders.ready().count(), 0, "{table}");
+        }
+    }
+
+    /// catches: a page or `doctor` that waits for a drive that is gone; one that holds up a
+    /// playbook which does not use it.
+    #[test]
+    fn a_folder_that_does_not_answer_is_not_ready() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hold = crate::patience::held::Hold::on(tmp.path());
+        let config = format!("[folder.f]\npath = \"{}\"", tmp.path().display());
+        let there = Protected::default();
+        Folders::parse(&config, &there, |name| name != "f");
+        assert_eq!(hold.begun(), 0, "nobody asked for it");
+        for (begun, why) in [
+            (1, "did not answer"),
+            (1, "has not answered an earlier call"),
+        ] {
+            let folders = Folders::parse(&config, &there, |_| true);
+            assert!(matches!(folders.find("f"), Found::NotReady));
+            let problems = folders.problems();
+            assert!(problems[0].contains(why), "{problems:?}");
+            assert_eq!(hold.begun(), begun);
         }
     }
 }

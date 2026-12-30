@@ -1373,9 +1373,13 @@ impl Desk {
     }
 
     async fn permission(&self) -> gecko_runtime::PlaybookPermission {
+        self.permission_of("http:web").await
+    }
+
+    async fn permission_of(&self, scope: &str) -> gecko_runtime::PlaybookPermission {
         let detail = self.db.playbook("playbooks/p").await.expect("open");
         let mut all = detail.permissions.into_iter();
-        all.find(|p| p.scope == "http:web").expect("declared")
+        all.find(|p| p.scope == scope).expect("declared")
     }
 
     async fn turn(&self, on: bool, review: Option<&str>) -> Result<(), RuntimeError> {
@@ -1584,6 +1588,84 @@ async fn a_run_with_a_persons_authority_uses_no_connection() {
     for agent in [RunOpts::cli(false), RunOpts::http(false), RunOpts::mcp()] {
         assert_eq!(desk.call_as(agent).await, Ok(200));
     }
+}
+
+const READS_NOTES: &str = "(() => {\n\
+     const { entries } = files.list(\"notes\", \"\");\n\
+     const { text } = files.read(\"notes\", entries[0].name);\n\
+     const seen = mem.observations().map((o) => o.id);\n\
+     return { text, seen: seen.length, id: mem.assert(\"It says \" + gecko.args.n, seen).id };\n\
+     })()";
+
+/// catches: a folder that starts on, or that a changed path leaves on; one that a run with a
+/// person's authority reads; a decision, a layer or a receipt that is not wired into the run;
+/// a file of anybody's words as a tool's fact.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_is_read_only_as_a_person_approved_it() {
+    use gecko_runtime::PermissionReason::{Changed, NoFolder, NotApproved};
+    const SCOPE: &str = "files:notes";
+    let tmp = tempfile::tempdir().unwrap();
+    let name = unique("gecko_pb_files");
+    let _cleanup = Cleanup(name.clone());
+    let desk = Desk::new(&name);
+    let scopes = "scopes: [files:notes, mem:assert, mem:observations]\n";
+    let bundle = write_bundle(tmp.path(), "rig", &[("p", scopes, READS_NOTES)]);
+    desk.db.sync_okf(&bundle).await.expect("sync");
+    assert_eq!(desk.permission_of(SCOPE).await.reason, Some(NoFolder));
+
+    for (folder, text) in [("one", "first"), ("two", "second")] {
+        std::fs::create_dir(tmp.path().join(folder)).unwrap();
+        std::fs::write(tmp.path().join(folder).join("n.md"), text).unwrap();
+    }
+    let give = |folder: &str, evidence: bool| {
+        let path = tmp.path().join(folder);
+        let config = format!("[folder.notes]\npath = {path:?}\nevidence = {evidence}\n");
+        std::fs::write(desk.dir.path().join("gecko.toml"), config).unwrap();
+    };
+    let run = async |n: &str, opts: gecko_runtime::RunOpts| {
+        let args = serde_json::json!({ "n": unique(n) });
+        let opts = opts.with_args(args.as_object().cloned());
+        let run = desk.db.run_playbook("playbooks/p", opts).await;
+        run.expect("run").execution
+    };
+
+    give("one", true);
+    for (folder, evidence, text, reason, tier) in [
+        ("one", true, "first", NotApproved, "tool-derived"),
+        ("two", true, "second", Changed, "tool-derived"),
+        ("two", false, "second", Changed, "llm"),
+    ] {
+        give(folder, evidence);
+        let shown = desk.permission_of(SCOPE).await;
+        assert_eq!((shown.allowed, shown.reason), (false, Some(reason)));
+        let real = tmp.path().join(folder).canonicalize().unwrap();
+        let info = shown.folder.expect("a folder");
+        assert_eq!(
+            (info.path.as_str(), info.evidence),
+            (real.to_str().unwrap(), evidence)
+        );
+        let refused = run("refused", agents()).await;
+        assert!(!refused.success(), "{refused:?}");
+
+        let on =
+            desk.db
+                .set_playbook_permission("playbooks/p", SCOPE, true, shown.review.as_deref());
+        on.await.expect("turn on");
+        let ran = run("read", agents()).await;
+        assert!(ran.success(), "{ran:?}");
+        assert_eq!(ran.output["text"], text, "{ran:?}");
+        assert_eq!(ran.output["seen"], u64::from(evidence), "{ran:?}");
+        let id = ran.output["id"].as_str().expect("an id");
+        let card = desk.db.belief_card(id).await.expect("a card");
+        let card = serde_json::to_value(card).unwrap();
+        assert_eq!(card["entrenchment"], tier, "{folder}, evidence {evidence}");
+    }
+    let human = run("human", gecko_runtime::RunOpts::cli(true)).await;
+    let failure = format!("{human:?}");
+    assert!(
+        !human.success() && failure.contains("run as human uses no folder"),
+        "{failure}"
+    );
 }
 
 /// catches: a guess of a model, a redirect or an error page that becomes a tool's fact, by

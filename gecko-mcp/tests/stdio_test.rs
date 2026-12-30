@@ -904,3 +904,79 @@ async fn a_running_process_sees_a_new_connection_and_never_tells_its_key() {
         assert!(!asked, "the request's address is in the {place}");
     }
 }
+
+/// catches: a file's text or a person's paths in the log; the folder's place on the computer in
+/// an error that the program can pass on; an agent that cannot see where a folder is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folders_files_and_place_are_not_told() {
+    let rig = Rig::new();
+    let db = TestDb::new("mcp_stdio_files");
+    setup(&rig, &db).await;
+    std::fs::write(
+        rig.okf_dir.join("playbooks/reads.md"),
+        "---\ntype: playbook\ntitle: reads\nengine: quickjs\nscopes: [files:notes]\n---\n\n\
+         # reads\n\n```javascript\n\
+         [\"name-of-a-note\", \"name-of-no-note\", \"../name-of-a-note\"].map((path) => {\n\
+           try { return files.read(\"notes\", path).text; } catch (e) { return String(e); }\n\
+         })\n```\n",
+    )
+    .expect("a playbook");
+    sync_bundle(&db, &rig.okf_dir).await;
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let place = tmp.path().join("place-of-notes");
+    std::fs::create_dir(&place).expect("a folder");
+    std::fs::write(place.join("name-of-a-note"), "text-of-a-note").expect("a note");
+    let table = format!(
+        "\n[folder.notes]\npath = {}\n",
+        toml_str(place.to_str().unwrap())
+    );
+    std::fs::write(&rig.config, format!("{}{table}", rig.config_text)).expect("gecko.toml");
+
+    let log = tmp.path().join("mcp.jsonl");
+    let client = spawn_mcp_with(
+        &rig,
+        &db.name,
+        &["--log-file", log.to_str().expect("utf8 path")],
+        &[("RUST_LOG", "trace")],
+    )
+    .await;
+    let id = json!({ "concept_id": "playbooks/reads" });
+    let shown = success(&call(&client, "playbook", id.clone()).await);
+    let shown = &shown["permissions"][0];
+    let path = shown["folder"]["path"].as_str().expect("a path");
+    assert!(path.ends_with("place-of-notes"), "{shown}");
+
+    // As a person does, from another process.
+    let env = gecko_runtime::config::PathEnv {
+        gecko_config_dir: Some(rig.config_dir().display().to_string()),
+        ..Default::default()
+    };
+    let source = gecko_runtime::OwnerFiles::files(&rig.config, &env).expect("a source");
+    gecko_runtime::GeckoRuntime::builder(rig.runtime().config().clone(), common::live_conn())
+        .with_owner_files(source)
+        .build()
+        .database(db.name.clone())
+        .set_playbook_permission(
+            "playbooks/reads",
+            "files:notes",
+            true,
+            shown["review"].as_str(),
+        )
+        .await
+        .expect("turn on");
+
+    let run = success(&call(&client, "run", id).await);
+    client.cancel().await.expect("client closes");
+    let output = &run["execution"]["output"];
+    assert_eq!(output[0], "text-of-a-note", "{run}");
+    let error = |i: usize| output[i].as_str().expect("an error");
+    assert!(error(1).contains("not found"), "{run}");
+    assert!(error(2).contains("bad path"), "{run}");
+    assert!(!run.to_string().contains("place-of-notes"), "{run}");
+
+    let log = std::fs::read_to_string(&log).expect("the log");
+    let calls = log.lines().filter(|line| line.contains("files.call"));
+    assert_eq!(calls.count(), 3, "each call is logged");
+    assert!(!log.contains("text-of-a-note"), "the text is in the log");
+    assert!(!log.contains("name-of-"), "the path is in the log");
+}

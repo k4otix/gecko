@@ -170,7 +170,7 @@ pub use ops::sync::{
     PreparedOkfSync, STIX_DEFAULT_BUNDLE_NAME, SyncOkfOutcome, SyncSensorsOutcome, SyncStixOutcome,
 };
 pub use ops::watermark::Watermark;
-pub use owner::decision::{ConnectionInfo, PermissionReason};
+pub use owner::decision::{ConnectionInfo, FolderInfo, PermissionReason};
 pub use owner::source::OwnerFiles;
 #[cfg(feature = "schema")]
 pub use schema::{
@@ -205,12 +205,14 @@ pub(crate) struct RuntimeInner {
     pub(crate) custom_extensions: Vec<(String, builder::ExtensionFactory)>,
     /// Layers registered on the builder, in registration order.
     pub(crate) bridge_layers: Vec<builder::BridgeLayer>,
-    /// Where the connections playbooks may use are read from.
+    /// Where the connections and folders playbooks may use are read from.
     pub(crate) owner_files: OwnerFiles,
     /// The port this process serves on, which no playbook reaches.
     pub(crate) own_port: Option<u16>,
-    /// What last kept a connection from being used, so that the log says it once.
-    pub(crate) network_problems: std::sync::Mutex<Vec<String>>,
+    /// What last kept a connection or a folder from being used, by the scopes that a playbook
+    /// declares of them, so that the log says it once.
+    pub(crate) owned_problems:
+        std::sync::Mutex<std::collections::BTreeMap<Vec<String>, Vec<String>>>,
     /// The key list cursors are sealed with, drawn on first use.
     cursor_seal: OnceLock<ops::cursor::CursorSeal>,
 }
@@ -551,7 +553,7 @@ impl GeckoRuntime {
                 bridge_layers,
                 owner_files,
                 own_port,
-                network_problems: Default::default(),
+                owned_problems: Default::default(),
                 cursor_seal: OnceLock::new(),
             }),
             observer: Arc::new(NoopObserver),

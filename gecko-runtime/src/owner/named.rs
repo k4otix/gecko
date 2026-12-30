@@ -39,6 +39,15 @@ impl<T> Default for Named<T> {
 }
 
 impl<T: Kind> Named<T> {
+    /// One alone, that can be used.
+    #[cfg(test)]
+    pub(crate) fn of(name: &str, it: T) -> Self {
+        Named {
+            by_name: BTreeMap::from([(name.to_string(), Ok(it))]),
+            unreadable: None,
+        }
+    }
+
     /// None can be used, and why.
     pub(crate) fn unreadable(why: String) -> Self {
         Named {

@@ -5,6 +5,7 @@ use std::{
     fs::File,
     io::Read,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
+    path::PathBuf,
 };
 
 #[cfg(unix)]
@@ -17,7 +18,7 @@ use serde::Serialize;
 
 use super::config::Folder;
 #[cfg(unix)]
-use super::{config::Identity, request::parts};
+use super::request::parts;
 
 /// The longest file that is read, in bytes.
 pub(crate) const MAX_FILE_LEN: u64 = 4 * 1024 * 1024;
@@ -91,7 +92,26 @@ pub(crate) struct FileText {
 pub(crate) struct Tree {
     root: OwnedFd,
     /// See [`Folder::off_limits`].
-    off_limits: Vec<Identity>,
+    off_limits: Vec<PathBuf>,
+}
+
+/// The device and inode of a file or a directory.
+#[cfg(unix)]
+type Identity = (u64, u64);
+
+/// What is off limits as it is now: a program that saves a file often puts a new one in its
+/// place.
+#[cfg(unix)]
+struct OffLimits(Vec<Identity>);
+
+#[cfg(unix)]
+impl OffLimits {
+    fn check(&self, stat: &Stat) -> Result<(), TreeError> {
+        if self.0.contains(&identity(stat)) {
+            return Err(TreeError::NotPermitted);
+        }
+        Ok(())
+    }
 }
 
 /// An RFC 3339 time of `seconds` since the epoch, when there is one.
@@ -161,26 +181,34 @@ impl Tree {
         })
     }
 
-    fn check(&self, stat: &Stat) -> Result<(), TreeError> {
-        if self.off_limits.contains(&identity(stat)) {
-            return Err(TreeError::NotPermitted);
+    /// One that cannot be looked at refuses the call: nothing else would tell it apart.
+    fn off_limits(&self) -> Result<OffLimits, TreeError> {
+        let mut found = Vec::new();
+        for path in &self.off_limits {
+            match rustix::fs::stat(path) {
+                Ok(stat) => found.push(identity(&stat)),
+                Err(Errno::NOENT | Errno::NOTDIR) => {}
+                Err(_) => return Err(TreeError::NotPermitted),
+            }
         }
-        Ok(())
+        Ok(OffLimits(found))
     }
 
     /// Opens the directory that `parts` lead to.
-    fn folder(&self, parts: &[&str]) -> Result<OwnedFd, TreeError> {
+    fn folder(&self, parts: &[&str], off_limits: &OffLimits) -> Result<OwnedFd, TreeError> {
         let mut at = step(self.root.as_fd(), ".", OFlags::RDONLY)?;
         for part in parts {
             at = step(at.as_fd(), *part, OFlags::RDONLY)?;
-            self.check(&fstat(&at).map_err(|e| failed(e, EntryKind::Folder))?)?;
+            off_limits.check(&fstat(&at).map_err(|e| failed(e, EntryKind::Folder))?)?;
         }
         Ok(at)
     }
 
     /// The level at `path`, whole.
     pub(crate) fn list(&self, path: &str) -> Result<Listing, TreeError> {
-        let at = self.folder(&parts(path).map_err(TreeError::BadPath)?)?;
+        let parts_of_path = parts(path).map_err(TreeError::BadPath)?;
+        let off_limits = self.off_limits()?;
+        let at = self.folder(&parts_of_path, &off_limits)?;
         let broken = |e| failed(e, EntryKind::Folder);
         let mut listing = Listing {
             entries: Vec::new(),
@@ -216,7 +244,7 @@ impl Tree {
                 parts(&whole).is_ok()
             });
             match (name, kind) {
-                (Some(name), Some(kind)) if self.check(&stat).is_ok() => {
+                (Some(name), Some(kind)) if off_limits.check(&stat).is_ok() => {
                     listing.entries.push(Entry {
                         name: name.to_string(),
                         kind,
@@ -235,13 +263,14 @@ impl Tree {
     pub(crate) fn read(&self, path: &str) -> Result<FileText, TreeError> {
         let parts = parts(path).map_err(TreeError::BadPath)?;
         let (name, above) = parts.split_last().ok_or(TreeError::NotAFile)?;
-        let at = self.folder(above)?;
+        let off_limits = self.off_limits()?;
+        let at = self.folder(above, &off_limits)?;
         let broken = |e| failed(e, EntryKind::File);
         let is_file = |stat: &Stat| {
             if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
                 return Err(TreeError::NotAFile);
             }
-            self.check(stat)
+            off_limits.check(stat)
         };
         // Looked at first, since to open a device can do something; and again once open, since
         // another can have taken its place. `NONBLOCK`: a FIFO would wait for a writer.
@@ -429,19 +458,16 @@ mod tests {
     /// comparison of paths can foresee.
     #[test]
     fn what_is_off_limits_is_not_reached_from_above() {
-        use std::os::unix::fs::MetadataExt;
         let tmp = tempfile::tempdir().unwrap();
         let at = tmp.path();
         fs::create_dir_all(at.join("up/secrets/deep")).unwrap();
         for file in ["up/secrets/x", "up/secrets/deep/x", "up/token", "up/x"] {
             fs::write(at.join(file), "").unwrap();
         }
-        let id = |path| {
-            let meta = fs::metadata(at.join(path)).unwrap();
-            (meta.dev(), meta.ino())
-        };
         let tree = Tree::open(&Folder {
-            off_limits: vec![id("up/secrets"), id("up/token")],
+            off_limits: ["up/secrets", "up/token", "none"]
+                .map(|p| at.join(p))
+                .into(),
             ..folder(at)
         })
         .unwrap();
@@ -452,6 +478,10 @@ mod tests {
         let level = tree.list("up").unwrap();
         assert_eq!((level.entries.len(), level.skipped), (1, 2), "{level:?}");
         assert!(tree.read("up/x").is_ok());
+
+        // As an editor saves it: another file under the same name.
+        fs::rename(at.join("up/x"), at.join("up/token")).unwrap();
+        assert_eq!(tree.read("up/token"), Err(TreeError::NotPermitted));
     }
 
     /// catches: a program that learns which hidden files exist; an error that differs by the
@@ -466,7 +496,7 @@ mod tests {
         fs::write(f.join("most"), "m".repeat(MAX_FILE_LEN as usize)).unwrap();
         fs::write(f.join("more"), "m".repeat(MAX_FILE_LEN as usize + 1)).unwrap();
         fs::write(f.join("mine"), "").unwrap();
-        fs::set_permissions(f.join("mine"), fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(f.join("mine"), fs::Permissions::from_mode(0o000)).unwrap();
         let bad = "bad path";
         let long = "p/".repeat(512) + "p";
         for (path, want) in [

@@ -177,21 +177,22 @@ impl Kind for Connection {
 pub(crate) type Connections = Named<Connection>;
 
 impl Connections {
-    pub(crate) fn parse(config: &str, credentials: &Result<Credentials, String>) -> Connections {
+    /// The connections of `config` that `wanted` asks for by name.
+    pub(crate) fn parse(
+        config: &str,
+        credentials: &Result<Credentials, String>,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Connections {
         let none = Credentials::default();
-        Named::from_config(
-            config,
-            |_| true,
-            |name, table: ConnectionTable| {
-                let known = credentials.as_ref().unwrap_or(&none);
-                let connection = Connection::new(name, table, known)?;
-                match credentials {
-                    // Without its key a request would go out as somebody else's, or as nobody's.
-                    Err(why) if !connection.origin.names_loopback() => Err(why.clone()),
-                    _ => Ok(connection),
-                }
-            },
-        )
+        Named::from_config(config, wanted, |name, table: ConnectionTable| {
+            let known = credentials.as_ref().unwrap_or(&none);
+            let connection = Connection::new(name, table, known)?;
+            match credentials {
+                // Without its key a request would go out as somebody else's, or as nobody's.
+                Err(why) if !connection.origin.names_loopback() => Err(why.clone()),
+                _ => Ok(connection),
+            }
+        })
     }
 }
 
@@ -202,7 +203,7 @@ mod tests {
     use crate::owner::source::OwnerFiles;
 
     fn parse(config: &str) -> Connections {
-        Connections::parse(config, &Ok(Credentials::default()))
+        Connections::parse(config, &Ok(Credentials::default()), |_| true)
     }
 
     fn ready<'a>(connections: &'a Connections, name: &str) -> &'a Connection {
@@ -298,7 +299,7 @@ timeout_secs = 300
     /// local model stopped by the same.
     #[test]
     fn refused_credentials_stop_every_connection_but_a_local_one() {
-        let connections = Connections::parse(TWO, &Err("refused".to_string()));
+        let connections = Connections::parse(TWO, &Err("refused".to_string()), |_| true);
         assert!(matches!(connections.find("virustotal"), Found::NotReady));
         ready(&connections, "model");
     }
@@ -321,14 +322,14 @@ timeout_secs = 300
             config: config.clone(),
             dir: Ok(dir.path().to_path_buf()),
         };
-        let connections = source.load().connections;
+        let connections = source.load(None, |_| true).connections;
         let vt = ready(&connections, "virustotal");
         assert!(vt.has_key);
         assert!(vt.headers.iter().any(|(n, v)| n == "x-apikey" && v == "k"));
         assert!(!ready(&connections, "model").has_key);
 
         std::fs::write(&config, TWO.replace("x-tool", "x-apikey")).unwrap();
-        let connections = source.load().connections;
+        let connections = source.load(None, |_| true).connections;
         assert!(matches!(connections.find("virustotal"), Found::NotReady));
         assert!(connections.problems()[0].contains("twice"));
     }

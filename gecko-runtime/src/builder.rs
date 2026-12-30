@@ -12,7 +12,7 @@ use crate::{ConnectionOpts, GeckoRuntime, OwnerFiles};
 
 /// The extension keys this crate resolves itself; a registered extension cannot
 /// take one, whatever features are compiled.
-const RESERVED_EXTENSION_KEYS: &[&str] = &["mem", "cyber", "http"];
+const RESERVED_EXTENSION_KEYS: &[&str] = &["mem", "cyber", "http", "files"];
 
 /// Builds a registered extension each time the extensions are assembled.
 pub(crate) type ExtensionFactory = Arc<dyn Fn() -> Box<dyn GeckoExtension> + Send + Sync>;
@@ -150,8 +150,8 @@ impl GeckoRuntimeBuilder {
         self
     }
 
-    /// Lets playbooks use the connections of `source`, each off for a playbook until a
-    /// person turns it on. Without a source there are none. The files are read each time
+    /// Lets playbooks use the connections and folders of `source`, each off for a playbook
+    /// until a person turns it on. Without a source there are none. The files are read each time
     /// they are needed, so a change needs no restart.
     pub fn with_owner_files(mut self, source: OwnerFiles) -> Self {
         self.owner_files = source;
@@ -205,7 +205,7 @@ mod tests {
 
     #[test]
     fn registering_a_reserved_name_panics() {
-        for name in ["mem", "cyber", "http"] {
+        for name in ["mem", "cyber", "http", "files"] {
             assert!(
                 panics(|| builder().with_extension(name, substrate)),
                 "{name} is reserved"

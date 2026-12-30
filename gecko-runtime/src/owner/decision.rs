@@ -1,4 +1,5 @@
-//! Whether a program may use a connection now, and what a person is shown to decide it.
+//! Whether a program may use a connection or a folder now, and what a person is shown to decide
+//! it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -6,30 +7,56 @@ use gecko_engine::sandbox::observe::digest;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::files::config::{Folder, Folders};
+use crate::files::layer::FILES;
 use crate::http::config::{Connection, Connections, HttpMethod};
 use crate::http::layer::HTTP;
 
 use super::approvals::{Approvals, Subject};
 use super::named::Found;
 
-/// The connection that `scope` names, when it is one of the network's.
-pub(crate) fn connection_of(scope: &str) -> Option<&str> {
-    let (extension, name) = scope.split_once(':').unwrap_or((scope, ""));
-    (extension == HTTP).then_some(name)
+/// What a scope names, when it is one that the host answers itself. Such a scope is off until a
+/// person turns it on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostScope<'a> {
+    Connection(&'a str),
+    Folder(&'a str),
 }
 
-/// Why a playbook may not use a connection it declares.
+impl<'a> HostScope<'a> {
+    pub(crate) fn of(scope: &'a str) -> Option<Self> {
+        let (extension, name) = scope.split_once(':').unwrap_or((scope, ""));
+        match extension {
+            HTTP => Some(HostScope::Connection(name)),
+            FILES => Some(HostScope::Folder(name)),
+            _ => None,
+        }
+    }
+
+    /// What it names, in a word.
+    pub(crate) fn noun(self) -> &'static str {
+        match self {
+            HostScope::Connection(_) => "connection",
+            HostScope::Folder(_) => "folder",
+        }
+    }
+}
+
+/// Why a playbook may not use a connection or a folder it declares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionReason {
     /// Nobody turned it on on this computer.
     NotApproved,
-    /// It was turned on for another program, other scopes or another form of the connection.
+    /// It was turned on for another program, other scopes, or another form of the connection or
+    /// folder.
     Changed,
     /// `gecko.toml` has no such connection.
     NoConnection,
-    /// The connection, or the approvals, cannot be read or are refused. The host's log and
+    /// `gecko.toml` has no such folder.
+    NoFolder,
+    /// The connection or folder, or the approvals, cannot be read or are refused. The host's log and
     /// `gecko doctor` say why.
     NotReady,
 }
@@ -37,13 +64,14 @@ pub enum PermissionReason {
 impl PermissionReason {
     /// What a playbook that calls `scope` anyway is told.
     pub(crate) fn refusal(self, scope: &str) -> String {
+        let noun = HostScope::of(scope).map_or("connection", HostScope::noun);
         let why = match self {
-            Self::NotApproved => "nobody has turned it on",
+            Self::NotApproved => "nobody has turned it on".to_string(),
             Self::Changed => {
-                "the program, its scopes or the connection changed since it was turned on"
+                format!("the program, its scopes or the {noun} changed since it was turned on")
             }
-            Self::NoConnection => "`gecko.toml` has no such connection",
-            Self::NotReady => "its connection is not ready; `gecko doctor` says why",
+            Self::NoConnection | Self::NoFolder => format!("`gecko.toml` has no such {noun}"),
+            Self::NotReady => format!("its {noun} is not ready; `gecko doctor` says why"),
         };
         format!("scope '{scope}' is off for this playbook: {why}")
     }
@@ -80,6 +108,29 @@ impl From<&Connection> for ConnectionInfo {
     }
 }
 
+/// Where a folder is, for a person who decides on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct FolderInfo {
+    /// Where the folder is on this computer, with no symlink left in it. A playbook can list
+    /// and read what is in it, and below it.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Whether a belief may cite a file as a tool's fact. Its receipt then names the file.
+    pub evidence: bool,
+}
+
+impl From<&Folder> for FolderInfo {
+    fn from(folder: &Folder) -> Self {
+        FolderInfo {
+            path: folder.path.clone(),
+            description: folder.description.clone(),
+            evidence: folder.evidence,
+        }
+    }
+}
+
 /// The program a decision is about, all from one read of the database.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Program<'a> {
@@ -104,49 +155,90 @@ impl Program<'_> {
 
     /// The digest of all that an approval covers. When any of it changes, a person looks
     /// again.
-    pub(crate) fn review(&self, scope: &str, connection: &Connection) -> String {
+    pub(crate) fn review(&self, scope: &str, target: Target<'_>) -> String {
         let scopes: BTreeSet<&String> = self.scopes.iter().collect();
-        // An array of fixed places: no two different inputs make one text.
-        let covered = json!([
-            1,
-            self.concept_id,
-            self.text,
-            scopes,
-            scope,
-            connection.url.as_str(),
-            connection.methods,
-            connection.evidence,
-            connection.fixed_headers,
-        ]);
+        // Arrays of fixed places: no two different inputs make one text. The scope tells a
+        // connection's from a folder's.
+        let covered = match target {
+            Target::Connection(connection) => json!([
+                1,
+                self.concept_id,
+                self.text,
+                scopes,
+                scope,
+                connection.url.as_str(),
+                connection.methods,
+                connection.evidence,
+                connection.fixed_headers,
+            ]),
+            Target::Folder(folder) => json!([
+                1,
+                self.concept_id,
+                self.text,
+                scopes,
+                scope,
+                folder.path,
+                folder.evidence,
+            ]),
+        };
         digest(&covered.to_string())
     }
 }
 
-/// What was read, once, to decide on a program's connections.
+/// What a scope of the host leads to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Target<'a> {
+    Connection(&'a Connection),
+    Folder(&'a Folder),
+}
+
+/// What was read, once, to decide on what a program declares.
 #[derive(Debug, Clone)]
-pub(crate) struct Network {
+pub(crate) struct Owned {
     pub(crate) connections: Connections,
+    pub(crate) folders: Folders,
     pub(crate) approvals: Result<Approvals, String>,
 }
 
-/// Whether a program may use one connection.
+/// Whether a program may use one connection or folder.
 #[derive(Debug)]
 pub(crate) struct Decision<'a> {
     /// Why it may not; `None` when it may.
     pub(crate) reason: Option<PermissionReason>,
-    /// The connection and the review of it, when there is a connection to review.
-    pub(crate) connection: Option<(&'a Connection, String)>,
+    /// What it leads to and the review of that, when there is something to review.
+    pub(crate) target: Option<(Target<'a>, String)>,
 }
 
-impl Network {
-    /// Decides whether `program` may use `scope`, which names the connection `name`.
-    pub(crate) fn decide(&self, program: &Program<'_>, scope: &str, name: &str) -> Decision<'_> {
-        let connection = match self.connections.find(name) {
-            Found::Ready(connection) => connection,
-            Found::NotReady => return Decision::without(PermissionReason::NotReady),
-            Found::Missing => return Decision::without(PermissionReason::NoConnection),
+impl Owned {
+    /// Decides whether `program` may use `scope`, which names `named`.
+    pub(crate) fn decide(
+        &self,
+        program: &Program<'_>,
+        scope: &str,
+        named: HostScope<'_>,
+    ) -> Decision<'_> {
+        let found = match named {
+            HostScope::Connection(name) => match self.connections.find(name) {
+                Found::Ready(connection) => Ok(Target::Connection(connection)),
+                Found::NotReady => Err(PermissionReason::NotReady),
+                Found::Missing => Err(PermissionReason::NoConnection),
+            },
+            HostScope::Folder(name) => match self.folders.find(name) {
+                Found::Ready(folder) => Ok(Target::Folder(folder)),
+                Found::NotReady => Err(PermissionReason::NotReady),
+                Found::Missing => Err(PermissionReason::NoFolder),
+            },
         };
-        let review = program.review(scope, connection);
+        let target = match found {
+            Ok(target) => target,
+            Err(reason) => {
+                return Decision {
+                    reason: Some(reason),
+                    target: None,
+                };
+            }
+        };
+        let review = program.review(scope, target);
         let reason = match &self.approvals {
             Err(_) => Some(PermissionReason::NotReady),
             Ok(approvals) => match approvals.review(&program.subject(scope)) {
@@ -157,24 +249,16 @@ impl Network {
         };
         Decision {
             reason,
-            connection: Some((connection, review)),
+            target: Some((target, review)),
         }
     }
 
-    /// Everything that keeps a connection from being used, in words for the log.
+    /// Everything that keeps a connection or a folder from being used, in words for the log.
     pub(crate) fn problems(&self) -> Vec<String> {
         let mut problems = self.connections.problems();
+        problems.extend(self.folders.problems());
         problems.extend(self.approvals.as_ref().err().cloned());
         problems
-    }
-}
-
-impl Decision<'_> {
-    fn without(reason: PermissionReason) -> Self {
-        Decision {
-            reason: Some(reason),
-            connection: None,
-        }
     }
 }
 
@@ -200,21 +284,24 @@ mod tests {
     const TABLE: &str = "url = \"https://a.com/v1\"\nmethods = [\"GET\"]\n";
 
     /// The network whose connection `c` has `table`, with `approved` for `program`.
-    fn network(table: &str, approved: Option<(&Program<'_>, &str)>) -> Network {
+    fn network(table: &str, approved: Option<(&Program<'_>, &str)>) -> Owned {
         let config = format!("[connection.c]\n{table}");
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path().join("gecko");
         if let Some((program, review)) = approved {
             Approvals::change(&dir, &program.subject("http:c"), Some(review)).unwrap();
         }
-        Network {
-            connections: Connections::parse(&config, &Ok(Credentials::default())),
+        Owned {
+            folders: Folders::default(),
+            connections: Connections::parse(&config, &Ok(Credentials::default()), |_| true),
             approvals: Approvals::read(&dir),
         }
     }
 
-    fn reason(network: &Network, program: &Program<'_>) -> Option<PermissionReason> {
-        network.decide(program, "http:c", "c").reason
+    fn reason(network: &Owned, program: &Program<'_>) -> Option<PermissionReason> {
+        network
+            .decide(program, "http:c", HostScope::Connection("c"))
+            .reason
     }
 
     /// catches: an approval that outlives a change of what a person looked at, a header that
@@ -235,7 +322,10 @@ mod tests {
             reason(&fresh, &program),
             Some(PermissionReason::NotApproved)
         );
-        let (_, review) = fresh.decide(&program, "http:c", "c").connection.unwrap();
+        let (_, review) = fresh
+            .decide(&program, "http:c", HostScope::Connection("c"))
+            .target
+            .unwrap();
         let approved = Some((&program, review.as_str()));
 
         let swapped = ["mem:recall", "http:c"].map(str::to_string);
@@ -322,8 +412,8 @@ mod tests {
             text: "http.get(\"c\", \"x\")",
             scopes: &scopes,
         };
-        let decision = kept.decide(&program, "http:c", "c");
-        assert_eq!(decision.connection.unwrap().1, REVIEW);
+        let decision = kept.decide(&program, "http:c", HostScope::Connection("c"));
+        assert_eq!(decision.target.unwrap().1, REVIEW);
         assert_eq!(decision.reason, None);
     }
 
@@ -341,7 +431,8 @@ mod tests {
         let bad = network("url = \"nowhere\"", None);
         assert_eq!(reason(&bad, &program), Some(PermissionReason::NotReady));
         assert_eq!(
-            bad.decide(&program, "http:d", "d").reason,
+            bad.decide(&program, "http:d", HostScope::Connection("d"))
+                .reason,
             Some(PermissionReason::NoConnection)
         );
         let mut refused = network(TABLE, None);
@@ -349,18 +440,97 @@ mod tests {
         assert_eq!(reason(&refused, &program), Some(PermissionReason::NotReady));
     }
 
-    /// catches: a scope of the network taken for an ordinary one, which starts on.
+    /// catches: a scope of the network or of a folder taken for an ordinary one, which starts on.
     #[test]
-    fn every_scope_of_http_is_the_networks() {
-        for (scope, name) in [
-            ("http:c", Some("c")),
-            ("http:", Some("")),
-            ("http", Some("")),
-            ("http:a:b", Some("a:b")),
+    fn every_scope_of_the_host_is_known() {
+        use HostScope::{Connection, Folder};
+        for (scope, named) in [
+            ("http:c", Some(Connection("c"))),
+            ("http:", Some(Connection(""))),
+            ("http", Some(Connection(""))),
+            ("http:a:b", Some(Connection("a:b"))),
+            ("files:f", Some(Folder("f"))),
+            ("files:", Some(Folder(""))),
+            ("files", Some(Folder(""))),
+            ("files:a:b", Some(Folder("a:b"))),
             ("https:c", None),
+            ("file:f", None),
             ("mem:http", None),
+            ("mem:files", None),
         ] {
-            assert_eq!(connection_of(scope), name, "{scope}");
+            assert_eq!(HostScope::of(scope), named, "{scope}");
+        }
+    }
+
+    /// catches: an approval of a folder that outlives a change of what a person looked at, or
+    /// that is lost when nothing they looked at changed.
+    #[test]
+    fn a_folders_approval_holds_for_what_was_reviewed_alone() {
+        let named = HostScope::Folder("f");
+        let folder = Folder {
+            name: "f".to_string(),
+            description: None,
+            configured: "/link".into(),
+            path: "/notes".to_string(),
+            evidence: false,
+            off_limits: vec![],
+        };
+        let scopes = ["files:f", "mem:recall"].map(str::to_string);
+        let program = Program {
+            server: "s",
+            database: "db",
+            concept_id: "p",
+            text: "1",
+            scopes: &scopes,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("gecko");
+        let reason = |program: &Program<'_>, folder: &Folder| {
+            let owned = Owned {
+                connections: Connections::default(),
+                folders: Folders::of("f", folder.clone()),
+                approvals: Approvals::read(&dir),
+            };
+            owned.decide(program, "files:f", named).reason
+        };
+        assert_eq!(
+            reason(&program, &folder),
+            Some(PermissionReason::NotApproved)
+        );
+        let review = program.review("files:f", Target::Folder(&folder));
+        Approvals::change(&dir, &program.subject("files:f"), Some(&review)).unwrap();
+
+        let swapped = ["mem:recall", "files:f"].map(str::to_string);
+        let more = ["files:f", "mem:recall", "http:c"].map(str::to_string);
+        let with = |scopes| Program { scopes, ..program };
+        let other = Program {
+            text: "2",
+            ..program
+        };
+        let described = Folder {
+            description: Some("d".to_string()),
+            configured: "/notes".into(),
+            ..folder.clone()
+        };
+        let elsewhere = Folder {
+            path: "/private".to_string(),
+            ..folder.clone()
+        };
+        let evidence = Folder {
+            evidence: true,
+            ..folder.clone()
+        };
+        for (program, folder, holds) in [
+            (&program, &folder, true),
+            (&with(&swapped), &folder, true),
+            (&program, &described, true),
+            (&other, &folder, false),
+            (&with(&more), &folder, false),
+            (&program, &elsewhere, false),
+            (&program, &evidence, false),
+        ] {
+            let want = (!holds).then_some(PermissionReason::Changed);
+            assert_eq!(reason(program, folder), want, "{program:?} {folder:?}");
         }
     }
 
@@ -390,7 +560,7 @@ mod tests {
             let connection = crate::http::tests::connection("https://a.com", "");
             let review = |(id, text, scopes): &(String, String, Vec<String>)| {
                 let program = Program { server: "s", database: "d", concept_id: id, text, scopes };
-                program.review("http:c", &connection)
+                program.review("http:c", Target::Connection(&connection))
             };
             let same = |x: &(String, String, Vec<String>)| {
                 (x.0.clone(), x.1.clone(), x.2.iter().cloned().collect::<BTreeSet<_>>())

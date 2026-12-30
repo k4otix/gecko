@@ -201,7 +201,7 @@ async fn a_scope_is_turned_off_over_http() {
 /// catches: a review that is not passed on, so that nothing can be turned on or anything is;
 /// a stale one that answers as a broken request.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_connection_is_turned_on_with_the_review_that_was_shown() {
+async fn a_connection_or_a_folder_is_turned_on_with_the_review_that_was_shown() {
     let db = synced().await;
     let dir = tempfile::tempdir().unwrap();
     let okf = dir.path().join("web");
@@ -209,11 +209,19 @@ async fn a_connection_is_turned_on_with_the_review_that_was_shown() {
     std::fs::write(okf.join("bundle.json"), r#"{ "name": "web" }"#).unwrap();
     std::fs::write(
         okf.join("playbooks/web.md"),
-        ECHO.replace("engine: quickjs", "engine: quickjs\nscopes: [http:web]"),
+        ECHO.replace(
+            "engine: quickjs",
+            "engine: quickjs\nscopes: [files:notes, http:web]",
+        ),
     )
     .unwrap();
     let config = dir.path().join("gecko.toml");
-    std::fs::write(&config, "[connection.web]\nurl = \"https://a.example/\"\n").unwrap();
+    let notes = dir.path().join("notes");
+    std::fs::create_dir(&notes).unwrap();
+    let tables = format!(
+        "[connection.web]\nurl = \"https://a.example/\"\n[folder.notes]\npath = {notes:?}\n"
+    );
+    std::fs::write(&config, tables).unwrap();
     let source = gecko_runtime::OwnerFiles::Files {
         config,
         dir: Ok(dir.path().join("own")),
@@ -233,17 +241,26 @@ async fn a_connection_is_turned_on_with_the_review_that_was_shown() {
 
     let path = format!("/api/v1/db/{}/playbook?id=playbooks/web", db.0);
     let (_, detail) = send(state.clone(), Method::GET, &path, None).await;
-    let shown = &detail["permissions"][0];
+    let permissions = &detail["permissions"];
     assert_eq!(detail["program"], "({ echoed: gecko.args.k })", "{detail}");
-    assert_eq!(shown["connection"]["url"], "https://a.example/", "{detail}");
+    let real = notes.canonicalize().unwrap();
+    let real = json!(real.to_str().unwrap());
+    assert_eq!(permissions[0]["folder"]["path"], real, "{detail}");
+    let url = &permissions[1]["connection"]["url"];
+    assert_eq!(url, "https://a.example/", "{detail}");
 
-    let on = |review: &Value| json!({ "scope": "http:web", "allowed": true, "review": review });
-    let (status, answer) = set(on(&json!("sha256:0"))).await;
-    assert_eq!(status, 409, "{answer}");
-    assert_eq!(answer["error"]["code"], "PERMISSION_STALE", "{answer}");
-    let (status, answer) = set(on(&shown["review"])).await;
-    assert_eq!(status, 200, "{answer}");
-    assert_eq!(answer["permissions"][0]["allowed"], true, "{answer}");
+    for (at, scope) in ["files:notes", "http:web"].into_iter().enumerate() {
+        let on = |review: &Value| json!({ "scope": scope, "allowed": true, "review": review });
+        let (status, answer) = set(on(&json!("sha256:0"))).await;
+        assert_eq!(status, 409, "{answer}");
+        assert_eq!(answer["error"]["code"], "PERMISSION_STALE", "{answer}");
+        let (_, detail) = send(state.clone(), Method::GET, &path, None).await;
+        let shown = &detail["permissions"][at];
+        assert_eq!(shown["allowed"], false, "nothing is approved: {detail}");
+        let (status, answer) = set(on(&shown["review"])).await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["permissions"][at]["allowed"], true, "{answer}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

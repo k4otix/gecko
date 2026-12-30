@@ -98,12 +98,15 @@ impl Asked {
         })
     }
 
-    /// `work`, which says when it has ended.
+    /// `work`, which says when it has ended, by a panic too.
     fn watch<T, W: FnOnce() -> T>(&self, work: W) -> impl FnOnce() -> T + use<T, W> {
         let working = Working(self.clone());
         move || {
-            let _working = working;
-            work()
+            #[cfg(test)]
+            held::pass(&working.0.folder);
+            let result = work();
+            drop(working);
+            result
         }
     }
 
@@ -170,6 +173,48 @@ pub(crate) fn ask_folder<T: Send + 'static>(
         mpsc::RecvTimeoutError::Timeout => GaveUp::OutOfTime,
         mpsc::RecvTimeoutError::Disconnected => GaveUp::Died,
     }))
+}
+
+/// Folders that do not answer, for tests: work on one waits until its [`Hold`](held::Hold) is
+/// dropped.
+#[cfg(test)]
+pub(crate) mod held {
+    use super::*;
+    use std::sync::Condvar;
+
+    static HELD: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+    static RELEASED: Condvar = Condvar::new();
+
+    pub(crate) struct Hold(PathBuf);
+
+    impl Hold {
+        pub(crate) fn on(folder: &Path) -> Hold {
+            HELD.lock().unwrap().insert(folder.to_path_buf(), 0);
+            Hold(folder.to_path_buf())
+        }
+
+        /// How much work has begun on the folder.
+        pub(crate) fn begun(&self) -> usize {
+            HELD.lock().unwrap()[&self.0]
+        }
+    }
+
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            HELD.lock().unwrap().remove(&self.0);
+            RELEASED.notify_all();
+        }
+    }
+
+    pub(super) fn pass(folder: &Path) {
+        let mut held = HELD.lock().unwrap();
+        if let Some(begun) = held.get_mut(folder) {
+            *begun += 1;
+        }
+        while held.contains_key(folder) {
+            held = RELEASED.wait(held).unwrap();
+        }
+    }
 }
 
 #[cfg(test)]

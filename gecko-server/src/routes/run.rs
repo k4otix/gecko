@@ -42,7 +42,8 @@ pub struct RunBody {
     pub args: Option<Map<String, Value>>,
     /// Gives the playbook's memory writes the caller's authority as a person. False when
     /// absent: they are then an agent's, which cannot name a method, or end a belief
-    /// above `tool-derived`. A run with that authority uses no connection, `http:<name>`.
+    /// above `tool-derived`. A run with that authority uses no connection, `http:<name>`,
+    /// and no folder, `files:<name>`.
     #[serde(default)]
     pub as_human: bool,
 }

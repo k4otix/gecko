@@ -29,6 +29,7 @@ use gecko_semantic_index::fetch;
 use crate::config::{self, GeckoConfig, PathEnv, TypedbMode};
 use crate::ops::blocking;
 use crate::orchestrator::PINNED_TYPEDB;
+use crate::owner::decision::HostScope;
 use crate::{ConnectionOpts, OwnerFiles};
 
 /// The precondition checks `gecko doctor` can run.
@@ -694,7 +695,7 @@ fn check_connections(config: &Path, env: &PathEnv) -> CheckResult {
         Ok(source) => source,
         Err(e) => return CheckResult::warn(NAME, format!("no path to gecko.toml: {e}"), None),
     };
-    let network = source.load();
+    let network = source.load(None, |named| matches!(named, HostScope::Connection(_)));
     let ready: Vec<String> = network
         .connections
         .ready()

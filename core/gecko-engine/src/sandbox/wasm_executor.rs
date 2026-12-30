@@ -66,7 +66,7 @@ const MAX_IMPORT_NAME_LEN: usize = 256;
 const MAX_ARGS_JSON_LEN: usize = 8 * 1024 * 1024;
 
 /// Cap on a host reply or error message held for the guest to read (bytes).
-const MAX_REPLY_LEN: usize = 16 * 1024 * 1024;
+pub const MAX_REPLY_LEN: usize = 16 * 1024 * 1024;
 
 /// The message stashed for a reply over [`MAX_REPLY_LEN`].
 const REPLY_TOO_LARGE: &str = "host response exceeded 16 MiB";

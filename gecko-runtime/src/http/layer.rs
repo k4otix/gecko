@@ -151,7 +151,7 @@ fn record(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::mpsc;
 
     use gecko_engine::sandbox::engine::{ExecutionResult, FailureKind, HostImports};
@@ -162,15 +162,37 @@ mod tests {
     use crate::http::tests::{TestServer, connection, http_answer};
 
     /// What a test run ends with.
-    struct Ran {
-        result: ExecutionResult,
-        ctx: RunContext,
+    pub(crate) struct Ran {
+        pub(crate) result: ExecutionResult,
+        pub(crate) ctx: RunContext,
         /// The calls that went past the layer.
-        passed_on: Vec<String>,
+        pub(crate) passed_on: Vec<String>,
     }
 
     /// Runs `code` in the sandbox with the connection `c`.
     async fn run(c: Connection, code: &str, timeout_ms: u64, control: Arc<RunControl>) -> Ran {
+        let layer = |control, ctx, next| {
+            let run = HttpRun {
+                database: "db".to_string(),
+                concept_id: "p".to_string(),
+                connections: BTreeMap::from([("c".to_string(), c)]),
+                own_ports: vec![],
+                control,
+                ctx,
+            };
+            http_layer(run, next)
+        };
+        run_layer(layer, code, timeout_ms, control).await
+    }
+
+    /// Runs `code` in the sandbox with the callback that `layer` makes of the run's control,
+    /// its context and the next callback.
+    pub(crate) async fn run_layer(
+        layer: impl FnOnce(Arc<RunControl>, RunContext, ExtensionCallback) -> ExtensionCallback,
+        code: &str,
+        timeout_ms: u64,
+        control: Arc<RunControl>,
+    ) -> Ran {
         let ctx = RunContext::new(
             ActorId::new("ada"),
             ProvenanceSource::Manual,
@@ -187,18 +209,8 @@ mod tests {
                 Ok(json!("next"))
             })
         };
-        let layer = http_layer(
-            HttpRun {
-                database: "db".to_string(),
-                concept_id: "p".to_string(),
-                connections: BTreeMap::from([("c".to_string(), c)]),
-                own_ports: vec![],
-                control: Arc::clone(&control),
-                ctx: ctx.clone(),
-            },
-            next,
-        );
-        let scopes = ["http:c", "http:d", "x:f"].map(str::to_string);
+        let layer = layer(Arc::clone(&control), ctx.clone(), next);
+        let scopes = ["http:c", "http:d", "files:f", "files:g", "x:f"].map(str::to_string);
         let sandbox_run = SandboxRun {
             code,
             scopes: &scopes,

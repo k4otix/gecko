@@ -4360,6 +4360,27 @@
         ],
         "type": "object"
       },
+      "FolderInfo": {
+        "description": "Where a folder is, for a person who decides on it.",
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "evidence": {
+            "description": "Whether a belief may cite a file as a tool's fact. Its receipt then names the file.",
+            "type": "boolean"
+          },
+          "path": {
+            "description": "Where the folder is on this computer, with no symlink left in it. A playbook can list\nand read what is in it, and below it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "evidence"
+        ],
+        "type": "object"
+      },
       "GraphEdge": {
         "description": "One edge of a neighborhood, in its canonical direction.",
         "oneOf": [
@@ -6743,7 +6764,7 @@
             "type": "boolean"
           },
           "review": {
-            "description": "To turn a connection on, `http:<name>`: the `review` that `GET` gave with it, which\nstands for the program, the scopes and the connection that a person looked at.",
+            "description": "To turn a connection or a folder on, `http:<name>` or `files:<name>`: the `review` that\n`GET` gave with it, which stands for the program, the scopes and the connection or\nfolder that a person looked at.",
             "type": [
               "string",
               "null"
@@ -6761,7 +6782,7 @@
         "type": "object"
       },
       "PermissionReason": {
-        "description": "Why a playbook may not use a connection it declares.",
+        "description": "Why a playbook may not use a connection or a folder it declares.",
         "oneOf": [
           {
             "const": "not-approved",
@@ -6770,7 +6791,7 @@
           },
           {
             "const": "changed",
-            "description": "It was turned on for another program, other scopes or another form of the connection.",
+            "description": "It was turned on for another program, other scopes, or another form of the connection or\nfolder.",
             "type": "string"
           },
           {
@@ -6779,8 +6800,13 @@
             "type": "string"
           },
           {
+            "const": "no-folder",
+            "description": "`gecko.toml` has no such folder.",
+            "type": "string"
+          },
+          {
             "const": "not-ready",
-            "description": "The connection, or the approvals, cannot be read or are refused. The host's log and\n`gecko doctor` say why.",
+            "description": "The connection or folder, or the approvals, cannot be read or are refused. The host's log and\n`gecko doctor` say why.",
             "type": "string"
           }
         ]
@@ -6981,7 +7007,7 @@
         "description": "One scope a playbook declares, and whether its runs may use it.",
         "properties": {
           "allowed": {
-            "description": "Whether a run may make the call. False when a person turned it off, or, for a\nconnection, `http:<name>`, when nobody turned it on.",
+            "description": "Whether a run may make the call. False when a person turned it off, or, for a\nconnection, `http:<name>`, or a folder, `files:<name>`, when nobody turned it on.",
             "type": "boolean"
           },
           "connection": {
@@ -6992,12 +7018,16 @@
             "description": "What the call does, when a loaded extension says.",
             "type": "string"
           },
+          "folder": {
+            "$ref": "#/components/schemas/FolderInfo",
+            "description": "Where a folder is, when `gecko.toml` has one that can be read."
+          },
           "reason": {
             "$ref": "#/components/schemas/PermissionReason",
-            "description": "Why a connection is not allowed."
+            "description": "Why a connection or a folder is not allowed."
           },
           "review": {
-            "description": "Stands for all that turning a connection on approves: the program, its scopes and\nthe connection. The request that turns it on repeats it.",
+            "description": "Stands for all that turning a connection or a folder on approves: the program, its\nscopes and the connection or folder. The request that turns it on repeats it.",
             "type": "string"
           },
           "scope": {
@@ -9047,7 +9077,7 @@
             ]
           },
           "as_human": {
-            "description": "Gives the playbook's memory writes the caller's authority as a person. False when\nabsent: they are then an agent's, which cannot name a method, or end a belief\nabove `tool-derived`. A run with that authority uses no connection, `http:<name>`.",
+            "description": "Gives the playbook's memory writes the caller's authority as a person. False when\nabsent: they are then an agent's, which cannot name a method, or end a belief\nabove `tool-derived`. A run with that authority uses no connection, `http:<name>`,\nand no folder, `files:<name>`.",
             "type": "boolean"
           }
         },
