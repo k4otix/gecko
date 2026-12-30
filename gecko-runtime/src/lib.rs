@@ -17,6 +17,7 @@ pub(crate) mod builder;
 pub mod check;
 pub mod config;
 pub mod doctor;
+pub(crate) mod editor;
 pub mod error;
 pub(crate) mod files;
 pub(crate) mod http;
