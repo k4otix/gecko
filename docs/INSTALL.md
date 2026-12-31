@@ -178,8 +178,17 @@ x-api-key = "<key>"
 - **Headers** in `credentials.toml` may not repeat a header that `gecko.toml` gives the same
   connection.
 
-No restart is needed for connections, keys or approvals: each is read when a playbook uses it.
-Every other setting in `gecko.toml` still needs one.
+No restart is needed for connections, keys or approvals, nor for [folders](#5-folders-for-playbooks-optional):
+each is read when a playbook uses it. `gecko-server` and `gecko-mcp` read every other setting in
+`gecko.toml` once, at their start. To see which of them were changed since and wait for a restart, ask
+`GET /api/v1/config/pending`, or `status` over MCP, whose `config` is absent when nothing waits. Each
+answers for its own process, with names and never values:
+
+- `changed` lists the settings, such as `typedb.endpoint`. One that a flag or an environment variable
+  decides, such as `--port`, is left out, since a restart would not change it.
+- `unusable` means that the process would not start with the file as it is. A directory that does not
+  exist, a port in use and an unknown extension are not noticed here.
+- `unknown` means that the file did not answer within 3 seconds.
 
 ### Turning a connection on
 
