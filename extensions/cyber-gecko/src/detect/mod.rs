@@ -116,6 +116,7 @@ mod overlay;
 mod point;
 mod procedures_read;
 mod recommend;
+mod related;
 mod report;
 mod request;
 mod sensors_read;

@@ -13,7 +13,7 @@ use super::catalog::cut_chars;
 use super::held::Held;
 use super::hops::references;
 use super::links::{ATTACK, Linked, MAX_QUOTE_CHARS, attack_source, reply_sources, said};
-use super::matrix::{LiveTechnique, live_sub_techniques, live_techniques};
+use super::related::Family;
 use super::request::MAX_NAME_CHARS;
 use super::source_reports::{MAX_VALUE_CHARS, Part, counts, parts};
 use super::threat::by_id;
@@ -100,16 +100,13 @@ pub async fn report(
         said: intel.said(graph, &stated.collect()).await?,
     };
 
-    let parents = live_sub_techniques(graph).await?.into_iter().collect();
-    let live = live_techniques(graph).await?.into_iter();
-    let mut live: HashMap<String, LiveTechnique> =
-        live.map(|t| (t.concept_id.clone(), t)).collect();
+    let family = Family::read(graph).await?;
     let ids = techniques.keys().map(ToString::to_string).collect();
-    let mut held = Held::read(graph, actor, point, parents, &ids).await?;
+    let held = Held::read(graph, actor, point, &family, &ids).await?;
     let mut by_status = StatusCounts::default();
     let mut listed = Vec::new();
     for (id, records) in techniques {
-        let technique = live.remove(id).ok_or_else(|| {
+        let technique = family.get(id).ok_or_else(|| {
             DetectError::Malformed(format!("the technique '{id}' has no live row"))
         })?;
         let technique = held.technique(technique);
@@ -128,7 +125,7 @@ pub async fn report(
         (is_only_named, id.is_none(), id, t.held.concept_id.clone())
     });
     let shown: Vec<&HeldTechnique> = listed.iter().map(|t| &t.held).collect();
-    let rules = held.rules(graph, &shown).await?;
+    let rules = held.rules(&shown)?;
     let procedures = held.procedures(&shown);
 
     let (indicators, cut): (Vec<_>, Vec<_>) =

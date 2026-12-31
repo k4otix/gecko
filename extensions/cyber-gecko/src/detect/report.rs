@@ -1729,6 +1729,18 @@ pub struct HeldTechnique {
     pub procedures: Vec<String>,
 }
 
+/// What a related technique is to the one it is shown for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum Relation {
+    /// The technique that the one shown is a sub-technique of: a rule for it may not see the
+    /// sub-technique.
+    Parent,
+    /// A narrower technique: a rule for it sees one variant of the one shown.
+    SubTechnique,
+}
+
 /// A technique's telemetry status on one platform.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

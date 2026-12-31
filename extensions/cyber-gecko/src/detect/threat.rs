@@ -14,8 +14,9 @@ use super::hops::{Closest, Hops, Uses, references};
 use super::links::{
     ATTACK, Linked, MAX_QUOTE_CHARS, attack_source, only_named, reply_sources, sources_of,
 };
-use super::matrix::{LiveTechnique, live_sub_techniques, live_techniques};
+use super::matrix::LiveTechnique;
 use super::overlay::{OverlayTarget, id_attribute, resolve_user};
+use super::related::Family;
 use super::request::MAX_NAME_CHARS;
 use super::threats::row_of;
 use super::{
@@ -70,16 +71,15 @@ pub async fn threat(
     let thing = subject.thing;
     let not_shown = thing.map_or(0, |thing| not_shown(&intel, &hops, thing));
     let mut found = found(&intel, &mut hops, id);
-    let parents: BTreeMap<String, String> = live_sub_techniques(graph).await?.into_iter().collect();
-    let mut techniques: Vec<(LiveTechnique, Found)> = live_techniques(graph)
-        .await?
-        .into_iter()
+    let family = Family::read(graph).await?;
+    let mut techniques: Vec<(&LiveTechnique, Found)> = family
+        .techniques()
         .filter_map(|t| {
             let found = found.remove(&t.concept_id)?;
             Some((t, found))
         })
         .collect();
-    let order = |(t, found): &(LiveTechnique, Found)| {
+    let order = |(t, found): &(&LiveTechnique, Found)| {
         let id = t.attack_id.clone();
         (found.closest, id.is_none(), id, t.concept_id.clone())
     };
@@ -123,7 +123,7 @@ pub async fn threat(
     };
 
     let concept_ids = techniques.iter().map(|(t, _)| t.concept_id.clone());
-    let mut held = Held::read(graph, actor, point, parents, &concept_ids.collect()).await?;
+    let held = Held::read(graph, actor, point, &family, &concept_ids.collect()).await?;
 
     let mut by_attack = LinkCounts::default();
     let mut all = AllCounts::default();
@@ -169,7 +169,7 @@ pub async fn threat(
     }
 
     let shown: Vec<&HeldTechnique> = listed.iter().map(|t| &t.held).collect();
-    let rules = held.rules(graph, &shown).await?;
+    let rules = held.rules(&shown)?;
     let procedures = held.procedures(&shown);
     let attack = attack_source(graph).await?;
     let (mut says, reports) = theirs(graph, &intel, subject.thing).await?;
