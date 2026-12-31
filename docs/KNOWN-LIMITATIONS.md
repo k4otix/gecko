@@ -397,7 +397,8 @@ command, `databases`, `drop` and `status` included, with guidance to remove the 
   it keeps about 15 MB. Linux was not measured.
 - **Removing the staged files affects a running process** once it has dropped the model: a write
   commits without an embedding, and a text recall fails, or downloads the model again when
-  `auto_fetch` is on, while writes wait for the download.
+  `auto_fetch` is on, while writes wait for the download. A write that begins at the moment of
+  the drop can start that download itself.
 - **An embedder failure never fails a write.** The belief commits without the pair and logs
   a warning, and a rebuild fills it in.
 - **A refusal decided inside the transaction still pays for one embed,** since the text is

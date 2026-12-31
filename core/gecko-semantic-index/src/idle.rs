@@ -132,7 +132,7 @@ fn watch<T>(state: &Weak<Mutex<State<T>>>, idle: Duration, clock: &Clock) {
 #[cfg(test)]
 mod tests {
     use std::sync::Barrier;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
 
@@ -204,6 +204,42 @@ mod tests {
             assert!(is_freed(&value), "round {round}: the value is still held");
         }
         assert_eq!(loads, 2);
+    }
+
+    #[test]
+    fn a_value_still_in_use_at_the_first_check_is_freed_later() {
+        let start = Instant::now();
+        let (reads, is_idle) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let clock = {
+            let (reads, is_idle) = (Arc::clone(&reads), Arc::clone(&is_idle));
+            move || {
+                reads.fetch_add(1, Ordering::SeqCst);
+                start
+                    + if is_idle.load(Ordering::SeqCst) {
+                        MINUTE
+                    } else {
+                        Duration::ZERO
+                    }
+            }
+        };
+        let cell = IdleCell::with_clock(Duration::from_millis(1), Arc::new(clock));
+        let value = Arc::downgrade(&cell.get_or_load(|| Ok("model")).unwrap());
+
+        // Two reads are the cell's own, so the second one after them follows a whole check.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reads.load(Ordering::SeqCst) < 4 {
+            assert!(
+                Instant::now() < deadline,
+                "the watch ended at its first check"
+            );
+            std::thread::yield_now();
+        }
+        assert!(value.strong_count() > 0, "a value in use was dropped");
+        is_idle.store(true, Ordering::SeqCst);
+        assert!(is_freed(&value));
     }
 
     #[test]
