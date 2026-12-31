@@ -103,11 +103,14 @@ async fn serve(cli: Cli) -> Result<(), Box<dyn Error + Send + Sync>> {
         .map_err(|e| format!("cannot read config {}: {e}", cli.config.display()))?;
     let env = PathEnv::from_process();
     let (cfg, mcp) = startup::read(&text, &cli.config, &env)?;
+    let overridden = startup::overridden(cli.address.is_some(), &env);
+    let started = startup::started_with(&cli.config, &text, overridden, env.clone())?;
     let db_name = validate_database_name(&cli.database)?;
     // The startup checks canonicalize paths and read the filesystem, so they run off
     // the async workers.
+    let checked_env = env.clone();
     let (cfg, policy) = tokio::task::spawn_blocking(move || {
-        let policy = validate_startup(&cfg, &mcp, &PathEnv::from_process());
+        let policy = validate_startup(&cfg, &mcp, &checked_env);
         (cfg, policy)
     })
     .await
@@ -124,9 +127,9 @@ async fn serve(cli: Cli) -> Result<(), Box<dyn Error + Send + Sync>> {
             tls: tls_mode(cli.tls, cli.ca_cert.as_deref()),
         },
     )
-    .with_owner_files(OwnerFiles::files(&cli.config, &PathEnv::from_process())?)
+    .with_owner_files(OwnerFiles::files(&cli.config, &env)?)
     .build();
-    let server = GeckoMcp::new(rt.database(db_name.clone()), policy);
+    let server = GeckoMcp::new(rt.database(db_name.clone()), policy).with_started(started);
     let tools = server.offered().join(", ");
     tracing::info!(
         "gecko-mcp serving config {}, database `{db_name}`, actor `{actor}`, tools: {tools}",

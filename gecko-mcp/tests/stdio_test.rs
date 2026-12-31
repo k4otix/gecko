@@ -475,6 +475,37 @@ async fn an_unreachable_server_is_a_tool_error_and_the_session_survives() {
     client.cancel().await.expect("client closes");
 }
 
+/// catches: the wrong file, start or override wired into the binary; a failing `status` that says
+/// nothing of the address that was corrected since.
+#[tokio::test(flavor = "multi_thread")]
+async fn status_names_what_waits_for_a_restart() {
+    let rig = Rig::new();
+    let db = TestDb::new("mcp_restart");
+    setup(&rig, &db).await;
+    let client = spawn_mcp(&rig, &db.name, &[]).await;
+    let status = success(&call(&client, "status", json!({})).await);
+    assert!(status.get("config").is_none(), "{status}");
+    let renamed = format!("{}\n[identity]\nactor = \"ann\"\n", rig.config_text);
+    std::fs::write(&rig.config, renamed).expect("edit gecko.toml");
+    let status = success(&call(&client, "status", json!({})).await);
+    assert_eq!(
+        status["config"],
+        json!({"state": "changed", "settings": ["identity.actor"]})
+    );
+    client.cancel().await.expect("client closes");
+
+    let dead = rig.config_text.replace(common::LIVE, "127.0.0.1:1");
+    std::fs::write(&rig.config, dead).expect("write a dead endpoint");
+    let client = spawn_mcp(&rig, &db.name, &[]).await;
+    std::fs::write(&rig.config, &rig.config_text).expect("correct the endpoint");
+    let result = call(&client, "status", json!({})).await;
+    assert_eq!(error_code(&result), "TYPEDB_UNREACHABLE");
+    let notes = error_body(&result)["notes"].to_string();
+    assert!(notes.contains("typedb.endpoint"), "{notes}");
+    assert!(!notes.contains(common::LIVE), "{notes}");
+    client.cancel().await.expect("client closes");
+}
+
 async fn tool_names(rig: &Rig) -> BTreeSet<String> {
     let client = spawn_mcp(rig, "mcp_tools", &[]).await;
     let names = client
