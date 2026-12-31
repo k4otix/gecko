@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
-use gecko_runtime::config::TypedbMode;
+use gecko_runtime::config::{PendingConfig, TypedbMode};
 use gecko_runtime::doctor::{CheckResult, DoctorReport, Status};
 use gecko_runtime::{
     ActiveClaim, AnalyticReport, ConceptDoc, DetectionBasis, DetectionDetail, DetectionOutcome,
@@ -2744,6 +2744,20 @@ fn fixtures() -> Vec<(&'static str, Value)> {
                 editable_roots,
             }),
         );
+    }
+    let unusable = |setting: Option<&str>| PendingConfig::Unusable {
+        setting: setting.map(Into::into),
+    };
+    for pending in [
+        PendingConfig::Current,
+        PendingConfig::Changed {
+            settings: strings(&["identity.actor", "typedb.endpoint"]),
+        },
+        unusable(Some("server.port")),
+        unusable(None),
+        PendingConfig::Unknown,
+    ] {
+        add("PendingConfig", v(pending));
     }
     let configured = |name: &str, description: Option<&str>| ConfiguredCheck {
         name: name.into(),

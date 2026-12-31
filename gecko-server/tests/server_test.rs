@@ -249,6 +249,33 @@ fn serves_with_an_ephemeral_port_and_checks_host() {
     );
 }
 
+/// catches: the wrong file, start or override wired into the binary. The port is given by a flag
+/// and the token by a variable, so a change of either setting waits for nothing.
+#[test]
+fn an_edited_file_waits_for_a_restart() {
+    const PENDING: &str = "/api/v1/config/pending";
+    let setup = Setup::new(false, "");
+    let ask = |server: &Server| -> Value {
+        let (status, body) = get(server, PENDING);
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str(&body).unwrap()
+    };
+    let server = Server::start(&setup);
+    assert_eq!(ask(&server), json!({"state": "current"}));
+
+    let text = std::fs::read_to_string(setup.config()).unwrap();
+    let edited = text.replace("127.0.0.1:1729", "127.0.0.1:1730")
+        + "\n[server]\nport = 7999\ntoken_file = \"/t\"\n[identity]\nactor = \"ann\"\n";
+    std::fs::write(setup.config(), edited).unwrap();
+    assert_eq!(
+        ask(&server),
+        json!({"state": "changed", "settings": ["identity.actor", "typedb.endpoint"]})
+    );
+
+    drop(server);
+    assert_eq!(ask(&Server::start(&setup)), json!({"state": "current"}));
+}
+
 #[test]
 fn a_recall_on_an_unknown_database_is_not_found() {
     let setup = Setup::new(true, "");

@@ -7363,6 +7363,75 @@
         ],
         "type": "object"
       },
+      "PendingConfig": {
+        "description": "What a restart would change in the settings a process runs with.",
+        "oneOf": [
+          {
+            "description": "Nothing.",
+            "properties": {
+              "state": {
+                "const": "current",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The settings named, which differ in the file.",
+            "properties": {
+              "settings": {
+                "description": "Each by its place in the file, as `typedb.endpoint`; a check that was added or\nremoved is one name, `check.<name>`.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "state": {
+                "const": "changed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "settings"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The process would not start with the file as it is: it is absent, cannot be read, does\nnot parse, or holds a value that is refused.",
+            "properties": {
+              "setting": {
+                "description": "The key or table at fault, or the environment variable that decides a path, when it\nis known.",
+                "type": "string"
+              },
+              "state": {
+                "const": "unusable",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The file did not answer in time, or the process does not know its file.",
+            "properties": {
+              "state": {
+                "const": "unknown",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "PermissionBody": {
         "additionalProperties": false,
         "description": "A person's change to what a playbook may call.",
@@ -14025,6 +14094,87 @@
         "summary": "The configured checks, by name, without what they run; needs no TypeDB",
         "tags": [
           "memory"
+        ]
+      }
+    },
+    "/api/v1/config/pending": {
+      "get": {
+        "operationId": "pendingConfig",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PendingConfig"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "The settings of gecko.toml that wait for a restart; needs no TypeDB",
+        "tags": [
+          "system"
         ]
       }
     },

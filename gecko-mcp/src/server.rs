@@ -9,9 +9,9 @@ use gecko_runtime::{
     ActorName, AssertOpts, Audience, BeliefDraft, BeliefListOpts, BeliefState, Candidate,
     CheckExit, CheckReport, Cited, ContestOpts, DEFAULT_QUERY_LIMIT, Database, EndOpts, IngestOpts,
     MAX_BELIEF_PAGE, MAX_PLAYBOOK_PAGE, MAX_PROVENANCE_DEPTH, MAX_PROVENANCE_NODES,
-    MAX_RECALL_CHUNKS, MemSession, Message, ObserveOpts, ObservedCall, PlaybookListOpts,
-    ProvenanceOpts, ProvenanceSource, QueryOpts, RecallOpts, RestsOnOpts, RunOpts, RuntimeError,
-    StatusOutcome, Surface, SyncOkfOutcome, Tier, WithdrawOpts,
+    MAX_RECALL_CHUNKS, MemSession, Message, ObserveOpts, ObservedCall, PendingConfig,
+    PlaybookListOpts, ProvenanceOpts, ProvenanceSource, QueryOpts, RecallOpts, RestsOnOpts,
+    RunOpts, RuntimeError, StartedWith, StatusOutcome, Surface, SyncOkfOutcome, Tier, WithdrawOpts,
 };
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -699,6 +699,9 @@ fn rfc3339(
 pub(crate) struct McpStatus {
     database: String,
     bundles: Vec<McpBundle>,
+    /// What a restart would change, when it would change something or cannot be told.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config: Option<PendingConfig>,
 }
 
 /// One synced bundle in a `status` result.
@@ -707,15 +710,36 @@ pub(crate) struct McpBundle {
     name: String,
 }
 
-impl From<StatusOutcome> for McpStatus {
-    fn from(outcome: StatusOutcome) -> Self {
+impl McpStatus {
+    fn new(outcome: StatusOutcome, config: Option<PendingConfig>) -> Self {
         McpStatus {
+            config,
             database: outcome.database,
             bundles: outcome
                 .bundles
                 .into_iter()
                 .map(|bundle| McpBundle { name: bundle.name })
                 .collect(),
+        }
+    }
+}
+
+/// What an agent whose `status` failed is told of `gecko.toml`: a setting that waits for a
+/// restart, such as TypeDB's address, may be why.
+fn restart_note(config: &PendingConfig) -> Option<String> {
+    match config {
+        PendingConfig::Current | PendingConfig::Unknown => None,
+        PendingConfig::Changed { settings } => Some(format!(
+            "gecko.toml has changed since this server started, and these settings wait for a \
+             restart of it: {}",
+            settings.join(", ")
+        )),
+        PendingConfig::Unusable { setting } => {
+            let at = setting.iter().map(|name| format!(": {name}"));
+            Some(format!(
+                "this server would not start again with gecko.toml as it is now{}",
+                at.collect::<String>()
+            ))
         }
     }
 }
@@ -778,6 +802,8 @@ pub struct GeckoMcp {
     policy: Arc<ToolPolicy>,
     runs: Arc<Semaphore>,
     offered: Arc<[&'static str]>,
+    /// The settings the server started with; `None` when it was not told.
+    started: Option<StartedWith>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -811,8 +837,23 @@ impl GeckoMcp {
             runs: Arc::new(Semaphore::new(policy.max_concurrent_runs().get())),
             policy: Arc::new(policy),
             offered,
+            started: None,
             tool_router,
         }
+    }
+
+    /// This server with `started` as what it read from its `gecko.toml`, which `status` compares
+    /// with the file.
+    pub fn with_started(mut self, started: StartedWith) -> GeckoMcp {
+        self.started = Some(started);
+        self
+    }
+
+    /// What a restart would change; `None` when that is nothing, or the server was not told what
+    /// it started with.
+    async fn pending(&self) -> Option<PendingConfig> {
+        let pending = self.started.as_ref()?.pending().await;
+        (pending != PendingConfig::Current).then_some(pending)
     }
 
     /// The tools this server lists, in [`offered_tools`] order.
@@ -926,7 +967,11 @@ impl GeckoMcp {
 
 #[tool_router]
 impl GeckoMcp {
-    /// Reports the database and the bundles synced into it.
+    /// Reports the database and the bundles synced into it. `config` compares
+    /// gecko.toml with what this server started with, and is absent when nothing
+    /// waits: `changed` names the settings that wait for a restart of this MCP
+    /// server, which the person does; `unusable` means that it would not start again
+    /// with the file as it is; `unknown` that the file did not answer.
     #[tool(
         input_schema = schema_for_type::<StatusInput>(),
         annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
@@ -938,9 +983,13 @@ impl GeckoMcp {
         if let Err(e) = parse_input::<StatusInput>(args) {
             return Ok(err_result(&e, vec![]));
         }
+        let config = self.pending().await;
         Ok(match self.db.status().await {
-            Ok(outcome) => ok_result(&McpStatus::from(outcome)),
-            Err(e) => err_result(&e, vec![]),
+            Ok(outcome) => ok_result(&McpStatus::new(outcome, config)),
+            Err(e) => {
+                let note = config.as_ref().and_then(restart_note);
+                err_result(&e, note.into_iter().collect())
+            }
         })
     }
 
@@ -1625,6 +1674,39 @@ mod tests {
         "blast_radius",
         "observations",
     ];
+
+    /// catches: a note about a file that has not changed or did not answer; one that leaves out
+    /// the setting.
+    #[test]
+    fn the_note_says_what_waits() {
+        let unusable = |setting: Option<&str>| PendingConfig::Unusable {
+            setting: setting.map(str::to_string),
+        };
+        let changed = PendingConfig::Changed {
+            settings: vec!["identity.actor".into(), "typedb.endpoint".into()],
+        };
+        for (config, expected) in [
+            (PendingConfig::Current, None),
+            (PendingConfig::Unknown, None),
+            (
+                changed,
+                Some(
+                    "gecko.toml has changed since this server started, and these settings wait \
+                     for a restart of it: identity.actor, typedb.endpoint",
+                ),
+            ),
+            (
+                unusable(None),
+                Some("this server would not start again with gecko.toml as it is now"),
+            ),
+            (
+                unusable(Some("mcp")),
+                Some("this server would not start again with gecko.toml as it is now: mcp"),
+            ),
+        ] {
+            assert_eq!(restart_note(&config).as_deref(), expected, "{config:?}");
+        }
+    }
 
     #[test]
     fn offered_tools_lists_no_cyber_tools_when_disabled() {

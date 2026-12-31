@@ -38,7 +38,7 @@ pub(crate) mod prop;
 pub mod schema;
 
 pub use builder::{BridgeContext, EdgeWriterLookup, GeckoRuntimeBuilder};
-pub use config::{ActorName, ActorNameError, CheckConfig, GeckoConfig};
+pub use config::{ActorName, ActorNameError, CheckConfig, GeckoConfig, PendingConfig, StartedWith};
 #[cfg(feature = "cyber")]
 pub use cyber_gecko::detect::{
     ActiveClaim, AnalyticReport, DEFAULT_WINDOW_SECONDS, DetectionBasis, DetectionDetail,
