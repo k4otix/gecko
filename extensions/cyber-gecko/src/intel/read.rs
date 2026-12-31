@@ -227,7 +227,7 @@ impl Intel {
             other => other?,
         };
         for row in &sources {
-            let marking = marking_of(row)?;
+            let marking = marking_of(row);
             if access == Access::Unrestricted && marking.is_some_and(Marking::is_restricted) {
                 intel.withheld += 1;
                 continue;
@@ -546,6 +546,16 @@ mod tests {
 
     use super::super::resolve::How;
     use super::*;
+
+    /// catches: one source's marking that this version does not know failing every question, or
+    /// opening that source to agents.
+    #[test]
+    fn a_marking_that_is_not_known_is_restricted() {
+        let marked =
+            |marking| marking_of(&serde_json::json!({ "id": "intel/x", "marking": marking }));
+        assert_eq!(marked("ultraviolet"), Some(Marking::Unknown));
+        assert_eq!(marked("amber+strict"), Some(Marking::AmberStrict));
+    }
 
     /// A record of the source `source` with a STIX id and an ATT&CK id, each empty for none.
     fn record(source: &str, n: usize, kind: &str, stix_id: &str, attack_id: &str) -> RecordRow {

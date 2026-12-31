@@ -393,9 +393,14 @@ Each technique of a threat has:
 uses and ATT&CK does not have, or has retired without a replacement: no claim can name one, so
 none is a gap.
 
+`counts` gives the techniques by status twice, listed or not, each counted once at its closest
+link. `counts.attack` goes by ATT&CK's links alone, so loading a source does not change it.
+`counts.all_sources` goes by everyone's links, and also counts `named_together` and
+`other_techniques`.
+
 Two kinds of technique are counted and left out of the list, each until you ask for it:
 
-- One known only through software (`counts.software`), since a tool can do more than the threat
+- One known only through software (`software` in both counts), since a tool can do more than the threat
   used it for. `include_software_techniques` lists those.
 - One that a source only names together with the threat, for example in one report, without saying
   that the threat uses it. `include_named_together` lists those, in both reads. It is a lead to

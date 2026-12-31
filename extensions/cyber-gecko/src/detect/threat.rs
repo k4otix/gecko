@@ -77,6 +77,8 @@ pub async fn threat(
     let id = &subject.shown.id;
     let mut hops = Hops::read(graph, &intel, id, subject.kind).await?;
 
+    let thing = subject.thing;
+    let not_shown = thing.map_or(0, |thing| not_shown(&intel, &hops, thing));
     let mut found = found(&intel, &mut hops, id);
     let mut parents: BTreeMap<String, String> =
         live_sub_techniques(graph).await?.into_iter().collect();
@@ -279,11 +281,11 @@ pub async fn threat(
             ));
         }
     }
-    match subject.thing.map_or(0, |thing| not_shown(&intel, thing)) {
+    match not_shown {
         0 => {}
         n => notes.push(format!(
             "the sources make {n} statement{} about this threat that this reply does not show: \
-             it follows only what is used and what is attributed",
+             it follows only what it uses and what is attributed",
             if n == 1 { "" } else { "s" }
         )),
     }
@@ -478,23 +480,15 @@ fn count(counts: &mut LinkCounts, closest: Closest, status: CellStatus) {
     }
 }
 
-/// How many statements about `thing` neither say what is used nor what is attributed, or link
-/// it to something that is neither a threat nor a technique.
-fn not_shown(intel: &Intel, thing: &Thing) -> usize {
-    let is_followed = |key: &str| {
-        let other = intel.thing_of(key);
-        other.is_some_and(|t| t.kind() != ThingKind::Other)
-    };
-    let about = intel.statements.iter().filter(|s| {
-        let ends = [&s.subject, &s.object];
-        ends.iter()
-            .any(|key| intel.thing_of(key).is_some_and(|t| t.id == thing.id))
-    });
+/// How many statements about `thing` are in none of the links that `hops` follows, such as who
+/// uses a piece of software, or whom a group targets.
+fn not_shown(intel: &Intel, hops: &Hops<'_>, thing: &Thing) -> usize {
+    let followed: BTreeSet<&str> = hops.statements().map(|s| s.key.as_str()).collect();
+    let is_it = |key: &str| intel.thing_of(key).is_some_and(|t| t.id == thing.id);
+    let about = intel.statements.iter();
     about
-        .filter(|s| {
-            let verb = matches!(s.verb.as_str(), "uses" | "attributed-to");
-            !(verb && is_followed(&s.subject) && is_followed(&s.object))
-        })
+        .filter(|s| is_it(&s.subject) || is_it(&s.object))
+        .filter(|s| !followed.contains(s.key.as_str()))
         .count()
 }
 

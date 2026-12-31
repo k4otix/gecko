@@ -170,6 +170,18 @@ impl<'a> Hops<'a> {
         Ok(used)
     }
 
+    /// Every statement that one of these links rests on.
+    pub fn statements(&self) -> impl Iterator<Item = &'a StatementRow> {
+        let ends = [&self.campaigns, &self.attributed_to, &self.attributed_from];
+        let uses = self.software.values().chain(self.techniques.values());
+        let used = uses.flat_map(|u| {
+            let through = u.campaigns.values().chain(u.software.values());
+            u.direct.iter().chain(through)
+        });
+        let links = ends.into_iter().flat_map(BTreeMap::values).chain(used);
+        links.flat_map(|linked| linked.stated.iter().copied())
+    }
+
     /// Every way from the threat to a technique that `used` holds, with the sources that say
     /// each link of it.
     pub fn ways<'s>(&'s self, used: &'s Uses<'a>) -> Vec<(Closest, BTreeSet<&'s str>)> {

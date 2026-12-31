@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::attack::{Attack, concept, flagged, stix};
-use common::cyber::seeded;
+use common::cyber::{rule, seeded, sync};
 use common::sources::{
     id, loaded, marked, named, object, removed, repeated, report, states, theirs, verdict_on,
 };
@@ -17,8 +17,8 @@ use cyber_gecko::detect::{self, ThreatRequest, ThreatsRequest};
 use cyber_gecko::intel::read::{Access, Intel, Thing};
 use gecko_extension_api::{ActorId, BitemporalPoint, EpistemicError, GraphReader, GraphValue};
 use gecko_runtime::{
-    CellStatus, Database, ErrorCode, ErrorEnvelope, Link, Marking, Surface, Threat, ThreatOpts,
-    ThreatTechnique, Threats, ThreatsOpts,
+    Audience, CellStatus, ClaimOpts, Database, ErrorCode, ErrorEnvelope, Link, Marking, Surface,
+    Threat, ThreatOpts, ThreatTechnique, Threats, ThreatsOpts,
 };
 use serde_json::{Value, json};
 
@@ -748,6 +748,23 @@ async fn a_threat_that_only_a_source_has() {
     assert_eq!(found.threat.title.as_deref(), Some("Newcomer"));
     let powershell = listed(&found, "T1059.001");
     assert_eq!(powershell.status, CellStatus::Undetected);
+    sync(&db, &[("rule.md", rule())]).await.expect("a rule");
+    let claim = ClaimOpts {
+        logic_id: "rule".into(),
+        technique_id: "T1059.001".into(),
+        procedure_id: None,
+        method: None,
+        confidence: 0.8,
+        evidence: vec![],
+        visibility: Audience::Team,
+        source: common::tool("cyber_claim"),
+    };
+    agent(&db, "ann").claim(claim).await.expect("a claim");
+    let found = threat(&db, of(&id("threat-actor", 1))).await;
+    let powershell = listed(&found, "T1059.001");
+    assert_eq!(powershell.status, CellStatus::Unassessed);
+    assert_eq!(powershell.claims.len(), 1);
+    assert_eq!(found.rules[0].concept_id, "rule");
     assert_eq!(found.counts.all_sources.links.direct.live, 1);
     assert_eq!(found.counts.attack, Default::default());
     let says = found.sources.iter().find_map(|s| s.says.as_ref());
@@ -879,6 +896,24 @@ async fn other_statements_are_counted() {
     assert!(
         !note.contains("targets") && !note.contains("acme"),
         "{note}"
+    );
+
+    let (group, beacon) = (attack.id("G0016"), attack.id("S0154"));
+    let own = object("tool", 4, "Their tool");
+    let uses = [
+        states(5, &group, "uses", &beacon),
+        states(6, &beacon, "uses", &own["id"]),
+        states(7, &beacon, "uses", &attack.id("T1059.001")),
+        own,
+    ];
+    loaded(&db, "beta", &uses).await;
+    let software = threat(&db, of("S0154")).await;
+    listed(&software, "T1059.001");
+    // Who uses a piece of software, and what software it uses, are nowhere in its reply.
+    let notes = &software.notes;
+    assert!(
+        notes.iter().any(|n| n.contains("2 statements")),
+        "{notes:?}"
     );
 }
 
