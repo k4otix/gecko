@@ -138,7 +138,10 @@ pub async fn report(
     if !listed.is_empty() {
         notes.extend(held.notes());
     }
-    if listed.iter().any(|t| t.used_by.is_empty()) {
+    let other_techniques = rows.other_techniques(&other_techniques)?;
+    let mut users = listed.iter().map(|t| &t.used_by);
+    let mut other_users = other_techniques.iter().map(|t| &t.used_by);
+    if users.any(|by| by.is_empty()) || other_users.any(|by| by.is_empty()) {
         notes.push(ONLY_NAMED.into());
     }
     if !procedures.is_empty() {
@@ -181,7 +184,7 @@ pub async fn report(
         threats: rows.threats(&threats)?,
         software: rows.threats(&software)?,
         techniques: listed,
-        other_techniques: rows.other_techniques(&other_techniques)?,
+        other_techniques,
         vulnerabilities: rows.vulnerabilities(&vulnerabilities),
         indicators,
         others: rows.others(&others)?,
@@ -405,7 +408,7 @@ impl Rows<'_> {
             .map(|statement| {
                 Ok(ReportStatement {
                     subject: id(&statement.subject)?,
-                    verb: statement.verb.clone(),
+                    verb: cut_chars(&statement.verb, MAX_NAME_CHARS),
                     object: id(&statement.object)?,
                     said: said(self.intel, statement, &self.said),
                 })

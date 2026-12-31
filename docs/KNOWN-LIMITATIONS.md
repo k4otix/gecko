@@ -768,7 +768,9 @@ when its evidence cites a successful observation and `llm` otherwise.
   `cyber_detection` and `cyber_neighborhood` read the core concept before any cyber type,
   so a nonexistent id answers `404 NOT_FOUND`; and `cyber_neighborhood` on a plain concept
   with `edges` that leave out `technique-detection` (e.g. `?edges=uses`) reads no cyber type
-  and answers `200` with the seed alone, since a plain concept plays no STIX edge
+  and answers `200` with the seed alone, since a plain concept plays no STIX edge.
+  `cyber_reports` lists no source and `cyber_report` answers `404 NOT_FOUND`, as on any database
+  without the types for sources
   (`every_cyber_op_without_the_cyber_schema_answers_by_the_table`). A failed check is not
   remembered: after `schema-init` the same call succeeds
   (`schema_init_clears_schema_missing`). A sensor sync is the exception: its ATT&CK check

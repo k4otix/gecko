@@ -429,6 +429,21 @@ async fn naming_is_not_using() {
     assert!(noted(&found, ONLY_NAMED), "{:?}", found.notes);
 }
 
+/// catches: a technique that ATT&CK lacks read as one that somebody used.
+#[tokio::test(flavor = "multi_thread")]
+async fn naming_an_unknown_technique_is_not_using() {
+    let (db, _cleanup) = seeded("gecko_report_unknown", &Attack::new().bundle()).await;
+    let label = r#"misp-galaxy:mitre-attack-pattern="Made Up - T9999""#;
+    loaded(&db, "acme", &[labelled(report(1, &[]), &[label])]).await;
+
+    let found = report_of(&db, "acme").await;
+    assert_eq!(
+        (found.techniques.len(), found.other_techniques.len()),
+        (0, 1)
+    );
+    assert!(noted(&found, ONLY_NAMED), "{:?}", found.notes);
+}
+
 /// catches: two answers for one technique, or a time that does not reach the claims.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_technique_is_judged_as_in_a_threat() {
@@ -600,7 +615,13 @@ async fn long_text_of_a_source_is_cut() {
     let mut long = indicator(2, &format!("[file:name = '{}']", "é".repeat(2000)));
     long["valid_until"] = json!("2027-01-01T00:00:00Z");
     let short = indicator(3, "[file:name = 'a']");
-    let objects = [hole, uses, long, short, domain(4, "evil.example")];
+    let other = states(
+        2,
+        &attack.id("G0016"),
+        &"é".repeat(201),
+        &attack.id("T1059.001"),
+    );
+    let objects = [hole, uses, other, long, short, domain(4, "evil.example")];
     loaded(&db, "acme", &objects).await;
 
     let found = report_of(&db, "acme").await;
@@ -610,7 +631,11 @@ async fn long_text_of_a_source_is_cut() {
         (length(&hole.title), length(&hole.quote)),
         (Some(200), Some(500))
     );
-    assert_eq!(length(&found.statements[0].said.quote), Some(500));
+    let [uses, other] = &found.statements[..] else {
+        panic!("two statements: {found:?}");
+    };
+    assert_eq!(length(&uses.said.quote), Some(500));
+    assert_eq!(other.verb.chars().count(), 200);
     let [long, short, domain] = &found.indicators[..] else {
         panic!("three indicators: {found:?}");
     };
