@@ -49,8 +49,11 @@ pub use cyber_gecko::detect::{
 };
 #[cfg(feature = "cyber")]
 pub use cyber_gecko::detect::{
-    AllCounts, AttributedRef, GivenAs, Link, LinkCounts, LoadedCollection, Named, OtherCounts,
-    OtherTechnique, PlatformCheck, ReplySource, RowUse, RuleRef, Said, Says, Threat, ThreatBasis,
+    AllCounts, AttributedRef, GivenAs, HeldReport, HeldTechnique, Link, LinkCounts,
+    LoadedCollection, Matched, MatchedKind, Named, NamedBy, OtherCounts, OtherTechnique,
+    PlatformCheck, ReplySource, ReportCounts, ReportIndicator, ReportOther, ReportOtherTechnique,
+    ReportStatement, ReportTechnique, ReportThreat, ReportVulnerability, RowUse, RuleRef, Said,
+    Says, SourceCounts, SourceReport, SourceReportRow, SourceReports, Threat, ThreatBasis,
     ThreatClaim, ThreatCounts, ThreatObject, ThreatProcedure, ThreatRef, ThreatReport, ThreatRow,
     ThreatSoftware, ThreatSource, ThreatTechnique, ThreatUse, Threats, ThroughCampaign, UsedBy,
     Via,
@@ -136,10 +139,11 @@ pub use ops::cyber::{
     DetectionRow, DetectionsOutcome, DispositionOpts, DispositionOutcome, FindingsOpts,
     FindingsOutcome, MatrixOpts, MatrixOutcome, NeighborhoodOpts, NeighborhoodOutcome,
     PrecisionOpts, PrecisionOutcome, ProceduresOpts, ProceduresOutcome, PromoteClaimOpts,
-    PromoteClaimOutcome, RecordFindingOpts, RecordFindingOutcome, ReviseDispositionOpts,
-    ReviseDispositionOutcome, ReviseFindingOpts, ReviseFindingOutcome, SensorsOutcome,
-    SourceRecommendationOutcome, StixCatalogOpts, StixCatalogOutcome, TelemetryMapOpts,
-    TelemetryMapOutcome, ThreatOpts, ThreatOutcome, ThreatsOpts, ThreatsOutcome,
+    PromoteClaimOutcome, RecordFindingOpts, RecordFindingOutcome, ReportOpts, ReportOutcome,
+    ReportsOpts, ReportsOutcome, ReviseDispositionOpts, ReviseDispositionOutcome,
+    ReviseFindingOpts, ReviseFindingOutcome, SensorsOutcome, SourceRecommendationOutcome,
+    StixCatalogOpts, StixCatalogOutcome, TelemetryMapOpts, TelemetryMapOutcome, ThreatOpts,
+    ThreatOutcome, ThreatsOpts, ThreatsOutcome,
 };
 pub use ops::embeddings::{RebuildOpts, RebuildOutcome};
 #[cfg(feature = "cyber")]

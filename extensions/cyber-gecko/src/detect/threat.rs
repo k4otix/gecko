@@ -2,35 +2,27 @@
 //!
 //! The links come from ATT&CK or another source, and every link keeps how it was made: what
 //! the threat does itself, what a campaign attributed to it did, and what only its software
-//! can do are never merged. The rest is joined from the parts of the other reads: the
-//! procedures with their claims and findings ([`StoredProcedures`]), the telemetry evaluation
-//! and the matrix's [`roll_up`].
+//! can do are never merged. What is held here for a technique is [`Held`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use gecko_extension_api::{ActorId, BitemporalPoint, GraphReader};
 
 use super::catalog::{cut_chars, object};
-use super::detections::check_status;
+use super::held::Held;
 use super::hops::{Closest, Hops, Uses, references};
 use super::links::{
     ATTACK, Linked, MAX_QUOTE_CHARS, attack_source, only_named, reply_sources, sources_of,
 };
-use super::matrix::{
-    LiveTechnique, claim_order, coverage_notes, live_sub_techniques, live_techniques, roll_up,
-};
-use super::neighborhood::titles;
+use super::matrix::{LiveTechnique, live_sub_techniques, live_techniques};
 use super::overlay::{OverlayTarget, id_attribute, resolve_user};
-use super::procedures_read::StoredProcedures;
 use super::request::MAX_NAME_CHARS;
-use super::telemetry::{PairTelemetry, PlatformStatus, declared_platforms, telemetry};
 use super::threats::row_of;
 use super::{
-    AllCounts, AttributedRef, CellStatus, DetectError, LinkCounts, Named, OtherCounts,
-    OtherTechnique, Pair, PlatformCheck, ReferenceBasis, RuleRef, Says, StixKind, Threat,
-    ThreatBasis, ThreatClaim, ThreatCounts, ThreatObject, ThreatProcedure, ThreatRef, ThreatReport,
-    ThreatRequest, ThreatSoftware, ThreatSource, ThreatTechnique, ThreatUse, UsedBy, Via,
-    has_detection_strategies,
+    AllCounts, AttributedRef, CellStatus, DetectError, HeldTechnique, LinkCounts, Named,
+    OtherCounts, OtherTechnique, ReferenceBasis, Says, StixKind, Threat, ThreatBasis, ThreatCounts,
+    ThreatObject, ThreatRef, ThreatReport, ThreatRequest, ThreatSoftware, ThreatSource,
+    ThreatTechnique, ThreatUse, UsedBy, Via,
 };
 use crate::intel::read::{
     Access, Intel, RecordDetails, RecordRow, StatementDetails, Thing, ThingKind,
@@ -42,8 +34,6 @@ const MAX_SAID_NAMES: usize = 10;
 /// The longest description a threat shows, in characters.
 const MAX_DESCRIPTION_CHARS: usize = 2000;
 
-const NO_STRATEGIES: &str = "the synced ATT&CK has no detection strategies (v18 or later has them), \
-     so no sensor can be judged and every claimed technique is unassessed";
 const NOT_ITS_PROCEDURES: &str = "a procedure is listed because it is tied to a technique this \
      threat uses, not because the threat uses the procedure";
 const NOT_IN_THE_OVERLAY: &str =
@@ -80,8 +70,7 @@ pub async fn threat(
     let thing = subject.thing;
     let not_shown = thing.map_or(0, |thing| not_shown(&intel, &hops, thing));
     let mut found = found(&intel, &mut hops, id);
-    let mut parents: BTreeMap<String, String> =
-        live_sub_techniques(graph).await?.into_iter().collect();
+    let parents: BTreeMap<String, String> = live_sub_techniques(graph).await?.into_iter().collect();
     let mut techniques: Vec<(LiveTechnique, Found)> = live_techniques(graph)
         .await?
         .into_iter()
@@ -133,30 +122,15 @@ pub async fn threat(
         references: &references,
     };
 
-    let declared = declared_platforms(graph).await?;
-    let strategies = has_detection_strategies(graph).await?;
-    let stored = StoredProcedures::read(graph, actor, point).await?;
-    let mut claims = claims_by_technique(&stored);
-    let pairs: BTreeSet<Pair> = techniques
-        .iter()
-        .flat_map(|(t, _)| declared.iter().map(|p| (t.concept_id.clone(), p.clone())))
-        .collect();
-    let judged = telemetry(graph, &pairs, &declared).await?;
+    let concept_ids = techniques.iter().map(|(t, _)| t.concept_id.clone());
+    let mut held = Held::read(graph, actor, point, parents, &concept_ids.collect()).await?;
 
     let mut by_attack = LinkCounts::default();
     let mut all = AllCounts::default();
     let mut listed = Vec::new();
     for (technique, found) in techniques {
-        let claims = claims.remove(&technique.concept_id).unwrap_or_default();
-        let on: Vec<(&String, PlatformStatus)> = declared
-            .iter()
-            .map(|p| (p, status_on(&judged, &technique.concept_id, p)))
-            .collect();
-        let status = if claims.is_empty() {
-            CellStatus::Undetected
-        } else {
-            roll_up(on.iter().map(|(_, status)| *status))
-        };
+        let technique = held.technique(technique);
+        let status = technique.status;
         if let Some(closest) = found.closest_by_attack {
             count(&mut by_attack, closest, status);
         }
@@ -168,25 +142,9 @@ pub async fn threat(
             continue;
         }
         listed.push(ThreatTechnique {
-            procedures: tied(&stored, &technique),
-            telemetry: on
-                .into_iter()
-                .filter(|(p, s)| {
-                    technique.platforms.contains(*p) || *s != PlatformStatus::Unassessed
-                })
-                .map(|(p, s)| PlatformCheck {
-                    platform: p.clone(),
-                    status: check_status(s),
-                })
-                .collect(),
-            parent: parents.remove(&technique.concept_id),
-            concept_id: technique.concept_id,
-            attack_id: technique.attack_id,
-            name: technique.name.map(|n| cut_chars(&n, MAX_NAME_CHARS)),
             used: write.used(&found.used),
             named_together: found.named_together,
-            status,
-            claims,
+            held: technique,
         });
     }
     let mut other_techniques = Vec::new();
@@ -210,15 +168,13 @@ pub async fn threat(
         }
     }
 
-    let rules = rules(graph, &listed).await?;
-    let procedures = procedures(&stored, &listed);
+    let shown: Vec<&HeldTechnique> = listed.iter().map(|t| &t.held).collect();
+    let rules = held.rules(graph, &shown).await?;
+    let procedures = held.procedures(&shown);
     let attack = attack_source(graph).await?;
     let (mut says, reports) = theirs(graph, &intel, subject.thing).await?;
 
-    let mut notes = coverage_notes(None, &declared, None);
-    if !strategies {
-        notes.push(NO_STRATEGIES.into());
-    }
+    let mut notes = held.notes();
     let OtherCounts {
         software,
         named_together: together,
@@ -285,7 +241,8 @@ pub async fn threat(
         0 => {}
         n => notes.push(format!(
             "the sources make {n} statement{} about this threat that this reply does not show: \
-             it follows only what it uses and what is attributed",
+             it follows only what it uses and what is attributed; the `report` of each \
+             source lists them",
             if n == 1 { "" } else { "s" }
         )),
     }
@@ -665,97 +622,9 @@ fn labels<'a>(
 }
 
 /// By ATT&CK id, then those without one by id.
-fn by_id(a: &ThreatRef, b: &ThreatRef) -> std::cmp::Ordering {
+pub(super) fn by_id(a: &ThreatRef, b: &ThreatRef) -> std::cmp::Ordering {
     let key = |r: &ThreatRef| (r.attack_id.is_none(), r.attack_id.clone(), r.id.clone());
     key(a).cmp(&key(b))
-}
-
-/// The status of a technique's telemetry on `platform`.
-fn status_on(
-    judged: &BTreeMap<Pair, PairTelemetry>,
-    technique: &str,
-    platform: &str,
-) -> PlatformStatus {
-    judged
-        .get(&(technique.to_string(), platform.to_string()))
-        .map_or(PlatformStatus::Unassessed, |t| t.status)
-}
-
-/// Every claim, by its technique's concept id, strongest first.
-fn claims_by_technique(stored: &StoredProcedures) -> BTreeMap<String, Vec<ThreatClaim>> {
-    let mut claims: BTreeMap<String, Vec<ThreatClaim>> = BTreeMap::new();
-    for (technique, claim) in &stored.unspecified {
-        claims
-            .entry(technique.clone())
-            .or_default()
-            .push(ThreatClaim {
-                claim: claim.clone(),
-                procedure: None,
-                definition_changed: None,
-            });
-    }
-    for procedure in stored.rows() {
-        for on in &procedure.claims {
-            let technique = on.technique.concept_id.clone();
-            claims.entry(technique).or_default().push(ThreatClaim {
-                claim: on.claim.clone(),
-                procedure: Some(procedure.concept_id.clone()),
-                definition_changed: Some(on.definition_changed),
-            });
-        }
-    }
-    for on in claims.values_mut() {
-        on.sort_by(|a, b| claim_order(&a.claim, &b.claim));
-    }
-    claims
-}
-
-/// The procedures tied to `technique`, by concept id.
-fn tied(stored: &StoredProcedures, technique: &LiveTechnique) -> Vec<String> {
-    let concept_ids = BTreeSet::from([technique.concept_id.clone()]);
-    let attack_id = technique.attack_id.as_deref().unwrap_or_default();
-    let rows = stored.rows().iter();
-    rows.filter(|p| stored.ties(p, &concept_ids, attack_id))
-        .map(|p| p.concept_id.clone())
-        .collect()
-}
-
-/// The rules that claim one of `techniques`, by concept id.
-async fn rules(
-    graph: &dyn GraphReader,
-    techniques: &[ThreatTechnique],
-) -> Result<Vec<RuleRef>, DetectError> {
-    let claims = techniques.iter().flat_map(|t| &t.claims);
-    let ids: BTreeSet<String> = claims.map(|c| c.claim.logic_id.clone()).collect();
-    let mut titles = titles(graph, ids.iter()).await?;
-    ids.into_iter()
-        .map(|id| {
-            let rule = titles.remove(&id).ok_or_else(|| {
-                DetectError::Malformed(format!("the rule '{id}' has no concept row"))
-            })?;
-            Ok(RuleRef {
-                concept_id: id,
-                title: rule.title.map(|t| cut_chars(&t, MAX_NAME_CHARS)),
-            })
-        })
-        .collect()
-}
-
-/// The procedures tied to one of `techniques`, by concept id.
-fn procedures(stored: &StoredProcedures, techniques: &[ThreatTechnique]) -> Vec<ThreatProcedure> {
-    let tied: BTreeSet<&String> = techniques.iter().flat_map(|t| &t.procedures).collect();
-    let rows = stored.rows().iter();
-    rows.filter(|p| tied.contains(&p.concept_id))
-        .map(|p| ThreatProcedure {
-            concept_id: p.concept_id.clone(),
-            title: p.title.as_deref().map(|t| cut_chars(t, MAX_NAME_CHARS)),
-            status: p.status.clone(),
-            retired: p.retired,
-            platforms: p.platforms.clone(),
-            log_sources: p.log_sources.clone(),
-            latest_findings: p.latest_findings.clone(),
-        })
-        .collect()
 }
 
 #[cfg(test)]

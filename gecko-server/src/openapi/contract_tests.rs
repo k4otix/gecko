@@ -47,11 +47,14 @@ use gecko_runtime::{
     TimelinePage,
 };
 use gecko_runtime::{
-    AllCounts, AttributedRef, GivenAs, Link, LinkCounts, LoadedCollection, Named, OtherCounts,
-    OtherTechnique, PlatformCheck, ReplySource, RowUse, RuleRef, Said, Says, Threat, ThreatBasis,
-    ThreatClaim, ThreatCounts, ThreatObject, ThreatOutcome, ThreatProcedure, ThreatRef,
-    ThreatReport, ThreatRow, ThreatSoftware, ThreatSource, ThreatTechnique, ThreatUse, Threats,
-    ThreatsOutcome, ThroughCampaign, UsedBy, Via,
+    AllCounts, AttributedRef, GivenAs, HeldReport, HeldTechnique, Link, LinkCounts,
+    LoadedCollection, Matched, MatchedKind, Named, NamedBy, OtherCounts, OtherTechnique,
+    PlatformCheck, ReplySource, ReportCounts, ReportIndicator, ReportOther, ReportOtherTechnique,
+    ReportOutcome, ReportStatement, ReportTechnique, ReportThreat, ReportVulnerability,
+    ReportsOutcome, RowUse, RuleRef, Said, Says, SourceCounts, SourceReport, SourceReportRow,
+    SourceReports, Threat, ThreatBasis, ThreatClaim, ThreatCounts, ThreatObject, ThreatOutcome,
+    ThreatProcedure, ThreatRef, ThreatReport, ThreatRow, ThreatSoftware, ThreatSource,
+    ThreatTechnique, ThreatUse, Threats, ThreatsOutcome, ThroughCampaign, UsedBy, Via,
 };
 use gecko_runtime::{
     CellStatus, ClaimCell, ClaimsBasis, Matrix, MatrixBasis, MatrixCell, MatrixOutcome, MatrixRow,
@@ -1638,7 +1641,7 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
     };
     add("Said", v(attack.clone()));
     let link = Link {
-        said: vec![attack, quoted],
+        said: vec![attack, quoted.clone()],
         more: 1,
     };
     add("Link", v(link.clone()));
@@ -1785,6 +1788,60 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
     };
     add("ThreatsOutcome", v(by_name));
 
+    for kind in [
+        MatchedKind::Source,
+        MatchedKind::Title,
+        MatchedKind::OtherName,
+        MatchedKind::AttackId,
+        MatchedKind::CveId,
+        MatchedKind::Value,
+    ] {
+        add("MatchedKind", v(kind));
+    }
+    let matched = Matched {
+        kind: MatchedKind::Value,
+        text: "evil.example".into(),
+    };
+    add("Matched", v(matched.clone()));
+    let held = SourceCounts {
+        reports: 1,
+        threats: 2,
+        software: 3,
+        techniques: 4,
+        other_techniques: 5,
+        vulnerabilities: 6,
+        indicators: 7,
+        others: 8,
+        statements: 9,
+    };
+    add("SourceCounts", v(held));
+    let found = SourceReportRow {
+        source: "intel/acme".into(),
+        marking: Some(Marking::Amber),
+        imported_at: Some(at),
+        titles: strings(&["A report"]),
+        counts: held,
+        matched: Some(matched),
+    };
+    add("SourceReportRow", v(found.clone()));
+    let unmarked = SourceReportRow {
+        marking: None,
+        imported_at: None,
+        titles: vec![],
+        matched: None,
+        ..found.clone()
+    };
+    add("SourceReportRow", v(unmarked.clone()));
+    let listed = ReportsOutcome {
+        database: "d".into(),
+        reports: SourceReports {
+            total: 2,
+            withheld_sources: 1,
+            reports: vec![found, unmarked],
+        },
+    };
+    add("ReportsOutcome", v(listed));
+
     let basis = ThreatBasis {
         claims: ClaimsBasis::AsOf,
         findings: ClaimsBasis::AsOf,
@@ -1901,26 +1958,31 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
     };
     add("ThreatClaim", v(unspecified.clone()));
     let technique = ThreatTechnique {
-        concept_id: "stix/attack-pattern/t1053-005".into(),
-        attack_id: Some("T1053.005".into()),
-        name: Some("Scheduled Task".into()),
-        parent: Some("stix/attack-pattern/t1053".into()),
+        held: HeldTechnique {
+            concept_id: "stix/attack-pattern/t1053-005".into(),
+            attack_id: Some("T1053.005".into()),
+            name: Some("Scheduled Task".into()),
+            parent: Some("stix/attack-pattern/t1053".into()),
+            status: CellStatus::Blind,
+            telemetry: vec![check],
+            claims: vec![through, unspecified],
+            procedures: strings(&["procedures/schtasks-remote"]),
+        },
         used: used.clone(),
         named_together: vec![in_a_report],
-        status: CellStatus::Blind,
-        telemetry: vec![check],
-        claims: vec![through, unspecified],
-        procedures: strings(&["procedures/schtasks-remote"]),
     };
     add("ThreatTechnique", v(technique.clone()));
     let bare = ThreatTechnique {
-        attack_id: None,
-        name: None,
-        parent: None,
-        status: CellStatus::Undetected,
-        telemetry: vec![],
-        claims: vec![],
-        procedures: vec![],
+        held: HeldTechnique {
+            attack_id: None,
+            name: None,
+            parent: None,
+            status: CellStatus::Undetected,
+            telemetry: vec![],
+            claims: vec![],
+            procedures: vec![],
+            ..technique.held.clone()
+        },
         ..technique.clone()
     };
     add("ThreatTechnique", v(bare.clone()));
@@ -1983,6 +2045,15 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
         all_sources,
     };
     add("ThreatCounts", v(counts));
+    report_fixtures(
+        add,
+        &technique.held,
+        &rule,
+        &procedure,
+        basis,
+        &attack.source,
+        &quoted,
+    );
     let threat = Threat {
         basis,
         withheld_sources: 1,
@@ -2015,6 +2086,196 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
             ..outcome
         }),
     );
+}
+
+/// The components of one source's report, with both sides of each optional field.
+fn report_fixtures(
+    add: &mut impl FnMut(&'static str, Value),
+    technique: &HeldTechnique,
+    rule: &RuleRef,
+    procedure: &ThreatProcedure,
+    basis: ThreatBasis,
+    attack: &ReplySource,
+    said: &Said,
+) {
+    let at = said.from;
+    let named = NamedBy {
+        named_by: strings(&["report--1"]),
+        named_by_more: 2,
+    };
+    let also_in = strings(&["attack", "intel/beta"]);
+    let used_by = vec![Via {
+        id: "stix/intrusion-set/g0016".into(),
+        link: Link {
+            said: vec![said.clone()],
+            more: 0,
+        },
+    }];
+    let report = HeldReport {
+        id: "report--1".into(),
+        kind: "report".into(),
+        title: Some("A report".into()),
+        author: Some("Acme".into()),
+        published: at,
+        quote: Some("They came in.".into()),
+    };
+    let bare_report = HeldReport {
+        title: None,
+        author: None,
+        published: None,
+        quote: None,
+        ..report.clone()
+    };
+    let threat = ReportThreat {
+        threat: ThreatRef {
+            id: "stix/intrusion-set/g0016".into(),
+            concept_id: Some("stix/intrusion-set/g0016".into()),
+            attack_id: Some("G0016".into()),
+            title: Some("APT29".into()),
+        },
+        kind: "intrusion-set".into(),
+        live: true,
+        replaced_ids: strings(&["G0099"]),
+        named: named.clone(),
+        also_in: also_in.clone(),
+    };
+    let bare_threat = ReportThreat {
+        threat: ThreatRef {
+            id: "threat-actor--1".into(),
+            concept_id: None,
+            attack_id: None,
+            title: None,
+        },
+        live: false,
+        replaced_ids: vec![],
+        also_in: vec![],
+        ..threat.clone()
+    };
+    let technique = ReportTechnique {
+        held: technique.clone(),
+        replaced_ids: strings(&["T1086"]),
+        used_by: used_by.clone(),
+        named: named.clone(),
+        also_in: also_in.clone(),
+    };
+    let other_technique = ReportOtherTechnique {
+        id: "attack-pattern--1".into(),
+        attack_id: Some("T9999".into()),
+        name: Some("Something New".into()),
+        retired: false,
+        used_by,
+        named: named.clone(),
+        also_in: also_in.clone(),
+    };
+    let bare_other_technique = ReportOtherTechnique {
+        attack_id: None,
+        name: None,
+        retired: true,
+        ..other_technique.clone()
+    };
+    let hole = ReportVulnerability {
+        id: "vulnerability--1".into(),
+        cve_id: Some("CVE-2025-49704".into()),
+        title: Some("ToolShell".into()),
+        quote: Some("It is exploited.".into()),
+        named: named.clone(),
+        also_in,
+    };
+    let bare_hole = ReportVulnerability {
+        cve_id: None,
+        title: None,
+        quote: None,
+        ..hole.clone()
+    };
+    let indicator = ReportIndicator {
+        id: "indicator--1".into(),
+        kind: "indicator".into(),
+        value: Some("evil.example".into()),
+        pattern: Some("[domain-name:value = 'evil.example']".into()),
+        valid_until: at,
+        title: Some("C2".into()),
+        named: named.clone(),
+    };
+    let bare_indicator = ReportIndicator {
+        value: None,
+        pattern: None,
+        valid_until: None,
+        title: None,
+        ..indicator.clone()
+    };
+    let other = ReportOther {
+        id: "identity--1".into(),
+        kind: "identity".into(),
+        title: Some("A victim".into()),
+        named: named.clone(),
+    };
+    let bare_other = ReportOther {
+        title: None,
+        ..other.clone()
+    };
+    let statement = ReportStatement {
+        subject: "threat-actor--1".into(),
+        verb: "targets".into(),
+        object: "identity--1".into(),
+        said: said.clone(),
+    };
+    let counts = ReportCounts {
+        techniques: StatusCounts::default(),
+        held: SourceCounts::default(),
+    };
+    for row in [&report, &bare_report] {
+        add("HeldReport", v(row));
+    }
+    for row in [&threat, &bare_threat] {
+        add("ReportThreat", v(row));
+    }
+    add("ReportTechnique", v(&technique));
+    for row in [&other_technique, &bare_other_technique] {
+        add("ReportOtherTechnique", v(row));
+    }
+    for row in [&hole, &bare_hole] {
+        add("ReportVulnerability", v(row));
+    }
+    for row in [&indicator, &bare_indicator] {
+        add("ReportIndicator", v(row));
+    }
+    for row in [&other, &bare_other] {
+        add("ReportOther", v(row));
+    }
+    add("ReportStatement", v(&statement));
+    add("ReportCounts", v(counts));
+    let outcome = ReportOutcome {
+        database: "d".into(),
+        actor: "alice".into(),
+        as_of: at,
+        known_at: at,
+        report: SourceReport {
+            basis,
+            withheld_sources: 1,
+            source: "intel/acme".into(),
+            sources: vec![attack.clone()],
+            reports: vec![report, bare_report],
+            threats: vec![threat.clone(), bare_threat],
+            software: vec![threat],
+            techniques: vec![technique],
+            other_techniques: vec![other_technique, bare_other_technique],
+            vulnerabilities: vec![hole, bare_hole],
+            indicators: vec![indicator, bare_indicator],
+            others: vec![other, bare_other],
+            statements: vec![statement],
+            rules: vec![rule.clone()],
+            procedures: vec![procedure.clone()],
+            counts,
+            notes: strings(&["1 indicator is not listed"]),
+        },
+    };
+    add("ReportOutcome", v(&outcome));
+    let now = ReportOutcome {
+        as_of: None,
+        known_at: None,
+        ..outcome
+    };
+    add("ReportOutcome", v(&now));
 }
 
 /// The STIX catalog and neighborhood components: every variant of each enum and both

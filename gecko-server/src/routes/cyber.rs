@@ -16,10 +16,11 @@ use gecko_runtime::{
     KebabAudience, KebabMethod, MatrixOpts, MatrixOutcome, Method, NavigatorLayer,
     NeighborhoodOpts, NeighborhoodOutcome, PrecisionOpts, PrecisionOutcome, PrecisionWindow,
     ProceduresOpts, ProceduresOutcome, PromoteClaimOpts, PromoteClaimOutcome, ProvenanceSource,
-    RecordFindingOpts, RecordFindingOutcome, RemoveIntelOutcome, ReviseDispositionOpts,
-    ReviseDispositionOutcome, ReviseFindingOpts, ReviseFindingOutcome, SensorsOutcome,
-    SourceRecommendationOutcome, StixCatalogOpts, StixCatalogOutcome, Surface, TelemetryMapOpts,
-    TelemetryMapOutcome, ThreatOpts, ThreatOutcome, ThreatsOpts, ThreatsOutcome, kebab,
+    RecordFindingOpts, RecordFindingOutcome, RemoveIntelOutcome, ReportOpts, ReportOutcome,
+    ReportsOpts, ReportsOutcome, ReviseDispositionOpts, ReviseDispositionOutcome,
+    ReviseFindingOpts, ReviseFindingOutcome, SensorsOutcome, SourceRecommendationOutcome,
+    StixCatalogOpts, StixCatalogOutcome, Surface, TelemetryMapOpts, TelemetryMapOutcome,
+    ThreatOpts, ThreatOutcome, ThreatsOpts, ThreatsOutcome, kebab,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -297,6 +298,43 @@ impl From<ThreatQuery> for ThreatOpts {
             id: q.id,
             include_software_techniques: q.include_software_techniques.unwrap_or(false),
             include_named_together: q.include_named_together.unwrap_or(false),
+            as_of: q.as_of,
+            known_at: q.known_at,
+        }
+    }
+}
+
+/// The intelligence sources a search finds.
+#[derive(Deserialize, JsonSchema)]
+pub struct ReportsQuery {
+    /// Part of its name, or of a title or another name of something it holds; an ATT&CK id or a CVE id; or an indicator's whole value, defanged or not. In any case. Every source when absent.
+    pub q: Option<String>,
+    /// The most rows to list, `1..=1000`; 50 when absent.
+    pub limit: Option<usize>,
+}
+
+impl From<ReportsQuery> for ReportsOpts {
+    fn from(ReportsQuery { q, limit }: ReportsQuery) -> Self {
+        ReportsOpts { q, limit }
+    }
+}
+
+/// The intelligence source read, and the point its claims and findings are read at.
+#[derive(Deserialize, JsonSchema)]
+pub struct ReportQuery {
+    /// The `source` of a row of `cyberReports`, such as `intel/acme`, or its name alone.
+    pub source: String,
+    /// Reads the claims and findings holding at this world time; ATT&CK, the sensors, the
+    /// documents and the sources are always as currently synced.
+    pub as_of: Option<DateTime<Utc>>,
+    /// Reads them as recorded at this time; alone, also the world time.
+    pub known_at: Option<DateTime<Utc>>,
+}
+
+impl From<ReportQuery> for ReportOpts {
+    fn from(q: ReportQuery) -> Self {
+        ReportOpts {
+            source: q.source,
             as_of: q.as_of,
             known_at: q.known_at,
         }
@@ -741,6 +779,26 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         threat,
     )
     .get(
+        "/api/v1/db/{db}/cyber/reports",
+        Op {
+            id: "cyberReports",
+            summary: "The loaded intelligence sources, or those that a name, an ATT&CK or CVE id or an indicator's value finds, each with its marking and how much it holds",
+            tag: TAG,
+            errors: &READ_ERRORS,
+        },
+        reports,
+    )
+    .get(
+        "/api/v1/db/{db}/cyber/report",
+        Op {
+            id: "cyberReport",
+            summary: "One intelligence source whole: all it holds and states, who else has each thing, and for each technique the claims and findings the reader sees at a point, what the sensors can show, and the procedures tied to it",
+            tag: TAG,
+            errors: &JUDGED_READ_ERRORS,
+        },
+        report,
+    )
+    .get(
         "/api/v1/db/{db}/cyber/stix",
         Op {
             id: "cyberStix",
@@ -990,6 +1048,22 @@ async fn threat(
     ApiQuery(q): ApiQuery<ThreatQuery>,
 ) -> ApiResult<ThreatOutcome> {
     Ok(ApiJson(db.cyber_threat(Surface::Http, q.into()).await?))
+}
+
+async fn reports(
+    _: CyberEnabled,
+    PlainDb(db): PlainDb,
+    ApiQuery(q): ApiQuery<ReportsQuery>,
+) -> ApiResult<ReportsOutcome> {
+    Ok(ApiJson(db.cyber_reports(Surface::Http, q.into()).await?))
+}
+
+async fn report(
+    _: CyberEnabled,
+    ReadDb { db, .. }: ReadDb,
+    ApiQuery(q): ApiQuery<ReportQuery>,
+) -> ApiResult<ReportOutcome> {
+    Ok(ApiJson(db.cyber_report(Surface::Http, q.into()).await?))
 }
 
 async fn stix(

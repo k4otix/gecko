@@ -562,7 +562,8 @@ mod writes {
 
     /// Regression test: every cyber read and write against a database without the
     /// cyber schema. Operations reading the core concept first answer
-    /// 404 for a missing id; a STIX-only walk from a plain concept reads no cyber
+    /// 404 for a missing id, and so does the report of a source, since a database without the
+    /// types for sources holds none; a STIX-only walk from a plain concept reads no cyber
     /// type and answers with the seed alone.
     #[tokio::test(flavor = "multi_thread")]
     async fn every_cyber_op_without_the_cyber_schema_answers_by_the_table() {
@@ -723,6 +724,20 @@ mod writes {
                 .await
                 .map(drop),
         );
+
+        let opts = gecko_runtime::ReportOpts {
+            source: "acme".into(),
+            ..Default::default()
+        };
+        not_found(
+            "cyber_report",
+            db.cyber_report(Surface::Http, opts).await.map(drop),
+        );
+        let reports = db
+            .cyber_reports(Surface::Http, gecko_runtime::ReportsOpts::default())
+            .await
+            .expect("a database that can hold no source holds none");
+        assert_eq!(reports.reports.total, 0, "{reports:?}");
 
         let walk = db
             .cyber_neighborhood(

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::DetectError;
 use super::finding::{own_sentence, quoted};
+use crate::intel::{is_valid_source_name, source_id};
 
 /// The longest rejected token an error message repeats, in chars.
 const MAX_ECHOED_TOKEN: usize = 64;
@@ -904,6 +905,71 @@ impl ThreatsRequest {
     }
 }
 
+/// How many sources `reports` lists when the call names no limit.
+pub const DEFAULT_REPORTS: usize = 50;
+
+/// The most sources `reports` lists.
+pub const MAX_REPORTS: usize = 1000;
+
+/// The longest text `reports` searches for, in characters: a URL can be long.
+pub const MAX_REPORTS_TEXT: usize = 2000;
+
+/// Which intelligence sources to list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportsRequest {
+    /// As the caller wrote it, without the space around it.
+    pub(super) q: Option<String>,
+    pub(super) limit: NonZeroUsize,
+}
+
+impl ReportsRequest {
+    /// The sources that `q` finds, or every one without it. Refuses a `q` that is blank or over
+    /// [`MAX_REPORTS_TEXT`] characters, and a `limit` outside 1 to [`MAX_REPORTS`].
+    pub fn new(q: Option<&str>, limit: Option<usize>) -> Result<ReportsRequest, DetectError> {
+        let q = q.map(str::trim);
+        if q.is_some_and(|q| q.is_empty() || q.chars().count() > MAX_REPORTS_TEXT) {
+            return Err(DetectError::invalid(
+                "q",
+                format!("'q' must be 1 to {MAX_REPORTS_TEXT} characters after trimming"),
+            ));
+        }
+        let limit = NonZeroUsize::new(limit.unwrap_or(DEFAULT_REPORTS))
+            .filter(|n| n.get() <= MAX_REPORTS)
+            .ok_or_else(|| {
+                DetectError::invalid("limit", format!("'limit' must be from 1 to {MAX_REPORTS}"))
+            })?;
+        Ok(ReportsRequest {
+            q: q.map(String::from),
+            limit,
+        })
+    }
+}
+
+/// Which intelligence source to read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportRequest {
+    /// The source's id.
+    pub(super) source: String,
+}
+
+impl ReportRequest {
+    /// The source with the id or the name `source`: `intel/acme` or `acme`. Refuses what no
+    /// source can be called.
+    pub fn new(source: String) -> Result<ReportRequest, DetectError> {
+        let name = source.strip_prefix("intel/").unwrap_or(&source);
+        if source.len() > MAX_SEED_ID_LEN || !is_valid_source_name(name) {
+            return Err(DetectError::invalid(
+                "source",
+                "an intelligence source is asked for by its id, such as intel/acme, or by its \
+                 name alone",
+            ));
+        }
+        Ok(ReportRequest {
+            source: source_id(name),
+        })
+    }
+}
+
 /// Which adversary or software to read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreatRequest {
@@ -1330,6 +1396,36 @@ mod tests {
         let without = ThreatsRequest::new(Some("a"), None, None, false, true, None);
         let refused = field_of(without.expect_err("no technique to be named with"));
         assert_eq!(refused.0, "include_named_together");
+    }
+
+    /// catches: a search for nothing that lists everything, or a page without a bound.
+    #[test]
+    fn a_search_of_reports_is_bounded() {
+        let long = "é".repeat(2001);
+        for (field, q, limit) in [
+            ("q", Some(" "), None),
+            ("q", Some(long.as_str()), None),
+            ("limit", None, Some(0)),
+            ("limit", None, Some(1001)),
+        ] {
+            let refused = ReportsRequest::new(q, limit).expect_err(field);
+            assert_eq!(field_of(refused).0, field, "{limit:?}");
+        }
+        let most = ReportsRequest::new(Some(&long[2..]), Some(1000)).expect("the most");
+        assert_eq!(most.limit.get(), 1000);
+    }
+
+    /// catches: a path or a blank taken for a source's name.
+    #[test]
+    fn a_source_is_named_with_or_without_its_prefix() {
+        for source in ["acme", "intel/acme"] {
+            let req = ReportRequest::new(source.into()).expect(source);
+            assert_eq!(req.source, "intel/acme");
+        }
+        for source in ["", " acme", "../x", "intel/", "intel/intel/acme", "a/b"] {
+            let refused = ReportRequest::new(source.into()).expect_err(source);
+            assert_eq!(field_of(refused).0, "source", "{source}");
+        }
     }
 
     fn ids(raw: &[&str]) -> Vec<MemId> {

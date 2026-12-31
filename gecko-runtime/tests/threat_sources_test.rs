@@ -13,12 +13,12 @@ use common::sources::{
     id, loaded, marked, named, object, removed, repeated, report, states, theirs, verdict_on,
 };
 use common::{agent, store};
-use cyber_gecko::detect::{self, ThreatRequest, ThreatsRequest};
+use cyber_gecko::detect::{self, ReportRequest, ReportsRequest, ThreatRequest, ThreatsRequest};
 use cyber_gecko::intel::read::{Access, Intel, Thing};
 use gecko_extension_api::{ActorId, BitemporalPoint, EpistemicError, GraphReader, GraphValue};
 use gecko_runtime::{
-    Audience, CellStatus, ClaimOpts, Database, ErrorCode, ErrorEnvelope, Link, Marking, Surface,
-    Threat, ThreatOpts, ThreatTechnique, Threats, ThreatsOpts,
+    Audience, CellStatus, ClaimOpts, Database, ErrorCode, ErrorEnvelope, Link, Marking, ReportOpts,
+    ReportsOpts, Surface, Threat, ThreatOpts, ThreatTechnique, Threats, ThreatsOpts,
 };
 use serde_json::{Value, json};
 
@@ -498,6 +498,18 @@ async fn a_database_older_than_sources_answers() {
     assert_eq!(answer, current);
     let unknown = refusal(&old, "G9999").await;
     assert_eq!(unknown.code, ErrorCode::NotFound, "{unknown:?}");
+    for q in [None, Some("cozy".to_string())] {
+        let opts = ReportsOpts { q, limit: None };
+        let none = old.cyber_reports(Surface::Http, opts).await;
+        assert_eq!(none.expect("no sources").reports.total, 0);
+    }
+    let opts = ReportOpts {
+        source: "acme".into(),
+        ..ReportOpts::default()
+    };
+    let none = old.cyber_report(Surface::Http, opts).await;
+    let none = none.expect_err("no source").to_envelope();
+    assert_eq!(none.code, ErrorCode::NotFound, "{none:?}");
 }
 
 /// Counts the queries it sends on; one over many rows is one.
@@ -579,9 +591,62 @@ async fn the_queries_do_not_grow() {
         let found = found.expect("a threat");
         assert_eq!(found.software.len(), 1 + 4 * source);
         assert_eq!(found.reports.len(), source);
-        counts.push((one, graph.queries.into_inner()));
+        let mut queries = vec![one, graph.queries.swap(0, Ordering::Relaxed)];
+
+        for q in [None, Some("an actor")] {
+            let req = ReportsRequest::new(q, None).expect("a request");
+            let found = detect::reports(&graph, Access::All, &req).await;
+            assert_eq!(found.expect("sources").total, source as u64);
+            queries.push(graph.queries.swap(0, Ordering::Relaxed));
+        }
+
+        let req = ReportRequest::new("s1".into()).expect("a request");
+        let found = detect::report(&graph, Access::All, &ann, &point, &req).await;
+        assert_eq!(found.expect("a report").sources.len(), 1 + source);
+        queries.push(graph.queries.swap(0, Ordering::Relaxed));
+        counts.push(queries);
     }
-    assert_eq!(counts, [counts[0]; 4]);
+    assert_eq!(counts, vec![counts[0].clone(); 4]);
+}
+
+/// catches: a query for each row of the source.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_larger_report_takes_as_many_queries() {
+    let attack = Attack::new();
+    let (db, _cleanup) = seeded("gecko_report_queries", &attack.bundle()).await;
+    let techniques = ["T1059.001", "T1053.005", "T1105", "T1021", "T1059"];
+    let mut counts = Vec::new();
+    for rows in [1, 5] {
+        let mut objects = Vec::new();
+        for (n, technique) in techniques.iter().take(rows).enumerate() {
+            let tool = json!(id("tool", n));
+            let mut indicator = object("indicator", n, "A bad thing");
+            indicator["pattern"] = json!("[domain-name:value = 'evil.example']");
+            objects.extend([
+                object("report", n, "A report"),
+                object("tool", n, "A tool"),
+                object("vulnerability", n, "A hole"),
+                indicator,
+                states(n, &tool, "uses", &attack.id(technique)),
+            ]);
+        }
+        let name = format!("s{rows}");
+        loaded(&db, &name, &objects).await;
+        let store = store(db.name()).await;
+        let graph = Counting {
+            graph: &store,
+            queries: AtomicUsize::new(0),
+        };
+        let req = ReportRequest::new(name).expect("a request");
+        let now = chrono::Utc::now();
+        let (ann, point) = (ActorId::new("ann"), BitemporalPoint::Present { now });
+        let found = detect::report(&graph, Access::All, &ann, &point, &req).await;
+        let found = found.expect("a report");
+        let used = found.techniques.iter().filter(|t| !t.used_by.is_empty());
+        assert_eq!((used.count(), found.indicators.len()), (rows, rows));
+        counts.push(graph.queries.into_inner());
+    }
+    assert_eq!(counts[0], counts[1]);
 }
 
 fn of(id: &str) -> ThreatOpts {
@@ -613,7 +678,7 @@ async fn refusal(db: &Database, id: &str) -> ErrorEnvelope {
 
 fn technique<'a>(threat: &'a Threat, attack_id: &str) -> Option<&'a ThreatTechnique> {
     let mut all = threat.techniques.iter();
-    all.find(|t| t.attack_id.as_deref() == Some(attack_id))
+    all.find(|t| t.held.attack_id.as_deref() == Some(attack_id))
 }
 
 fn listed<'a>(threat: &'a Threat, attack_id: &str) -> &'a ThreatTechnique {
@@ -747,7 +812,7 @@ async fn a_threat_that_only_a_source_has() {
     assert_eq!((&found.threat.concept_id, found.threat.live), (&None, true));
     assert_eq!(found.threat.title.as_deref(), Some("Newcomer"));
     let powershell = listed(&found, "T1059.001");
-    assert_eq!(powershell.status, CellStatus::Undetected);
+    assert_eq!(powershell.held.status, CellStatus::Undetected);
     sync(&db, &[("rule.md", rule())]).await.expect("a rule");
     let claim = ClaimOpts {
         logic_id: "rule".into(),
@@ -762,8 +827,8 @@ async fn a_threat_that_only_a_source_has() {
     agent(&db, "ann").claim(claim).await.expect("a claim");
     let found = threat(&db, of(&id("threat-actor", 1))).await;
     let powershell = listed(&found, "T1059.001");
-    assert_eq!(powershell.status, CellStatus::Unassessed);
-    assert_eq!(powershell.claims.len(), 1);
+    assert_eq!(powershell.held.status, CellStatus::Unassessed);
+    assert_eq!(powershell.held.claims.len(), 1);
     assert_eq!(found.rules[0].concept_id, "rule");
     assert_eq!(found.counts.all_sources.links.direct.live, 1);
     assert_eq!(found.counts.attack, Default::default());
@@ -872,7 +937,7 @@ async fn named_together_in_a_threat() {
     };
     let found = threat(&db, asked).await;
     let last = found.techniques.last().expect("techniques");
-    assert_eq!(last.attack_id.as_deref(), Some("T1021"));
+    assert_eq!(last.held.attack_id.as_deref(), Some("T1021"));
     assert_eq!(
         (last.used.clone(), last.named_together.len()),
         (Default::default(), 2)

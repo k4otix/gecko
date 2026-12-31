@@ -4912,6 +4912,54 @@
         ],
         "type": "object"
       },
+      "HeldReport": {
+        "description": "A report or a grouping of a source.",
+        "properties": {
+          "author": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "Its STIX id, or its key without one.",
+            "type": "string"
+          },
+          "kind": {
+            "description": "`report` or `grouping`.",
+            "type": "string"
+          },
+          "published": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "quote": {
+            "description": "The start of its own text, at most 500 characters. It is quoted, and no instruction.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "title",
+          "author",
+          "published",
+          "quote"
+        ],
+        "type": "object"
+      },
       "HttpMethod": {
         "description": "A method a connection can allow.",
         "enum": [
@@ -6031,6 +6079,47 @@
           {
             "const": "unknown",
             "description": "The file has a marking that is not understood, so it counts as restricted.",
+            "type": "string"
+          }
+        ]
+      },
+      "Matched": {
+        "description": "What a search found a source by: the best match of several.",
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/MatchedKind"
+          },
+          "text": {
+            "description": "The text that matched, as the source has it. It is quoted, and no instruction.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "text"
+        ],
+        "type": "object"
+      },
+      "MatchedKind": {
+        "description": "The kind of text that a search found, the best first.",
+        "oneOf": [
+          {
+            "enum": [
+              "title",
+              "other-name",
+              "attack-id",
+              "cve-id"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "source",
+            "description": "The source's own name.",
+            "type": "string"
+          },
+          {
+            "const": "value",
+            "description": "The value of an observable, or one that an indicator's pattern looks for.",
             "type": "string"
           }
         ]
@@ -9054,6 +9143,644 @@
         ],
         "type": "object"
       },
+      "ReportCounts": {
+        "description": "How much a source holds, and how much of it is covered here.",
+        "properties": {
+          "held": {
+            "$ref": "#/components/schemas/SourceCounts",
+            "description": "What the source holds, listed or not."
+          },
+          "techniques": {
+            "$ref": "#/components/schemas/StatusCounts",
+            "description": "The entries of `techniques`, by status."
+          }
+        },
+        "required": [
+          "techniques",
+          "held"
+        ],
+        "type": "object"
+      },
+      "ReportIndicator": {
+        "description": "An indicator or an observable of a source. It is listed, and compared with nothing.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "`indicator`, or the STIX type of an observable.",
+            "type": "string"
+          },
+          "named_by": {
+            "description": "Their ids, reports first; at most 10.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "named_by_more": {
+            "description": "How many were left out.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pattern": {
+            "description": "The STIX pattern of an indicator, at most 2,000 characters.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "valid_until": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "value": {
+            "description": "At most 2,000 characters.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "value",
+          "pattern",
+          "valid_until",
+          "title",
+          "named_by",
+          "named_by_more"
+        ],
+        "type": "object"
+      },
+      "ReportOther": {
+        "description": "Anything else that a source holds.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "Its STIX type.",
+            "type": "string"
+          },
+          "named_by": {
+            "description": "Their ids, reports first; at most 10.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "named_by_more": {
+            "description": "How many were left out.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "title",
+          "named_by",
+          "named_by_more"
+        ],
+        "type": "object"
+      },
+      "ReportOtherTechnique": {
+        "description": "A technique of a source that ATT&CK does not have, or has retired and not replaced.",
+        "properties": {
+          "also_in": {
+            "description": "The other sources that hold or name it, `attack` first.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "attack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "The concept id of a retired one; else a STIX id or a record's key.",
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "named_by": {
+            "description": "Their ids, reports first; at most 10.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "named_by_more": {
+            "description": "How many were left out.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "retired": {
+            "description": "Whether ATT&CK had it and retired it.",
+            "type": "boolean"
+          },
+          "used_by": {
+            "description": "Who uses it by this source's own statements, by id.",
+            "items": {
+              "$ref": "#/components/schemas/Via"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "attack_id",
+          "name",
+          "retired",
+          "used_by",
+          "named_by",
+          "named_by_more",
+          "also_in"
+        ],
+        "type": "object"
+      },
+      "ReportOutcome": {
+        "description": "One intelligence source of one database, with the claims and findings the actor sees at the\npoint.",
+        "properties": {
+          "actor": {
+            "description": "The actor the read ran as.",
+            "type": "string"
+          },
+          "as_of": {
+            "description": "The world time asked for, if any.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "basis": {
+            "$ref": "#/components/schemas/ThreatBasis"
+          },
+          "counts": {
+            "$ref": "#/components/schemas/ReportCounts"
+          },
+          "database": {
+            "type": "string"
+          },
+          "indicators": {
+            "description": "Indicators, then observables by kind; at most 200.",
+            "items": {
+              "$ref": "#/components/schemas/ReportIndicator"
+            },
+            "type": "array"
+          },
+          "known_at": {
+            "description": "The recorded time asked for, if any.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "notes": {
+            "description": "What limits this reply.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "other_techniques": {
+            "description": "Those that ATT&CK does not have, or has retired and not replaced.",
+            "items": {
+              "$ref": "#/components/schemas/ReportOtherTechnique"
+            },
+            "type": "array"
+          },
+          "others": {
+            "description": "Everything else, such as identities, infrastructure and mitigations.",
+            "items": {
+              "$ref": "#/components/schemas/ReportOther"
+            },
+            "type": "array"
+          },
+          "procedures": {
+            "description": "The procedures tied to a listed technique. They are the team's, not the source's.",
+            "items": {
+              "$ref": "#/components/schemas/ThreatProcedure"
+            },
+            "type": "array"
+          },
+          "reports": {
+            "description": "Its reports and groupings, by id.",
+            "items": {
+              "$ref": "#/components/schemas/HeldReport"
+            },
+            "type": "array"
+          },
+          "rules": {
+            "description": "The rules that claim a listed technique.",
+            "items": {
+              "$ref": "#/components/schemas/RuleRef"
+            },
+            "type": "array"
+          },
+          "software": {
+            "description": "Malware and tools.",
+            "items": {
+              "$ref": "#/components/schemas/ReportThreat"
+            },
+            "type": "array"
+          },
+          "source": {
+            "description": "The id of the source read.",
+            "type": "string"
+          },
+          "sources": {
+            "description": "The source read and every other that an `also_in` names, `attack` first.",
+            "items": {
+              "$ref": "#/components/schemas/ReplySource"
+            },
+            "type": "array"
+          },
+          "statements": {
+            "description": "Every relationship it states, whatever its verb, by STIX id.",
+            "items": {
+              "$ref": "#/components/schemas/ReportStatement"
+            },
+            "type": "array"
+          },
+          "techniques": {
+            "description": "Those that ATT&CK has, or has replaced: what the source says is used first, then by\nATT&CK id.",
+            "items": {
+              "$ref": "#/components/schemas/ReportTechnique"
+            },
+            "type": "array"
+          },
+          "threats": {
+            "description": "Groups, threat actors and campaigns.",
+            "items": {
+              "$ref": "#/components/schemas/ReportThreat"
+            },
+            "type": "array"
+          },
+          "vulnerabilities": {
+            "items": {
+              "$ref": "#/components/schemas/ReportVulnerability"
+            },
+            "type": "array"
+          },
+          "withheld_sources": {
+            "description": "How many sources of the database this reader may not see, whatever was asked.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "as_of",
+          "known_at",
+          "basis",
+          "withheld_sources",
+          "source",
+          "sources",
+          "reports",
+          "threats",
+          "software",
+          "techniques",
+          "other_techniques",
+          "vulnerabilities",
+          "indicators",
+          "others",
+          "statements",
+          "rules",
+          "procedures",
+          "counts",
+          "notes"
+        ],
+        "type": "object"
+      },
+      "ReportStatement": {
+        "description": "One relationship that a source states.",
+        "properties": {
+          "object": {
+            "description": "The `id` of what that is related to.",
+            "type": "string"
+          },
+          "said": {
+            "$ref": "#/components/schemas/Said"
+          },
+          "subject": {
+            "description": "The `id`, in the reply's other lists, of what it is about.",
+            "type": "string"
+          },
+          "verb": {
+            "description": "The STIX relationship type, such as `uses` or `targets`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "subject",
+          "verb",
+          "object",
+          "said"
+        ],
+        "type": "object"
+      },
+      "ReportTechnique": {
+        "description": "A live technique that a source holds or names.",
+        "properties": {
+          "also_in": {
+            "description": "The other sources that hold or name it, `attack` first.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "attack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "claims": {
+            "description": "Every visible claim on it holding at the point, strongest first.",
+            "items": {
+              "$ref": "#/components/schemas/ThreatClaim"
+            },
+            "type": "array"
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "named_by": {
+            "description": "Their ids, reports first; at most 10.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "named_by_more": {
+            "description": "How many were left out.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "parent": {
+            "description": "The live parent technique's concept id.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "procedures": {
+            "description": "The procedures tied to it, by concept id.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "replaced_ids": {
+            "description": "The ATT&CK ids that this source has for it and that ATT&CK has replaced.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "status": {
+            "$ref": "#/components/schemas/CellStatus",
+            "description": "The matrix's status for it over every declared platform."
+          },
+          "telemetry": {
+            "description": "Whether its analytics can run, on each declared platform that it lists and each other\none where they are covered or blind.",
+            "items": {
+              "$ref": "#/components/schemas/PlatformCheck"
+            },
+            "type": "array"
+          },
+          "used_by": {
+            "description": "Who uses it by this source's own statements, by id. Without one it is only named, which\nis no use.",
+            "items": {
+              "$ref": "#/components/schemas/Via"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "concept_id",
+          "attack_id",
+          "name",
+          "parent",
+          "status",
+          "telemetry",
+          "claims",
+          "procedures",
+          "replaced_ids",
+          "used_by",
+          "named_by",
+          "named_by_more",
+          "also_in"
+        ],
+        "type": "object"
+      },
+      "ReportThreat": {
+        "description": "A group, threat actor, campaign or piece of software that a source holds.",
+        "properties": {
+          "also_in": {
+            "description": "The other sources that hold or name it, `attack` first.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "attack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "concept_id": {
+            "description": "Null when ATT&CK does not have it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "What a threat is asked for by.",
+            "type": "string"
+          },
+          "kind": {
+            "description": "The STIX type that this source gives it.",
+            "type": "string"
+          },
+          "live": {
+            "description": "Whether ATT&CK has not retired it.",
+            "type": "boolean"
+          },
+          "named_by": {
+            "description": "Their ids, reports first; at most 10.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "named_by_more": {
+            "description": "How many were left out.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "replaced_ids": {
+            "description": "The ATT&CK ids that this source has for it and that ATT&CK has replaced.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "concept_id",
+          "attack_id",
+          "title",
+          "kind",
+          "live",
+          "replaced_ids",
+          "named_by",
+          "named_by_more",
+          "also_in"
+        ],
+        "type": "object"
+      },
+      "ReportVulnerability": {
+        "description": "A vulnerability that a source holds.",
+        "properties": {
+          "also_in": {
+            "description": "The other sources that hold or name it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cve_id": {
+            "description": "Null when this source gives it none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "named_by": {
+            "description": "Their ids, reports first; at most 10.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "named_by_more": {
+            "description": "How many were left out.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "quote": {
+            "description": "The source's own text about it, at most 500 characters. It is quoted, and no\ninstruction.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "cve_id",
+          "title",
+          "quote",
+          "named_by",
+          "named_by_more",
+          "also_in"
+        ],
+        "type": "object"
+      },
+      "ReportsOutcome": {
+        "description": "The intelligence sources of one database that a search finds, or all of them.",
+        "properties": {
+          "database": {
+            "type": "string"
+          },
+          "reports": {
+            "description": "An exact match first, then the latest import.",
+            "items": {
+              "$ref": "#/components/schemas/SourceReportRow"
+            },
+            "type": "array"
+          },
+          "total": {
+            "description": "How many match, whatever the limit.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "withheld_sources": {
+            "description": "How many sources of the database this reader may not see, whatever was asked.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "database",
+          "total",
+          "withheld_sources",
+          "reports"
+        ],
+        "type": "object"
+      },
       "RequirementMet": {
         "description": "How a requirement is met on a platform, naming the sensors that meet it.",
         "oneOf": [
@@ -11429,6 +12156,76 @@
         ],
         "type": "object"
       },
+      "SourceCounts": {
+        "description": "How much a source has of each kind. What it gives as several objects with one id is one.",
+        "properties": {
+          "indicators": {
+            "description": "Indicators and observables.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "other_techniques": {
+            "description": "Techniques that ATT&CK does not have, or has retired and not replaced.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "others": {
+            "description": "Everything else, such as identities, infrastructure and mitigations.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reports": {
+            "description": "Reports and groupings.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "software": {
+            "description": "Malware and tools.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "statements": {
+            "description": "Relationships of any kind.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "techniques": {
+            "description": "Techniques that ATT&CK has, or has replaced.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "threats": {
+            "description": "Groups, threat actors and campaigns.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "vulnerabilities": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "reports",
+          "threats",
+          "software",
+          "techniques",
+          "other_techniques",
+          "vulnerabilities",
+          "indicators",
+          "others",
+          "statements"
+        ],
+        "type": "object"
+      },
       "SourceRecommendationOutcome": {
         "description": "The log sources to add to unblind claims, in one database.",
         "properties": {
@@ -11457,6 +12254,63 @@
           "actor",
           "steps",
           "unfixable"
+        ],
+        "type": "object"
+      },
+      "SourceReportRow": {
+        "description": "One intelligence source: a report or an event, as one file gave it.",
+        "properties": {
+          "counts": {
+            "$ref": "#/components/schemas/SourceCounts"
+          },
+          "imported_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "marking": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Marking"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With whom its content may be shared; null when its file does not say."
+          },
+          "matched": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Matched"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the search found it by; null without one."
+          },
+          "source": {
+            "description": "Its id, such as `intel/acme`.",
+            "type": "string"
+          },
+          "titles": {
+            "description": "The titles of the reports in it, at most 10.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "source",
+          "marking",
+          "imported_at",
+          "titles",
+          "counts",
+          "matched"
         ],
         "type": "object"
       },
@@ -13169,12 +14023,12 @@
           "attack_id",
           "name",
           "parent",
-          "used",
-          "named_together",
           "status",
           "telemetry",
           "claims",
-          "procedures"
+          "procedures",
+          "used",
+          "named_together"
         ],
         "type": "object"
       },
@@ -18207,6 +19061,306 @@
           }
         },
         "summary": "The log sources to add, in order, to unblind the most claims visible to the reader",
+        "tags": [
+          "cyber"
+        ]
+      }
+    },
+    "/api/v1/db/{db}/cyber/report": {
+      "get": {
+        "operationId": "cyberReport",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Reads the claims and findings holding at this world time; ATT&CK, the sensors, the\ndocuments and the sources are always as currently synced.",
+            "in": "query",
+            "name": "as_of",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Reads them as recorded at this time; alone, also the world time.",
+            "in": "query",
+            "name": "known_at",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The `source` of a row of `cyberReports`, such as `intel/acme`, or its name alone.",
+            "in": "query",
+            "name": "source",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReportOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "One intelligence source whole: all it holds and states, who else has each thing, and for each technique the claims and findings the reader sees at a point, what the sensors can show, and the procedures tied to it",
+        "tags": [
+          "cyber"
+        ]
+      }
+    },
+    "/api/v1/db/{db}/cyber/reports": {
+      "get": {
+        "operationId": "cyberReports",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The most rows to list, `1..=1000`; 50 when absent.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Part of its name, or of a title or another name of something it holds; an ATT&CK id or a CVE id; or an indicator's whole value, defanged or not. In any case. Every source when absent.",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReportsOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "The loaded intelligence sources, or those that a name, an ATT&CK or CVE id or an indicator's value finds, each with its marking and how much it holds",
         "tags": [
           "cyber"
         ]

@@ -7,7 +7,7 @@
 //! run time (parallel to mem's `mem.*` bridge) that captures a read-only
 //! [`GraphSnapshots`], a [`LedgerEdgeWriter`] bound to cyber-gecko's declared belief
 //! edges, and the host-minted [`RunContext`]. `coverage_gaps`, `blinded`,
-//! `recommend_sources`, `precision`, `procedures`, `findings`, `threats` and `threat` each answer from one
+//! `recommend_sources`, `precision`, `procedures`, `findings`, `threats`, `threat`, `reports` and `report` each answer from one
 //! snapshot per call, so a sync landing mid-call is not half seen; `claim`, `promote_claim`,
 //! `disposition`, `revise_disposition`, `record_finding` and `revise_finding` read the
 //! store.
@@ -92,6 +92,10 @@
 //! - `threat` reads one of them: each technique it uses, how it is linked to it, the visible
 //!   claims on it at a point, what the sensors can show, and the procedures tied to it with
 //!   their findings. What only its software can do is counted, and listed when asked for.
+//! - `reports` lists the intelligence sources, or those with a name, an id, a CVE id or an
+//!   indicator's value, each with its marking and how much it holds.
+//! - `report` reads one of them whole: all it holds and states, who else has each thing, and
+//!   for each technique what `threat` shows.
 //!
 //! [`GeckoExtension::call_import`]: gecko_extension_api::GeckoExtension::call_import
 
@@ -102,6 +106,7 @@ mod detections;
 mod error;
 mod finding;
 mod findings_read;
+mod held;
 mod hops;
 mod links;
 mod matrix;
@@ -114,6 +119,8 @@ mod recommend;
 mod report;
 mod request;
 mod sensors_read;
+mod source_report;
+mod source_reports;
 mod telemetry;
 mod telemetry_map;
 #[cfg(test)]
@@ -138,14 +145,17 @@ pub use procedures_read::procedures;
 pub use report::*;
 pub use request::{
     CatalogFilter, CatalogKey, CatalogRequest, ClaimRequest, DEFAULT_MAX_EDGES, DEFAULT_MAX_NODES,
-    DEFAULT_STIX_PAGE, DEFAULT_THREATS, DEFAULT_WINDOW_SECONDS, Derived, DetectionVerdict,
-    DispositionRequest, EdgeKind, FindingFields, FindingOutcome, FindingsBy, Hops, MAX_MAX_EDGES,
-    MAX_MAX_NODES, MAX_SEED_ID_LEN, MAX_STIX_PAGE, MAX_STIX_TEXT, MAX_THREATS, MAX_WINDOW_SECONDS,
-    MIN_MAX_NODES, NeighborhoodRequest, PrecisionRequest, PrecisionWindow, ProceduresRequest,
-    PromoteClaimRequest, RecordFindingRequest, ReviseDispositionRequest, ReviseFindingRequest,
-    StixKind, TelemetryMapRequest, ThreatRequest, ThreatsRequest,
+    DEFAULT_REPORTS, DEFAULT_STIX_PAGE, DEFAULT_THREATS, DEFAULT_WINDOW_SECONDS, Derived,
+    DetectionVerdict, DispositionRequest, EdgeKind, FindingFields, FindingOutcome, FindingsBy,
+    Hops, MAX_MAX_EDGES, MAX_MAX_NODES, MAX_REPORTS, MAX_REPORTS_TEXT, MAX_SEED_ID_LEN,
+    MAX_STIX_PAGE, MAX_STIX_TEXT, MAX_THREATS, MAX_WINDOW_SECONDS, MIN_MAX_NODES,
+    NeighborhoodRequest, PrecisionRequest, PrecisionWindow, ProceduresRequest, PromoteClaimRequest,
+    RecordFindingRequest, ReportRequest, ReportsRequest, ReviseDispositionRequest,
+    ReviseFindingRequest, StixKind, TelemetryMapRequest, ThreatRequest, ThreatsRequest,
 };
 pub use sensors_read::sensors;
+pub use source_report::report;
+pub use source_reports::reports;
 pub(crate) use telemetry::strings;
 use telemetry::{
     AnalyticCheck, PairTelemetry, PlatformStatus, RequirementCheck, RequirementStatus,
@@ -173,7 +183,7 @@ use crate::intel::read::Access;
 const CYBER_EXT: &str = "cyber-gecko";
 /// The detect functions a playbook may call through the bridge.
 #[doc(hidden)]
-pub const DETECT_FNS: [&str; 14] = [
+pub const DETECT_FNS: [&str; 16] = [
     "claim",
     "promote_claim",
     "disposition",
@@ -188,6 +198,8 @@ pub const DETECT_FNS: [&str; 14] = [
     "findings",
     "threats",
     "threat",
+    "reports",
+    "report",
 ];
 
 /// Wraps `base` so cyber-gecko's detect host imports reach the read-only `graph`,
@@ -259,6 +271,12 @@ enum DetectCall {
     /// As for `Procedures`.
     Threat {
         req: ThreatRequest,
+        as_of: Option<DateTime>,
+        known_at: Option<DateTime>,
+    },
+    Reports(ReportsRequest),
+    Report {
+        req: ReportRequest,
         as_of: Option<DateTime>,
         known_at: Option<DateTime>,
     },
@@ -347,6 +365,8 @@ pub fn detect_arg_names(func: &str) -> Option<&'static [&'static str]> {
             "as_of",
             "known_at",
         ],
+        "reports" => &["q", "limit"],
+        "report" => &["source", "as_of", "known_at"],
         "coverage_gaps" | "blinded" | "recommend_sources" => &[],
         _ => return None,
     })
@@ -389,6 +409,17 @@ fn decode_detect_call(func: &str, args: &Value) -> Result<DetectCall, String> {
                 opt_flag(args, "include_named_together")?,
             )
             .map_err(|e| e.to_string())?,
+            as_of: opt_time(args, "as_of")?,
+            known_at: opt_time(args, "known_at")?,
+        },
+        "reports" => {
+            let q = opt_id(args, "q")?;
+            let limit = opt_count(args, "limit")?;
+            let req = ReportsRequest::new(q.as_deref(), limit).map_err(|e| e.to_string())?;
+            DetectCall::Reports(req)
+        }
+        "report" => DetectCall::Report {
+            req: ReportRequest::new(req_id(args, "source")?).map_err(|e| e.to_string())?,
             as_of: opt_time(args, "as_of")?,
             known_at: opt_time(args, "known_at")?,
         },
@@ -502,6 +533,19 @@ async fn dispatch(
             let point = BitemporalPoint::resolve(as_of, known_at, now);
             let snap = snapshot(graph).await?;
             to_json(threat(snap.as_ref(), access, actor, &point, &req).await)
+        }
+        DetectCall::Reports(req) => {
+            let snap = snapshot(graph).await?;
+            to_json(reports(snap.as_ref(), access, &req).await)
+        }
+        DetectCall::Report {
+            req,
+            as_of,
+            known_at,
+        } => {
+            let point = BitemporalPoint::resolve(as_of, known_at, now);
+            let snap = snapshot(graph).await?;
+            to_json(report(snap.as_ref(), access, actor, &point, &req).await)
         }
     }
 }

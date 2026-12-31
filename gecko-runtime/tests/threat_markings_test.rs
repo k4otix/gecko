@@ -6,13 +6,24 @@ mod common;
 
 use common::attack::Attack;
 use common::cyber::{seeded, sync};
-use common::sources::{id, loaded, marked, named, object, repeated, report, states, theirs};
+use common::sources::{
+    id, loaded, marked, named, object, removed, repeated, report, states, theirs, verdict_on,
+};
 use gecko_runtime::config::{ExtSel, IntelConfig};
-use gecko_runtime::{Database, GeckoConfig, RunOpts, Surface, ThreatOpts, ThreatsOpts};
+use gecko_runtime::{
+    Database, ErrorCode, GeckoConfig, Marking, ReportOpts, ReportsOpts, RunOpts, Surface,
+    ThreatOpts, ThreatsOpts,
+};
 use serde_json::{Value, json};
 
 /// What only the restricted sources say.
 const SECRET: &str = "a secret";
+/// A CVE id that `open` has too.
+const OPEN_CVE: &str = "CVE-2025-1111";
+const SECRET_CVE: &str = "CVE-2025-2222";
+/// A value that `open` has too.
+const OPEN_DOMAIN: &str = "open.example";
+const SECRET_HASH: &str = "d41d8cd98f00b204e9800998ecf8427e";
 
 /// The first shared STIX id, of an actor that `open` has too.
 fn open_actor() -> String {
@@ -34,6 +45,8 @@ async fn load_open(db: &Database, attack: &Attack) {
         states(5, &actor, "uses", &json!(id("malware", 3))),
         states(6, &json!(id("malware", 3)), "uses", &attack.id("T1105")),
         report(7, &[&open_actor(), &attack_id(attack, "T1021")]),
+        object("vulnerability", 8, OPEN_CVE),
+        json!({ "type": "domain-name", "id": id("domain-name", 9), "value": OPEN_DOMAIN }),
     ];
     loaded(db, "open", &objects).await;
 }
@@ -60,6 +73,8 @@ fn secret(attack: &Attack, n: usize, label: &str) -> Vec<Value> {
         id("attack-pattern", n + 3),
     ];
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut told = named(report(n + 13, &names), "Secret Report");
+    told["description"] = json!(SECRET);
     vec![
         joins,
         known,
@@ -83,7 +98,11 @@ fn secret(attack: &Attack, n: usize, label: &str) -> Vec<Value> {
         named(theirs("attack-pattern", n + 3, "T9999"), "Secret Technique"),
         states(n + 11, &group, "uses", &own("attack-pattern", 3)),
         states(n + 12, &group, "targets", &actor),
-        named(report(n + 13, &names), "Secret Report"),
+        told,
+        object("vulnerability", n, OPEN_CVE),
+        object("vulnerability", n + 1, SECRET_CVE),
+        json!({ "type": "domain-name", "id": own("domain-name", 0), "value": OPEN_DOMAIN }),
+        json!({ "type": "file", "id": own("file", 0), "hashes": { "MD5": SECRET_HASH } }),
     ]
 }
 
@@ -153,12 +172,36 @@ fn all_of(id: &str) -> ThreatOpts {
 fn comparable(reply: impl serde::Serialize) -> Value {
     let mut reply = serde_json::to_value(reply).expect("JSON");
     reply["database"] = Value::Null;
-    for source in reply["sources"].as_array_mut().expect("sources") {
-        if let Some(source) = source.as_object_mut() {
-            source.remove("imported_at");
+    for list in ["sources", "reports"] {
+        let rows = reply.get_mut(list).and_then(Value::as_array_mut);
+        for row in rows.into_iter().flatten().filter_map(Value::as_object_mut) {
+            row.remove("imported_at");
         }
     }
     reply
+}
+
+fn by(q: &str) -> ReportsOpts {
+    ReportsOpts {
+        q: Some(q.into()),
+        limit: None,
+    }
+}
+
+fn of(source: &str) -> ReportOpts {
+    ReportOpts {
+        source: source.into(),
+        ..ReportOpts::default()
+    }
+}
+
+/// How an agent is refused the source `source`, without its name.
+async fn refused_report(db: &Database, source: &str) -> String {
+    let refused = db.cyber_report(Surface::Mcp, of(source)).await;
+    let refused = refused.expect_err(source).to_envelope();
+    assert_eq!(refused.code, ErrorCode::NotFound, "{refused:?}");
+    let refused = serde_json::to_string(&refused).expect("JSON");
+    refused.replace(&format!("intel/{source}"), "")
 }
 
 /// catches: any trace of a withheld source: a name, an order, a count, a note, two of an open
@@ -192,6 +235,40 @@ async fn an_agent_sees_a_database_without_its_restricted_sources() {
         );
         assert_eq!(one, other, "{id}");
     }
+    let texts = [
+        "open",
+        "secret",
+        "red",
+        OPEN_CVE,
+        SECRET_CVE,
+        OPEN_DOMAIN,
+        SECRET_HASH,
+    ];
+    for opts in texts.map(by).into_iter().chain([ReportsOpts::default()]) {
+        let ask = async |db: &Database| {
+            let found = db.cyber_reports(Surface::Mcp, opts.clone()).await;
+            comparable(found.expect("sources"))
+        };
+        let (mut one, mut other) = (ask(&without).await, ask(&with).await);
+        assert_eq!(
+            (withheld(&mut one), withheld(&mut other)),
+            (json!(0), json!(3))
+        );
+        assert_eq!(one, other, "{opts:?}");
+    }
+    let ask = async |db: &Database| {
+        let found = db.cyber_report(Surface::Mcp, of("open")).await;
+        comparable(found.expect("a report"))
+    };
+    let (mut one, mut other) = (ask(&without).await, ask(&with).await);
+    assert_eq!(
+        (withheld(&mut one), withheld(&mut other)),
+        (json!(0), json!(3))
+    );
+    assert_eq!(one, other);
+    let red = refused_report(&with, "red").await;
+    assert_eq!(red, refused_report(&without, "red").await);
+    assert_eq!(red, refused_report(&with, "nobody").await);
 
     let hidden = [
         id("threat-actor", 100),
@@ -239,6 +316,13 @@ async fn a_person_or_an_allowed_agent_sees_them_marked() {
             (found.threats.total, found.threats.withheld_sources),
             (1, 0)
         );
+        let red = db.cyber_report(surface, of("red")).await;
+        let red = red.expect("a report").report;
+        assert_eq!(red.reports[0].quote.as_deref(), Some(SECRET));
+        let its_own = red.sources.iter().find(|s| s.id == "intel/red");
+        assert_eq!(its_own.expect("red").marking, Some(Marking::Red));
+        let found = db.cyber_reports(surface, by(SECRET_HASH)).await;
+        assert_eq!(found.expect("sources").reports.total, 3);
     }
 }
 
@@ -247,9 +331,12 @@ async fn a_person_or_an_allowed_agent_sees_them_marked() {
 async fn a_playbook_reads_as_who_runs_it() {
     let (db, _cleanup) = database("gecko_markings_playbook", true).await;
     let playbook = "---\ntype: playbook\ntitle: Read\nengine: quickjs\n\
-                    scopes: [cyber-gecko:threats, cyber-gecko:threat]\n---\n```javascript\n\
+                    scopes: [cyber-gecko:threats, cyber-gecko:threat, \
+                    cyber-gecko:reports, cyber-gecko:report]\n---\n```javascript\n\
                     const ask = (f, a) => gecko.callExtension(\"cyber-gecko\", f, a).withheld_sources;\n\
-                    ([ask(\"threats\", { q: \"secret\" }), ask(\"threat\", { id: \"G0016\" })])\n```\n";
+                    ([ask(\"threats\", { q: \"secret\" }), ask(\"threat\", { id: \"G0016\" }), \
+                    ask(\"reports\", {}), \
+                    ask(\"report\", { source: \"open\", as_of: \"2026-01-01T00:00:00Z\" })])\n```\n";
     sync(&db, &[("read.md", playbook.to_string())])
         .await
         .expect("sync");
@@ -266,7 +353,7 @@ async fn a_playbook_reads_as_who_runs_it() {
         let output = &run.execution.output;
         assert_eq!(
             output,
-            &json!([withheld, withheld]),
+            &json!(vec![withheld; 4]),
             "{class:?} {:?}",
             run.execution
         );
@@ -292,5 +379,17 @@ async fn a_stricter_import_is_withheld_at_once() {
             (total, withheld),
             "{label}"
         );
+        if withheld == 0 {
+            let found = db.cyber_report(Surface::Mcp, of("acme")).await;
+            assert_eq!(found.expect("a report").report.threats.len(), 1);
+        } else {
+            refused_report(&db, "acme").await;
+        }
     }
+    let ann = common::person(&db, "ann");
+    let verdict = ann.disposition(verdict_on("intel/acme")).await;
+    verdict.expect("a verdict that refers to the source");
+    assert!(removed(&db, "acme").await, "it is retired");
+    let gone = refused_report(&db, "acme").await;
+    assert_eq!(gone, refused_report(&db, "nobody").await);
 }

@@ -58,27 +58,33 @@ impl<'a> Linked<'a> {
             until: None,
             given_as: None,
         });
-        let stated = self.shown().iter().map(|statement| {
-            let details = details.get(&statement.key).cloned().unwrap_or_default();
-            let replaced = |key: &str| {
-                let record = intel.record(key)?;
-                record.replaced_id().map(String::from)
-            };
-            let (subject, object) = (replaced(&statement.subject), replaced(&statement.object));
-            Said {
-                source: statement.source.clone(),
-                quote: details.text.map(|t| cut_chars(&t, MAX_QUOTE_CHARS)),
-                confidence: details.confidence,
-                from: details.from,
-                until: details.until,
-                given_as: (subject.is_some() || object.is_some())
-                    .then_some(GivenAs { subject, object }),
-            }
-        });
+        let stated = self.shown().iter().map(|s| said(intel, s, details));
         Link {
             said: attack.into_iter().chain(stated).collect(),
             more: self.stated.len() - self.shown().len(),
         }
+    }
+}
+
+/// `statement` as a reply shows it.
+pub(super) fn said(
+    intel: &Intel,
+    statement: &StatementRow,
+    details: &BTreeMap<String, StatementDetails>,
+) -> Said {
+    let details = details.get(&statement.key).cloned().unwrap_or_default();
+    let replaced = |key: &str| {
+        let record = intel.record(key)?;
+        record.replaced_id().map(String::from)
+    };
+    let (subject, object) = (replaced(&statement.subject), replaced(&statement.object));
+    Said {
+        source: statement.source.clone(),
+        quote: details.text.map(|t| cut_chars(&t, MAX_QUOTE_CHARS)),
+        confidence: details.confidence,
+        from: details.from,
+        until: details.until,
+        given_as: (subject.is_some() || object.is_some()).then_some(GivenAs { subject, object }),
     }
 }
 

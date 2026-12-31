@@ -297,6 +297,18 @@ impl GeckoExtension for CyberGecko {
                     "Read one group, campaign or piece of software with the detection claims, telemetry, procedures and findings held for each of its techniques"
                         .to_string(),
             },
+            HostImportDef {
+                name: "reports".to_string(),
+                description:
+                    "List the loaded threat intelligence sources, or find those that name an actor, a CVE id, a hash or another indicator"
+                        .to_string(),
+            },
+            HostImportDef {
+                name: "report".to_string(),
+                description:
+                    "Read one threat intelligence source whole: what it holds and states, who else has each thing, and what is held for each of its techniques"
+                        .to_string(),
+            },
         ]
     }
 

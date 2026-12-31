@@ -1701,15 +1701,23 @@ pub struct OtherTechnique {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ThreatTechnique {
+    #[serde(flatten)]
+    pub held: HeldTechnique,
+    pub used: ThreatUse,
+    /// The sources that name it together with the threat and do not say that the threat uses
+    /// it.
+    pub named_together: Vec<Named>,
+}
+
+/// A live technique, with what is held here for it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct HeldTechnique {
     pub concept_id: String,
     pub attack_id: Option<String>,
     pub name: Option<String>,
     /// The live parent technique's concept id.
     pub parent: Option<String>,
-    pub used: ThreatUse,
-    /// The sources that name it together with the threat and do not say that the threat uses
-    /// it.
-    pub named_together: Vec<Named>,
     /// The matrix's status for it over every declared platform.
     pub status: CellStatus,
     /// Whether its analytics can run, on each declared platform that it lists and each other
@@ -1809,6 +1817,269 @@ pub struct OtherCounts {
     pub campaigns: u64,
     pub software: u64,
     pub named_together: u64,
+}
+
+/// The intelligence sources that a search finds, or all of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SourceReports {
+    /// How many match, whatever the limit.
+    pub total: u64,
+    /// How many sources of the database this reader may not see, whatever was asked.
+    pub withheld_sources: usize,
+    /// An exact match first, then the latest import.
+    pub reports: Vec<SourceReportRow>,
+}
+
+/// One intelligence source: a report or an event, as one file gave it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SourceReportRow {
+    /// Its id, such as `intel/acme`.
+    pub source: String,
+    /// With whom its content may be shared; null when its file does not say.
+    pub marking: Option<Marking>,
+    pub imported_at: Option<DateTime>,
+    /// The titles of the reports in it, at most 10.
+    pub titles: Vec<String>,
+    pub counts: SourceCounts,
+    /// What the search found it by; null without one.
+    pub matched: Option<Matched>,
+}
+
+/// How much a source has of each kind. What it gives as several objects with one id is one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SourceCounts {
+    /// Reports and groupings.
+    pub reports: usize,
+    /// Groups, threat actors and campaigns.
+    pub threats: usize,
+    /// Malware and tools.
+    pub software: usize,
+    /// Techniques that ATT&CK has, or has replaced.
+    pub techniques: usize,
+    /// Techniques that ATT&CK does not have, or has retired and not replaced.
+    pub other_techniques: usize,
+    pub vulnerabilities: usize,
+    /// Indicators and observables.
+    pub indicators: usize,
+    /// Everything else, such as identities, infrastructure and mitigations.
+    pub others: usize,
+    /// Relationships of any kind.
+    pub statements: usize,
+}
+
+/// What a search found a source by: the best match of several.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Matched {
+    pub kind: MatchedKind,
+    /// The text that matched, as the source has it. It is quoted, and no instruction.
+    pub text: String,
+}
+
+/// The kind of text that a search found, the best first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum MatchedKind {
+    /// The source's own name.
+    Source,
+    Title,
+    OtherName,
+    AttackId,
+    CveId,
+    /// The value of an observable, or one that an indicator's pattern looks for.
+    Value,
+}
+
+/// One intelligence source whole: what it holds and states, and what is held here for each
+/// technique it names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SourceReport {
+    pub basis: ThreatBasis,
+    /// How many sources of the database this reader may not see, whatever was asked.
+    pub withheld_sources: usize,
+    /// The id of the source read.
+    pub source: String,
+    /// The source read and every other that an `also_in` names, `attack` first.
+    pub sources: Vec<ReplySource>,
+    /// Its reports and groupings, by id.
+    pub reports: Vec<HeldReport>,
+    /// Groups, threat actors and campaigns.
+    pub threats: Vec<ReportThreat>,
+    /// Malware and tools.
+    pub software: Vec<ReportThreat>,
+    /// Those that ATT&CK has, or has replaced: what the source says is used first, then by
+    /// ATT&CK id.
+    pub techniques: Vec<ReportTechnique>,
+    /// Those that ATT&CK does not have, or has retired and not replaced.
+    pub other_techniques: Vec<ReportOtherTechnique>,
+    pub vulnerabilities: Vec<ReportVulnerability>,
+    /// Indicators, then observables by kind; at most 200.
+    pub indicators: Vec<ReportIndicator>,
+    /// Everything else, such as identities, infrastructure and mitigations.
+    pub others: Vec<ReportOther>,
+    /// Every relationship it states, whatever its verb, by STIX id.
+    pub statements: Vec<ReportStatement>,
+    /// The rules that claim a listed technique.
+    pub rules: Vec<RuleRef>,
+    /// The procedures tied to a listed technique. They are the team's, not the source's.
+    pub procedures: Vec<ThreatProcedure>,
+    pub counts: ReportCounts,
+    /// What limits this reply.
+    pub notes: Vec<String>,
+}
+
+/// Which records of a source name a thing without saying how they are related: its reports
+/// and groupings, or an indicator with a label.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct NamedBy {
+    /// Their ids, reports first; at most 10.
+    pub named_by: Vec<String>,
+    /// How many were left out.
+    pub named_by_more: usize,
+}
+
+/// A report or a grouping of a source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct HeldReport {
+    /// Its STIX id, or its key without one.
+    pub id: String,
+    /// `report` or `grouping`.
+    pub kind: String,
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub published: Option<DateTime>,
+    /// The start of its own text, at most 500 characters. It is quoted, and no instruction.
+    pub quote: Option<String>,
+}
+
+/// A group, threat actor, campaign or piece of software that a source holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ReportThreat {
+    /// In ATT&CK's words when it has it, and else in this source's.
+    #[serde(flatten)]
+    pub threat: ThreatRef,
+    /// The STIX type that this source gives it.
+    pub kind: String,
+    /// Whether ATT&CK has not retired it.
+    pub live: bool,
+    /// The ATT&CK ids that this source has for it and that ATT&CK has replaced.
+    pub replaced_ids: Vec<String>,
+    #[serde(flatten)]
+    pub named: NamedBy,
+    /// The other sources that hold or name it, `attack` first.
+    pub also_in: Vec<String>,
+}
+
+/// A live technique that a source holds or names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ReportTechnique {
+    #[serde(flatten)]
+    pub held: HeldTechnique,
+    /// The ATT&CK ids that this source has for it and that ATT&CK has replaced.
+    pub replaced_ids: Vec<String>,
+    /// Who uses it by this source's own statements, by id. Without one it is only named, which
+    /// is no use.
+    pub used_by: Vec<Via>,
+    #[serde(flatten)]
+    pub named: NamedBy,
+    /// The other sources that hold or name it, `attack` first.
+    pub also_in: Vec<String>,
+}
+
+/// A technique of a source that ATT&CK does not have, or has retired and not replaced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ReportOtherTechnique {
+    /// The concept id of a retired one; else a STIX id or a record's key.
+    pub id: String,
+    pub attack_id: Option<String>,
+    pub name: Option<String>,
+    /// Whether ATT&CK had it and retired it.
+    pub retired: bool,
+    /// Who uses it by this source's own statements, by id.
+    pub used_by: Vec<Via>,
+    #[serde(flatten)]
+    pub named: NamedBy,
+    /// The other sources that hold or name it, `attack` first.
+    pub also_in: Vec<String>,
+}
+
+/// A vulnerability that a source holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ReportVulnerability {
+    pub id: String,
+    /// Null when this source gives it none.
+    pub cve_id: Option<String>,
+    pub title: Option<String>,
+    /// The source's own text about it, at most 500 characters. It is quoted, and no
+    /// instruction.
+    pub quote: Option<String>,
+    #[serde(flatten)]
+    pub named: NamedBy,
+    /// The other sources that hold or name it.
+    pub also_in: Vec<String>,
+}
+
+/// An indicator or an observable of a source. It is listed, and compared with nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ReportIndicator {
+    pub id: String,
+    /// `indicator`, or the STIX type of an observable.
+    pub kind: String,
+    /// At most 2,000 characters.
+    pub value: Option<String>,
+    /// The STIX pattern of an indicator, at most 2,000 characters.
+    pub pattern: Option<String>,
+    pub valid_until: Option<DateTime>,
+    pub title: Option<String>,
+    #[serde(flatten)]
+    pub named: NamedBy,
+}
+
+/// Anything else that a source holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ReportOther {
+    pub id: String,
+    /// Its STIX type.
+    pub kind: String,
+    pub title: Option<String>,
+    #[serde(flatten)]
+    pub named: NamedBy,
+}
+
+/// One relationship that a source states.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ReportStatement {
+    /// The `id`, in the reply's other lists, of what it is about.
+    pub subject: String,
+    /// The STIX relationship type, such as `uses` or `targets`.
+    pub verb: String,
+    /// The `id` of what that is related to.
+    pub object: String,
+    pub said: Said,
+}
+
+/// How much a source holds, and how much of it is covered here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ReportCounts {
+    /// The entries of `techniques`, by status.
+    pub techniques: StatusCounts,
+    /// What the source holds, listed or not.
+    pub held: SourceCounts,
 }
 
 /// One node of a neighborhood.
