@@ -33,6 +33,30 @@ pub fn report(n: usize, named: &[&str]) -> Value {
     json!({ "type": "report", "id": id("report", n), "object_refs": named })
 }
 
+/// `from` `verb` `to`, by STIX id, as a source's relationship.
+pub fn states(n: usize, from: &Value, verb: &str, to: &Value) -> Value {
+    json!({
+        "type": "relationship", "id": id("relationship", n), "relationship_type": verb,
+        "source_ref": from, "target_ref": to,
+    })
+}
+
+/// `object` with a name.
+pub fn named(mut object: Value, name: &str) -> Value {
+    object["name"] = json!(name);
+    object
+}
+
+/// `object` of a file marked `label`.
+pub fn marked(mut object: Value, label: &str) -> Value {
+    object["labels"] = json!([label]);
+    object
+}
+
+pub fn object(kind: &str, n: usize, name: &str) -> Value {
+    json!({ "type": kind, "id": id(kind, n), "name": name })
+}
+
 pub fn file(objects: &[Value]) -> String {
     json!({ "type": "bundle", "id": id("bundle", 0), "objects": objects }).to_string()
 }

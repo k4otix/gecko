@@ -1,3 +1,5 @@
+use crate::intel::Marking;
+use crate::intel::marking::marking;
 use chrono::{DateTime, Utc};
 use gecko_extension_api::okf::{OkfBundle, OkfConcept, TypedAttrValue, TypedAttribute};
 use gecko_extension_api::{EpistemicError, GraphReader, GraphValue, GraphWrite, SyncHook};
@@ -308,6 +310,20 @@ pub fn to_okf(bundle_json: &str) -> Result<(OkfBundle, StixRelations), String> {
         return Err(format!(
             "the file holds a {kind}, which is what one source says; load it with `gecko \
              sync-intel`"
+        ));
+    }
+    // What is loaded here has no marking, so every agent reads it.
+    let (marking, unread) = marking(objects);
+    if let Some(marking) = marking.filter(|m| m.is_restricted()) {
+        let marked = match unread.first() {
+            Some(unread) if marking == Marking::Unknown => {
+                format!("has a marking that is not understood, '{unread}'")
+            }
+            _ => format!("is marked {}", marking.as_str()),
+        };
+        return Err(format!(
+            "the file {marked}, and this command cannot keep it from agents; load it with \
+             `gecko sync-intel`"
         ));
     }
 
@@ -1562,6 +1578,27 @@ mod tests {
                 err.contains(kind) && err.contains("`gecko sync-intel`"),
                 "{err}"
             );
+        }
+    }
+
+    /// catches: a restricted text loaded as ATT&CK's own, which every agent reads.
+    #[test]
+    fn a_restricted_file_is_refused() {
+        let marked = |label: &str| {
+            let object = serde_json::json!({ "type": "malware", "id": "malware--1", "name": "M", "labels": [label] });
+            to_okf(&serde_json::json!({ "type": "bundle", "objects": [object] }).to_string())
+        };
+        for (label, named) in [
+            ("tlp:red", "red"),
+            ("tlp:amber+strict", "amber+strict"),
+            ("tlp:mauve", "tlp:mauve"),
+        ] {
+            let err = marked(label).expect_err(label);
+            let says = err.contains(named) && err.contains("`gecko sync-intel`");
+            assert!(says, "{err}");
+        }
+        for label in ["tlp:amber", "backdoor"] {
+            marked(label).expect(label);
         }
     }
 

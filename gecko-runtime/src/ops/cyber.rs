@@ -962,7 +962,8 @@ impl Database {
 
     /// Which intelligence sources a call from `surface` may read.
     fn intel_access(&self, surface: Surface) -> Access {
-        Access::of(surface.class(), false)
+        let setting = self.inner.cfg.intel.agents_read_restricted;
+        Access::of(surface.class(), setting)
     }
 
     /// The groups, threat actors, campaigns and software that a name or an id finds, that use

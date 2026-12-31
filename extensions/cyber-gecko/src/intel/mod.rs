@@ -12,7 +12,7 @@
 
 pub mod convert;
 mod labels;
-mod marking;
+pub(crate) mod marking;
 pub mod read;
 pub mod resolve;
 pub mod write;

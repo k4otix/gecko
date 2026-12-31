@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::attack::{Attack, concept, flagged, stix};
 use common::cyber::seeded;
-use common::sources::{id, loaded, removed, repeated, report, theirs, verdict_on};
+use common::sources::{
+    id, loaded, marked, named, object, removed, repeated, report, states, theirs, verdict_on,
+};
 use common::{agent, store};
 use cyber_gecko::detect::{self, ThreatRequest, ThreatsRequest};
 use cyber_gecko::intel::read::{Access, Intel, Thing};
@@ -23,14 +25,6 @@ use serde_json::{Value, json};
 async fn intel(db: &Database, access: Access) -> Intel {
     let read = Intel::read(&store(db.name()).await, access).await;
     read.expect("what the sources say")
-}
-
-/// `from` `verb` `to`, by STIX id, as a source's relationship.
-fn states(n: usize, from: &Value, verb: &str, to: &Value) -> Value {
-    json!({
-        "type": "relationship", "id": id("relationship", n), "relationship_type": verb,
-        "source_ref": from, "target_ref": to,
-    })
 }
 
 /// catches: a retired object that is not counted as its replacement, or that is taken for one
@@ -100,11 +94,6 @@ async fn a_source_is_read_as_things() {
 async fn a_retired_source_is_none_and_a_restricted_one_is_withheld() {
     let attack = Attack::new();
     let (db, _cleanup) = seeded("gecko_threat_withheld", &attack.bundle()).await;
-    let marked = |n: usize, label: &str| {
-        let mut report = report(n, &[&id("malware", n)]);
-        report["labels"] = json!([label]);
-        [report]
-    };
     for (n, (name, label)) in [
         ("open", "tlp:amber"),
         ("strict", "tlp:amber+strict"),
@@ -114,7 +103,8 @@ async fn a_retired_source_is_none_and_a_restricted_one_is_withheld() {
     .into_iter()
     .enumerate()
     {
-        loaded(&db, name, &marked(n + 1, label)).await;
+        let report = report(n + 1, &[&id("malware", n + 1)]);
+        loaded(&db, name, &[marked(report, label)]).await;
     }
     let verdict = agent(&db, "ann")
         .disposition(verdict_on("intel/gone"))
@@ -167,18 +157,6 @@ fn ids(threats: &Threats) -> Vec<&str> {
         .iter()
         .map(|t| t.object.id.as_str())
         .collect()
-}
-
-/// `object` with a name.
-fn named(mut object: Value, name: &str) -> Value {
-    object["name"] = json!(name);
-    object
-}
-
-/// `object` of a file marked `label`.
-fn marked(mut object: Value, label: &str) -> Value {
-    object["labels"] = json!([label]);
-    object
 }
 
 /// The ids of every source that `reply` names outside its list of sources.
@@ -598,10 +576,6 @@ fn noted(threat: &Threat, part: &str) -> bool {
 
 const TWO_SOURCES: &str = "no source says";
 const TOGETHER: &str = "named in the same report";
-
-fn object(kind: &str, n: usize, name: &str) -> Value {
-    json!({ "type": kind, "id": id(kind, n), "name": name })
-}
 
 /// catches: a source's word counted as ATT&CK's, or a technique counted twice when two sources
 /// link it at different distances.
