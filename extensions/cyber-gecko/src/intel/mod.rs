@@ -12,7 +12,8 @@
 
 pub mod convert;
 mod labels;
-mod marking;
+pub(crate) mod marking;
+pub mod read;
 pub mod resolve;
 pub mod write;
 
@@ -109,6 +110,14 @@ impl Marking {
             Marking::Unknown => "unknown",
             Marking::AmberStrict => "amber+strict",
             Marking::Red => "red",
+        }
+    }
+
+    /// Whether an agent may not see a source with this marking unless the owner allows it.
+    pub fn is_restricted(self) -> bool {
+        match self {
+            Marking::Clear | Marking::Green | Marking::Amber => false,
+            Marking::Unknown | Marking::AmberStrict | Marking::Red => true,
         }
     }
 }

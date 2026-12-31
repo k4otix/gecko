@@ -555,44 +555,100 @@ fn fit_lists(mut value: Value, lists: &[&str]) -> Result<Value, RuntimeError> {
             order.reverse();
         }
     }
-    let mut notes: Vec<Value> = value["notes"].as_array().cloned().unwrap_or_default();
     for list in order {
-        let Some(items) = value
-            .get_mut(list)
-            .and_then(Value::as_array_mut)
-            .filter(|items| !items.is_empty())
-            .map(std::mem::take)
-        else {
-            continue;
-        };
-        let total = items.len();
-        let noun = format!("`{list}` entries");
-        value[format!("{list}_truncated")] = Value::Bool(true);
-        value[format!("{list}_total")] = Value::from(total);
-        // Measured with none kept and the longest note the cut can give.
-        notes.push(Value::from(left_out(total, &noun)));
-        value["notes"] = Value::from(notes.clone());
-        let mut used = size(&value)?;
-        let mut kept = Vec::new();
-        for item in items {
-            // The item and the comma before the next one.
-            let add = size(&item)? + 1;
-            if used + add > MAX_RESULT_BYTES {
-                break;
-            }
-            used += add;
-            kept.push(item);
-        }
-        if let Some(note) = notes.last_mut() {
-            *note = Value::from(left_out(total - kept.len(), &noun));
-        }
-        value[list] = Value::Array(kept);
-        value["notes"] = Value::from(notes.clone());
+        cut_list(&mut value, list)?;
         if size(&value)? <= MAX_RESULT_BYTES {
             break;
         }
     }
     Ok(value)
+}
+
+/// A threat as a tool result, cut to fit [`MAX_RESULT_BYTES`] as [`listed_result`] cuts, but
+/// after the first of `lists` the largest goes first, so that the small ones stay whole. Every
+/// source keeps its id and marking: when the reply is too long without the lists, only what the
+/// sources call the threat is shortened, with a note.
+#[cfg(feature = "cyber")]
+pub(crate) fn threat_result(value: Value, lists: &[&str]) -> CallToolResult {
+    match fit_threat(value, lists) {
+        Ok(value) => ok_result(&value),
+        Err(e) => err_result(&e, vec![]),
+    }
+}
+
+#[cfg(feature = "cyber")]
+fn fit_threat(mut value: Value, lists: &[&str]) -> Result<Value, RuntimeError> {
+    let size = |v: &Value| serialize(v, "serializing the result").map(|json| json.len());
+    let whole = size(&value)?;
+    if whole <= MAX_RESULT_BYTES {
+        return Ok(value);
+    }
+    let mut order = Vec::new();
+    for list in lists {
+        order.push((size(&value[*list])?, *list));
+    }
+    let fits_without_first = order
+        .first()
+        .is_some_and(|(first, _)| whole - first <= MAX_RESULT_BYTES);
+    order.sort_by_key(|(size, list)| {
+        let is_first = fits_without_first && lists.first() == Some(list);
+        (!is_first, std::cmp::Reverse(*size))
+    });
+    for (_, list) in order {
+        cut_list(&mut value, list)?;
+        if size(&value)? <= MAX_RESULT_BYTES {
+            return Ok(value);
+        }
+    }
+    for source in value["sources"].as_array_mut().into_iter().flatten() {
+        if let Some(says) = source.get_mut("says").and_then(Value::as_object_mut) {
+            says.remove("quote");
+            says.remove("also_known_as");
+        }
+    }
+    let note = "the reply was too long, so `says` has no `quote` and no `also_known_as`";
+    add_note(&mut value, note.to_owned());
+    Ok(value)
+}
+
+/// Cuts the array `list` of `value`, unless it is empty, to the leading entries with which
+/// `value` fits [`MAX_RESULT_BYTES`], and says so in `<list>_truncated`, `<list>_total` and a
+/// note.
+fn cut_list(value: &mut Value, list: &str) -> Result<(), RuntimeError> {
+    let size = |v: &Value| serialize(v, "serializing the result").map(|json| json.len());
+    let mut notes: Vec<Value> = value["notes"].as_array().cloned().unwrap_or_default();
+    let Some(items) = value
+        .get_mut(list)
+        .and_then(Value::as_array_mut)
+        .filter(|items| !items.is_empty())
+        .map(std::mem::take)
+    else {
+        return Ok(());
+    };
+    let total = items.len();
+    let noun = format!("`{list}` entries");
+    value[format!("{list}_truncated")] = Value::Bool(true);
+    value[format!("{list}_total")] = Value::from(total);
+    // Measured with none kept and the longest note the cut can give.
+    notes.push(Value::from(left_out(total, &noun)));
+    value["notes"] = Value::from(notes.clone());
+    let mut used = size(value)?;
+    let mut kept = Vec::new();
+    for item in items {
+        // The item and the comma before the next one.
+        let add = size(&item)? + 1;
+        if used + add > MAX_RESULT_BYTES {
+            break;
+        }
+        used += add;
+        kept.push(item);
+    }
+    if let Some(note) = notes.last_mut() {
+        *note = Value::from(left_out(total - kept.len(), &noun));
+    }
+    value[list] = Value::Array(kept);
+    value["notes"] = Value::from(notes);
+    Ok(())
 }
 
 /// A failed tool result: `{"error": envelope, "notes"?}` as text only, within

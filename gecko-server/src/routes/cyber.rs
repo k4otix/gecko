@@ -18,7 +18,7 @@ use gecko_runtime::{
     ProceduresOpts, ProceduresOutcome, PromoteClaimOpts, PromoteClaimOutcome, ProvenanceSource,
     RecordFindingOpts, RecordFindingOutcome, RemoveIntelOutcome, ReviseDispositionOpts,
     ReviseDispositionOutcome, ReviseFindingOpts, ReviseFindingOutcome, SensorsOutcome,
-    SourceRecommendationOutcome, StixCatalogOpts, StixCatalogOutcome, TelemetryMapOpts,
+    SourceRecommendationOutcome, StixCatalogOpts, StixCatalogOutcome, Surface, TelemetryMapOpts,
     TelemetryMapOutcome, ThreatOpts, ThreatOutcome, ThreatsOpts, ThreatsOutcome, kebab,
 };
 use schemars::JsonSchema;
@@ -255,6 +255,8 @@ pub struct ThreatsQuery {
     pub kinds: Option<String>,
     /// Includes revoked, deprecated and retired ones; `false` when absent.
     pub include_retired: Option<bool>,
+    /// With `technique`, adds those that a source only names together with it, last; `false` when absent. `named_together_only` counts them.
+    pub include_named_together: Option<bool>,
     /// The most rows to list, `1..=1000`; 50 when absent.
     pub limit: Option<usize>,
 }
@@ -267,6 +269,7 @@ impl From<ThreatsQuery> for ThreatsOpts {
             technique: q.technique,
             kinds: kinds.map(|k| k.split(',').map(str::to_string).collect()),
             include_retired: q.include_retired.unwrap_or(false),
+            include_named_together: q.include_named_together.unwrap_or(false),
             limit: q.limit,
         }
     }
@@ -275,10 +278,12 @@ impl From<ThreatsQuery> for ThreatsOpts {
 /// The threat read, and the point its claims and findings are read at.
 #[derive(Deserialize, JsonSchema)]
 pub struct ThreatQuery {
-    /// Its concept id, STIX id or ATT&CK id.
+    /// The `id` of a row of `cyberThreats`, or its STIX id, its ATT&CK id or a source's record key.
     pub id: String,
     /// Lists the techniques known only through its software too; `false` when absent. They are counted either way.
     pub include_software_techniques: Option<bool>,
+    /// Lists the techniques that a source only names together with it, last; `false` when absent. They are counted either way.
+    pub include_named_together: Option<bool>,
     /// Reads the claims and findings holding at this world time; ATT&CK, the sensors and the
     /// documents are always as currently synced.
     pub as_of: Option<DateTime<Utc>>,
@@ -291,6 +296,7 @@ impl From<ThreatQuery> for ThreatOpts {
         ThreatOpts {
             id: q.id,
             include_software_techniques: q.include_software_techniques.unwrap_or(false),
+            include_named_together: q.include_named_together.unwrap_or(false),
             as_of: q.as_of,
             known_at: q.known_at,
         }
@@ -975,7 +981,7 @@ async fn threats(
     PlainDb(db): PlainDb,
     ApiQuery(q): ApiQuery<ThreatsQuery>,
 ) -> ApiResult<ThreatsOutcome> {
-    Ok(ApiJson(db.cyber_threats(q.into()).await?))
+    Ok(ApiJson(db.cyber_threats(Surface::Http, q.into()).await?))
 }
 
 async fn threat(
@@ -983,7 +989,7 @@ async fn threat(
     ReadDb { db, .. }: ReadDb,
     ApiQuery(q): ApiQuery<ThreatQuery>,
 ) -> ApiResult<ThreatOutcome> {
-    Ok(ApiJson(db.cyber_threat(q.into()).await?))
+    Ok(ApiJson(db.cyber_threat(Surface::Http, q.into()).await?))
 }
 
 async fn stix(

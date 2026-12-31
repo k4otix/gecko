@@ -37,6 +37,9 @@ pub struct GeckoConfig {
     /// The `[identity]` table. Absent ⇒ the `system` actor.
     #[serde(default)]
     pub identity: IdentityConfig,
+    /// The `[intel]` table. Absent ⇒ no agent reads a restricted intelligence source.
+    #[serde(default)]
+    pub intel: IntelConfig,
     /// The `[check.<name>]` tables, by name: the commands that may be run as checks.
     #[serde(
         default,
@@ -52,6 +55,17 @@ pub struct GeckoConfig {
     /// (fallback `~/.cache/gecko`), overridable by the `GECKO_CACHE_DIR` env.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_dir: Option<String>,
+}
+
+/// The `[intel]` table: who may read which intelligence source.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntelConfig {
+    /// Whether agents, over MCP and in a playbook run without a person's authority, read the
+    /// sources marked `red`, `amber+strict` or with a marking that is not understood. For an
+    /// owner whose model runs on their own machine.
+    #[serde(default)]
+    pub agents_read_restricted: bool,
 }
 
 /// The `[identity]` table: who the runtime acts as.
@@ -1340,6 +1354,16 @@ mod tests {
             Ok(_) => panic!("expected build_extensions to error"),
             Err(e) => e.to_string(),
         }
+    }
+
+    /// catches: a setting that is misspelled and so does nothing, in silence.
+    #[test]
+    fn a_misspelled_intel_key_is_refused() {
+        let read = |key: &str| toml::from_str::<GeckoConfig>(&format!("[intel]\n{key} = true"));
+        let config = read("agents_read_restricted").expect("the setting");
+        assert!(config.intel.agents_read_restricted);
+        let err = read("agents_read_restrcited").expect_err("misspelled");
+        assert!(err.to_string().contains("agents_read_restrcited"), "{err}");
     }
 
     #[test]

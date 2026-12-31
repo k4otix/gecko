@@ -49,6 +49,14 @@ pub use cyber_gecko::detect::{
 };
 #[cfg(feature = "cyber")]
 pub use cyber_gecko::detect::{
+    AllCounts, AttributedRef, GivenAs, Link, LinkCounts, LoadedCollection, Named, OtherCounts,
+    OtherTechnique, PlatformCheck, ReplySource, RowUse, RuleRef, Said, Says, Threat, ThreatBasis,
+    ThreatClaim, ThreatCounts, ThreatObject, ThreatProcedure, ThreatRef, ThreatReport, ThreatRow,
+    ThreatSoftware, ThreatSource, ThreatTechnique, ThreatUse, Threats, ThroughCampaign, UsedBy,
+    Via,
+};
+#[cfg(feature = "cyber")]
+pub use cyber_gecko::detect::{
     BlindAnalytic, Blinded, BlindedDetection, ClaimProcedure, ClaimRef, ClaimReply, CoverageGaps,
     DetectionVerdict, DispositionReply, LogSourceToAdd, MAX_WINDOW_SECONDS, MissingLogSource,
     Precision, PrecisionWindow, PromoteClaimReply, RetiredTechnique, ReviseDispositionReply,
@@ -73,12 +81,6 @@ pub use cyber_gecko::detect::{
     MapPlatform, MapRule, MapStart, MapTechnique, OtherWays, ProcedureClaim, ProcedureRow,
     Procedures, ProceduresBasis, ReachCounts, RecordFindingReply, ReviseFindingReply, SensorCheck,
     TelemetryMap, WithoutFindings,
-};
-#[cfg(feature = "cyber")]
-pub use cyber_gecko::detect::{
-    PlatformCheck, RuleRef, StixCollection, Threat, ThreatBasis, ThreatClaim, ThreatCounts,
-    ThreatProcedure, ThreatRef, ThreatRow, ThreatSoftware, ThreatSource, ThreatTechnique,
-    ThreatUse, Threats, UsedBy,
 };
 #[cfg(feature = "cyber")]
 pub use cyber_gecko::intel::Marking;

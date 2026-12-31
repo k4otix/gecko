@@ -855,19 +855,22 @@ pub const MAX_THREATS: usize = 1000;
 pub struct ThreatsRequest {
     pub(super) filter: CatalogFilter,
     pub(super) technique: Option<String>,
+    pub(super) include_named_together: bool,
     pub(super) limit: NonZeroUsize,
 }
 
 impl ThreatsRequest {
     /// Those that `q` finds by a name or an id, those that use `technique`, or those that
-    /// both select. `kinds` narrows them to some of the kinds that use techniques. Refuses
-    /// neither, a blank one, a kind that is unknown, repeated or uses no technique, and a
+    /// both select. `kinds` narrows them to some of the kinds that use techniques.
+    /// `include_named_together` adds those that a source only names together with `technique`,
+    /// and needs one. Refuses neither, a blank one, a kind that is unknown, repeated or uses no technique, and a
     /// `limit` outside 1 to [`MAX_THREATS`].
     pub fn new(
         q: Option<&str>,
         technique: Option<String>,
         kinds: Option<&[String]>,
         include_retired: bool,
+        include_named_together: bool,
         limit: Option<usize>,
     ) -> Result<ThreatsRequest, DetectError> {
         if q.is_none() && technique.is_none() {
@@ -878,6 +881,11 @@ impl ThreatsRequest {
         }
         if let Some(id) = &technique {
             non_blank("technique", id)?;
+        } else if include_named_together {
+            return Err(DetectError::invalid(
+                "include_named_together",
+                "'include_named_together' needs a technique to be named together with",
+            ));
         }
         let limit = NonZeroUsize::new(limit.unwrap_or(DEFAULT_THREATS))
             .filter(|n| n.get() <= MAX_THREATS)
@@ -890,6 +898,7 @@ impl ThreatsRequest {
                 ..CatalogFilter::new(None, q, None, None, include_retired)?
             },
             technique,
+            include_named_together,
             limit,
         })
     }
@@ -900,12 +909,17 @@ impl ThreatsRequest {
 pub struct ThreatRequest {
     pub(super) id: String,
     pub(super) include_software_techniques: bool,
+    pub(super) include_named_together: bool,
 }
 
 impl ThreatRequest {
-    /// The threat with the concept id, STIX id or ATT&CK id `id`. Refuses one that is blank,
+    /// The threat with the concept id, STIX id, ATT&CK id or record key `id`. Refuses one that is blank,
     /// padded or over [`MAX_SEED_ID_LEN`] bytes.
-    pub fn new(id: String, include_software_techniques: bool) -> Result<Self, DetectError> {
+    pub fn new(
+        id: String,
+        include_software_techniques: bool,
+        include_named_together: bool,
+    ) -> Result<Self, DetectError> {
         unpadded("id", &id)?;
         if id.len() > MAX_SEED_ID_LEN {
             return Err(DetectError::invalid(
@@ -916,6 +930,7 @@ impl ThreatRequest {
         Ok(ThreatRequest {
             id,
             include_software_techniques,
+            include_named_together,
         })
     }
 }
@@ -1303,14 +1318,18 @@ mod tests {
                 technique.map(str::to_string),
                 Some(&kinds),
                 false,
+                false,
                 Some(limit),
             );
             let what = format!("{field}: {q:?} {technique:?} {kinds:?} {limit}");
             assert_eq!(field_of(request.expect_err(&what)).0, field, "{what}");
         }
         for limit in [1, 1000] {
-            ThreatsRequest::new(Some("a"), None, None, false, Some(limit)).expect("limit");
+            ThreatsRequest::new(Some("a"), None, None, false, false, Some(limit)).expect("limit");
         }
+        let without = ThreatsRequest::new(Some("a"), None, None, false, true, None);
+        let refused = field_of(without.expect_err("no technique to be named with"));
+        assert_eq!(refused.0, "include_named_together");
     }
 
     fn ids(raw: &[&str]) -> Vec<MemId> {

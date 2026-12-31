@@ -47,6 +47,13 @@ use gecko_runtime::{
     TimelinePage,
 };
 use gecko_runtime::{
+    AllCounts, AttributedRef, GivenAs, Link, LinkCounts, LoadedCollection, Named, OtherCounts,
+    OtherTechnique, PlatformCheck, ReplySource, RowUse, RuleRef, Said, Says, Threat, ThreatBasis,
+    ThreatClaim, ThreatCounts, ThreatObject, ThreatOutcome, ThreatProcedure, ThreatRef,
+    ThreatReport, ThreatRow, ThreatSoftware, ThreatSource, ThreatTechnique, ThreatUse, Threats,
+    ThreatsOutcome, ThroughCampaign, UsedBy, Via,
+};
+use gecko_runtime::{
     CellStatus, ClaimCell, ClaimsBasis, Matrix, MatrixBasis, MatrixCell, MatrixOutcome, MatrixRow,
     MatrixTactic, MatrixTotals, NavigatorFilters, NavigatorLayer, NavigatorLegendItem,
     NavigatorMetadata, NavigatorTechnique, NavigatorVersions, OverlayCounts, OverlayMatch,
@@ -77,11 +84,6 @@ use gecko_runtime::{
 };
 use gecko_runtime::{
     MapPlatform, MapRule, MapStart, MapTechnique, ReachCounts, TelemetryMap, TelemetryMapOutcome,
-};
-use gecko_runtime::{
-    PlatformCheck, RuleRef, StixCollection, Threat, ThreatBasis, ThreatClaim, ThreatCounts,
-    ThreatOutcome, ThreatProcedure, ThreatRef, ThreatRow, ThreatSoftware, ThreatSource,
-    ThreatTechnique, ThreatUse, Threats, ThreatsOutcome, UsedBy,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -1604,50 +1606,184 @@ fn detections_fixtures(add: &mut impl FnMut(&'static str, Value)) {
 /// The threat components, with both sides of each optional field; `finding` is one that a
 /// procedure shows.
 fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) {
-    let group = StixRow {
-        concept_id: "stix/intrusion-set/g0016".into(),
+    let at = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let as_both = GivenAs {
+        subject: Some("G0099".into()),
+        object: Some("T1086".into()),
+    };
+    add("GivenAs", v(as_both.clone()));
+    let as_neither = GivenAs {
+        subject: None,
+        object: None,
+    };
+    add("GivenAs", v(as_neither));
+    let quoted = Said {
+        source: "intel/acme".into(),
+        quote: Some("they ran PowerShell".into()),
+        confidence: Some(70),
+        from: Some(at),
+        until: Some(at),
+        given_as: Some(as_both),
+    };
+    add("Said", v(quoted.clone()));
+    let attack = Said {
+        source: "attack".into(),
+        quote: None,
+        confidence: None,
+        from: None,
+        until: None,
+        given_as: None,
+    };
+    add("Said", v(attack.clone()));
+    let link = Link {
+        said: vec![attack, quoted],
+        more: 1,
+    };
+    add("Link", v(link.clone()));
+    let via = Via {
+        id: "stix/campaign/c0024".into(),
+        link: link.clone(),
+    };
+    add("Via", v(via.clone()));
+    let through_campaign = ThroughCampaign {
+        id: "stix/campaign/c0024".into(),
+        attack_id: Some("C0024".into()),
+        title: Some("A Compromise".into()),
+        link: link.clone(),
+        attributed: link.clone(),
+    };
+    add("ThroughCampaign", v(through_campaign.clone()));
+    let unnamed = ThroughCampaign {
+        attack_id: None,
+        title: None,
+        ..through_campaign.clone()
+    };
+    add("ThroughCampaign", v(unnamed));
+    let row_use = RowUse {
+        direct: Some(link.clone()),
+        campaigns: vec![through_campaign],
+    };
+    add("RowUse", v(row_use.clone()));
+    add("RowUse", v(RowUse::default()));
+    let used_by = UsedBy {
+        direct: Some(link.clone()),
+        campaigns: vec![via.clone()],
+    };
+    add("UsedBy", v(used_by.clone()));
+    add("UsedBy", v(UsedBy::default()));
+    let in_a_report = Named {
+        source: "intel/acme".into(),
+        id: "report--1".into(),
+        title: Some("A report".into()),
+    };
+    add("Named", v(in_a_report.clone()));
+    let in_an_untitled = Named {
+        title: None,
+        ..in_a_report.clone()
+    };
+    add("Named", v(in_an_untitled));
+
+    let collection = LoadedCollection {
+        bundle: "attack".into(),
+        name: "Enterprise ATT&CK".into(),
+        version: Some("20.1".into()),
+    };
+    add("LoadedCollection", v(collection.clone()));
+    let unversioned = LoadedCollection {
+        version: None,
+        ..collection.clone()
+    };
+    add("LoadedCollection", v(unversioned));
+    let attack = ReplySource {
+        id: "attack".into(),
+        marking: None,
+        imported_at: None,
+        collections: vec![collection],
+    };
+    add("ReplySource", v(attack.clone()));
+    let acme = ReplySource {
+        id: "intel/acme".into(),
+        marking: Some(Marking::Amber),
+        imported_at: Some(at),
+        collections: vec![],
+    };
+    add("ReplySource", v(acme.clone()));
+
+    let group = ThreatObject {
+        id: "stix/intrusion-set/g0016".into(),
+        concept_id: Some("stix/intrusion-set/g0016".into()),
         kind: StixKind::IntrusionSet,
         attack_id: Some("G0016".into()),
-        retired_attack_id: None,
-        stix_id: None,
+        retired_attack_id: Some("G0099".into()),
+        stix_id: Some("intrusion-set--1".into()),
         title: Some("APT29".into()),
         also_known_as: strings(&["Cozy Bear"]),
-        matched_name: Some("Cozy Bear".into()),
+        description: Some("A group.".into()),
+        live: false,
+        revoked: true,
+        deprecated: true,
+        retired_at: Some(at),
+        platforms: strings(&["Windows"]),
+        replaced_by: Some("stix/intrusion-set/g0017".into()),
+        sources: strings(&["attack", "intel/acme"]),
+    };
+    add("ThreatObject", v(group.clone()));
+    let theirs = ThreatObject {
+        id: "acme:galaxy:threat-actor:Axiom".into(),
+        concept_id: None,
+        kind: StixKind::ThreatActor,
+        attack_id: None,
+        retired_attack_id: None,
+        stix_id: None,
+        title: None,
+        also_known_as: vec![],
         description: None,
         live: true,
         revoked: false,
         deprecated: false,
         retired_at: None,
         platforms: vec![],
-        tactics: vec![],
-        parent: None,
         replaced_by: None,
+        sources: strings(&["intel/acme"]),
     };
-    let used_by = UsedBy {
-        direct: false,
-        campaigns: strings(&["C0024"]),
-    };
-    add("UsedBy", v(used_by.clone()));
+    add("ThreatObject", v(theirs.clone()));
     let using = ThreatRow {
         object: group.clone(),
-        used: Some(used_by.clone()),
+        matched_name: Some("Operation X".into()),
+        matched_in: Some("intel/acme".into()),
+        used: Some(row_use),
+        named_together: vec![in_a_report.clone()],
     };
     add("ThreatRow", v(using.clone()));
     let named = ThreatRow {
-        object: group.clone(),
+        object: theirs,
+        matched_name: None,
+        matched_in: None,
         used: None,
+        named_together: vec![],
     };
     add("ThreatRow", v(named.clone()));
-    add(
-        "ThreatsOutcome",
-        v(ThreatsOutcome {
-            database: "d".into(),
-            threats: Threats {
-                total: 7,
-                threats: vec![using, named],
-            },
-        }),
-    );
+    let threats = ThreatsOutcome {
+        database: "d".into(),
+        threats: Threats {
+            total: 7,
+            withheld_sources: 1,
+            sources: vec![attack.clone(), acme.clone()],
+            named_together_only: Some(2),
+            threats: vec![using, named],
+        },
+    };
+    add("ThreatsOutcome", v(threats.clone()));
+    let by_name = ThreatsOutcome {
+        threats: Threats {
+            named_together_only: None,
+            ..threats.threats
+        },
+        ..threats
+    };
+    add("ThreatsOutcome", v(by_name));
 
     let basis = ThreatBasis {
         claims: ClaimsBasis::AsOf,
@@ -1655,53 +1791,93 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
         documents: ReferenceBasis::Current,
         attack: ReferenceBasis::Current,
         sensors: ReferenceBasis::Current,
+        sources: ReferenceBasis::Current,
     };
     add("ThreatBasis", v(basis));
-    let collection = StixCollection {
-        name: "Enterprise ATT&CK".into(),
-        version: Some("20.1".into()),
+    let says = Says {
+        kind: "threat-actor".into(),
+        title: Some("Cozy Bear".into()),
+        also_known_as: strings(&["Operation X"]),
+        quote: Some("An actor.".into()),
     };
-    add("StixCollection", v(collection.clone()));
-    add(
-        "StixCollection",
-        v(StixCollection {
-            version: None,
-            ..collection.clone()
-        }),
-    );
-    let source = ThreatSource {
-        bundles: strings(&["attack"]),
-        collection: Some(collection),
+    add("Says", v(says.clone()));
+    let says_little = Says {
+        title: None,
+        quote: None,
+        ..says.clone()
     };
-    add("ThreatSource", v(source.clone()));
-    let unsourced = ThreatSource {
-        bundles: strings(&["a", "b"]),
-        collection: None,
+    add("Says", v(says_little));
+    let attack = ThreatSource {
+        source: attack,
+        says: None,
     };
-    add("ThreatSource", v(unsourced.clone()));
+    add("ThreatSource", v(attack.clone()));
+    let acme = ThreatSource {
+        source: acme,
+        says: Some(says),
+    };
+    add("ThreatSource", v(acme.clone()));
+    let report = ThreatReport {
+        source: "intel/acme".into(),
+        id: "report--1".into(),
+        title: Some("A report".into()),
+        author: Some("Acme".into()),
+        published: Some(at),
+    };
+    add("ThreatReport", v(report.clone()));
+    let bare_report = ThreatReport {
+        title: None,
+        author: None,
+        published: None,
+        ..report.clone()
+    };
+    add("ThreatReport", v(bare_report.clone()));
     let campaign = ThreatRef {
-        concept_id: "stix/campaign/c0024".into(),
+        id: "stix/campaign/c0024".into(),
+        concept_id: Some("stix/campaign/c0024".into()),
         attack_id: Some("C0024".into()),
         title: Some("A Compromise".into()),
     };
-    add("ThreatRef", v(campaign.clone()));
     let unnamed = ThreatRef {
-        concept_id: "stix/threat-actor/x".into(),
+        id: "threat-actor--1".into(),
+        concept_id: None,
         attack_id: None,
         title: None,
     };
-    add("ThreatRef", v(unnamed.clone()));
+    let attributed = |threat: &ThreatRef| AttributedRef {
+        threat: threat.clone(),
+        link: link.clone(),
+    };
+    add("AttributedRef", v(attributed(&campaign)));
+    add("AttributedRef", v(attributed(&unnamed)));
     let software = ThreatSoftware {
         software: campaign.clone(),
         used_by,
     };
     add("ThreatSoftware", v(software.clone()));
     let used = ThreatUse {
-        direct: true,
-        campaigns: strings(&["C0024"]),
-        software: strings(&["S0154"]),
+        direct: Some(link.clone()),
+        campaigns: vec![via.clone()],
+        software: vec![via],
     };
     add("ThreatUse", v(used.clone()));
+    add("ThreatUse", v(ThreatUse::default()));
+    let other = OtherTechnique {
+        id: "attack-pattern--1".into(),
+        attack_id: Some("T9999".into()),
+        name: Some("Something New".into()),
+        retired: false,
+        used: used.clone(),
+        named_together: vec![in_a_report.clone()],
+    };
+    add("OtherTechnique", v(other.clone()));
+    let bare_other = OtherTechnique {
+        attack_id: None,
+        name: None,
+        retired: true,
+        ..other.clone()
+    };
+    add("OtherTechnique", v(bare_other.clone()));
     let check = PlatformCheck {
         platform: "Windows".into(),
         status: PlatformCheckStatus::Blind,
@@ -1730,6 +1906,7 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
         name: Some("Scheduled Task".into()),
         parent: Some("stix/attack-pattern/t1053".into()),
         used: used.clone(),
+        named_together: vec![in_a_report],
         status: CellStatus::Blind,
         telemetry: vec![check],
         claims: vec![through, unspecified],
@@ -1782,28 +1959,46 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
         unassessed: 0,
         undetected: 0,
     };
-    let counts = ThreatCounts {
+    let links = LinkCounts {
         direct: some,
         campaigns: some,
         software: some,
     };
+    add("LinkCounts", v(links));
+    let other_techniques = OtherCounts {
+        direct: 1,
+        campaigns: 0,
+        software: 2,
+        named_together: 3,
+    };
+    add("OtherCounts", v(other_techniques));
+    let all_sources = AllCounts {
+        links,
+        named_together: some,
+        other_techniques,
+    };
+    add("AllCounts", v(all_sources));
+    let counts = ThreatCounts {
+        attack: links,
+        all_sources,
+    };
     add("ThreatCounts", v(counts));
     let threat = Threat {
         basis,
+        withheld_sources: 1,
         threat: group,
-        source,
-        campaigns: vec![campaign],
-        attributed_to: vec![unnamed],
+        sources: vec![attack, acme],
+        reports: vec![report, bare_report],
+        campaigns: vec![attributed(&campaign)],
+        attributed_to: vec![attributed(&unnamed)],
         software: vec![software],
         techniques: vec![technique, bare],
+        other_techniques: vec![other, bare_other],
         rules: vec![rule, untitled],
         procedures: vec![procedure, gone],
         counts,
         notes: strings(&["this does not say how the threat performed a technique"]),
     };
-    let at = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc);
     let outcome = ThreatOutcome {
         database: "d".into(),
         actor: "alice".into(),

@@ -11,7 +11,9 @@ use serde_json::Value;
 
 use super::labels::id_kind;
 use super::{Content, Marking, Record, source_id};
-use crate::detect::{DetectError, datetime, field, live_replacements, opt_str, read, read_rows};
+use crate::detect::{
+    DetectError, Replacement, datetime, field, opt_str, read, read_rows, replacements,
+};
 
 /// How many ids a list in a reply names.
 pub const MAX_LISTED: usize = 20;
@@ -33,8 +35,8 @@ pub struct Match {
     /// The object's ATT&CK id, which a retired one keeps as its former id.
     pub attack_id: Option<String>,
     pub retired: bool,
-    /// The ATT&CK id of the live object that replaces a retired one.
-    pub replaced_by: Option<String>,
+    /// The live object that replaces a retired one.
+    pub replaced_by: Option<Replacement>,
     pub how: How,
 }
 
@@ -170,9 +172,12 @@ pub async fn resolve(
         .values()
         .filter_map(|r| r.attack_id.as_deref())
         .collect();
-    let by_stix = objects(graph, "stix-id", &stix_ids.collect()).await?;
-    let live = objects(graph, "attack-id", &attack_ids).await?;
-    let retired = objects(graph, "retired-attack-id", &attack_ids).await?;
+    let stix_ids = stix_ids.collect();
+    let (by_stix, live, retired) = tokio::try_join!(
+        objects(graph, "stix-id", &stix_ids),
+        objects(graph, "attack-id", &attack_ids),
+        objects(graph, "retired-attack-id", &attack_ids),
+    )?;
 
     let mut matches = BTreeMap::new();
     for (key, record) in records {
@@ -205,7 +210,7 @@ pub async fn resolve(
         .map(|m| m.concept_id.clone())
         .collect();
     if !gone.is_empty() {
-        let replacements = live_replacements(graph, &gone, "cyber-object").await?;
+        let replacements = replacements(graph, &gone, "cyber-object").await?;
         for matched in matches.values_mut().filter(|m| m.retired) {
             matched.replaced_by = replacements.get(&matched.concept_id).cloned();
         }
@@ -234,7 +239,7 @@ pub async fn recognised(
             Some(m) if m.retired => {
                 retired.extend(m.attack_id.clone().map(|attack_id| RetiredId {
                     attack_id,
-                    replaced_by: m.replaced_by.clone(),
+                    replaced_by: m.replaced_by.clone().map(|r| r.attack_id),
                 }))
             }
             Some(_) => {}
@@ -356,6 +361,14 @@ pub async fn check_bundle(graph: &dyn GraphReader, name: &str) -> Result<(), Det
     Ok(())
 }
 
+/// The `marking` of a source's row.
+pub(super) fn marking_of(row: &Value) -> Option<Marking> {
+    match &row["marking"] {
+        Value::Null => None,
+        marking => Some(serde_json::from_value(marking.clone()).unwrap_or(Marking::Unknown)),
+    }
+}
+
 /// Every source, by name.
 pub async fn sources(graph: &dyn GraphReader) -> Result<Vec<IntelSourceRow>, DetectError> {
     let [records, statements, mentions] = [
@@ -391,15 +404,9 @@ pub async fn sources(graph: &dyn GraphReader) -> Result<Vec<IntelSourceRow>, Det
     for row in read(graph, query, &[], &[]).await? {
         let id = field(&row, "id")?;
         let of = |counts: &BTreeMap<String, usize>| counts.get(&id).copied().unwrap_or_default();
-        let marking = match &row["marking"] {
-            Value::Null => None,
-            marking => Some(serde_json::from_value(marking.clone()).map_err(|_| {
-                DetectError::Malformed(format!("a source has an unknown marking: {row}"))
-            })?),
-        };
         sources.push(IntelSourceRow {
             name: id.strip_prefix("intel/").unwrap_or(&id).to_string(),
-            marking,
+            marking: marking_of(&row),
             imported_at: datetime(&row, "imported_at")?,
             records: of(&records),
             statements: of(&statements),

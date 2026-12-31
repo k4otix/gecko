@@ -73,6 +73,30 @@ pub fn bundle_with_group() -> String {
     bundle.to_string()
 }
 
+/// A file of an intelligence source marked red: a report that names the group of
+/// [`bundle_with_group`] and T1053.005, and no more of them.
+#[allow(dead_code)]
+pub fn red_report() -> String {
+    let bundle: Value = serde_json::from_str(&bundle_with_group()).expect("JSON");
+    let id_of = |attack_id: &str| {
+        let mut objects = bundle["objects"].as_array().expect("objects").iter();
+        let has = |o: &&Value| o["external_references"][0]["external_id"] == attack_id;
+        objects.find(has).expect(attack_id)["id"].clone()
+    };
+    json!({
+        "type": "bundle",
+        "id": "bundle--99000000-0000-4000-8000-000000000000",
+        "objects": [{
+            "type": "report",
+            "id": "report--99000000-0000-4000-8000-000000000001",
+            "name": "A red report",
+            "labels": ["tlp:red"],
+            "object_refs": [id_of("G0016"), id_of("T1053.005")],
+        }],
+    })
+    .to_string()
+}
+
 /// The bundle as STIX JSON text.
 pub fn bundle() -> String {
     let execution = tactic(1, "TA0002", "execution", "Execution");

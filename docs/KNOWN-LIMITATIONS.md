@@ -752,8 +752,10 @@ when its evidence cites a successful observation and `llm` otherwise.
   the same way if that is not enough. When the second list alone is over the limit it is
   cut first, so a short main list stays whole. `cyber_procedures` is cut the same way,
   along both its lists, `procedures` and `unspecified_claims`. `cyber_findings` is cut along
-  `findings` and `without_findings`. `cyber_threat` loses `procedures` before `techniques`,
-  since `cyber_procedures` can give them again. Enterprise ATT&CK fits well
+  `findings` and `without_findings`. `cyber_threat` loses `procedures` first, since
+  `cyber_procedures` can give them again, then its longest lists. It keeps every source with its
+  marking, and drops the sources' own names and descriptions of the threat only when the reply
+  is too long without the lists. Enterprise ATT&CK fits well
   under the limit.
 - **The sample playbooks run over MCP are an agent's.** They name no `method`; a playbook
   that does fails in an agent's run. An agent cannot withdraw a claim or verdict above
@@ -1005,9 +1007,19 @@ settings parses `gecko.toml`, or its own file, itself.
 
 ## cyber-gecko intelligence sources
 
-- **A marking is stored and shown, not enforced.** Nothing yet withholds a source marked
-  red. No tool for agents reads what a source says, except MCP's `query`, which is off by
-  default and reads the whole graph.
+- **What withholding a restricted source does not cover.** A source marked red, amber+strict or
+  with a marking that cannot be read is kept from `threats` and `threat` for agents, unless
+  `[intel] agents_read_restricted` is true. But:
+  - MCP's `query`, off by default, reads the whole graph.
+  - A person can hand text on: a playbook run with a person's authority can save what it read in
+    a belief. Every agent reads a team belief, and an agent with the person's
+    `[identity] actor` also reads a private one.
+  - A receipt gives the digest and size of a call's result. An agent that sees a belief citing a
+    person's `threat` call can make the same call, and learn from another size that something
+    withheld bears on it, but not what.
+- **An earlier `sync-stix` of a restricted file stays readable.** `sync-stix` refuses such a file.
+  One that an earlier version loaded counts as ATT&CK's own, without its marking, until
+  the database is built again without it.
 - **A source's name is not secret.** MCP's `status` shows it to agents, as it does every
   bundle's, and HTTP shows the name and the path of the file. Choose a name that does not
   give away what is restricted.
@@ -1155,14 +1167,22 @@ their analytics need.
   match. A narrower `q`, `technique` or `kinds` finds the rest.
 - **At most 50 other names are shown, each cut to 200 characters.** A search sees them all, whole. A
   name that is not text is skipped, with a warning in the log.
+- **The cost grows with all that the sources hold.** Each call reads every record, statement and
+  mention of the sources that the reader may see, whatever was asked.
+- **At most 10 statements are shown for a link,** ATT&CK's first, and each quote is cut to 500
+  characters. `more` counts the rest.
 - **A group with campaigns has two totals.** `/cyber/threat` counts the techniques of the
   campaigns attributed to a group, and the matrix overlay does not follow them. The reply
   notes this.
 - **`/cyber/threats` takes no `view_as`,** since it reads no belief. `/cyber/threat` does.
-- **Measured on Enterprise ATT&CK 20.1** (local TypeDB, release build over HTTP, load average
-  about 9, the median of five calls): G0016 with its 119 techniques all claimed reads in 132 ms
-  (72 KB), and with the 131 that only its software can do in 132 ms (116 KB). The 239 users of
-  T1059.001 are found in 48 ms.
+- **Measured on Enterprise ATT&CK 20.1** (local TypeDB, release build, the runtime's reads
+  without HTTP, no claims or sensors, the median of five calls):
+
+  | | ATT&CK alone | With 34 sources (3,537 records, 3,983 statements) |
+  |---|---|---|
+  | `threats`, the users of T1059.001 | 55 ms | 166 ms, 30 KB |
+  | `threat` G0016 with its campaigns' techniques | 61 ms, 89 KB | 196 ms, 500 KB |
+  | the same with every switch | 61 ms, 157 KB | 197 ms, 586 KB |
 
 ## cyber-gecko STIX catalog and neighborhood
 

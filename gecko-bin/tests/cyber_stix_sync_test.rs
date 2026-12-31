@@ -1459,6 +1459,7 @@ async fn stix_full_bundle_resync_is_stable() {
         store as Arc<dyn gecko_extension_api::GraphSnapshots>,
         edges,
         ctx,
+        false,
         base,
     );
     let call = |func: &str, args: serde_json::Value| {

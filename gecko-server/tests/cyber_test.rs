@@ -1379,7 +1379,7 @@ async fn threats_over_http() {
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["error"]["field"], "view_as", "{body}");
 
-    let id = found["threats"][0]["concept_id"].as_str().expect("an id");
+    let id = found["threats"][0]["id"].as_str().expect("an id");
     let claims = async |query: &str| {
         let (status, threat) = get(&format!("threat?id={id}{query}")).await;
         assert_eq!(status, 200, "{query}: {threat}");
@@ -1397,6 +1397,48 @@ async fn threats_over_http() {
     let (status, body) = get("threat?id=G9999").await;
     assert_eq!(status, 404, "{body}");
     assert_eq!(body["error"]["code"], "NOT_FOUND", "{body}");
+}
+
+/// catches: a person refused a restricted source, a reader taken for an agent by the name in
+/// `view_as`, or a switch parsed and not passed on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restricted_source_over_http() {
+    let db = seeded_with(&walkthrough::bundle_with_group()).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let file = tmp.path().join("red.json");
+    std::fs::write(&file, walkthrough::red_report()).expect("write the file");
+    let source = cyber_runtime().database(db.0.clone());
+    source.sync_intel(&file, "red").await.expect("a red source");
+    let get = async |tail: &str| {
+        let (status, body) = cyber(Method::GET, &db.0, tail, None).await;
+        assert_eq!(status, 200, "{tail}: {body}");
+        assert_eq!(body["withheld_sources"], 0, "{tail}: {body}");
+        body
+    };
+    let together = "technique=T1053.005&include_named_together=";
+    let found = get(&format!("threats?{together}true")).await;
+    assert_eq!(
+        found["threats"][0]["named_together"][0]["source"],
+        "intel/red"
+    );
+    let found = get(&format!("threats?{together}false")).await;
+    assert_eq!(
+        (&found["total"], &found["named_together_only"]),
+        (&json!(0), &json!(1))
+    );
+    for reader in ["", "&view_as=agent:x"] {
+        let threat = get(&format!(
+            "threat?id=G0016&include_named_together=true{reader}"
+        ))
+        .await;
+        let last = threat["techniques"].as_array().and_then(|t| t.last());
+        assert_eq!(
+            last.expect("a technique")["attack_id"],
+            "T1053.005",
+            "{threat}"
+        );
+        assert_eq!(threat["sources"][1]["marking"], "red", "{threat}");
+    }
 }
 
 /// catches: a parameter parsed and not passed on, or a refused bundle whose job ends well.

@@ -458,7 +458,7 @@ async fn an_agent_goes_from_a_name_to_what_we_have() {
     let malware = success(&call(&client, "cyber_threats", args).await);
     assert_eq!(malware["threats"], json!([]), "{malware}");
 
-    let id = &found["threats"][0]["concept_id"];
+    let id = &found["threats"][0]["id"];
     let threat = success(&call(&client, "cyber_threat", json!({ "id": id })).await);
     let technique = &threat["techniques"][0];
     assert_eq!(technique["attack_id"], "T1059.001", "{threat}");
@@ -470,6 +470,45 @@ async fn an_agent_goes_from_a_name_to_what_we_have() {
         assert_eq!(then["techniques"][0]["claims"], json!([]), "{time}: {then}");
     }
     client.cancel().await.expect("client closes");
+}
+
+/// catches: MCP on a person's side, a setting that does not reach it, or a switch parsed and
+/// not passed on.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_is_kept_from_a_restricted_source() {
+    let db = TestDb::new("mcp_cyber_restricted");
+    let rig = |tables: &str| {
+        Rig::with(Settings {
+            extensions: r#"["cyber"]"#.to_string(),
+            tables: tables.to_string(),
+            ..Settings::default()
+        })
+    };
+    let kept = rig("");
+    seed_attack(&kept, &db, &walkthrough::bundle_with_group()).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let file = tmp.path().join("red.json");
+    std::fs::write(&file, walkthrough::red_report()).expect("write the file");
+    let source = kept.runtime().database(db.name.clone());
+    source.sync_intel(&file, "red").await.expect("a red source");
+
+    let allowed = rig("\n[intel]\nagents_read_restricted = true\n");
+    for (rig, withheld, total) in [(&kept, 1, 0), (&allowed, 0, 1)] {
+        let client = spawn_mcp(rig, &db.name, &[]).await;
+        let args = json!({ "technique": "T1053.005", "include_named_together": true });
+        let found = success(&call(&client, "cyber_threats", args).await);
+        assert_eq!(found["withheld_sources"], withheld, "{found}");
+        assert_eq!(found["total"], total, "{found}");
+        let args = json!({ "id": "G0016", "include_named_together": true });
+        let threat = success(&call(&client, "cyber_threat", args).await);
+        assert_eq!(threat["withheld_sources"], withheld, "{threat}");
+        assert_eq!(
+            threat["techniques"].as_array().map(Vec::len),
+            Some(1 + total),
+            "{threat}"
+        );
+        client.cancel().await.expect("client closes");
+    }
 }
 
 /// catches: a filter parsed and not passed on, or a list that reads as every way there is.

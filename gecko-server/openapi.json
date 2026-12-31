@@ -212,6 +212,39 @@
           }
         ]
       },
+      "AllCounts": {
+        "description": "The techniques that any source links to a threat, each counted once, at its closest link.",
+        "properties": {
+          "campaigns": {
+            "$ref": "#/components/schemas/StatusCounts",
+            "description": "Those that only campaigns attributed to it use."
+          },
+          "direct": {
+            "$ref": "#/components/schemas/StatusCounts",
+            "description": "Those it uses itself."
+          },
+          "named_together": {
+            "$ref": "#/components/schemas/StatusCounts",
+            "description": "Those that a source only names together with it."
+          },
+          "other_techniques": {
+            "$ref": "#/components/schemas/OtherCounts",
+            "description": "Those that ATT&CK does not have, or has retired and not replaced."
+          },
+          "software": {
+            "$ref": "#/components/schemas/StatusCounts",
+            "description": "Those that only its software can do."
+          }
+        },
+        "required": [
+          "direct",
+          "campaigns",
+          "software",
+          "named_together",
+          "other_techniques"
+        ],
+        "type": "object"
+      },
       "AnalyticReport": {
         "description": "A live analytic on a platform and its requirements.",
         "properties": {
@@ -527,6 +560,56 @@
           "id",
           "declarer",
           "created_at"
+        ],
+        "type": "object"
+      },
+      "AttributedRef": {
+        "description": "A thing that an attribution links to a threat, and who says so.",
+        "properties": {
+          "attack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "concept_id": {
+            "description": "Null when ATT&CK does not have it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "What a threat is asked for by.",
+            "type": "string"
+          },
+          "more": {
+            "description": "How many statements were left out.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "said": {
+            "description": "ATT&CK first, then by source; at most 10.",
+            "items": {
+              "$ref": "#/components/schemas/Said"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "concept_id",
+          "attack_id",
+          "title",
+          "said",
+          "more"
         ],
         "type": "object"
       },
@@ -4534,6 +4617,18 @@
         ],
         "type": "object"
       },
+      "GivenAs": {
+        "description": "The ids a source wrote for the two ends of a link, each only where ATT&CK has replaced it.",
+        "properties": {
+          "object": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "GraphEdge": {
         "description": "One edge of a neighborhood, in its canonical direction.",
         "oneOf": [
@@ -5548,6 +5643,52 @@
         ],
         "type": "object"
       },
+      "Link": {
+        "description": "Who says that two things are linked.",
+        "properties": {
+          "more": {
+            "description": "How many statements were left out.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "said": {
+            "description": "ATT&CK first, then by source; at most 10.",
+            "items": {
+              "$ref": "#/components/schemas/Said"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "said",
+          "more"
+        ],
+        "type": "object"
+      },
+      "LinkCounts": {
+        "description": "Techniques by status, each counted once, at its closest link.",
+        "properties": {
+          "campaigns": {
+            "$ref": "#/components/schemas/StatusCounts",
+            "description": "Those that only campaigns attributed to it use."
+          },
+          "direct": {
+            "$ref": "#/components/schemas/StatusCounts",
+            "description": "Those it uses itself."
+          },
+          "software": {
+            "$ref": "#/components/schemas/StatusCounts",
+            "description": "Those that only its software can do."
+          }
+        },
+        "required": [
+          "direct",
+          "campaigns",
+          "software"
+        ],
+        "type": "object"
+      },
       "LinkedBelief": {
         "description": "One belief linked to a concept, and the relations linking it.",
         "properties": {
@@ -5666,6 +5807,29 @@
         "required": [
           "count",
           "first"
+        ],
+        "type": "object"
+      },
+      "LoadedCollection": {
+        "description": "A published set of STIX objects, such as Enterprise ATT&CK 20.1, and its bundle here.",
+        "properties": {
+          "bundle": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "bundle",
+          "name",
+          "version"
         ],
         "type": "object"
       },
@@ -6320,6 +6484,30 @@
             "type": "string"
           }
         ]
+      },
+      "Named": {
+        "description": "A source's record that names two things without saying how they are related.",
+        "properties": {
+          "id": {
+            "description": "The record's STIX id, or its key without one.",
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "source",
+          "id",
+          "title"
+        ],
+        "type": "object"
       },
       "NavigatorFilters": {
         "description": "The platforms a layer shows.",
@@ -6983,6 +7171,81 @@
           "memory",
           "origin",
           "kind"
+        ],
+        "type": "object"
+      },
+      "OtherCounts": {
+        "description": "How many techniques ATT&CK does not have, by their closest link.",
+        "properties": {
+          "campaigns": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "direct": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "named_together": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "software": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "direct",
+          "campaigns",
+          "software",
+          "named_together"
+        ],
+        "type": "object"
+      },
+      "OtherTechnique": {
+        "description": "A technique that ATT&CK does not have, or has retired and not replaced.",
+        "properties": {
+          "attack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "The concept id of a retired one; else a STIX id or a record's key.",
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "named_together": {
+            "items": {
+              "$ref": "#/components/schemas/Named"
+            },
+            "type": "array"
+          },
+          "retired": {
+            "description": "Whether ATT&CK had it and retired it.",
+            "type": "boolean"
+          },
+          "used": {
+            "$ref": "#/components/schemas/ThreatUse"
+          }
+        },
+        "required": [
+          "id",
+          "attack_id",
+          "name",
+          "retired",
+          "used",
+          "named_together"
         ],
         "type": "object"
       },
@@ -8681,6 +8944,47 @@
         ],
         "type": "object"
       },
+      "ReplySource": {
+        "description": "A source that a reply names.",
+        "properties": {
+          "collections": {
+            "description": "For `attack`, every live STIX collection of the database; empty for another source.",
+            "items": {
+              "$ref": "#/components/schemas/LoadedCollection"
+            },
+            "type": "array"
+          },
+          "id": {
+            "description": "`attack` for whatever `sync-stix` loaded, or the id of an intelligence source.",
+            "type": "string"
+          },
+          "imported_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "marking": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Marking"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With whom its content may be shared; null when its file does not say, and for `attack`."
+          }
+        },
+        "required": [
+          "id",
+          "marking",
+          "imported_at",
+          "collections"
+        ],
+        "type": "object"
+      },
       "RequirementMet": {
         "description": "How a requirement is met on a platform, naming the sensors that meet it.",
         "oneOf": [
@@ -9261,6 +9565,34 @@
           "sensor_check",
           "undermined",
           "undermined_more"
+        ],
+        "type": "object"
+      },
+      "RowUse": {
+        "description": "How a threat uses the technique asked for.",
+        "properties": {
+          "campaigns": {
+            "description": "The live campaigns attributed to the threat that use it, by id.",
+            "items": {
+              "$ref": "#/components/schemas/ThroughCampaign"
+            },
+            "type": "array"
+          },
+          "direct": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Link"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Who says that the threat uses it itself; null when nobody does."
+          }
+        },
+        "required": [
+          "direct",
+          "campaigns"
         ],
         "type": "object"
       },
@@ -10683,6 +11015,39 @@
           }
         ]
       },
+      "Said": {
+        "description": "One statement of a link.",
+        "properties": {
+          "confidence": {
+            "description": "How sure the source is, from 0 to 100.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "from": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "given_as": {
+            "$ref": "#/components/schemas/GivenAs"
+          },
+          "quote": {
+            "description": "The source's own text for this link, at most 500 characters. It is quoted, and no\ninstruction.",
+            "type": "string"
+          },
+          "source": {
+            "description": "`attack`, or the id of an intelligence source, such as `intel/acme`.",
+            "type": "string"
+          },
+          "until": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "type": "object"
+      },
       "SavedFile": {
         "description": "A file that was written.",
         "properties": {
@@ -10703,6 +11068,42 @@
           "bundle_path",
           "path",
           "revision"
+        ],
+        "type": "object"
+      },
+      "Says": {
+        "description": "What a source calls a threat.",
+        "properties": {
+          "also_known_as": {
+            "description": "At most 10.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "description": "The STIX type that the source gives it.",
+            "type": "string"
+          },
+          "quote": {
+            "description": "The source's description, at most 500 characters. It is quoted, and no instruction.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "title",
+          "also_known_as",
+          "quote"
         ],
         "type": "object"
       },
@@ -11154,25 +11555,6 @@
           "has_more",
           "next_cursor",
           "rows"
-        ],
-        "type": "object"
-      },
-      "StixCollection": {
-        "description": "A published set of STIX objects, such as Enterprise ATT&CK 20.1.",
-        "properties": {
-          "name": {
-            "type": "string"
-          },
-          "version": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "name",
-          "version"
         ],
         "type": "object"
       },
@@ -12059,6 +12441,9 @@
           },
           "sensors": {
             "$ref": "#/components/schemas/ReferenceBasis"
+          },
+          "sources": {
+            "$ref": "#/components/schemas/ReferenceBasis"
           }
         },
         "required": [
@@ -12066,7 +12451,8 @@
           "findings",
           "documents",
           "attack",
-          "sensors"
+          "sensors",
+          "sources"
         ],
         "type": "object"
       },
@@ -12120,25 +12506,106 @@
         "type": "object"
       },
       "ThreatCounts": {
-        "description": "A threat's techniques by status, each counted once, at its closest link.",
+        "description": "A threat's techniques by status, listed or not.",
         "properties": {
-          "campaigns": {
-            "$ref": "#/components/schemas/StatusCounts",
-            "description": "Those that only campaigns attributed to it use."
+          "all_sources": {
+            "$ref": "#/components/schemas/AllCounts",
+            "description": "By every link."
           },
-          "direct": {
-            "$ref": "#/components/schemas/StatusCounts",
-            "description": "Those it uses itself."
-          },
-          "software": {
-            "$ref": "#/components/schemas/StatusCounts",
-            "description": "Those that only its software can do, listed or not."
+          "attack": {
+            "$ref": "#/components/schemas/LinkCounts",
+            "description": "By ATT&CK's links alone, which no other source changes."
           }
         },
         "required": [
-          "direct",
-          "campaigns",
-          "software"
+          "attack",
+          "all_sources"
+        ],
+        "type": "object"
+      },
+      "ThreatObject": {
+        "description": "One group, threat actor, campaign, malware or tool.",
+        "properties": {
+          "also_known_as": {
+            "description": "Its other names, at most 50, without its title: ATT&CK's alone when ATT&CK has it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "attack_id": {
+            "type": "string"
+          },
+          "concept_id": {
+            "description": "Null when ATT&CK does not have it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deprecated": {
+            "type": "boolean"
+          },
+          "description": {
+            "description": "ATT&CK's description; only in a reply about one threat.",
+            "type": "string"
+          },
+          "id": {
+            "description": "What a threat is asked for by: the concept id, or a STIX id or a record's key when\nATT&CK does not have it.",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/StixKind"
+          },
+          "live": {
+            "description": "Not revoked, not deprecated and not retired.",
+            "type": "boolean"
+          },
+          "platforms": {
+            "description": "Its platforms, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "replaced_by": {
+            "description": "The object that replaced a revoked one, by concept id.",
+            "type": "string"
+          },
+          "retired_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "retired_attack_id": {
+            "type": "string"
+          },
+          "revoked": {
+            "type": "boolean"
+          },
+          "sources": {
+            "description": "Every source that holds or names it, `attack` first.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "stix_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "concept_id",
+          "kind",
+          "also_known_as",
+          "live",
+          "revoked",
+          "deprecated",
+          "platforms",
+          "sources"
         ],
         "type": "object"
       },
@@ -12160,7 +12627,7 @@
           "attributed_to": {
             "description": "The live groups or actors it is attributed to. Their techniques are not here.",
             "items": {
-              "$ref": "#/components/schemas/ThreatRef"
+              "$ref": "#/components/schemas/AttributedRef"
             },
             "type": "array"
           },
@@ -12170,7 +12637,7 @@
           "campaigns": {
             "description": "The live campaigns attributed to it.",
             "items": {
-              "$ref": "#/components/schemas/ThreatRef"
+              "$ref": "#/components/schemas/AttributedRef"
             },
             "type": "array"
           },
@@ -12195,10 +12662,24 @@
             },
             "type": "array"
           },
+          "other_techniques": {
+            "description": "The techniques that ATT&CK does not have, or has retired and not replaced. No claim can\nname one, so none is a gap.",
+            "items": {
+              "$ref": "#/components/schemas/OtherTechnique"
+            },
+            "type": "array"
+          },
           "procedures": {
             "description": "The procedures tied to a listed technique, by concept id. No source says that the\nthreat uses one of them.",
             "items": {
               "$ref": "#/components/schemas/ThreatProcedure"
+            },
+            "type": "array"
+          },
+          "reports": {
+            "description": "The reports that name the threat.",
+            "items": {
+              "$ref": "#/components/schemas/ThreatReport"
             },
             "type": "array"
           },
@@ -12216,18 +12697,28 @@
             },
             "type": "array"
           },
-          "source": {
-            "$ref": "#/components/schemas/ThreatSource"
+          "sources": {
+            "description": "Every source named in the reply, `attack` first, and what it calls the threat.",
+            "items": {
+              "$ref": "#/components/schemas/ThreatSource"
+            },
+            "type": "array"
           },
           "techniques": {
-            "description": "What it uses itself, then what its campaigns use, then, when asked for, what only its\nsoftware can do; each in the order of the ATT&CK ids.",
+            "description": "ATT&CK's live techniques: what the threat uses itself, then what its campaigns use, then,\nwhen asked for, what only its software can do and what it is only named together with;\neach in the order of the ATT&CK ids.",
             "items": {
               "$ref": "#/components/schemas/ThreatTechnique"
             },
             "type": "array"
           },
           "threat": {
-            "$ref": "#/components/schemas/StixRow"
+            "$ref": "#/components/schemas/ThreatObject"
+          },
+          "withheld_sources": {
+            "description": "How many sources of the database this reader may not see, whatever was asked.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
@@ -12236,12 +12727,15 @@
           "as_of",
           "known_at",
           "basis",
+          "withheld_sources",
           "threat",
-          "source",
+          "sources",
+          "reports",
           "campaigns",
           "attributed_to",
           "software",
           "techniques",
+          "other_techniques",
           "rules",
           "procedures",
           "counts",
@@ -12303,16 +12797,27 @@
         ],
         "type": "object"
       },
-      "ThreatRef": {
-        "description": "A STIX object by its ids and title.",
+      "ThreatReport": {
+        "description": "A report that names a threat.",
         "properties": {
-          "attack_id": {
+          "author": {
             "type": [
               "string",
               "null"
             ]
           },
-          "concept_id": {
+          "id": {
+            "description": "The report's STIX id, or its key without one.",
+            "type": "string"
+          },
+          "published": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
             "type": "string"
           },
           "title": {
@@ -12323,17 +12828,19 @@
           }
         },
         "required": [
-          "concept_id",
-          "attack_id",
-          "title"
+          "source",
+          "id",
+          "title",
+          "author",
+          "published"
         ],
         "type": "object"
       },
       "ThreatRow": {
-        "description": "One group, threat actor, campaign, malware or tool, without its description.",
+        "description": "A threat that a search or a technique selects, without its description.",
         "properties": {
           "also_known_as": {
-            "description": "Its other names, at most 50, without its title.",
+            "description": "Its other names, at most 50, without its title: ATT&CK's alone when ATT&CK has it.",
             "items": {
               "type": "string"
             },
@@ -12343,12 +12850,21 @@
             "type": "string"
           },
           "concept_id": {
-            "type": "string"
+            "description": "Null when ATT&CK does not have it.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "deprecated": {
             "type": "boolean"
           },
           "description": {
+            "description": "ATT&CK's description; only in a reply about one threat.",
+            "type": "string"
+          },
+          "id": {
+            "description": "What a threat is asked for by: the concept id, or a STIX id or a record's key when\nATT&CK does not have it.",
             "type": "string"
           },
           "kind": {
@@ -12358,13 +12874,20 @@
             "description": "Not revoked, not deprecated and not retired.",
             "type": "boolean"
           },
+          "matched_in": {
+            "description": "The source that uses that name, when ATT&CK does not.",
+            "type": "string"
+          },
           "matched_name": {
             "description": "The first other name that matched `q`, when neither the title nor an id did.",
             "type": "string"
           },
-          "parent": {
-            "description": "A sub-technique's parent technique, by concept id.",
-            "type": "string"
+          "named_together": {
+            "description": "The sources that name it together with the technique and do not say that it uses it.",
+            "items": {
+              "$ref": "#/components/schemas/Named"
+            },
+            "type": "array"
           },
           "platforms": {
             "description": "Its platforms, sorted.",
@@ -12387,25 +12910,26 @@
           "revoked": {
             "type": "boolean"
           },
-          "stix_id": {
-            "type": "string"
-          },
-          "tactics": {
-            "description": "The ATT&CK ids of a technique's tactics, sorted.",
+          "sources": {
+            "description": "Every source that holds or names it, `attack` first.",
             "items": {
               "type": "string"
             },
             "type": "array"
           },
+          "stix_id": {
+            "type": "string"
+          },
           "title": {
             "type": "string"
           },
           "used": {
-            "$ref": "#/components/schemas/UsedBy",
-            "description": "How it uses the technique asked for; absent when none was."
+            "$ref": "#/components/schemas/RowUse",
+            "description": "How it uses the technique asked for; absent when none was, or when it is only named\ntogether with it."
           }
         },
         "required": [
+          "id",
           "concept_id",
           "kind",
           "also_known_as",
@@ -12413,7 +12937,8 @@
           "revoked",
           "deprecated",
           "platforms",
-          "tactics"
+          "sources",
+          "named_together"
         ],
         "type": "object"
       },
@@ -12427,6 +12952,14 @@
             ]
           },
           "concept_id": {
+            "description": "Null when ATT&CK does not have it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "What a threat is asked for by.",
             "type": "string"
           },
           "title": {
@@ -12440,6 +12973,7 @@
           }
         },
         "required": [
+          "id",
           "concept_id",
           "attack_id",
           "title",
@@ -12448,30 +12982,55 @@
         "type": "object"
       },
       "ThreatSource": {
-        "description": "Where a threat's entry comes from.",
+        "description": "A source that a threat's reply names.",
         "properties": {
-          "bundles": {
-            "description": "The bundles that contain it, sorted.",
+          "collections": {
+            "description": "For `attack`, every live STIX collection of the database; empty for another source.",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/LoadedCollection"
             },
             "type": "array"
           },
-          "collection": {
+          "id": {
+            "description": "`attack` for whatever `sync-stix` loaded, or the id of an intelligence source.",
+            "type": "string"
+          },
+          "imported_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "marking": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/StixCollection"
+                "$ref": "#/components/schemas/Marking"
               },
               {
                 "type": "null"
               }
             ],
-            "description": "The one live STIX collection in those bundles; null with none or several."
+            "description": "With whom its content may be shared; null when its file does not say, and for `attack`."
+          },
+          "says": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Says"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What it calls the threat; null when it has no record of it, and for `attack`, whose\nwords are in `threat`."
           }
         },
         "required": [
-          "bundles",
-          "collection"
+          "id",
+          "marking",
+          "imported_at",
+          "collections",
+          "says"
         ],
         "type": "object"
       },
@@ -12499,6 +13058,13 @@
               "string",
               "null"
             ]
+          },
+          "named_together": {
+            "description": "The sources that name it together with the threat and do not say that the threat uses\nit.",
+            "items": {
+              "$ref": "#/components/schemas/Named"
+            },
+            "type": "array"
           },
           "parent": {
             "description": "The live parent technique's concept id.",
@@ -12535,6 +13101,7 @@
           "name",
           "parent",
           "used",
+          "named_together",
           "status",
           "telemetry",
           "claims",
@@ -12543,23 +13110,30 @@
         "type": "object"
       },
       "ThreatUse": {
-        "description": "How a threat is linked to a technique. Each list holds ATT&CK ids, or concept ids without\none, sorted.",
+        "description": "How a threat is linked to a technique. Each list is by id.",
         "properties": {
           "campaigns": {
-            "description": "The campaigns attributed to the threat that use it.",
+            "description": "The campaigns attributed to the threat that use it. Who attributes one is in the\nreply's `campaigns`.",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/Via"
             },
             "type": "array"
           },
           "direct": {
-            "description": "A source says that the threat uses it itself.",
-            "type": "boolean"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Link"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Who says that the threat uses it itself; null when nobody does."
           },
           "software": {
             "description": "The software of the threat or those campaigns that can do it. That does not say that\nthe threat did.",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/Via"
             },
             "type": "array"
           }
@@ -12577,8 +13151,24 @@
           "database": {
             "type": "string"
           },
+          "named_together_only": {
+            "description": "How many more threats a source only names together with the technique asked for; null\nwhen none was.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "sources": {
+            "description": "Every source named in the reply, `attack` first.",
+            "items": {
+              "$ref": "#/components/schemas/ReplySource"
+            },
+            "type": "array"
+          },
           "threats": {
-            "description": "Exact ids and names first, then by kind and ATT&CK id.",
+            "description": "Exact ids and names first, then those ATT&CK has, then by kind and ATT&CK id. Those\nonly named together with the technique come last.",
             "items": {
               "$ref": "#/components/schemas/ThreatRow"
             },
@@ -12589,12 +13179,70 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "withheld_sources": {
+            "description": "How many sources of the database this reader may not see, whatever was asked.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
           "database",
           "total",
+          "withheld_sources",
+          "sources",
+          "named_together_only",
           "threats"
+        ],
+        "type": "object"
+      },
+      "ThroughCampaign": {
+        "description": "A link of a threat to a technique through a campaign, which two sources can state in parts.",
+        "properties": {
+          "attack_id": {
+            "description": "Null when nobody gives it one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "attributed": {
+            "$ref": "#/components/schemas/Link",
+            "description": "Who says that the campaign is the threat's."
+          },
+          "id": {
+            "description": "The campaign's `id`.",
+            "type": "string"
+          },
+          "more": {
+            "description": "How many statements were left out.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "said": {
+            "description": "ATT&CK first, then by source; at most 10.",
+            "items": {
+              "$ref": "#/components/schemas/Said"
+            },
+            "type": "array"
+          },
+          "title": {
+            "description": "ATT&CK's title of it, or else a source's; null when nobody gives it one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "attack_id",
+          "title",
+          "said",
+          "more",
+          "attributed"
         ],
         "type": "object"
       },
@@ -13034,18 +13682,25 @@
         ]
       },
       "UsedBy": {
-        "description": "Who uses something: the threat itself, campaigns attributed to it, or both.",
+        "description": "Who uses a piece of software: the threat itself, campaigns attributed to it, or both.",
         "properties": {
           "campaigns": {
-            "description": "The live campaigns attributed to the threat that use it: their ATT&CK ids, or\nconcept ids without one, sorted.",
+            "description": "The live campaigns attributed to the threat that use it, by id.",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/Via"
             },
             "type": "array"
           },
           "direct": {
-            "description": "The threat uses it itself.",
-            "type": "boolean"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Link"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Who says that the threat uses it itself; null when nobody does."
           }
         },
         "required": [
@@ -13103,6 +13758,34 @@
         "required": [
           "verified_by",
           "verified_at"
+        ],
+        "type": "object"
+      },
+      "Via": {
+        "description": "A link through a campaign or software.",
+        "properties": {
+          "id": {
+            "description": "Its `id`, as in the reply's other lists.",
+            "type": "string"
+          },
+          "more": {
+            "description": "How many statements were left out.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "said": {
+            "description": "ATT&CK first, then by source; at most 10.",
+            "items": {
+              "$ref": "#/components/schemas/Said"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "said",
+          "more"
         ],
         "type": "object"
       },
@@ -18500,12 +19183,21 @@
             }
           },
           {
-            "description": "Its concept id, STIX id or ATT&CK id.",
+            "description": "The `id` of a row of `cyberThreats`, or its STIX id, its ATT&CK id or a source's record key.",
             "in": "query",
             "name": "id",
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "Lists the techniques that a source only names together with it, last; `false` when absent. They are counted either way.",
+            "in": "query",
+            "name": "include_named_together",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           },
           {
@@ -18646,6 +19338,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "With `technique`, adds those that a source only names together with it, last; `false` when absent. `named_together_only` counts them.",
+            "in": "query",
+            "name": "include_named_together",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           },
           {

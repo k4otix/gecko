@@ -46,14 +46,14 @@ pub async fn stix_catalog(
     Ok(CatalogPage { total, rows, last })
 }
 
-/// Every object `filter` selects, in order, before [`enrich`].
-pub(super) async fn matching(
+/// Every object of `kinds` with all its other names, before [`enrich`].
+pub(super) async fn scan(
     graph: &dyn GraphReader,
-    filter: &CatalogFilter,
-) -> Result<Vec<(CatalogKey, StixRow)>, DetectError> {
+    kinds: &BTreeSet<StixKind>,
+) -> Result<Vec<(StixRow, Vec<String>)>, DetectError> {
     let mut scanned = Vec::new();
     let mut badly_named = Vec::new();
-    for kind in filter.kinds.iter().copied() {
+    for kind in kinds.iter().copied() {
         let rows = read(graph, &scan_query(kind, false), &[], &[]).await?;
         for row in &rows {
             let (row, names) = scan_row(kind, row)?;
@@ -70,6 +70,15 @@ pub(super) async fn matching(
             "skipped other names that are not text"
         );
     }
+    Ok(scanned)
+}
+
+/// Every object `filter` selects, in order, before [`enrich`].
+async fn matching(
+    graph: &dyn GraphReader,
+    filter: &CatalogFilter,
+) -> Result<Vec<(CatalogKey, StixRow)>, DetectError> {
+    let scanned = scan(graph, &filter.kinds).await?;
 
     let technique_tactics = match &filter.tactic {
         Some(_) if filter.kinds.contains(&StixKind::AttackPattern) => {
@@ -285,20 +294,28 @@ async fn technique_tactics(
 /// Whether the lowercase `q` is in the row's title or ATT&CK id, or in its retired
 /// ATT&CK id when retired rows are included. The STIX id matches only when it equals
 /// `q`, or by substring when `q` contains `--`, so a UUID's hex digits do not match.
-fn matches_q(row: &StixRow, q: &str, include_retired: bool) -> bool {
+pub(super) fn matches_q(row: &StixRow, q: &str, include_retired: bool) -> bool {
     let has = |v: &Option<String>| v.as_ref().is_some_and(|v| v.to_lowercase().contains(q));
-    let stix_id = row.stix_id.as_ref().is_some_and(|v| {
-        let v = v.to_lowercase();
-        v == q || (q.contains("--") && v.contains(q))
-    });
+    let stix_id = row.stix_id.as_ref();
     has(&row.title)
         || has(&row.attack_id)
-        || stix_id
+        || stix_id.is_some_and(|id| matches_stix_id(id, q))
         || (include_retired && has(&row.retired_attack_id))
 }
 
+/// Whether the STIX id `id` equals the lowercase `q`, or contains it when `q` has a `--`.
+pub(super) fn matches_stix_id(id: &str, q: &str) -> bool {
+    let id = id.to_lowercase();
+    id == q || (q.contains("--") && id.contains(q))
+}
+
 /// The place in the order of `row`, whose other names are `names`.
-fn key_of(row: &StixRow, names: &[String], q: Option<&str>, include_retired: bool) -> CatalogKey {
+pub(super) fn key_of(
+    row: &StixRow,
+    names: &[String],
+    q: Option<&str>,
+    include_retired: bool,
+) -> CatalogKey {
     let same = |v: &Option<String>| {
         v.as_ref()
             .is_some_and(|v| Some(v.to_lowercase().as_str()) == q)

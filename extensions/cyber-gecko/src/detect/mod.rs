@@ -102,6 +102,8 @@ mod detections;
 mod error;
 mod finding;
 mod findings_read;
+mod hops;
+mod links;
 mod matrix;
 mod navigator;
 mod neighborhood;
@@ -144,6 +146,7 @@ pub use request::{
     StixKind, TelemetryMapRequest, ThreatRequest, ThreatsRequest,
 };
 pub use sensors_read::sensors;
+pub(crate) use telemetry::strings;
 use telemetry::{
     AnalyticCheck, PairTelemetry, PlatformStatus, RequirementCheck, RequirementStatus,
 };
@@ -164,6 +167,8 @@ use gecko_extension_api::{
     GraphValue, MemId, RunContext,
 };
 use serde_json::Value;
+
+use crate::intel::read::Access;
 
 const CYBER_EXT: &str = "cyber-gecko";
 /// The detect functions a playbook may call through the bridge.
@@ -187,7 +192,9 @@ pub const DETECT_FNS: [&str; 14] = [
 
 /// Wraps `base` so cyber-gecko's detect host imports reach the read-only `graph`,
 /// each detect read through one snapshot of it, and the belief-edge writer `edges`.
-/// Every other extension call falls through to `base`.
+/// Every other extension call falls through to `base`. A run with a person's authority reads
+/// every intelligence source, and an agent's the restricted ones only with
+/// `agents_read_restricted`, the owner's setting.
 ///
 /// This is the sync→async seam: the sandbox host-call bridge is synchronous but
 /// the graph and writer are async, so each detect call is driven to completion on
@@ -198,8 +205,10 @@ pub fn cyber_extension_callback(
     graph: Arc<dyn GraphSnapshots>,
     edges: Arc<dyn LedgerEdgeWriter>,
     ctx: RunContext,
+    agents_read_restricted: bool,
     base: ExtensionCallback,
 ) -> ExtensionCallback {
+    let access = Access::of(ctx.class, agents_read_restricted);
     let handle = tokio::runtime::Handle::current();
     Arc::new(move |ext_name: &str, func_name: &str, args: Value| {
         if ext_name == CYBER_EXT && DETECT_FNS.contains(&func_name) {
@@ -208,7 +217,14 @@ pub fn cyber_extension_callback(
             let ctx = ctx.clone();
             let func = func_name.to_string();
             return tokio::task::block_in_place(|| {
-                handle.block_on(dispatch(graph.as_ref(), edges.as_ref(), &ctx, &func, args))
+                handle.block_on(dispatch(
+                    graph.as_ref(),
+                    edges.as_ref(),
+                    &ctx,
+                    access,
+                    &func,
+                    args,
+                ))
             });
         }
         base(ext_name, func_name, args)
@@ -316,8 +332,21 @@ pub fn detect_arg_names(func: &str) -> Option<&'static [&'static str]> {
         "precision" => &["logic_id", "window"],
         "procedures" => &["technique", "as_of", "known_at"],
         "findings" => &["procedure", "technique", "hunt", "as_of", "known_at"],
-        "threats" => &["q", "technique", "kinds", "include_retired", "limit"],
-        "threat" => &["id", "include_software_techniques", "as_of", "known_at"],
+        "threats" => &[
+            "q",
+            "technique",
+            "kinds",
+            "include_retired",
+            "include_named_together",
+            "limit",
+        ],
+        "threat" => &[
+            "id",
+            "include_software_techniques",
+            "include_named_together",
+            "as_of",
+            "known_at",
+        ],
         "coverage_gaps" | "blinded" | "recommend_sources" => &[],
         _ => return None,
     })
@@ -357,6 +386,7 @@ fn decode_detect_call(func: &str, args: &Value) -> Result<DetectCall, String> {
             req: ThreatRequest::new(
                 req_id(args, "id")?,
                 opt_flag(args, "include_software_techniques")?,
+                opt_flag(args, "include_named_together")?,
             )
             .map_err(|e| e.to_string())?,
             as_of: opt_time(args, "as_of")?,
@@ -408,6 +438,7 @@ async fn dispatch(
     graph: &dyn GraphSnapshots,
     edges: &dyn LedgerEdgeWriter,
     ctx: &RunContext,
+    access: Access,
     func: &str,
     args: Value,
 ) -> Result<Value, String> {
@@ -461,7 +492,7 @@ async fn dispatch(
         }
         DetectCall::Threats(req) => {
             let snap = snapshot(graph).await?;
-            to_json(threats(snap.as_ref(), &req).await)
+            to_json(threats(snap.as_ref(), access, &req).await)
         }
         DetectCall::Threat {
             req,
@@ -470,7 +501,7 @@ async fn dispatch(
         } => {
             let point = BitemporalPoint::resolve(as_of, known_at, now);
             let snap = snapshot(graph).await?;
-            to_json(threat(snap.as_ref(), actor, &point, &req).await)
+            to_json(threat(snap.as_ref(), access, actor, &point, &req).await)
         }
     }
 }
@@ -2025,6 +2056,7 @@ fn threats_request(args: &Value) -> Result<ThreatsRequest, String> {
         opt_id(args, "technique")?,
         kinds.as_deref(),
         opt_flag(args, "include_retired")?,
+        opt_flag(args, "include_named_together")?,
         opt_count(args, "limit")?,
     )
     .map_err(|e| e.to_string())
@@ -2221,15 +2253,31 @@ fn replacement_of(edges: &BTreeMap<String, String>, start: &str) -> Option<Strin
     Some(current.to_string())
 }
 
-/// The attack-id of the live replacement of each concept in `starts` that has one,
-/// keyed by the start's concept id. A replacement is the end of the start's
-/// `revoked-by` chain when that end is a live `kind` (a fixed schema label) and
-/// carries an attack-id.
+/// The live object that replaces a retired one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replacement {
+    pub concept_id: String,
+    pub attack_id: String,
+}
+
+/// The attack-id of each of [`replacements`], keyed by the start's concept id.
 pub(crate) async fn live_replacements(
     graph: &dyn GraphReader,
     starts: &BTreeSet<String>,
     kind: &str,
 ) -> Result<BTreeMap<String, String>, DetectError> {
+    let found = replacements(graph, starts, kind).await?;
+    Ok(found.into_iter().map(|(s, r)| (s, r.attack_id)).collect())
+}
+
+/// The live replacement of each concept in `starts` that has one, keyed by the start's
+/// concept id. A replacement is the end of the start's `revoked-by` chain when that end is a
+/// live `kind` (a fixed schema label) and carries an attack-id.
+pub(crate) async fn replacements(
+    graph: &dyn GraphReader,
+    starts: &BTreeSet<String>,
+    kind: &str,
+) -> Result<BTreeMap<String, Replacement>, DetectError> {
     let mut edges = BTreeMap::new();
     for row in read(
         graph,
@@ -2269,9 +2317,15 @@ pub(crate) async fn live_replacements(
     Ok(ends
         .into_iter()
         .filter_map(|(start, end)| {
-            live_ends
-                .get(&end)
-                .map(|attack_id| (start.clone(), attack_id.clone()))
+            let attack_id = live_ends.get(&end)?.clone();
+            let concept_id = end;
+            Some((
+                start.clone(),
+                Replacement {
+                    concept_id,
+                    attack_id,
+                },
+            ))
         })
         .collect())
 }
@@ -3214,10 +3268,17 @@ mod tests {
             ("precision", json!({ "logic_id": "d", "window": 60 })),
         ] {
             let store = CountingStore::default();
-            dispatch(&store, &NoEdges, &ctx, func, args.clone())
-                .await
-                .expect_err("fails at the read");
-            dispatch(&store, &NoEdges, &ctx, func, args)
+            dispatch(
+                &store,
+                &NoEdges,
+                &ctx,
+                Access::Unrestricted,
+                func,
+                args.clone(),
+            )
+            .await
+            .expect_err("fails at the read");
+            dispatch(&store, &NoEdges, &ctx, Access::Unrestricted, func, args)
                 .await
                 .expect_err("fails at the read");
             assert_eq!(store.counts(), (2, 0), "{func}: (snapshots, direct reads)");
@@ -3244,7 +3305,7 @@ mod tests {
             ),
         ] {
             let store = CountingStore::default();
-            dispatch(&store, &NoEdges, &ctx, func, args)
+            dispatch(&store, &NoEdges, &ctx, Access::Unrestricted, func, args)
                 .await
                 .expect_err("fails at the read");
             let (snapshots, direct) = store.counts();
@@ -3252,9 +3313,16 @@ mod tests {
             assert!(direct >= 1, "{func} reads the store");
         }
         let store = CountingStore::default();
-        dispatch(&store, &NoEdges, &ctx, "blinded", json!({ "x": 1 }))
-            .await
-            .expect_err("refused");
+        dispatch(
+            &store,
+            &NoEdges,
+            &ctx,
+            Access::Unrestricted,
+            "blinded",
+            json!({ "x": 1 }),
+        )
+        .await
+        .expect_err("refused");
         assert_eq!(store.counts(), (0, 0), "a refused call opens nothing");
     }
 
@@ -3571,7 +3639,7 @@ mod tests {
             ),
         ] {
             let store = CountingStore::default();
-            let err = dispatch(&store, &NoEdges, &agent, func, args)
+            let err = dispatch(&store, &NoEdges, &agent, Access::Unrestricted, func, args)
                 .await
                 .expect_err("refused");
             assert!(err.contains("names no method"), "{func}: {err}");

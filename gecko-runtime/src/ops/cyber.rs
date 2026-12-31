@@ -14,6 +14,7 @@ use cyber_gecko::detect::{
     SourceRecommendation, StixRow, TelemetryMap, TelemetryMapRequest, Threat, ThreatRequest,
     Threats, ThreatsRequest, Truncation,
 };
+use cyber_gecko::intel::read::Access;
 use gecko_extension_api::ledger::{Audience, Method};
 use gecko_extension_api::{ActorId, BitemporalPoint, ProvenanceSource};
 use serde::{Deserialize, Serialize};
@@ -23,7 +24,7 @@ use crate::ops::cursor::{CursorDomain, CursorScope, invalid_cursor};
 use crate::ops::knowledge::{ConceptDoc, ConceptRow};
 use crate::ops::memory::mem_ids;
 use crate::ops::non_blank;
-use crate::ops::session::MemSession;
+use crate::ops::session::{MemSession, Surface};
 use crate::ops::sync::require_cyber;
 use crate::{Database, RuntimeInner};
 
@@ -519,6 +520,9 @@ pub struct ThreatsOpts {
     pub kinds: Option<Vec<String>>,
     /// Includes revoked, deprecated and retired threats.
     pub include_retired: bool,
+    /// With `technique`, lists the threats that a source only names together with it too. They
+    /// are counted either way.
+    pub include_named_together: bool,
     /// The most rows to list, 1 to 1,000; 50 when absent.
     pub limit: Option<usize>,
 }
@@ -535,10 +539,14 @@ pub struct ThreatsOutcome {
 /// The arguments of [`Database::cyber_threat`].
 #[derive(Debug, Clone, Default)]
 pub struct ThreatOpts {
-    /// Its concept id, STIX id or ATT&CK id.
+    /// What `cyber_threats` gives as `id`, or its STIX id, its ATT&CK id or a source's record
+    /// key.
     pub id: String,
     /// Lists the techniques known only through its software too. They are counted either way.
     pub include_software_techniques: bool,
+    /// Lists the techniques that a source only names together with it too. They are counted
+    /// either way.
+    pub include_named_together: bool,
     /// Reads the claims and findings holding at this world time.
     pub as_of: Option<DateTime<Utc>>,
     /// Reads them as recorded at this time; alone, also the world time.
@@ -952,9 +960,20 @@ impl Database {
         })
     }
 
+    /// Which intelligence sources a call from `surface` may read.
+    fn intel_access(&self, surface: Surface) -> Access {
+        let setting = self.inner.cfg.intel.agents_read_restricted;
+        Access::of(surface.class(), setting)
+    }
+
     /// The groups, threat actors, campaigns and software that a name or an id finds, that use
     /// one technique, or both. It reads what ATT&CK or another source says, and no belief.
-    pub async fn cyber_threats(&self, opts: ThreatsOpts) -> Result<ThreatsOutcome, RuntimeError> {
+    /// `surface` decides whether a restricted source is among them.
+    pub async fn cyber_threats(
+        &self,
+        surface: Surface,
+        opts: ThreatsOpts,
+    ) -> Result<ThreatsOutcome, RuntimeError> {
         let doing = "reading threats";
         require_cyber(&self.inner.extensions()?)?;
         let req = ThreatsRequest::new(
@@ -962,11 +981,12 @@ impl Database {
             opts.technique,
             opts.kinds.as_deref(),
             opts.include_retired,
+            opts.include_named_together,
             opts.limit,
         )
         .map_err(|e| self.detect_error(e, doing))?;
         let reader = self.snapshot(doing).await?;
-        let threats = detect::threats(&reader, &req)
+        let threats = detect::threats(&reader, self.intel_access(surface), &req)
             .await
             .map_err(|e| self.detect_read_error(e, doing))?;
         Ok(ThreatsOutcome {
@@ -977,16 +997,25 @@ impl Database {
 
     /// One group, threat actor, campaign or piece of software: its techniques, each with the
     /// claims this database's actor sees at the point, what the sensors can show, and the
-    /// procedures and findings held for it. The links are what ATT&CK or another source says.
-    pub async fn cyber_threat(&self, opts: ThreatOpts) -> Result<ThreatOutcome, RuntimeError> {
+    /// procedures and findings held for it. The links are what ATT&CK or another source says,
+    /// and `surface` decides whether a restricted source is among them.
+    pub async fn cyber_threat(
+        &self,
+        surface: Surface,
+        opts: ThreatOpts,
+    ) -> Result<ThreatOutcome, RuntimeError> {
         let doing = "reading a threat";
         require_cyber(&self.inner.extensions()?)?;
-        let req = ThreatRequest::new(opts.id, opts.include_software_techniques)
-            .map_err(|e| self.detect_error(e, doing))?;
+        let req = ThreatRequest::new(
+            opts.id,
+            opts.include_software_techniques,
+            opts.include_named_together,
+        )
+        .map_err(|e| self.detect_error(e, doing))?;
         let point = BitemporalPoint::resolve(opts.as_of, opts.known_at, Utc::now());
         let actor = ActorId::new(self.actor.as_str());
         let reader = self.snapshot(doing).await?;
-        let threat = detect::threat(&reader, &actor, &point, &req)
+        let threat = detect::threat(&reader, self.intel_access(surface), &actor, &point, &req)
             .await
             .map_err(|e| self.detect_read_error(e, doing))?;
         Ok(ThreatOutcome {
