@@ -19160,12 +19160,21 @@
             }
           },
           {
-            "description": "Its concept id, STIX id or ATT&CK id.",
+            "description": "The `id` of a row of `cyberThreats`, or its STIX id, its ATT&CK id or a source's record key.",
             "in": "query",
             "name": "id",
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "Lists the techniques that a source only names together with it, last; `false` when absent. They are counted either way.",
+            "in": "query",
+            "name": "include_named_together",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           },
           {

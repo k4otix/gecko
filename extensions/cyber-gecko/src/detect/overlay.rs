@@ -20,7 +20,7 @@ pub(super) const USER_TYPES: [&str; 5] = [
     "tool",
 ];
 /// The user types that reach techniques through the software they use.
-pub(super) const SOFTWARE_USERS: [&str; 3] = ["intrusion-set", "campaign", "threat-actor"];
+const SOFTWARE_USERS: [&str; 3] = ["intrusion-set", "campaign", "threat-actor"];
 
 /// The adversary an overlay names.
 #[derive(Debug, Clone, PartialEq, Eq)]

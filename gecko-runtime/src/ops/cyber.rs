@@ -539,10 +539,14 @@ pub struct ThreatsOutcome {
 /// The arguments of [`Database::cyber_threat`].
 #[derive(Debug, Clone, Default)]
 pub struct ThreatOpts {
-    /// Its concept id, STIX id or ATT&CK id.
+    /// What `cyber_threats` gives as `id`, or its STIX id, its ATT&CK id or a source's record
+    /// key.
     pub id: String,
     /// Lists the techniques known only through its software too. They are counted either way.
     pub include_software_techniques: bool,
+    /// Lists the techniques that a source only names together with it too. They are counted
+    /// either way.
+    pub include_named_together: bool,
     /// Reads the claims and findings holding at this world time.
     pub as_of: Option<DateTime<Utc>>,
     /// Reads them as recorded at this time; alone, also the world time.
@@ -1001,8 +1005,12 @@ impl Database {
     ) -> Result<ThreatOutcome, RuntimeError> {
         let doing = "reading a threat";
         require_cyber(&self.inner.extensions()?)?;
-        let req = ThreatRequest::new(opts.id, opts.include_software_techniques)
-            .map_err(|e| self.detect_error(e, doing))?;
+        let req = ThreatRequest::new(
+            opts.id,
+            opts.include_software_techniques,
+            opts.include_named_together,
+        )
+        .map_err(|e| self.detect_error(e, doing))?;
         let point = BitemporalPoint::resolve(opts.as_of, opts.known_at, Utc::now());
         let actor = ActorId::new(self.actor.as_str());
         let reader = self.snapshot(doing).await?;

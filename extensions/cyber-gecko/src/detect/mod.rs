@@ -102,6 +102,7 @@ mod detections;
 mod error;
 mod finding;
 mod findings_read;
+mod hops;
 mod links;
 mod matrix;
 mod navigator;
@@ -339,7 +340,13 @@ pub fn detect_arg_names(func: &str) -> Option<&'static [&'static str]> {
             "include_named_together",
             "limit",
         ],
-        "threat" => &["id", "include_software_techniques", "as_of", "known_at"],
+        "threat" => &[
+            "id",
+            "include_software_techniques",
+            "include_named_together",
+            "as_of",
+            "known_at",
+        ],
         "coverage_gaps" | "blinded" | "recommend_sources" => &[],
         _ => return None,
     })
@@ -379,6 +386,7 @@ fn decode_detect_call(func: &str, args: &Value) -> Result<DetectCall, String> {
             req: ThreatRequest::new(
                 req_id(args, "id")?,
                 opt_flag(args, "include_software_techniques")?,
+                opt_flag(args, "include_named_together")?,
             )
             .map_err(|e| e.to_string())?,
             as_of: opt_time(args, "as_of")?,

@@ -212,12 +212,16 @@ pub(crate) struct CyberThreatsInput {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CyberThreatInput {
-    /// Its concept id, from `cyber_threats`, or its STIX or ATT&CK id (e.g. `G0016`).
+    /// Its `id` from `cyber_threats`, or its STIX or ATT&CK id (e.g. `G0016`).
     pub(crate) id: String,
     /// Lists the techniques known only through its software too; `false` when absent. They
     /// are counted either way.
     #[serde(default)]
     pub(crate) include_software_techniques: Option<bool>,
+    /// Lists the techniques that a source only names together with it, last. That is not a
+    /// use. `false` when absent; they are counted either way.
+    #[serde(default)]
+    pub(crate) include_named_together: Option<bool>,
     /// RFC 3339: reads the claims and findings holding at this world time; ATT&CK, the
     /// sensors and the procedures are always as currently synced.
     #[serde(default)]
@@ -568,6 +572,7 @@ impl GeckoMcp {
         let opts = ThreatOpts {
             id: input.id,
             include_software_techniques: input.include_software_techniques.unwrap_or(false),
+            include_named_together: input.include_named_together.unwrap_or(false),
             as_of,
             known_at,
         };

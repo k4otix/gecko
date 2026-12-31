@@ -18,21 +18,6 @@ use crate::intel::read::{Intel, RecordRow, StatementDetails, StatementRow, Thing
 /// `intel/`.
 pub(super) const ATTACK: &str = "attack";
 
-/// A link that ATT&CK alone has.
-pub(super) fn by_attack() -> Link {
-    Link {
-        said: vec![Said {
-            source: ATTACK.into(),
-            quote: None,
-            confidence: None,
-            from: None,
-            until: None,
-            given_as: None,
-        }],
-        more: 0,
-    }
-}
-
 /// The most statements that a link shows.
 const MAX_SAID: usize = 10;
 

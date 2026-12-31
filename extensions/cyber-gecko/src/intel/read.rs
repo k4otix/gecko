@@ -68,6 +68,11 @@ impl RecordRow {
         self.stix_id.as_deref().unwrap_or(&self.key)
     }
 
+    /// Whether it is about others, as a report or a grouping of them.
+    pub fn is_report(&self) -> bool {
+        matches!(self.kind.as_str(), "report" | "grouping")
+    }
+
     /// The ATT&CK id it has, when ATT&CK has replaced the object with that id.
     pub fn replaced_id(&self) -> Option<&str> {
         let matched = self.matched.as_ref()?;
@@ -365,10 +370,7 @@ impl Intel {
     /// record of each source: a report or grouping before any other, then the first by id.
     pub fn named_with(&self, id: &str) -> BTreeMap<&str, Vec<&RecordRow>> {
         let mut together: BTreeMap<&str, BTreeMap<&str, &RecordRow>> = BTreeMap::new();
-        let rank = |r: &RecordRow| {
-            let report = matches!(r.kind.as_str(), "report" | "grouping");
-            (!report, r.id().to_string())
-        };
+        let rank = |r: &RecordRow| (!r.is_report(), r.id().to_string());
         for record in self.naming(id) {
             for key in &self.named[&record.key] {
                 let Some((thing, _)) = self.thing_of.get(key).filter(|(t, _)| t != id) else {

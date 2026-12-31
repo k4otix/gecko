@@ -909,12 +909,17 @@ impl ThreatsRequest {
 pub struct ThreatRequest {
     pub(super) id: String,
     pub(super) include_software_techniques: bool,
+    pub(super) include_named_together: bool,
 }
 
 impl ThreatRequest {
-    /// The threat with the concept id, STIX id or ATT&CK id `id`. Refuses one that is blank,
+    /// The threat with the concept id, STIX id, ATT&CK id or record key `id`. Refuses one that is blank,
     /// padded or over [`MAX_SEED_ID_LEN`] bytes.
-    pub fn new(id: String, include_software_techniques: bool) -> Result<Self, DetectError> {
+    pub fn new(
+        id: String,
+        include_software_techniques: bool,
+        include_named_together: bool,
+    ) -> Result<Self, DetectError> {
         unpadded("id", &id)?;
         if id.len() > MAX_SEED_ID_LEN {
             return Err(DetectError::invalid(
@@ -925,6 +930,7 @@ impl ThreatRequest {
         Ok(ThreatRequest {
             id,
             include_software_techniques,
+            include_named_together,
         })
     }
 }

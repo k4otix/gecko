@@ -11,10 +11,13 @@ use common::attack::{Attack, concept, flagged, stix};
 use common::cyber::seeded;
 use common::sources::{id, loaded, removed, repeated, report, theirs, verdict_on};
 use common::{agent, store};
-use cyber_gecko::detect::{self, ThreatsRequest};
+use cyber_gecko::detect::{self, ThreatRequest, ThreatsRequest};
 use cyber_gecko::intel::read::{Access, Intel, Thing};
-use gecko_extension_api::{EpistemicError, GraphReader, GraphValue};
-use gecko_runtime::{Database, Link, Marking, Surface, Threats, ThreatsOpts};
+use gecko_extension_api::{ActorId, BitemporalPoint, EpistemicError, GraphReader, GraphValue};
+use gecko_runtime::{
+    CellStatus, Database, ErrorCode, ErrorEnvelope, Link, Marking, Surface, Threat, ThreatOpts,
+    ThreatTechnique, Threats, ThreatsOpts,
+};
 use serde_json::{Value, json};
 
 async fn intel(db: &Database, access: Access) -> Intel {
@@ -466,6 +469,12 @@ async fn a_database_older_than_sources_answers() {
         answer.sources.clone_from(&current.sources);
         assert_eq!(answer, current);
     }
+    let mut answer = threat(&old, all_of("G0016")).await;
+    let current = threat(&new, all_of("G0016")).await;
+    answer.sources.clone_from(&current.sources);
+    assert_eq!(answer, current);
+    let unknown = refusal(&old, "G9999").await;
+    assert_eq!(unknown.code, ErrorCode::NotFound, "{unknown:?}");
 }
 
 /// Counts the queries it sends on; one over many rows is one.
@@ -512,7 +521,13 @@ async fn the_queries_do_not_grow() {
             let mut uses = states(n, &json!(id("intrusion-set", n)), "uses", &powershell);
             uses["description"] = json!("they ran PowerShell");
             objects.push(uses);
+            let tool = json!(id("malware", n));
+            objects.push(object("malware", n, "A tool"));
+            objects.push(states(100 + n, &attack.id("G0016"), "uses", &tool));
+            objects.push(states(200 + n, &tool, "uses", &attack.id("T1021")));
         }
+        let group = attack.id("G0016");
+        objects.push(report(source, &[group.as_str().expect("an id")]));
         loaded(&db, &format!("s{source}"), &objects).await;
         let store = store(db.name()).await;
         let graph = Counting {
@@ -527,7 +542,348 @@ async fn the_queries_do_not_grow() {
         let used = &found.threats[1].used;
         let direct = used.as_ref().and_then(|u| u.direct.as_ref());
         assert!(direct.expect("a use").said[0].quote.is_some());
-        counts.push(graph.queries.into_inner());
+        let one = graph.queries.swap(0, Ordering::Relaxed);
+
+        let req = ThreatRequest::new("G0016".into(), true, true).expect("a request");
+        let now = chrono::Utc::now();
+        let (ann, point) = (ActorId::new("ann"), BitemporalPoint::Present { now });
+        let found = detect::threat(&graph, Access::All, &ann, &point, &req).await;
+        let found = found.expect("a threat");
+        assert_eq!(found.software.len(), 1 + 4 * source);
+        assert_eq!(found.reports.len(), source);
+        counts.push((one, graph.queries.into_inner()));
     }
     assert_eq!(counts, [counts[0]; 4]);
+}
+
+fn of(id: &str) -> ThreatOpts {
+    ThreatOpts {
+        id: id.into(),
+        ..ThreatOpts::default()
+    }
+}
+
+/// With every technique listed.
+fn all_of(id: &str) -> ThreatOpts {
+    ThreatOpts {
+        include_software_techniques: true,
+        include_named_together: true,
+        ..of(id)
+    }
+}
+
+/// What a person reads.
+async fn threat(db: &Database, opts: ThreatOpts) -> Threat {
+    let outcome = db.cyber_threat(Surface::Http, opts).await;
+    outcome.expect("a threat").threat
+}
+
+async fn refusal(db: &Database, id: &str) -> ErrorEnvelope {
+    let refused = db.cyber_threat(Surface::Http, of(id)).await;
+    refused.expect_err(id).to_envelope()
+}
+
+fn technique<'a>(threat: &'a Threat, attack_id: &str) -> Option<&'a ThreatTechnique> {
+    let mut all = threat.techniques.iter();
+    all.find(|t| t.attack_id.as_deref() == Some(attack_id))
+}
+
+fn listed<'a>(threat: &'a Threat, attack_id: &str) -> &'a ThreatTechnique {
+    technique(threat, attack_id).unwrap_or_else(|| panic!("{attack_id}: {threat:?}"))
+}
+
+fn noted(threat: &Threat, part: &str) -> bool {
+    threat.notes.iter().any(|note| note.contains(part))
+}
+
+const TWO_SOURCES: &str = "no source says";
+const TOGETHER: &str = "named in the same report";
+
+fn object(kind: &str, n: usize, name: &str) -> Value {
+    json!({ "type": kind, "id": id(kind, n), "name": name })
+}
+
+/// catches: a source's word counted as ATT&CK's, or a technique counted twice when two sources
+/// link it at different distances.
+#[tokio::test(flavor = "multi_thread")]
+async fn sources_do_not_move_attacks_counts() {
+    let attack = Attack::new();
+    let (db, _cleanup) = seeded("gecko_threat_counts", &attack.bundle()).await;
+    let before = threat(&db, of("G0016")).await;
+    let gaps = db.coverage_gaps().await.expect("gaps");
+    assert!(technique(&before, "T1105").is_none());
+    let mut uses = states(1, &attack.id("G0016"), "uses", &attack.id("T1105"));
+    let mut again = uses.clone();
+    uses["description"] = json!("they fetched a tool");
+    again["id"] = json!(id("relationship", 2));
+    loaded(&db, "acme", &[uses, again]).await;
+
+    let after = threat(&db, of("G0016")).await;
+    assert_eq!(after.counts.attack, before.counts.attack);
+    assert_eq!(db.coverage_gaps().await.expect("gaps"), gaps);
+    let (was, is) = (
+        before.counts.all_sources.links,
+        after.counts.all_sources.links,
+    );
+    assert_eq!(is.direct.live, was.direct.live + 1);
+    assert_eq!(is.software.live, was.software.live - 1);
+    let direct = listed(&after, "T1105").used.direct.as_ref();
+    assert_eq!(
+        said(direct.expect("a direct use")),
+        [
+            ("intel/acme", Some("they fetched a tool")),
+            ("intel/acme", None)
+        ]
+    );
+}
+
+/// catches: one source credited with a chain that takes two; a hop lost because a source and
+/// not ATT&CK made it.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_hop_of_a_threat_names_its_own_source() {
+    let attack = Attack::new();
+    let (db, _cleanup) = seeded("gecko_threat_hops", &attack.bundle()).await;
+    let before = threat(&db, all_of("G0016")).await;
+    assert!(!noted(&before, TWO_SOURCES));
+    let (group, tool) = (attack.id("G0016"), json!(id("malware", 9)));
+    let acme = [
+        object("malware", 9, "Loader"),
+        states(1, &group, "uses", &tool),
+        states(2, &attack.id("C0030"), "attributed-to", &group),
+    ];
+    loaded(&db, "acme", &acme).await;
+    loaded(
+        &db,
+        "beta",
+        &[states(3, &tool, "uses", &attack.id("T1059"))],
+    )
+    .await;
+
+    let after = threat(&db, all_of("G0016")).await;
+    assert_eq!(after.counts.attack, before.counts.attack);
+    let loader = after
+        .software
+        .iter()
+        .find(|s| s.software.id == id("malware", 9));
+    let loader = loader.expect("the loader");
+    assert_eq!(loader.software.concept_id, None);
+    assert_eq!(loader.software.title.as_deref(), Some("Loader"));
+    let direct = loader.used_by.direct.as_ref().expect("its user");
+    assert_eq!(said(direct), [("intel/acme", None)]);
+    let [through] = &listed(&after, "T1059").used.software[..] else {
+        panic!("one way: {after:?}");
+    };
+    assert_eq!(through.id, id("malware", 9));
+    assert_eq!(said(&through.link), [("intel/beta", None)]);
+
+    let c0030 = concept("campaign", 5);
+    let campaign = after.campaigns.iter().find(|c| c.threat.id == c0030);
+    let campaign = campaign.expect("C0030");
+    assert_eq!(campaign.threat.title.as_deref(), Some("Another Campaign"));
+    assert_eq!(said(&campaign.link), [("intel/acme", None)]);
+    let used = &listed(&after, "T1021").used;
+    assert_eq!((used.direct.is_none(), used.campaigns.len()), (true, 1));
+    assert_eq!(said(&used.campaigns[0].link), [("attack", None)]);
+    assert!(noted(&after, TWO_SOURCES), "{:?}", after.notes);
+
+    let listed: BTreeSet<String> = after.sources.iter().map(|s| s.source.id.clone()).collect();
+    let mut reply = serde_json::to_value(&after).expect("JSON");
+    reply["sources"] = Value::Null;
+    assert_eq!(listed, sources_in(&reply));
+}
+
+/// catches: a threat that is listed and leads nowhere; a source's names lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_threat_that_only_a_source_has() {
+    let attack = Attack::new();
+    let (db, _cleanup) = seeded("gecko_threat_theirs", &attack.bundle()).await;
+    let mut actor = object("threat-actor", 1, "Newcomer");
+    actor["aliases"] = json!(["Upstart"]);
+    actor["description"] = json!("a new one");
+    let mut report = named(report(2, &[&id("threat-actor", 1)]), "A report");
+    report["published"] = json!("2026-10-01T00:00:00Z");
+    let uses = states(
+        3,
+        &json!(id("threat-actor", 1)),
+        "uses",
+        &attack.id("T1059.001"),
+    );
+    let its = states(
+        4,
+        &json!(id("campaign", 5)),
+        "attributed-to",
+        &json!(id("threat-actor", 1)),
+    );
+    let campaign = object("campaign", 5, "Its campaign");
+    loaded(&db, "acme", &[actor, report, uses, its, campaign]).await;
+
+    let found = threat(&db, of(&id("threat-actor", 1))).await;
+    let key = format!("acme:{}", id("threat-actor", 1));
+    assert_eq!(found, threat(&db, of(&key)).await);
+    assert_eq!((&found.threat.concept_id, found.threat.live), (&None, true));
+    assert_eq!(found.threat.title.as_deref(), Some("Newcomer"));
+    let powershell = listed(&found, "T1059.001");
+    assert_eq!(powershell.status, CellStatus::Undetected);
+    assert_eq!(found.counts.all_sources.links.direct.live, 1);
+    assert_eq!(found.counts.attack, Default::default());
+    let says = found.sources.iter().find_map(|s| s.says.as_ref());
+    let says = says.expect("what acme calls it");
+    assert_eq!(says.kind, "threat-actor");
+    assert_eq!(says.also_known_as, ["Upstart"]);
+    assert_eq!(says.quote.as_deref(), Some("a new one"));
+    let [one] = &found.reports[..] else {
+        panic!("one report: {found:?}");
+    };
+    assert_eq!(
+        (one.source.as_str(), one.title.as_deref()),
+        ("intel/acme", Some("A report"))
+    );
+    assert!(one.published.is_some());
+
+    let campaign = threat(&db, of(&id("campaign", 5))).await;
+    assert_eq!(campaign.attributed_to[0].threat.id, id("threat-actor", 1));
+    let technique = refusal(&db, "T1059.001").await;
+    assert_eq!(technique.code, ErrorCode::InvalidInput, "{technique:?}");
+}
+
+/// catches: a technique that no claim can name shown as a gap, or not at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_technique_that_attack_lacks_is_apart() {
+    let mut attack = Attack::new();
+    let old = flagged(
+        common::attack::technique(16, "T8888", "Gone"),
+        "x_mitre_deprecated",
+    );
+    attack.0.push(old);
+    let (db, _cleanup) = seeded("gecko_threat_other", &attack.bundle()).await;
+    let before = threat(&db, of("G0016")).await;
+    let group = attack.id("G0016");
+    let objects = [
+        named(theirs("attack-pattern", 1, "T9999"), "Something new"),
+        theirs("attack-pattern", 2, "T8888"),
+        states(3, &group, "uses", &json!(id("attack-pattern", 1))),
+        states(4, &group, "uses", &json!(id("attack-pattern", 2))),
+    ];
+    loaded(&db, "acme", &objects).await;
+
+    let found = threat(&db, of("G0016")).await;
+    assert_eq!(found.techniques, before.techniques);
+    assert_eq!(
+        found.counts.all_sources.links,
+        before.counts.all_sources.links
+    );
+    assert_eq!(found.counts.all_sources.other_techniques.direct, 2);
+    let other: Vec<_> = found
+        .other_techniques
+        .iter()
+        .map(|t| (t.attack_id.as_deref(), t.name.as_deref(), t.retired))
+        .collect();
+    assert_eq!(
+        other,
+        [
+            (Some("T8888"), Some("Gone"), true),
+            (Some("T9999"), Some("Something new"), false)
+        ]
+    );
+    assert!(found.other_techniques[0].used.direct.is_some());
+}
+
+/// catches: "named in one report" shown as a use, or lost without a word.
+#[tokio::test(flavor = "multi_thread")]
+async fn named_together_in_a_threat() {
+    let attack = Attack::new();
+    let (db, _cleanup) = seeded("gecko_threat_together", &attack.bundle()).await;
+    let refs = ["G0016", "T1021", "T1059.001"].map(|a| attack.id(a));
+    let refs: Vec<&str> = refs.iter().map(|r| r.as_str().expect("an id")).collect();
+    let new = named(theirs("attack-pattern", 1, "T9999"), "Something new");
+    let theirs = id("attack-pattern", 1);
+    let names = [&refs[..], &[theirs.as_str()]].concat();
+    let uses = states(2, &attack.id("G0016"), "uses", &attack.id("T1059.001"));
+    loaded(
+        &db,
+        "acme",
+        &[new, named(report(1, &names), "A report"), uses],
+    )
+    .await;
+    loaded(&db, "beta", &[report(3, &refs)]).await;
+
+    let found = threat(&db, of("G0016")).await;
+    let counts = found.counts.all_sources;
+    assert_eq!(
+        (
+            counts.named_together.live,
+            counts.other_techniques.named_together
+        ),
+        (1, 1)
+    );
+    assert!(technique(&found, "T1021").is_none());
+    assert_eq!(found.other_techniques, []);
+    // Listed for its use, it shows the source that does not state one.
+    let together = &listed(&found, "T1059.001").named_together;
+    assert_eq!(
+        together.iter().map(|n| &n.source).collect::<Vec<_>>(),
+        ["intel/beta"]
+    );
+
+    let asked = ThreatOpts {
+        include_named_together: true,
+        ..of("G0016")
+    };
+    let found = threat(&db, asked).await;
+    let last = found.techniques.last().expect("techniques");
+    assert_eq!(last.attack_id.as_deref(), Some("T1021"));
+    assert_eq!(
+        (last.used.clone(), last.named_together.len()),
+        (Default::default(), 2)
+    );
+    assert_eq!(found.other_techniques.len(), 1);
+    assert!(noted(&found, TOGETHER), "{:?}", found.notes);
+}
+
+/// catches: a statement that nobody is told of, or a file's text in a note.
+#[tokio::test(flavor = "multi_thread")]
+async fn other_statements_are_counted() {
+    let attack = Attack::new();
+    let (db, _cleanup) = seeded("gecko_threat_verbs", &attack.bundle()).await;
+    let victim = object("identity", 1, "A victim");
+    let targets = |n| states(n, &attack.id("G0016"), "targets", &victim["id"]);
+    let objects = [victim.clone(), targets(2), targets(3)];
+    loaded(&db, "acme", &objects).await;
+    let found = threat(&db, of("G0016")).await;
+    let note = found.notes.iter().find(|n| n.contains("2 statements"));
+    let note = note.unwrap_or_else(|| panic!("{:?}", found.notes));
+    assert!(
+        !note.contains("targets") && !note.contains("acme"),
+        "{note}"
+    );
+}
+
+/// catches: a row that leads nowhere; an id that one source gives an ATT&CK object, opened as
+/// that object.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_live_row_opens() {
+    let attack = Attack::new();
+    let (db, _cleanup) = seeded("gecko_threat_opens", &attack.bundle()).await;
+    let x = id("intrusion-set", 1);
+    loaded(&db, "r", &[theirs("intrusion-set", 1, "G0016")]).await;
+    assert_eq!(
+        ids(&threats(&db, by_name(&x)).await),
+        [&concept("intrusion-set", 1)]
+    );
+    let unknown = refusal(&db, &x).await;
+    assert_eq!(unknown.code, ErrorCode::NotFound, "{unknown:?}");
+
+    loaded(&db, "s", &[object("intrusion-set", 1, "Another group")]).await;
+    let opened = threat(&db, of(&x)).await;
+    assert_eq!(opened.threat.title.as_deref(), Some("Another group"));
+    let opened = threat(&db, of(&format!("r:{x}"))).await;
+    assert_eq!(opened.threat.attack_id.as_deref(), Some("G0016"));
+    let every = threats(&db, by_name("--")).await;
+    assert!(every.total > 4, "{every:?}");
+    for row in &every.threats {
+        assert_eq!(
+            threat(&db, of(&row.object.id)).await.threat.id,
+            row.object.id
+        );
+    }
 }
