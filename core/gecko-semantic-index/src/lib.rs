@@ -15,6 +15,10 @@
 mod embedder;
 pub mod fetch;
 
+// Compiled with the tests of every build, so they run without candle.
+#[cfg(any(test, feature = "real-embedder"))]
+mod idle;
+
 #[cfg(feature = "real-embedder")]
 mod candle_embedder;
 
