@@ -1446,7 +1446,21 @@ async fn a_restricted_source_over_http() {
         (&row["marking"], &row["matched"]["kind"]),
         (&json!("red"), &json!("source"))
     );
-    for (query, field) in [("reports?q=%20", "q"), ("reports?limit=0", "limit")] {
+    for reader in ["", "&view_as=agent:x&as_of=2026-01-01T00:00:00Z"] {
+        let one = get(&format!("report?source=red{reader}")).await;
+        assert_eq!(one["sources"][1]["marking"], "red", "{one}");
+        let basis = if reader.is_empty() {
+            "current"
+        } else {
+            "as-of"
+        };
+        assert_eq!(one["basis"]["claims"], basis, "{one}");
+    }
+    for (query, field) in [
+        ("reports?q=%20", "q"),
+        ("reports?limit=0", "limit"),
+        ("report?source=../x", "source"),
+    ] {
         let (status, body) = cyber(Method::GET, &db.0, query, None).await;
         assert_eq!((status, &body["error"]["field"]), (400, &json!(field)));
     }

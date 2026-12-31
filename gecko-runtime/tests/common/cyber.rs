@@ -99,6 +99,17 @@ pub async fn documents(db: &Database, tql: &str) -> Vec<Value> {
     }
 }
 
+/// Declares Windows and Linux, and has the sample's Windows sensor alone.
+pub async fn sync_sensors(db: &Database) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let file = tmp.path().join("sensors.yaml");
+    let text = "platforms: [Windows, Linux]\nsensors:\n  - name: windows-sysmon\n    \
+                platforms: [Windows]\n    \
+                log_sources: [WinEventLog:Sysmon, WinEventLog:PowerShell]\n";
+    std::fs::write(&file, text).expect("write the sensor file");
+    db.sync_sensors(&file, None).await.expect("sync sensors");
+}
+
 /// A detection rule's file.
 pub fn rule() -> String {
     "---\ntype: concept\ntitle: A rule\ntags: [detection]\n---\nWhat it finds.\n".into()

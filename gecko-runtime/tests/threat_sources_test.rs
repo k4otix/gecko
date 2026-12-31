@@ -13,11 +13,11 @@ use common::sources::{
     id, loaded, marked, named, object, removed, repeated, report, states, theirs, verdict_on,
 };
 use common::{agent, store};
-use cyber_gecko::detect::{self, ReportsRequest, ThreatRequest, ThreatsRequest};
+use cyber_gecko::detect::{self, ReportRequest, ReportsRequest, ThreatRequest, ThreatsRequest};
 use cyber_gecko::intel::read::{Access, Intel, Thing};
 use gecko_extension_api::{ActorId, BitemporalPoint, EpistemicError, GraphReader, GraphValue};
 use gecko_runtime::{
-    Audience, CellStatus, ClaimOpts, Database, ErrorCode, ErrorEnvelope, Link, Marking,
+    Audience, CellStatus, ClaimOpts, Database, ErrorCode, ErrorEnvelope, Link, Marking, ReportOpts,
     ReportsOpts, Surface, Threat, ThreatOpts, ThreatTechnique, Threats, ThreatsOpts,
 };
 use serde_json::{Value, json};
@@ -503,6 +503,13 @@ async fn a_database_older_than_sources_answers() {
         let none = old.cyber_reports(Surface::Http, opts).await;
         assert_eq!(none.expect("no sources").reports.total, 0);
     }
+    let opts = ReportOpts {
+        source: "acme".into(),
+        ..ReportOpts::default()
+    };
+    let none = old.cyber_report(Surface::Http, opts).await;
+    let none = none.expect_err("no source").to_envelope();
+    assert_eq!(none.code, ErrorCode::NotFound, "{none:?}");
 }
 
 /// Counts the queries it sends on; one over many rows is one.
@@ -592,9 +599,54 @@ async fn the_queries_do_not_grow() {
             assert_eq!(found.expect("sources").total, source as u64);
             queries.push(graph.queries.swap(0, Ordering::Relaxed));
         }
+
+        let req = ReportRequest::new("s1".into()).expect("a request");
+        let found = detect::report(&graph, Access::All, &ann, &point, &req).await;
+        assert_eq!(found.expect("a report").sources.len(), 1 + source);
+        queries.push(graph.queries.swap(0, Ordering::Relaxed));
         counts.push(queries);
     }
     assert_eq!(counts, vec![counts[0].clone(); 4]);
+}
+
+/// catches: a query for each row of the source.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_larger_report_takes_as_many_queries() {
+    let attack = Attack::new();
+    let (db, _cleanup) = seeded("gecko_report_queries", &attack.bundle()).await;
+    let techniques = ["T1059.001", "T1053.005", "T1105", "T1021", "T1059"];
+    let mut counts = Vec::new();
+    for rows in [1, 5] {
+        let mut objects = Vec::new();
+        for (n, technique) in techniques.iter().take(rows).enumerate() {
+            let tool = json!(id("tool", n));
+            let mut indicator = object("indicator", n, "A bad thing");
+            indicator["pattern"] = json!("[domain-name:value = 'evil.example']");
+            objects.extend([
+                object("report", n, "A report"),
+                object("tool", n, "A tool"),
+                object("vulnerability", n, "A hole"),
+                indicator,
+                states(n, &tool, "uses", &attack.id(technique)),
+            ]);
+        }
+        let name = format!("s{rows}");
+        loaded(&db, &name, &objects).await;
+        let store = store(db.name()).await;
+        let graph = Counting {
+            graph: &store,
+            queries: AtomicUsize::new(0),
+        };
+        let req = ReportRequest::new(name).expect("a request");
+        let now = chrono::Utc::now();
+        let (ann, point) = (ActorId::new("ann"), BitemporalPoint::Present { now });
+        let found = detect::report(&graph, Access::All, &ann, &point, &req).await;
+        let found = found.expect("a report");
+        let used = found.techniques.iter().filter(|t| !t.used_by.is_empty());
+        assert_eq!((used.count(), found.indicators.len()), (rows, rows));
+        counts.push(graph.queries.into_inner());
+    }
+    assert_eq!(counts[0], counts[1]);
 }
 
 fn of(id: &str) -> ThreatOpts {

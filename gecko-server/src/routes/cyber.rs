@@ -16,11 +16,11 @@ use gecko_runtime::{
     KebabAudience, KebabMethod, MatrixOpts, MatrixOutcome, Method, NavigatorLayer,
     NeighborhoodOpts, NeighborhoodOutcome, PrecisionOpts, PrecisionOutcome, PrecisionWindow,
     ProceduresOpts, ProceduresOutcome, PromoteClaimOpts, PromoteClaimOutcome, ProvenanceSource,
-    RecordFindingOpts, RecordFindingOutcome, RemoveIntelOutcome, ReportsOpts, ReportsOutcome,
-    ReviseDispositionOpts, ReviseDispositionOutcome, ReviseFindingOpts, ReviseFindingOutcome,
-    SensorsOutcome, SourceRecommendationOutcome, StixCatalogOpts, StixCatalogOutcome, Surface,
-    TelemetryMapOpts, TelemetryMapOutcome, ThreatOpts, ThreatOutcome, ThreatsOpts, ThreatsOutcome,
-    kebab,
+    RecordFindingOpts, RecordFindingOutcome, RemoveIntelOutcome, ReportOpts, ReportOutcome,
+    ReportsOpts, ReportsOutcome, ReviseDispositionOpts, ReviseDispositionOutcome,
+    ReviseFindingOpts, ReviseFindingOutcome, SensorsOutcome, SourceRecommendationOutcome,
+    StixCatalogOpts, StixCatalogOutcome, Surface, TelemetryMapOpts, TelemetryMapOutcome,
+    ThreatOpts, ThreatOutcome, ThreatsOpts, ThreatsOutcome, kebab,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -316,6 +316,28 @@ pub struct ReportsQuery {
 impl From<ReportsQuery> for ReportsOpts {
     fn from(ReportsQuery { q, limit }: ReportsQuery) -> Self {
         ReportsOpts { q, limit }
+    }
+}
+
+/// The intelligence source read, and the point its claims and findings are read at.
+#[derive(Deserialize, JsonSchema)]
+pub struct ReportQuery {
+    /// The `source` of a row of `cyberReports`, such as `intel/acme`, or its name alone.
+    pub source: String,
+    /// Reads the claims and findings holding at this world time; ATT&CK, the sensors, the
+    /// documents and the sources are always as currently synced.
+    pub as_of: Option<DateTime<Utc>>,
+    /// Reads them as recorded at this time; alone, also the world time.
+    pub known_at: Option<DateTime<Utc>>,
+}
+
+impl From<ReportQuery> for ReportOpts {
+    fn from(q: ReportQuery) -> Self {
+        ReportOpts {
+            source: q.source,
+            as_of: q.as_of,
+            known_at: q.known_at,
+        }
     }
 }
 
@@ -767,6 +789,16 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         reports,
     )
     .get(
+        "/api/v1/db/{db}/cyber/report",
+        Op {
+            id: "cyberReport",
+            summary: "One intelligence source whole: all it holds and states, who else has each thing, and for each technique the claims and findings the reader sees at a point, what the sensors can show, and the procedures tied to it",
+            tag: TAG,
+            errors: &JUDGED_READ_ERRORS,
+        },
+        report,
+    )
+    .get(
         "/api/v1/db/{db}/cyber/stix",
         Op {
             id: "cyberStix",
@@ -1024,6 +1056,14 @@ async fn reports(
     ApiQuery(q): ApiQuery<ReportsQuery>,
 ) -> ApiResult<ReportsOutcome> {
     Ok(ApiJson(db.cyber_reports(Surface::Http, q.into()).await?))
+}
+
+async fn report(
+    _: CyberEnabled,
+    ReadDb { db, .. }: ReadDb,
+    ApiQuery(q): ApiQuery<ReportQuery>,
+) -> ApiResult<ReportOutcome> {
+    Ok(ApiJson(db.cyber_report(Surface::Http, q.into()).await?))
 }
 
 async fn stix(

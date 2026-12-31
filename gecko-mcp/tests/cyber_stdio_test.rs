@@ -516,6 +516,18 @@ async fn an_agent_is_kept_from_a_restricted_source() {
             let red = (&json!("intel/red"), &json!("red"));
             assert_eq!(markings.collect::<Vec<_>>(), vec![red; total], "{listed}");
         }
+        let args = json!({ "id": "red", "as_of": "2026-01-01T00:00:00Z" });
+        let one = call(&client, "cyber_report", args).await;
+        if total == 0 {
+            assert_eq!(common::error_code(&one), "NOT_FOUND");
+        } else {
+            let one = success(&one);
+            assert_eq!(one["sources"][1]["marking"], "red", "{one}");
+            assert_eq!(one["basis"]["claims"], "as-of", "{one}");
+        }
+        let refused = call(&client, "cyber_report", json!({ "id": "../x" })).await;
+        let refused = common::error_body(&refused);
+        assert_eq!(refused["error"]["field"], "id", "{refused}");
         client.cancel().await.expect("client closes");
     }
 }

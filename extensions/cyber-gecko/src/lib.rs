@@ -303,6 +303,12 @@ impl GeckoExtension for CyberGecko {
                     "List the loaded threat intelligence sources, or find those that name an actor, a CVE id, a hash or another indicator"
                         .to_string(),
             },
+            HostImportDef {
+                name: "report".to_string(),
+                description:
+                    "Read one threat intelligence source whole: what it holds and states, who else has each thing, and what is held for each of its techniques"
+                        .to_string(),
+            },
         ]
     }
 

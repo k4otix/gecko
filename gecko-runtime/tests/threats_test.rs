@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use common::attack::{Attack, concept as concept_id, flagged, stix};
-use common::cyber::{on, rule, seeded, sync};
+use common::cyber::{on, rule, seeded, sync, sync_sensors};
 use common::{agent, as_actor, end_opts};
 use gecko_runtime::{
     Audience, ClaimOpts, Database, ErrorCode, ErrorEnvelope, FindingFields, FindingOutcome, Link,
@@ -231,17 +231,6 @@ fn documents(technique: &str) -> [(&'static str, String); 5] {
         ("seen.md", on(technique)),
         ("draft.md", draft),
     ]
-}
-
-/// Declares Windows and Linux, and has the sample's Windows sensor alone.
-async fn sync_sensors(db: &Database) {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let file = tmp.path().join("sensors.yaml");
-    let text = "platforms: [Windows, Linux]\nsensors:\n  - name: windows-sysmon\n    \
-                platforms: [Windows]\n    \
-                log_sources: [WinEventLog:Sysmon, WinEventLog:PowerShell]\n";
-    std::fs::write(&file, text).expect("write the sensor file");
-    db.sync_sensors(&file, None).await.expect("sync sensors");
 }
 
 /// The attack, the documents and the sensors, with nothing believed yet.

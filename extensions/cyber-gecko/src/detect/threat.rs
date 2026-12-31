@@ -241,7 +241,8 @@ pub async fn threat(
         0 => {}
         n => notes.push(format!(
             "the sources make {n} statement{} about this threat that this reply does not show: \
-             it follows only what it uses and what is attributed",
+             it follows only what it uses and what is attributed; the `report` of each \
+             source lists them",
             if n == 1 { "" } else { "s" }
         )),
     }
@@ -621,7 +622,7 @@ fn labels<'a>(
 }
 
 /// By ATT&CK id, then those without one by id.
-fn by_id(a: &ThreatRef, b: &ThreatRef) -> std::cmp::Ordering {
+pub(super) fn by_id(a: &ThreatRef, b: &ThreatRef) -> std::cmp::Ordering {
     let key = |r: &ThreatRef| (r.attack_id.is_none(), r.attack_id.clone(), r.id.clone());
     key(a).cmp(&key(b))
 }

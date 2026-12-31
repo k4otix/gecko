@@ -9,9 +9,9 @@ use cyber_gecko::detect::{
     DispositionReply, DispositionRequest, FindingFields, Findings, FindingsBy, GraphEdge,
     GraphNode, Matrix, MatrixRequest, NavigatorLayer, NeighborhoodBasis, NeighborhoodRequest,
     Precision, PrecisionRequest, PrecisionWindow, Procedures, ProceduresRequest, PromoteClaimReply,
-    PromoteClaimRequest, RecordFindingReply, RecordFindingRequest, ReportsRequest,
+    PromoteClaimRequest, RecordFindingReply, RecordFindingRequest, ReportRequest, ReportsRequest,
     ReviseDispositionReply, ReviseDispositionRequest, ReviseFindingReply, ReviseFindingRequest,
-    RuleSummary, Sensors, SourceRecommendation, SourceReports, StixRow, TelemetryMap,
+    RuleSummary, Sensors, SourceRecommendation, SourceReport, SourceReports, StixRow, TelemetryMap,
     TelemetryMapRequest, Threat, ThreatRequest, Threats, ThreatsRequest, Truncation,
 };
 use cyber_gecko::intel::read::Access;
@@ -587,6 +587,33 @@ pub struct ReportsOutcome {
     pub reports: SourceReports,
 }
 
+/// The arguments of [`Database::cyber_report`].
+#[derive(Debug, Clone, Default)]
+pub struct ReportOpts {
+    /// The source's id or its name alone: `intel/acme` or `acme`.
+    pub source: String,
+    /// Reads the claims and findings holding at this world time.
+    pub as_of: Option<DateTime<Utc>>,
+    /// Reads them as recorded at this time; alone, also the world time.
+    pub known_at: Option<DateTime<Utc>>,
+}
+
+/// One intelligence source of one database, with the claims and findings the actor sees at the
+/// point.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ReportOutcome {
+    pub database: String,
+    /// The actor the read ran as.
+    pub actor: String,
+    /// The world time asked for, if any.
+    pub as_of: Option<DateTime<Utc>>,
+    /// The recorded time asked for, if any.
+    pub known_at: Option<DateTime<Utc>>,
+    #[serde(flatten)]
+    pub report: SourceReport,
+}
+
 /// The arguments of [`Database::cyber_procedures`].
 #[derive(Debug, Clone, Default)]
 pub struct ProceduresOpts {
@@ -1065,6 +1092,32 @@ impl Database {
         Ok(ReportsOutcome {
             database: self.name.clone(),
             reports,
+        })
+    }
+
+    /// One intelligence source whole: all that its file held and stated, who else has each
+    /// thing, and for each technique what [`cyber_threat`](Self::cyber_threat) shows of it. A
+    /// restricted source that `surface` may not see is not found, as one that was never loaded.
+    pub async fn cyber_report(
+        &self,
+        surface: Surface,
+        opts: ReportOpts,
+    ) -> Result<ReportOutcome, RuntimeError> {
+        let doing = "reading an intelligence source";
+        require_cyber(&self.inner.extensions()?)?;
+        let req = ReportRequest::new(opts.source).map_err(|e| self.detect_error(e, doing))?;
+        let point = BitemporalPoint::resolve(opts.as_of, opts.known_at, Utc::now());
+        let actor = ActorId::new(self.actor.as_str());
+        let reader = self.snapshot(doing).await?;
+        let report = detect::report(&reader, self.intel_access(surface), &actor, &point, &req)
+            .await
+            .map_err(|e| self.detect_read_error(e, doing))?;
+        Ok(ReportOutcome {
+            database: self.name.clone(),
+            actor: self.actor.to_string(),
+            as_of: opts.as_of,
+            known_at: opts.known_at,
+            report,
         })
     }
 

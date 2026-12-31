@@ -219,6 +219,8 @@ pub struct RecordDetails {
     pub description: Option<String>,
     pub author: Option<String>,
     pub published: Option<DateTime<Utc>>,
+    pub value: IndicatorValue,
+    pub valid_until: Option<DateTime<Utc>>,
 }
 
 /// What an indicator or an observable looks for.
@@ -438,6 +440,28 @@ impl Intel {
             .collect()
     }
 
+    /// The ids of the records of `source` that name another of its records, by the id of the
+    /// one named: reports and groupings first, then by id. It never names itself.
+    pub fn named_in(&self, source: &str) -> HashMap<&str, Vec<&str>> {
+        let mut named_by: HashMap<&str, BTreeSet<(bool, &str)>> = HashMap::new();
+        for record in self.records_of(source) {
+            let Some(id) = self.id_of(&record.key) else {
+                continue;
+            };
+            let named = self.named.get(&record.key).into_iter().flatten();
+            for named in named.filter_map(|key| self.id_of(key)) {
+                if named != id {
+                    let by = named_by.entry(named).or_default();
+                    by.insert((!record.is_report(), id));
+                }
+            }
+        }
+        let named_by = named_by.into_iter();
+        named_by
+            .map(|(id, by)| (id, by.into_iter().map(|(_, id)| id).collect()))
+            .collect()
+    }
+
     /// Every other thing that a record names together with the thing `id`, by id, with one such
     /// record of each source: a report or grouping before any other, then the first by id.
     pub fn named_with(&self, id: &str) -> BTreeMap<&str, Vec<&RecordRow>> {
@@ -505,13 +529,17 @@ impl Intel {
                            intel-content (source: $source, record: $r); $r has record-key $rk; \
                            $rk == $k; \
                      fetch { \"key\": $rk, \"description\": $r.description, \
-                             \"author\": $r.report-author, \"published\": $r.published };";
+                             \"author\": $r.report-author, \"published\": $r.published, \
+                             \"type\": $r.ioc-type, \"value\": $r.ioc-value, \
+                             \"pattern\": $r.stix-pattern, \"until\": $r.valid-until };";
         let mut described = BTreeMap::new();
         for row in self.details(graph, query, &rows).await? {
             let details = RecordDetails {
                 description: opt_str(&row, "description"),
                 author: opt_str(&row, "author"),
                 published: datetime(&row, "published")?,
+                value: IndicatorValue::of(&row),
+                valid_until: datetime(&row, "until")?,
             };
             described.insert(field(&row, "key")?, details);
         }

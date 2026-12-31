@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::DetectError;
 use super::finding::{own_sentence, quoted};
+use crate::intel::{is_valid_source_name, source_id};
 
 /// The longest rejected token an error message repeats, in chars.
 const MAX_ECHOED_TOKEN: usize = 64;
@@ -944,6 +945,31 @@ impl ReportsRequest {
     }
 }
 
+/// Which intelligence source to read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportRequest {
+    /// The source's id.
+    pub(super) source: String,
+}
+
+impl ReportRequest {
+    /// The source with the id or the name `source`: `intel/acme` or `acme`. Refuses what no
+    /// source can be called.
+    pub fn new(source: String) -> Result<ReportRequest, DetectError> {
+        let name = source.strip_prefix("intel/").unwrap_or(&source);
+        if source.len() > MAX_SEED_ID_LEN || !is_valid_source_name(name) {
+            return Err(DetectError::invalid(
+                "source",
+                "an intelligence source is asked for by its id, such as intel/acme, or by its \
+                 name alone",
+            ));
+        }
+        Ok(ReportRequest {
+            source: source_id(name),
+        })
+    }
+}
+
 /// Which adversary or software to read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreatRequest {
@@ -1387,6 +1413,19 @@ mod tests {
         }
         let most = ReportsRequest::new(Some(&long[2..]), Some(1000)).expect("the most");
         assert_eq!(most.limit.get(), 1000);
+    }
+
+    /// catches: a path or a blank taken for a source's name.
+    #[test]
+    fn a_source_is_named_with_or_without_its_prefix() {
+        for source in ["acme", "intel/acme"] {
+            let req = ReportRequest::new(source.into()).expect(source);
+            assert_eq!(req.source, "intel/acme");
+        }
+        for source in ["", " acme", "../x", "intel/", "intel/intel/acme", "a/b"] {
+            let refused = ReportRequest::new(source.into()).expect_err(source);
+            assert_eq!(field_of(refused).0, "source", "{source}");
+        }
     }
 
     fn ids(raw: &[&str]) -> Vec<MemId> {
