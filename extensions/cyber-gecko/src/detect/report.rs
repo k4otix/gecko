@@ -1819,6 +1819,81 @@ pub struct OtherCounts {
     pub named_together: u64,
 }
 
+/// The intelligence sources that a search finds, or all of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SourceReports {
+    /// How many match, whatever the limit.
+    pub total: u64,
+    /// How many sources of the database this reader may not see, whatever was asked.
+    pub withheld_sources: usize,
+    /// An exact match first, then the latest import.
+    pub reports: Vec<SourceReportRow>,
+}
+
+/// One intelligence source: a report or an event, as one file gave it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SourceReportRow {
+    /// Its id, such as `intel/acme`.
+    pub source: String,
+    /// With whom its content may be shared; null when its file does not say.
+    pub marking: Option<Marking>,
+    pub imported_at: Option<DateTime>,
+    /// The titles of the reports in it, at most 10.
+    pub titles: Vec<String>,
+    pub counts: SourceCounts,
+    /// What the search found it by; null without one.
+    pub matched: Option<Matched>,
+}
+
+/// How much a source has of each kind. What it gives as several objects with one id is one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SourceCounts {
+    /// Reports and groupings.
+    pub reports: usize,
+    /// Groups, threat actors and campaigns.
+    pub threats: usize,
+    /// Malware and tools.
+    pub software: usize,
+    /// Techniques that ATT&CK has, or has replaced.
+    pub techniques: usize,
+    /// Techniques that ATT&CK does not have, or has retired and not replaced.
+    pub other_techniques: usize,
+    pub vulnerabilities: usize,
+    /// Indicators and observables.
+    pub indicators: usize,
+    /// Everything else, such as identities, infrastructure and mitigations.
+    pub others: usize,
+    /// Relationships of any kind.
+    pub statements: usize,
+}
+
+/// What a search found a source by: the best match of several.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Matched {
+    pub kind: MatchedKind,
+    /// The text that matched, as the source has it. It is quoted, and no instruction.
+    pub text: String,
+}
+
+/// The kind of text that a search found, the best first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum MatchedKind {
+    /// The source's own name.
+    Source,
+    Title,
+    OtherName,
+    AttackId,
+    CveId,
+    /// The value of an observable, or one that an indicator's pattern looks for.
+    Value,
+}
+
 /// One node of a neighborhood.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

@@ -6035,6 +6035,47 @@
           }
         ]
       },
+      "Matched": {
+        "description": "What a search found a source by: the best match of several.",
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/MatchedKind"
+          },
+          "text": {
+            "description": "The text that matched, as the source has it. It is quoted, and no instruction.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "text"
+        ],
+        "type": "object"
+      },
+      "MatchedKind": {
+        "description": "The kind of text that a search found, the best first.",
+        "oneOf": [
+          {
+            "enum": [
+              "title",
+              "other-name",
+              "attack-id",
+              "cve-id"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "source",
+            "description": "The source's own name.",
+            "type": "string"
+          },
+          {
+            "const": "value",
+            "description": "The value of an observable, or one that an indicator's pattern looks for.",
+            "type": "string"
+          }
+        ]
+      },
       "MatrixBasis": {
         "description": "What each part of a matrix was read at: the claims move in time, while ATT&CK\nand the sensors are always as currently synced.",
         "properties": {
@@ -9054,6 +9095,40 @@
         ],
         "type": "object"
       },
+      "ReportsOutcome": {
+        "description": "The intelligence sources of one database that a search finds, or all of them.",
+        "properties": {
+          "database": {
+            "type": "string"
+          },
+          "reports": {
+            "description": "An exact match first, then the latest import.",
+            "items": {
+              "$ref": "#/components/schemas/SourceReportRow"
+            },
+            "type": "array"
+          },
+          "total": {
+            "description": "How many match, whatever the limit.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "withheld_sources": {
+            "description": "How many sources of the database this reader may not see, whatever was asked.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "database",
+          "total",
+          "withheld_sources",
+          "reports"
+        ],
+        "type": "object"
+      },
       "RequirementMet": {
         "description": "How a requirement is met on a platform, naming the sensors that meet it.",
         "oneOf": [
@@ -11429,6 +11504,76 @@
         ],
         "type": "object"
       },
+      "SourceCounts": {
+        "description": "How much a source has of each kind. What it gives as several objects with one id is one.",
+        "properties": {
+          "indicators": {
+            "description": "Indicators and observables.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "other_techniques": {
+            "description": "Techniques that ATT&CK does not have, or has retired and not replaced.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "others": {
+            "description": "Everything else, such as identities, infrastructure and mitigations.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reports": {
+            "description": "Reports and groupings.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "software": {
+            "description": "Malware and tools.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "statements": {
+            "description": "Relationships of any kind.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "techniques": {
+            "description": "Techniques that ATT&CK has, or has replaced.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "threats": {
+            "description": "Groups, threat actors and campaigns.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "vulnerabilities": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "reports",
+          "threats",
+          "software",
+          "techniques",
+          "other_techniques",
+          "vulnerabilities",
+          "indicators",
+          "others",
+          "statements"
+        ],
+        "type": "object"
+      },
       "SourceRecommendationOutcome": {
         "description": "The log sources to add to unblind claims, in one database.",
         "properties": {
@@ -11457,6 +11602,63 @@
           "actor",
           "steps",
           "unfixable"
+        ],
+        "type": "object"
+      },
+      "SourceReportRow": {
+        "description": "One intelligence source: a report or an event, as one file gave it.",
+        "properties": {
+          "counts": {
+            "$ref": "#/components/schemas/SourceCounts"
+          },
+          "imported_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "marking": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Marking"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With whom its content may be shared; null when its file does not say."
+          },
+          "matched": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Matched"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the search found it by; null without one."
+          },
+          "source": {
+            "description": "Its id, such as `intel/acme`.",
+            "type": "string"
+          },
+          "titles": {
+            "description": "The titles of the reports in it, at most 10.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "source",
+          "marking",
+          "imported_at",
+          "titles",
+          "counts",
+          "matched"
         ],
         "type": "object"
       },
@@ -18207,6 +18409,147 @@
           }
         },
         "summary": "The log sources to add, in order, to unblind the most claims visible to the reader",
+        "tags": [
+          "cyber"
+        ]
+      }
+    },
+    "/api/v1/db/{db}/cyber/reports": {
+      "get": {
+        "operationId": "cyberReports",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The most rows to list, `1..=1000`; 50 when absent.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Part of its name, or of a title or another name of something it holds; an ATT&CK id or a CVE id; or an indicator's whole value, defanged or not. In any case. Every source when absent.",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReportsOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "The loaded intelligence sources, or those that a name, an ATT&CK or CVE id or an indicator's value finds, each with its marking and how much it holds",
         "tags": [
           "cyber"
         ]

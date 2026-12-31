@@ -47,11 +47,12 @@ use gecko_runtime::{
     TimelinePage,
 };
 use gecko_runtime::{
-    AllCounts, AttributedRef, GivenAs, HeldTechnique, Link, LinkCounts, LoadedCollection, Named,
-    OtherCounts, OtherTechnique, PlatformCheck, ReplySource, RowUse, RuleRef, Said, Says, Threat,
-    ThreatBasis, ThreatClaim, ThreatCounts, ThreatObject, ThreatOutcome, ThreatProcedure,
-    ThreatRef, ThreatReport, ThreatRow, ThreatSoftware, ThreatSource, ThreatTechnique, ThreatUse,
-    Threats, ThreatsOutcome, ThroughCampaign, UsedBy, Via,
+    AllCounts, AttributedRef, GivenAs, HeldTechnique, Link, LinkCounts, LoadedCollection, Matched,
+    MatchedKind, Named, OtherCounts, OtherTechnique, PlatformCheck, ReplySource, ReportsOutcome,
+    RowUse, RuleRef, Said, Says, SourceCounts, SourceReportRow, SourceReports, Threat, ThreatBasis,
+    ThreatClaim, ThreatCounts, ThreatObject, ThreatOutcome, ThreatProcedure, ThreatRef,
+    ThreatReport, ThreatRow, ThreatSoftware, ThreatSource, ThreatTechnique, ThreatUse, Threats,
+    ThreatsOutcome, ThroughCampaign, UsedBy, Via,
 };
 use gecko_runtime::{
     CellStatus, ClaimCell, ClaimsBasis, Matrix, MatrixBasis, MatrixCell, MatrixOutcome, MatrixRow,
@@ -1784,6 +1785,60 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
         ..threats
     };
     add("ThreatsOutcome", v(by_name));
+
+    for kind in [
+        MatchedKind::Source,
+        MatchedKind::Title,
+        MatchedKind::OtherName,
+        MatchedKind::AttackId,
+        MatchedKind::CveId,
+        MatchedKind::Value,
+    ] {
+        add("MatchedKind", v(kind));
+    }
+    let matched = Matched {
+        kind: MatchedKind::Value,
+        text: "evil.example".into(),
+    };
+    add("Matched", v(matched.clone()));
+    let held = SourceCounts {
+        reports: 1,
+        threats: 2,
+        software: 3,
+        techniques: 4,
+        other_techniques: 5,
+        vulnerabilities: 6,
+        indicators: 7,
+        others: 8,
+        statements: 9,
+    };
+    add("SourceCounts", v(held));
+    let found = SourceReportRow {
+        source: "intel/acme".into(),
+        marking: Some(Marking::Amber),
+        imported_at: Some(at),
+        titles: strings(&["A report"]),
+        counts: held,
+        matched: Some(matched),
+    };
+    add("SourceReportRow", v(found.clone()));
+    let unmarked = SourceReportRow {
+        marking: None,
+        imported_at: None,
+        titles: vec![],
+        matched: None,
+        ..found.clone()
+    };
+    add("SourceReportRow", v(unmarked.clone()));
+    let listed = ReportsOutcome {
+        database: "d".into(),
+        reports: SourceReports {
+            total: 2,
+            withheld_sources: 1,
+            reports: vec![found, unmarked],
+        },
+    };
+    add("ReportsOutcome", v(listed));
 
     let basis = ThreatBasis {
         claims: ClaimsBasis::AsOf,

@@ -507,6 +507,15 @@ async fn an_agent_is_kept_from_a_restricted_source() {
             Some(1 + total),
             "{threat}"
         );
+        for args in [json!({}), json!({ "q": "red" })] {
+            let listed = success(&call(&client, "cyber_reports", args).await);
+            assert_eq!(listed["withheld_sources"], withheld, "{listed}");
+            assert_eq!(listed["total"], total, "{listed}");
+            let rows = listed["reports"].as_array().expect("rows");
+            let markings = rows.iter().map(|r| (&r["source"], &r["marking"]));
+            let red = (&json!("intel/red"), &json!("red"));
+            assert_eq!(markings.collect::<Vec<_>>(), vec![red; total], "{listed}");
+        }
         client.cancel().await.expect("client closes");
     }
 }

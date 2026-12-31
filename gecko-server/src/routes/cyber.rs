@@ -16,10 +16,11 @@ use gecko_runtime::{
     KebabAudience, KebabMethod, MatrixOpts, MatrixOutcome, Method, NavigatorLayer,
     NeighborhoodOpts, NeighborhoodOutcome, PrecisionOpts, PrecisionOutcome, PrecisionWindow,
     ProceduresOpts, ProceduresOutcome, PromoteClaimOpts, PromoteClaimOutcome, ProvenanceSource,
-    RecordFindingOpts, RecordFindingOutcome, RemoveIntelOutcome, ReviseDispositionOpts,
-    ReviseDispositionOutcome, ReviseFindingOpts, ReviseFindingOutcome, SensorsOutcome,
-    SourceRecommendationOutcome, StixCatalogOpts, StixCatalogOutcome, Surface, TelemetryMapOpts,
-    TelemetryMapOutcome, ThreatOpts, ThreatOutcome, ThreatsOpts, ThreatsOutcome, kebab,
+    RecordFindingOpts, RecordFindingOutcome, RemoveIntelOutcome, ReportsOpts, ReportsOutcome,
+    ReviseDispositionOpts, ReviseDispositionOutcome, ReviseFindingOpts, ReviseFindingOutcome,
+    SensorsOutcome, SourceRecommendationOutcome, StixCatalogOpts, StixCatalogOutcome, Surface,
+    TelemetryMapOpts, TelemetryMapOutcome, ThreatOpts, ThreatOutcome, ThreatsOpts, ThreatsOutcome,
+    kebab,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -300,6 +301,21 @@ impl From<ThreatQuery> for ThreatOpts {
             as_of: q.as_of,
             known_at: q.known_at,
         }
+    }
+}
+
+/// The intelligence sources a search finds.
+#[derive(Deserialize, JsonSchema)]
+pub struct ReportsQuery {
+    /// Part of its name, or of a title or another name of something it holds; an ATT&CK id or a CVE id; or an indicator's whole value, defanged or not. In any case. Every source when absent.
+    pub q: Option<String>,
+    /// The most rows to list, `1..=1000`; 50 when absent.
+    pub limit: Option<usize>,
+}
+
+impl From<ReportsQuery> for ReportsOpts {
+    fn from(ReportsQuery { q, limit }: ReportsQuery) -> Self {
+        ReportsOpts { q, limit }
     }
 }
 
@@ -741,6 +757,16 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         threat,
     )
     .get(
+        "/api/v1/db/{db}/cyber/reports",
+        Op {
+            id: "cyberReports",
+            summary: "The loaded intelligence sources, or those that a name, an ATT&CK or CVE id or an indicator's value finds, each with its marking and how much it holds",
+            tag: TAG,
+            errors: &READ_ERRORS,
+        },
+        reports,
+    )
+    .get(
         "/api/v1/db/{db}/cyber/stix",
         Op {
             id: "cyberStix",
@@ -990,6 +1016,14 @@ async fn threat(
     ApiQuery(q): ApiQuery<ThreatQuery>,
 ) -> ApiResult<ThreatOutcome> {
     Ok(ApiJson(db.cyber_threat(Surface::Http, q.into()).await?))
+}
+
+async fn reports(
+    _: CyberEnabled,
+    PlainDb(db): PlainDb,
+    ApiQuery(q): ApiQuery<ReportsQuery>,
+) -> ApiResult<ReportsOutcome> {
+    Ok(ApiJson(db.cyber_reports(Surface::Http, q.into()).await?))
 }
 
 async fn stix(

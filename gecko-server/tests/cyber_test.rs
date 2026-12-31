@@ -1439,6 +1439,17 @@ async fn a_restricted_source_over_http() {
         );
         assert_eq!(threat["sources"][1]["marking"], "red", "{threat}");
     }
+    let found = get("reports?q=intel/red&limit=1").await;
+    assert_eq!(found["total"], 1, "{found}");
+    let row = &found["reports"][0];
+    assert_eq!(
+        (&row["marking"], &row["matched"]["kind"]),
+        (&json!("red"), &json!("source"))
+    );
+    for (query, field) in [("reports?q=%20", "q"), ("reports?limit=0", "limit")] {
+        let (status, body) = cyber(Method::GET, &db.0, query, None).await;
+        assert_eq!((status, &body["error"]["field"]), (400, &json!(field)));
+    }
 }
 
 /// catches: a parameter parsed and not passed on, or a refused bundle whose job ends well.

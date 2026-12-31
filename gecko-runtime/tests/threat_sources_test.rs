@@ -13,12 +13,12 @@ use common::sources::{
     id, loaded, marked, named, object, removed, repeated, report, states, theirs, verdict_on,
 };
 use common::{agent, store};
-use cyber_gecko::detect::{self, ThreatRequest, ThreatsRequest};
+use cyber_gecko::detect::{self, ReportsRequest, ThreatRequest, ThreatsRequest};
 use cyber_gecko::intel::read::{Access, Intel, Thing};
 use gecko_extension_api::{ActorId, BitemporalPoint, EpistemicError, GraphReader, GraphValue};
 use gecko_runtime::{
-    Audience, CellStatus, ClaimOpts, Database, ErrorCode, ErrorEnvelope, Link, Marking, Surface,
-    Threat, ThreatOpts, ThreatTechnique, Threats, ThreatsOpts,
+    Audience, CellStatus, ClaimOpts, Database, ErrorCode, ErrorEnvelope, Link, Marking,
+    ReportsOpts, Surface, Threat, ThreatOpts, ThreatTechnique, Threats, ThreatsOpts,
 };
 use serde_json::{Value, json};
 
@@ -498,6 +498,11 @@ async fn a_database_older_than_sources_answers() {
     assert_eq!(answer, current);
     let unknown = refusal(&old, "G9999").await;
     assert_eq!(unknown.code, ErrorCode::NotFound, "{unknown:?}");
+    for q in [None, Some("cozy".to_string())] {
+        let opts = ReportsOpts { q, limit: None };
+        let none = old.cyber_reports(Surface::Http, opts).await;
+        assert_eq!(none.expect("no sources").reports.total, 0);
+    }
 }
 
 /// Counts the queries it sends on; one over many rows is one.
@@ -579,9 +584,17 @@ async fn the_queries_do_not_grow() {
         let found = found.expect("a threat");
         assert_eq!(found.software.len(), 1 + 4 * source);
         assert_eq!(found.reports.len(), source);
-        counts.push((one, graph.queries.into_inner()));
+        let mut queries = vec![one, graph.queries.swap(0, Ordering::Relaxed)];
+
+        for q in [None, Some("an actor")] {
+            let req = ReportsRequest::new(q, None).expect("a request");
+            let found = detect::reports(&graph, Access::All, &req).await;
+            assert_eq!(found.expect("sources").total, source as u64);
+            queries.push(graph.queries.swap(0, Ordering::Relaxed));
+        }
+        counts.push(queries);
     }
-    assert_eq!(counts, [counts[0]; 4]);
+    assert_eq!(counts, vec![counts[0].clone(); 4]);
 }
 
 fn of(id: &str) -> ThreatOpts {

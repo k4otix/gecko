@@ -34,7 +34,7 @@ const DOMAIN_KINDS: [&str; 19] = [
 ];
 
 /// STIX 2.1's observables, which become records too.
-const OBSERVABLE_KINDS: [&str; 18] = [
+pub(crate) const OBSERVABLE_KINDS: [&str; 18] = [
     "artifact",
     "autonomous-system",
     "directory",

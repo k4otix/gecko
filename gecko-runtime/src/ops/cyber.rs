@@ -9,10 +9,10 @@ use cyber_gecko::detect::{
     DispositionReply, DispositionRequest, FindingFields, Findings, FindingsBy, GraphEdge,
     GraphNode, Matrix, MatrixRequest, NavigatorLayer, NeighborhoodBasis, NeighborhoodRequest,
     Precision, PrecisionRequest, PrecisionWindow, Procedures, ProceduresRequest, PromoteClaimReply,
-    PromoteClaimRequest, RecordFindingReply, RecordFindingRequest, ReviseDispositionReply,
-    ReviseDispositionRequest, ReviseFindingReply, ReviseFindingRequest, RuleSummary, Sensors,
-    SourceRecommendation, StixRow, TelemetryMap, TelemetryMapRequest, Threat, ThreatRequest,
-    Threats, ThreatsRequest, Truncation,
+    PromoteClaimRequest, RecordFindingReply, RecordFindingRequest, ReportsRequest,
+    ReviseDispositionReply, ReviseDispositionRequest, ReviseFindingReply, ReviseFindingRequest,
+    RuleSummary, Sensors, SourceRecommendation, SourceReports, StixRow, TelemetryMap,
+    TelemetryMapRequest, Threat, ThreatRequest, Threats, ThreatsRequest, Truncation,
 };
 use cyber_gecko::intel::read::Access;
 use gecko_extension_api::ledger::{Audience, Method};
@@ -568,6 +568,25 @@ pub struct ThreatOutcome {
     pub threat: Threat,
 }
 
+/// The arguments of [`Database::cyber_reports`].
+#[derive(Debug, Clone, Default)]
+pub struct ReportsOpts {
+    /// Finds sources by their name, by a title or another name of something they hold, by an
+    /// ATT&CK id or a CVE id, or by an indicator's whole value; every source when absent.
+    pub q: Option<String>,
+    /// The most rows to list, 1 to 1,000; 50 when absent.
+    pub limit: Option<usize>,
+}
+
+/// The intelligence sources of one database that a search finds, or all of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ReportsOutcome {
+    pub database: String,
+    #[serde(flatten)]
+    pub reports: SourceReports,
+}
+
 /// The arguments of [`Database::cyber_procedures`].
 #[derive(Debug, Clone, Default)]
 pub struct ProceduresOpts {
@@ -1024,6 +1043,28 @@ impl Database {
             as_of: opts.as_of,
             known_at: opts.known_at,
             threat,
+        })
+    }
+
+    /// The loaded intelligence sources, or those that a name, an id or an indicator's value
+    /// finds, each with its marking and how much it holds. It reads no belief. `surface`
+    /// decides whether a restricted source is among them.
+    pub async fn cyber_reports(
+        &self,
+        surface: Surface,
+        opts: ReportsOpts,
+    ) -> Result<ReportsOutcome, RuntimeError> {
+        let doing = "reading intelligence sources";
+        require_cyber(&self.inner.extensions()?)?;
+        let req = ReportsRequest::new(opts.q.as_deref(), opts.limit)
+            .map_err(|e| self.detect_error(e, doing))?;
+        let reader = self.snapshot(doing).await?;
+        let reports = detect::reports(&reader, self.intel_access(surface), &req)
+            .await
+            .map_err(|e| self.detect_read_error(e, doing))?;
+        Ok(ReportsOutcome {
+            database: self.name.clone(),
+            reports,
         })
     }
 

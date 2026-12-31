@@ -82,6 +82,16 @@ impl RecordRow {
         self.attack_id.as_deref().or(matched.attack_id.as_deref())
     }
 
+    /// Its ATT&CK id as its source wrote it, then those that ATT&CK has for the object.
+    pub fn attack_ids(&self) -> impl Iterator<Item = &str> {
+        let matched = self.matched.iter();
+        let ours = matched.flat_map(|m| {
+            let by = m.replaced_by.iter().map(|by| &by.attack_id);
+            m.attack_id.iter().chain(by)
+        });
+        self.attack_id.iter().chain(ours).map(String::as_str)
+    }
+
     /// Whether what it is about is a [`Thing`], which another source can have too.
     fn is_of_a_thing(&self) -> bool {
         id_kind(&self.kind).is_some() || self.is_vulnerability()
@@ -211,6 +221,27 @@ pub struct RecordDetails {
     pub published: Option<DateTime<Utc>>,
 }
 
+/// What an indicator or an observable looks for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IndicatorValue {
+    /// The type of `value`, as ATT&CK's sync names it.
+    pub ioc_type: Option<String>,
+    pub value: Option<String>,
+    /// A STIX pattern.
+    pub pattern: Option<String>,
+}
+
+impl IndicatorValue {
+    /// The `type`, `value` and `pattern` of `row`.
+    fn of(row: &Value) -> IndicatorValue {
+        IndicatorValue {
+            ioc_type: opt_str(row, "type"),
+            value: opt_str(row, "value"),
+            pattern: opt_str(row, "pattern"),
+        }
+    }
+}
+
 /// What every source that a reader may see says.
 #[derive(Debug, Default)]
 pub struct Intel {
@@ -224,6 +255,8 @@ pub struct Intel {
     pub statements: Vec<StatementRow>,
     /// Every other record, by key.
     others: HashMap<String, RecordRow>,
+    /// The keys of each source's records, by the source's id.
+    of_source: BTreeMap<String, BTreeSet<String>>,
     /// The thing of each record that has one, and its place among the thing's records.
     thing_of: HashMap<String, (String, usize)>,
     /// What each record names, by key.
@@ -302,6 +335,8 @@ impl Intel {
                 other_names,
                 matched: None,
             };
+            let of_source = intel.of_source.entry(record.source.clone()).or_default();
+            of_source.insert(record.key.clone());
             if record.is_of_a_thing() {
                 records.push(record);
             } else {
@@ -368,6 +403,25 @@ impl Intel {
             Some((thing, n)) => self.things.get(thing)?.records.get(*n),
             None => self.others.get(key),
         }
+    }
+
+    /// The id that a reply gives the record `key`: its thing's, or else its own.
+    pub fn id_of(&self, key: &str) -> Option<&str> {
+        match self.thing_of(key) {
+            Some(thing) => Some(&thing.id),
+            None => self.record(key).map(RecordRow::id),
+        }
+    }
+
+    /// The records of `source`, by key.
+    pub fn records_of(&self, source: &str) -> impl Iterator<Item = &RecordRow> {
+        let keys = self.of_source.get(source).into_iter().flatten();
+        keys.filter_map(|key| self.record(key))
+    }
+
+    /// What `source` states, by STIX id.
+    pub fn statements_of(&self, source: &str) -> impl Iterator<Item = &StatementRow> {
+        self.statements.iter().filter(move |s| s.source == source)
     }
 
     /// The records that name the thing `id`, by key.
@@ -462,6 +516,28 @@ impl Intel {
             described.insert(field(&row, "key")?, details);
         }
         Ok(described)
+    }
+
+    /// What each indicator and observable of every source looks for, by the record's key.
+    pub async fn values(
+        &self,
+        graph: &dyn GraphReader,
+    ) -> Result<BTreeMap<String, IndicatorValue>, DetectError> {
+        // Asking only for the records that have one costs more than reading them all.
+        let rows = self.of_each_source(
+            graph,
+            "intel-content (source: $source, record: $r); $r has record-key $k;",
+            "\"key\": $k, \"type\": $r.ioc-type, \"value\": $r.ioc-value, \
+             \"pattern\": $r.stix-pattern",
+        );
+        let mut values = BTreeMap::new();
+        for row in rows.await? {
+            let value = IndicatorValue::of(&row);
+            if value != IndicatorValue::default() {
+                values.insert(field(&row, "key")?, value);
+            }
+        }
+        Ok(values)
     }
 
     /// Runs `query` over pairs of a source and a key. Without a pair nothing is run, so a
