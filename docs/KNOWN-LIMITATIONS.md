@@ -394,7 +394,7 @@ command, `databases`, `drop` and `status` included, with guidance to remove the 
   took about 0.25 s with the file in the system's cache and 2 to 3 s without.
 - **On macOS a process keeps about 540 MB after it drops the model,** of 1.3 GB, because the
   system's allocator caches freed blocks. Started with `MallocLargeCache=0` in its environment
-  it keeps about 15 MB. Linux was not measured.
+  it keeps about 20 MB. Linux was not measured.
 - **Removing the staged files affects a running process** once it has dropped the model: a write
   commits without an embedding, and a text recall fails, or downloads the model again when
   `auto_fetch` is on, while writes wait for the download. A write that begins at the moment of
