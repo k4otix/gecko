@@ -854,7 +854,14 @@ when its evidence cites a successful observation and `llm` otherwise.
 
 - **Only runs that recorded something have a page.** A `doc-run` is created by a run's first
   memory write, recorded recall or cited observation, so a playbook run that did none of
-  these has none, and `GET /runs/{run_id}` answers `404` for it.
+  these has none, and `GET /runs/{run_id}` answers `404` for it. A call to a scope that is off
+  stops a playbook that does not catch the error, so a run that stored nothing because
+  `mem:assert` was off has no page to say so. A run that only recalled has a page for its own
+  actor alone.
+- **A page without `revoked_scopes` does not say that every scope was on.** The run may be older
+  than the record, be no playbook run, or have run on a database whose schema lacks
+  `run-scope-off`; there it runs as usual, with a warning in the log, and `gecko schema-init`
+  adds the attribute for later runs. The page never says why a scope was off.
 - **Run outcomes are not stored.** Duration, args, `console.log` output, the result and the
   error of a playbook run live only in the server's job record, for about an hour.
 - **`started_at` is the run id's mint time.** It is read from the ULID: for an MCP session

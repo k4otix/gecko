@@ -29,6 +29,7 @@ define
   attribute run-kind @doc("The kind of run: executable-doc, sync, tool or manual; an open set."), value string;
   attribute run-concept @doc("The id of the concept a playbook run executed, kept as text so it outlives the concept."), value string;
   attribute run-tool @doc("A tool an MCP session called during the run."), value string;
+  attribute run-scope-off @doc("A scope the run's playbook declares that was off when the run started."), value string;
 
   # ── Beliefs and endings ───────────────────────────────────────────
   attribute confidence @doc("How sure the writer of a belief is, from 0 to 1."), value double;
@@ -119,6 +120,7 @@ define
       owns run-kind @card(1),
       owns run-concept @card(0..1),
       owns run-tool @card(0..),
+      owns run-scope-off @card(0..),
       plays source-link:origin,
       plays ending:run,
       plays rests-on:run,

@@ -226,6 +226,20 @@ pub(crate) fn facts_read(runs: &[String]) -> Read {
     )
 }
 
+/// Reads one of the scopes that were off for any run. It names the attribute alone, so it
+/// fails with a schema mismatch only on a database without it.
+pub(crate) fn keeps_scopes_off_read() -> Read {
+    Params::default().read("match $s isa run-scope-off;\nlimit 1;\nfetch { \"scope\": $s };")
+}
+
+/// Reads each scope that was off for run `run`.
+pub(crate) fn scopes_off_read(run: &str) -> Read {
+    Params::default().string("rid", run).read(
+        "match $run isa doc-run, has run-id == $rid, has run-scope-off $s;
+fetch { \"scope\": $s };",
+    )
+}
+
 /// Reads the title and retirement of concept `id`; no document when the graph has none.
 pub(crate) fn concept_read(id: &str) -> Read {
     Params::default().string("id", id).read(

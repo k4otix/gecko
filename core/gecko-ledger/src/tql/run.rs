@@ -15,11 +15,13 @@ fn kind(source: &ProvenanceSource) -> &'static str {
 }
 
 /// The ops every batch starts with, after the head: they make sure of the run and of the
-/// actor's node, and add the concept or the tool of this call to the run.
+/// actor's node, and add the concept or the tool of this call, and the scopes that were off,
+/// to the run.
 ///
 /// A run has one actor, class and kind, stored with it, and at most one concept. A context
 /// that gives a stored run another one fails the batch: the first three by the run's key,
-/// the concept by its cardinality. Adding a tool the run already has changes nothing.
+/// the concept by its cardinality. Adding a tool or a scope the run already has changes
+/// nothing.
 pub(crate) fn ensure_ops(ctx: &RunContext) -> Vec<GraphWrite> {
     let run = || Params::default().string("rid", ctx.run_id.to_string());
     let mut ops = vec![
@@ -50,6 +52,12 @@ pub(crate) fn ensure_ops(ctx: &RunContext) -> Vec<GraphWrite> {
         }
         ProvenanceSource::Sync { .. } | ProvenanceSource::Manual => {}
     }
+    ops.extend(ctx.revoked_scopes.iter().map(|scope| {
+        run().string("scope", scope.as_str()).write(
+            "match $run isa doc-run, has run-id == $rid;
+             insert $run has run-scope-off == $scope;",
+        )
+    }));
     ops
 }
 
