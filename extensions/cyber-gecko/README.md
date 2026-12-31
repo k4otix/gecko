@@ -8,13 +8,13 @@ monitor, and gives playbooks the `cyber-gecko` host imports [`claim`](#claim),
 [`blinded`](#blinded), [`recommend_sources`](#recommend_sources),
 [`precision`](#precision), [`procedures`](#procedures), [`record_finding`](#record_finding),
 [`revise_finding`](#revise_finding), [`findings`](#findings) and
-[`threats` and `threat`](#asking-about-threats). It compiles in under
+[`threats`, `threat`, `reports` and `report`](#asking-about-threats). It compiles in under
 the `cyber` feature and is activated with `"cyber"` in `gecko.toml`'s `[extensions] enabled`.
 An agent on `gecko-mcp` reaches the same operations as the tools `cyber_claim`,
 `cyber_promote_claim`, `cyber_disposition`, `cyber_revise_disposition`,
 `cyber_coverage_gaps`, `cyber_blinded`, `cyber_recommend_sources`, `cyber_precision`,
-`cyber_procedures`, `cyber_findings`, `cyber_threats`, `cyber_threat`,
-`cyber_record_finding` and `cyber_revise_finding` (the
+`cyber_procedures`, `cyber_findings`, `cyber_threats`, `cyber_threat`, `cyber_reports`,
+`cyber_report`, `cyber_record_finding` and `cyber_revise_finding` (the
 writes only with `[mcp] allow_writes`; an agent names no `method`). The
 [worked example](#worked-example) walks through all of them but the three revisions, the
 procedures, `findings` and the threats. The extension contract it follows is [`extensions/README.md`](../README.md); its caveats
@@ -122,10 +122,10 @@ retired and without its content.
 | `x-mitre-*` objects, Attack Flow, sightings, revoked objects, any other type or reference | Nothing; the reply counts them |
 | An observable that has no value gecko reads, such as a MAC address, a certificate or a file with only an SSDEEP hash | A record without its value; the reply counts it as `value: <type>` |
 
-An object is matched to ATT&CK's by its STIX id, or by its ATT&CK id and kind, and never by
-its name. The reply says which ATT&CK ids are unknown, retired (with what replaced them) or
-of another kind, and how many actors, campaigns, software and techniques only this source
-has.
+An object is matched to ATT&CK's by its STIX id, or by its ATT&CK id and kind, and to another
+source's by those or by its CVE id, but never by its name. The reply says which
+ATT&CK ids are unknown, retired (with what replaced them) or of another kind, and how many
+actors, campaigns, software and techniques only this source has.
 
 The source gets one marking, the most restrictive TLP level anywhere in its file, in the
 order clear, green, amber, unknown, amber+strict, red. A marking that cannot be read makes
@@ -141,6 +141,58 @@ name, description, alias, label or reference that is not what STIX says it is, a
 confidence that cannot be read, more
 than 5,000 objects held or named, and more than 20,000 mentions. `sync-stix` refuses a file
 that holds a report, a grouping, an Attack Flow or a restricted marking, and names `sync-intel`.
+
+### Loading a MISP event
+
+GECKO reads STIX, so an event is converted first, with MISP's own converter,
+[`misp-stix`](https://github.com/MISP/misp-stix). Save the event as MISP JSON, then:
+
+```bash
+python3 -m venv misp && misp/bin/pip install misp-stix
+```
+
+```python
+# misp_to_stix.py
+import json
+import sys
+
+from misp_stix_converter import MISPtoSTIX21Parser
+
+source, target = sys.argv[1:]
+with open(source) as f:
+    event = json.load(f)
+parser = MISPtoSTIX21Parser()
+parser.parse_misp_event(event.get("Event", event))
+for kind in ("errors", "warnings"):
+    for where, messages in (getattr(parser, kind) or {}).items():
+        for message in messages:
+            print(f"{kind}: {where}: {message}")
+with open(target, "w") as f:
+    f.write(parser.bundle.serialize())
+```
+
+```bash
+misp/bin/python misp_to_stix.py event.json event.stix.json
+gecko sync-intel event.stix.json --source sharepoint-2025 --database attack
+```
+
+**Read the errors before you load the file.** The converter writes it in spite of them, without
+what it could not convert, or without some of it. `sync-intel` cannot know what is missing.
+Then read [`report`](#asking-about-threats) with `source: "sharepoint-2025"`.
+
+What a converted event does not say:
+
+- **That anyone used a technique.** A galaxy on an event or an attribute is a mention, so its
+  techniques have a `named_by` and no `used_by`.
+- **That an actor is one of ATT&CK's.** The `threat-actor` galaxy gives a name and no ATT&CK id, and
+  names are never matched. The `mitre-intrusion-set` galaxy gives the id.
+- **That its marking covers what it holds.** The TLP tag is the event's author's. An event without
+  one has no marking, and is not restricted.
+- **How many indicators there are.** One attribute or object of MISP can arrive as an indicator,
+  as an observable and as the `observed-data` around it, and one CVE as several vulnerabilities,
+  which are one row.
+
+These steps were tried on events of CIRCL's public feed, and not on an export of a MISP server.
 
 ## Procedures
 
@@ -349,7 +401,7 @@ A threat is a group, a threat actor, a campaign or a piece of software (`intrusi
 `threat-actor`, `campaign`, `malware` or `tool`), from ATT&CK or from any
 [intelligence source](#intelligence-sources) you loaded. Two reads answer who uses a technique,
 and what you have against one threat. Both answer from ATT&CK and every source together, and say
-which of them says what.
+which of them says what. Two more find a source and read it whole.
 
 **`threats` finds them.** `q` matches a part of any of their names, in any case, whichever source
 gives the name, or an ATT&CK id. `technique` selects those that use a live technique, themselves
@@ -406,13 +458,49 @@ Two kinds of technique are counted and left out of the list, each until you ask 
   that the threat uses it. `include_named_together` lists those, in both reads. It is a lead to
   check, not a use.
 
-`as_of` and `known_at` move the claims and findings in time, and nothing else.
+**`reports` finds a source.** Without `q` it lists every one, the latest import first. `q` matches
+a part of a source's name, or of a title or another name of anything it holds, a part of an ATT&CK
+id or a CVE id, or the whole of a value: a hash, a domain, an address or a URL, defanged
+(`hxxp://bad[.]example`) or not. `matched` says what was found. Each row has the source's marking
+and how much of each kind it holds. It searches each source's own words, so search for a group
+that ATT&CK knows by another name by its ATT&CK id.
+
+**`report` reads one source whole,** by its id or its name alone:
+
+```javascript
+const event = gecko.callExtension("cyber-gecko", "report", { source: "sharepoint-2025" });
+```
+
+It lists the reports, threats, software, techniques, vulnerabilities and indicators in the file,
+`others` for the rest, and every relationship in `statements`, whatever its verb. Each technique
+has the `claims`, `status`, `telemetry` and `procedures` that `threat` shows for it. And:
+
+- `used_by` says who uses a technique by this source's own statements, and `named_by` which of
+  its reports or indicators name it. A technique with `named_by` alone is only named, which is
+  not a use.
+- `also_in` says who else has the thing: `attack`, or other sources. It does not say that they
+  link it to the same threat. `threat` shows that, in `said`. It is also empty for a thing that
+  the source has by name alone, such as an actor from a `threat-actor` galaxy: `threats` finds
+  others with that name, and whether they are the same is yours to judge.
+- What ATT&CK has is in ATT&CK's words, and `replaced_ids` gives the older ids in the file. For
+  anything else the words are this source's. What another source calls it is in that one's report.
+
+At most 200 indicators are listed; `counts.held` counts them all, and a note says how many are
+left out. They are listed and compared with nothing.
+
+The MCP tools are `cyber_reports` and `cyber_report`, which takes the source as `id`. The routes are
+`/cyber/reports` and `/cyber/report?source=`, and the scopes `cyber-gecko:reports` and
+`cyber-gecko:report`.
+
+`as_of` and `known_at` move the claims and findings of `threat` and `report` in time, and nothing
+else.
 
 **Restricted sources are kept from agents.** A source marked red or amber+strict, or with a
 marking that cannot be read, is withheld from MCP and from a playbook that runs as an agent.
 Nothing of it is in the reply. `withheld_sources` counts the withheld sources of the whole
 database, the same for every question. A person sees them all, over HTTP or in a playbook that
-runs with their authority. HTTP's `view_as` changes whose beliefs are read and not this. If your
+runs with their authority. Asked for by name, a withheld source is `NOT_FOUND`, in the same words
+as one that was never loaded. HTTP's `view_as` changes whose beliefs are read and not this. If your
 model runs on your own machine, you can let agents read them, in `gecko.toml`:
 
 ```toml
@@ -427,8 +515,8 @@ What a reply does not say:
 - What a group does that this one is attributed to, or the reverse. The attribution is listed or
   noted, and its techniques are not.
 - That a threat does not do what is not listed. The links are what the sources reported.
-- That two threats with one name are the same. Records are joined by their STIX id or ATT&CK id,
-  and never by name.
+- That two threats with one name are the same. Records are joined by their STIX id, ATT&CK id or
+  CVE id, and never by name.
 
 ## Worked example
 
