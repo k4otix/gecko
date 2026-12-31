@@ -73,9 +73,11 @@ test-serviceless() {
 
 # The gecko-mcp subprocess test needs the `stdio` binary and TypeDB.
 test-mcp-stdio() { cargo nextest run -p gecko-mcp --no-default-features --features stdio,cyber --locked; }
-# Tier 1 + Tier 2: the whole candle-free, cyber-on suite against TypeDB.
+# Tier 1 + Tier 2: the whole candle-free, cyber-on suite against TypeDB, or the part of it
+# that TEST_PARTITION names (nextest's `--partition`, e.g. `hash:1/2`).
 test-workspace() {
-  cargo nextest run --workspace --exclude js-sandbox --no-default-features --features cyber --locked
+  cargo nextest run --workspace --exclude js-sandbox --no-default-features --features cyber --locked \
+    ${TEST_PARTITION:+--partition "$TEST_PARTITION"}
 }
 
 # Compiles the candle-backed real-embedder surface (slow; no model download).

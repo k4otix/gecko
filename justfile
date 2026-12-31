@@ -109,9 +109,10 @@ check: fmt lint test
 pre-review:
     scripts/ci-checks.sh serviceless
 
-# pre-review plus CI's TypeDB tests, one test at a time; needs a TypeDB already on localhost:1729 (run `just up` first)
+# (test-serviceless is left out: test-workspace runs the same tests from the same build)
+# pre-review plus CI's TypeDB tests, six at a time unless NEXTEST_TEST_THREADS says otherwise; needs a TypeDB already on localhost:1729 (run `just up` first)
 pre-review-it:
-    NEXTEST_TEST_THREADS=1 scripts/ci-checks.sh serviceless typedb
+    NEXTEST_TEST_THREADS="${NEXTEST_TEST_THREADS:-6}" scripts/ci-checks.sh static test-runtime-no-orchestrate test-openapi-contract typedb
 
 # CI's network checks (cargo audit, cargo deny) and the candle compile check, kept out of pre-review
 pre-review-extra:
@@ -120,6 +121,16 @@ pre-review-extra:
 # test count per test binary, for closing a ledger row (e.g. `just test-counts -p gecko-server`, add `-E 'test(prop)'` to filter)
 test-counts *args:
     cargo nextest list --no-default-features --features cyber --message-format oneline {{args}} | awk '{n[$1]++; t++} END {for (b in n) printf "%6d  %s\n", n[b], b; printf "%6d  total\n", t}' | sort -k2
+
+# ---------- disk ----------
+
+# delete this checkout's stale dev artifacts (dependencies and target/release stay); list merged worktrees and scratch targets
+gc:
+    scripts/gc.sh
+
+# a worktree in .worktrees/<name> on a new branch, with the main checkout's compiled dependencies
+worktree name base="origin/main":
+    scripts/new-worktree.sh {{name}} {{base}}
 
 # ---------- verification (opt-in; never in per-push CI) ----------
 

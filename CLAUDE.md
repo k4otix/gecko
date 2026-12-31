@@ -21,9 +21,13 @@ just test-model   # Tier 3: OPT-IN real bge-large model (first run downloads ~1.
 
 # What CI runs: each check is a function in scripts/ci-checks.sh, which CI and these recipes share.
 just pre-review         # fmt, every clippy configuration, the structural guards, serviceless tests
-just pre-review-it      # plus the TypeDB tests (needs TypeDB already on localhost:1729)
+just pre-review-it      # plus the TypeDB tests, six at a time (needs TypeDB already on localhost:1729)
 just pre-review-extra   # cargo audit + cargo deny (network) and the candle compile check
 scripts/ci-checks.sh list   # every check by name; run any one as scripts/ci-checks.sh <name>
+
+# Disk: Cargo never deletes old artifacts, so target/ grows with every manifest change.
+just worktree <name>    # .worktrees/<name> on a new branch, dependencies already compiled (copy-on-write)
+just gc                 # delete stale dev artifacts (keeps dependencies, target/release); list merged worktrees
 
 # Test counts per test binary, for docs and ledger rows that quote them:
 just test-counts -p gecko-server
@@ -39,7 +43,7 @@ cargo test -p gecko-bin --test mem_recall_e2e_test a_belief_that_cites_a_recall 
 
 **No live-TypeDB test lives in `src/`:** `just test` runs `--lib --bins` and must stay serviceless. When an integration test under `tests/` needs to observe crate-private state, expose a `#[doc(hidden)] pub` accessor.
 
-**Integration tests need a live TypeDB on `localhost:1729`** (admin/password). They create uniquely-named throwaway databases and self-delete. **Never touch the database named `gecko`**, and don't disrupt a TypeDB you didn't start — run integration tests with `--test-threads=1` to avoid contention.
+**Integration tests need a live TypeDB on `localhost:1729`** (admin/password). They create uniquely-named throwaway databases and self-delete. **Never touch the database named `gecko`**, and don't disrupt a TypeDB you didn't start. `cargo nextest run` runs them in parallel, each test in its own process (`just pre-review-it` uses 6 threads; `NEXTEST_TEST_THREADS` overrides it); with plain `cargo test`, pass `--test-threads=1`. Don't switch `CARGO_INCREMENTAL` per command: each setting keeps its own artifacts.
 
 `git commit`/`git push` run `cargo fmt --all -- --check` via `core.hooksPath=.githooks` (see `scripts/setup-hooks.sh`).
 
@@ -86,7 +90,7 @@ JavaScript playbooks run in a **Boa** JS engine compiled to `wasm32-wasip1`, che
 
 **The embedding model is a runtime asset, never in the build tree.** `auto_fetch` defaults to `false` (no silent 1.3GB pull). The model id is pinned by immutable HuggingFace commit SHA as `BAAI/bge-large-en-v1.5@<sha>` (`default_model_id()` in `gecko-runtime/src/config.rs`, single-sourced from `PINNED_MODEL_REVISION` in `core/gecko-semantic-index/src/fetch.rs`) — the **`BAAI/` org prefix is required** or the HF fetch 401s. Downloads are checksum-verified.
 
-**CI structure** (`.github/workflows/`): `ci.yml` is per-push, **must stay candle-free** (a `cargo tree | grep candle` guard enforces this) and runs against a TypeDB 3.16.0-rc1 service. `model-integration.yml` is the Tier-3 real-model job — **manual `workflow_dispatch` only**; validate the model locally otherwise. Changing the pinned model id/revision trips the `model-bump-gate` job, which requires a green Tier-3 run and the `tier3-validated` PR label. Tier-3 tests read `GECKO_SMOKE_MODEL_DIR` (a staged model dir) or they skip.
+**CI structure** (`.github/workflows/`): `ci.yml` is per-push, **must stay candle-free** (a `cargo tree | grep candle` guard enforces this) and runs against a TypeDB 3.16.0-rc1 service. Its `checks` job (lints, guards, smaller test builds) and two `test` shards run side by side; `build-and-test`, the required check, passes only if they all do. Only `main` saves the Rust cache. `model-integration.yml` is the Tier-3 real-model job — **manual `workflow_dispatch` only**; validate the model locally otherwise. Changing the pinned model id/revision trips the `model-bump-gate` job, which requires a green Tier-3 run and the `tier3-validated` PR label. Tier-3 tests read `GECKO_SMOKE_MODEL_DIR` (a staged model dir) or they skip.
 
 ## Code-quality conventions
 
