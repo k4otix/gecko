@@ -358,6 +358,16 @@ pub async fn check_bundle(graph: &dyn GraphReader, name: &str) -> Result<(), Det
     Ok(())
 }
 
+/// The `marking` of a source's row.
+pub(super) fn marking_of(row: &Value) -> Result<Option<Marking>, DetectError> {
+    match &row["marking"] {
+        Value::Null => Ok(None),
+        marking => serde_json::from_value(marking.clone())
+            .map(Some)
+            .map_err(|_| DetectError::Malformed(format!("a source has an unknown marking: {row}"))),
+    }
+}
+
 /// Every source, by name.
 pub async fn sources(graph: &dyn GraphReader) -> Result<Vec<IntelSourceRow>, DetectError> {
     let [records, statements, mentions] = [
@@ -393,15 +403,9 @@ pub async fn sources(graph: &dyn GraphReader) -> Result<Vec<IntelSourceRow>, Det
     for row in read(graph, query, &[], &[]).await? {
         let id = field(&row, "id")?;
         let of = |counts: &BTreeMap<String, usize>| counts.get(&id).copied().unwrap_or_default();
-        let marking = match &row["marking"] {
-            Value::Null => None,
-            marking => Some(serde_json::from_value(marking.clone()).map_err(|_| {
-                DetectError::Malformed(format!("a source has an unknown marking: {row}"))
-            })?),
-        };
         sources.push(IntelSourceRow {
             name: id.strip_prefix("intel/").unwrap_or(&id).to_string(),
-            marking,
+            marking: marking_of(&row)?,
             imported_at: datetime(&row, "imported_at")?,
             records: of(&records),
             statements: of(&statements),

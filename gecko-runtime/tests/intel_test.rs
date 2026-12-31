@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use common::attack::{Attack, flagged, stix, technique};
 use common::cyber::{documents, on, rule, runtime, seeded, sync, sync_as, sync_attack};
+use common::sources::{file, id, load, loaded, removed, repeated, report, theirs, verdict_on};
 use common::{agent, as_actor, store};
 use cyber_gecko::detect::Replacement;
 use cyber_gecko::intel::Content;
@@ -18,11 +19,10 @@ use cyber_gecko::intel::resolve::{
     How, Listed, Match, OnlyHere, Recognised, RetiredId, recognised, resolve,
 };
 use gecko_runtime::{
-    Audience, ClaimOpts, Database, DetectionOpts, DetectionVerdict, DispositionOpts, ErrorCode,
-    ErrorEnvelope, FindingFields, FindingOutcome, FindingsOpts, IntelSourceRow, Marking,
-    MatrixOpts, NeighborhoodOpts, PrecisionOpts, PrecisionWindow, ProceduresOpts,
-    RecordFindingOpts, RuntimeError, StixCatalogOpts, SyncIntelOutcome, TelemetryMapOpts,
-    ThreatOpts, ThreatsOpts,
+    Audience, ClaimOpts, Database, DetectionOpts, ErrorCode, ErrorEnvelope, FindingFields,
+    FindingOutcome, FindingsOpts, IntelSourceRow, Marking, MatrixOpts, NeighborhoodOpts,
+    PrecisionOpts, PrecisionWindow, ProceduresOpts, RecordFindingOpts, RuntimeError,
+    StixCatalogOpts, SyncIntelOutcome, TelemetryMapOpts, ThreatOpts, ThreatsOpts,
 };
 use serde_json::{Value, json};
 use stored::rows;
@@ -38,35 +38,6 @@ fn attack() -> Attack {
         ),
     ]);
     attack
-}
-
-/// The id of a source's own object, which ATT&CK does not have.
-fn id(kind: &str, n: usize) -> String {
-    format!("{kind}--99000000-0000-4000-8000-{n:012x}")
-}
-
-/// A source's own object that cites `attack_id`.
-fn theirs(kind: &str, n: usize, attack_id: &str) -> Value {
-    json!({
-        "type": kind,
-        "id": id(kind, n),
-        "external_references": [{ "source_name": "mitre-attack", "external_id": attack_id }],
-    })
-}
-
-/// An object of ATT&CK's as a source without its references repeats it.
-fn repeated(attack: &Attack, attack_id: &str) -> Value {
-    let object = attack.object(attack_id);
-    json!({ "type": object["type"], "id": object["id"] })
-}
-
-/// A report on `named`.
-fn report(n: usize, named: &[&str]) -> Value {
-    json!({ "type": "report", "id": id("report", n), "object_refs": named })
-}
-
-fn file(objects: &[Value]) -> String {
-    json!({ "type": "bundle", "id": id("bundle", 0), "objects": objects }).to_string()
 }
 
 fn content(objects: &[Value]) -> Content {
@@ -296,31 +267,6 @@ async fn only_observables_are_not_unrecognised() {
         ..Recognised::default()
     };
     assert_eq!(got.expect("figures"), want);
-}
-
-/// Loads `objects` as the source `name`.
-async fn load(
-    db: &Database,
-    name: &str,
-    objects: &[Value],
-) -> Result<SyncIntelOutcome, RuntimeError> {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let path = tmp.path().join("file.json");
-    std::fs::write(&path, file(objects)).expect("write the file");
-    db.sync_intel(&path, name).await
-}
-
-async fn loaded(db: &Database, name: &str, objects: &[Value]) -> SyncIntelOutcome {
-    load(db, name, objects).await.expect("load a source")
-}
-
-async fn removed(db: &Database, name: &str) -> bool {
-    let outcome = db.remove_intel(name).await.expect("remove a source");
-    assert_eq!(
-        (outcome.database.as_str(), outcome.source.as_str()),
-        (db.name(), name)
-    );
-    outcome.retired
 }
 
 async fn listed_sources(db: &Database) -> Vec<IntelSourceRow> {
@@ -596,17 +542,6 @@ async fn todays_answers_do_not_change() {
     removed(&db, "a").await;
     removed(&db, "b").await;
     same("with both removed").await;
-}
-
-fn verdict_on(logic: &str) -> DispositionOpts {
-    DispositionOpts {
-        logic_id: logic.into(),
-        verdict: DetectionVerdict::TruePositive,
-        method: None,
-        evidence: vec![],
-        visibility: Audience::Private,
-        source: common::tool("test"),
-    }
 }
 
 /// Declares Windows, and has one sensor.

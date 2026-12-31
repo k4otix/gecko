@@ -1,0 +1,597 @@
+//! What every source a reader may see says, as one model in memory.
+//!
+//! A record belongs to a [`Thing`]: the ATT&CK object it is, or else a group of records that
+//! share ids. Which records share one carries on from record to record, so all of them are
+//! loaded, in a number of reads that does not depend on how many there are.
+//!
+//! Only [`Intel`] reads records and statements. Each of its queries is given the sources that
+//! the reader may see, so nothing of another source can reach a reply.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use chrono::{DateTime, Utc};
+use gecko_extension_api::ledger::ActorClass;
+use gecko_extension_api::{EpistemicError, GraphReader};
+use serde_json::Value;
+
+use super::labels::id_kind;
+use super::resolve::{How, Match, marking_of, resolve};
+use super::{Marking, Record};
+use crate::detect::{DetectError, datetime, field, opt_str, read, read_rows, strings};
+
+/// Whether a reader may see restricted sources. It has no default: each surface says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    All,
+    Unrestricted,
+}
+
+impl Access {
+    /// What a caller of `class` may see: a person everything, and any other caller the
+    /// restricted sources only when the owner's setting allows it.
+    pub fn of(class: ActorClass, agents_read_restricted: bool) -> Access {
+        if class == ActorClass::Human || agents_read_restricted {
+            Access::All
+        } else {
+            Access::Unrestricted
+        }
+    }
+}
+
+/// A source that the reader may see.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceInfo {
+    pub marking: Option<Marking>,
+    pub imported_at: Option<DateTime<Utc>>,
+}
+
+/// A record without its long texts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordRow {
+    pub key: String,
+    /// The id of its source.
+    pub source: String,
+    /// The STIX type.
+    pub kind: String,
+    pub stix_id: Option<String>,
+    pub attack_id: Option<String>,
+    pub title: Option<String>,
+    /// Sorted.
+    pub other_names: Vec<String>,
+    /// The ATT&CK object it is; none when ATT&CK has its id only on another kind of object.
+    pub matched: Option<Match>,
+}
+
+impl RecordRow {
+    /// The id that names it in a reply.
+    pub fn id(&self) -> &str {
+        self.stix_id.as_deref().unwrap_or(&self.key)
+    }
+
+    /// The ATT&CK id it has, when ATT&CK has replaced the object with that id.
+    pub fn replaced_id(&self) -> Option<&str> {
+        let matched = self.matched.as_ref()?;
+        matched.replaced_by.as_ref()?;
+        self.attack_id.as_deref().or(matched.attack_id.as_deref())
+    }
+
+    /// The concept id of the ATT&CK object it counts as: the one that replaced it, if any.
+    fn concept_id(&self) -> Option<&str> {
+        let matched = self.matched.as_ref()?;
+        let by = matched.replaced_by.as_ref().map(|by| &by.concept_id);
+        Some(by.unwrap_or(&matched.concept_id))
+    }
+}
+
+/// An ATT&CK object with the records that are it, or records that ATT&CK lacks and that share
+/// ids.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Thing {
+    /// The concept id; without one the least STIX id of its records, or else their least key.
+    pub id: String,
+    /// None when ATT&CK does not have it.
+    pub concept_id: Option<String>,
+    /// By source and key.
+    pub records: Vec<RecordRow>,
+}
+
+/// One relationship that a source states.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatementRow {
+    pub key: String,
+    pub stix_id: String,
+    /// The id of the source that states it.
+    pub source: String,
+    pub verb: String,
+    /// The key of the record it is about.
+    pub subject: String,
+    /// The key of the record it is related to.
+    pub object: String,
+}
+
+/// What a source writes about a relationship.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatementDetails {
+    pub text: Option<String>,
+    pub confidence: Option<i64>,
+    pub from: Option<DateTime<Utc>>,
+    pub until: Option<DateTime<Utc>>,
+}
+
+/// What a source writes about an object.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecordDetails {
+    pub description: Option<String>,
+    pub author: Option<String>,
+    pub published: Option<DateTime<Utc>>,
+}
+
+/// What every source that a reader may see says.
+#[derive(Debug, Default)]
+pub struct Intel {
+    /// By id.
+    pub sources: BTreeMap<String, SourceInfo>,
+    /// How many live sources of the database this reader may not see.
+    pub withheld: usize,
+    /// By id: actors, campaigns, software, techniques and mitigations.
+    pub things: BTreeMap<String, Thing>,
+    /// By source and STIX id.
+    pub statements: Vec<StatementRow>,
+    /// Every other record, by key.
+    others: HashMap<String, RecordRow>,
+    /// The thing of each record that has one, and its place among the thing's records.
+    thing_of: HashMap<String, (String, usize)>,
+    /// What each record names, by key.
+    named: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Intel {
+    /// What the sources that `access` allows say. A database whose schema has no sources has
+    /// none.
+    pub async fn read(graph: &dyn GraphReader, access: Access) -> Result<Intel, DetectError> {
+        let mut intel = Intel::default();
+        let query = "match $s isa intel-source, has concept-id $c; \
+                           not { $s has retired-at $gone; }; \
+                     fetch { \"id\": $c, \"marking\": $s.tlp, \"imported_at\": $s.timestamp };";
+        let sources = match read(graph, query, &[], &[]).await {
+            Err(DetectError::Epistemic(EpistemicError::SchemaMismatch { .. })) => return Ok(intel),
+            other => other?,
+        };
+        for row in &sources {
+            let marking = marking_of(row)?;
+            if access == Access::Unrestricted && marking.is_some_and(Marking::is_restricted) {
+                intel.withheld += 1;
+                continue;
+            }
+            let imported_at = datetime(row, "imported_at")?;
+            let source = SourceInfo {
+                marking,
+                imported_at,
+            };
+            intel.sources.insert(field(row, "id")?, source);
+        }
+        if intel.sources.is_empty() {
+            return Ok(intel);
+        }
+
+        // Every kind is read and the rest is dropped here: a pattern that names the kinds
+        // costs several times what the whole read does.
+        let rows = intel
+            .of_each_source(
+                graph,
+                "intel-content (source: $source, record: $r); $r has record-key $k;",
+                "\"key\": $k, \"kind\": $r.stix-kind, \"stix_id\": $r.stix-id, \
+                 \"attack_id\": $r.attack-id, \"title\": $r.title, \"names\": [ $r.other-name ]",
+            )
+            .await?;
+        let mut records = Vec::new();
+        for row in &rows {
+            let mut other_names = strings(row, "names").map_err(DetectError::Malformed)?;
+            other_names.sort();
+            let record = RecordRow {
+                key: field(row, "key")?,
+                source: field(row, "source")?,
+                kind: field(row, "kind")?,
+                stix_id: opt_str(row, "stix_id"),
+                attack_id: opt_str(row, "attack_id"),
+                title: opt_str(row, "title"),
+                other_names,
+                matched: None,
+            };
+            if id_kind(&record.kind).is_some() {
+                records.push(record);
+            } else {
+                intel.others.insert(record.key.clone(), record);
+            }
+        }
+
+        let rows = intel
+            .of_each_source(
+                graph,
+                "$x isa intel-statement, \
+                     links (stated-by: $source, subject: $a, object: $b), \
+                     has record-key $k; \
+                 $a has record-key $ak; $b has record-key $bk;",
+                "\"key\": $k, \"stix_id\": $x.stix-id, \"verb\": $x.stix-verb, \
+                 \"subject\": $ak, \"object\": $bk",
+            )
+            .await?;
+        for row in &rows {
+            intel.statements.push(StatementRow {
+                key: field(row, "key")?,
+                stix_id: field(row, "stix_id")?,
+                source: field(row, "source")?,
+                verb: field(row, "verb")?,
+                subject: field(row, "subject")?,
+                object: field(row, "object")?,
+            });
+        }
+        let order = |s: &StatementRow| (s.source.clone(), s.stix_id.clone());
+        intel.statements.sort_by_cached_key(order);
+
+        let rows = intel
+            .of_each_source(
+                graph,
+                "intel-content (source: $source, record: $a); \
+                 intel-mention (naming: $a, named: $b); \
+                 $a has record-key $ak; $b has record-key $bk;",
+                "\"naming\": $ak, \"named\": $bk",
+            )
+            .await?;
+        for row in &rows {
+            let named = intel.named.entry(field(row, "naming")?).or_default();
+            named.insert(field(row, "named")?);
+        }
+
+        let wanted: BTreeMap<String, Record> = records
+            .iter()
+            .map(|r| {
+                let record = Record {
+                    kind: r.kind.clone(),
+                    stix_id: r.stix_id.clone(),
+                    attack_id: r.attack_id.clone(),
+                    ..Record::default()
+                };
+                (r.key.clone(), record)
+            })
+            .collect();
+        let mut matches = resolve(graph, &wanted).await?;
+        for record in &mut records {
+            record.matched = matches
+                .remove(&record.key)
+                .filter(|m| m.how != How::OtherKind);
+        }
+        intel.things = group(records);
+        for thing in intel.things.values() {
+            for (n, record) in thing.records.iter().enumerate() {
+                let place = (thing.id.clone(), n);
+                intel.thing_of.insert(record.key.clone(), place);
+            }
+        }
+        Ok(intel)
+    }
+
+    /// The thing that the record `key` belongs to.
+    pub fn thing_of(&self, key: &str) -> Option<&Thing> {
+        self.things.get(&self.thing_of.get(key)?.0)
+    }
+
+    pub fn record(&self, key: &str) -> Option<&RecordRow> {
+        match self.thing_of.get(key) {
+            Some((thing, n)) => self.things.get(thing)?.records.get(*n),
+            None => self.others.get(key),
+        }
+    }
+
+    /// The records that name the thing `id`, by key.
+    pub fn naming(&self, id: &str) -> Vec<&RecordRow> {
+        let names = |named: &BTreeSet<String>| {
+            named
+                .iter()
+                .any(|key| self.thing_of.get(key).is_some_and(|(thing, _)| thing == id))
+        };
+        self.named
+            .iter()
+            .filter(|(_, named)| names(named))
+            .filter_map(|(key, _)| self.record(key))
+            .collect()
+    }
+
+    /// Every other thing that a record names together with the thing `id`, by id, with one such
+    /// record of each source: a report or grouping before any other, then the first by id.
+    pub fn named_with(&self, id: &str) -> BTreeMap<&str, Vec<&RecordRow>> {
+        let mut together: BTreeMap<&str, BTreeMap<&str, &RecordRow>> = BTreeMap::new();
+        let rank = |r: &RecordRow| {
+            let report = matches!(r.kind.as_str(), "report" | "grouping");
+            (!report, r.id().to_string())
+        };
+        for record in self.naming(id) {
+            for key in &self.named[&record.key] {
+                let Some((thing, _)) = self.thing_of.get(key).filter(|(t, _)| t != id) else {
+                    continue;
+                };
+                let by_source = together.entry(thing).or_default();
+                let best = by_source.entry(&record.source).or_insert(record);
+                if rank(record) < rank(best) {
+                    *best = record;
+                }
+            }
+        }
+        together
+            .into_iter()
+            .map(|(thing, by)| (thing, by.into_values().collect()))
+            .collect()
+    }
+
+    /// What the sources write about the statements `keys`, by key.
+    pub async fn said(
+        &self,
+        graph: &dyn GraphReader,
+        keys: &BTreeSet<&str>,
+    ) -> Result<BTreeMap<String, StatementDetails>, DetectError> {
+        let stated = self
+            .statements
+            .iter()
+            .filter(|s| keys.contains(s.key.as_str()));
+        let rows: Vec<Vec<&str>> = stated.map(|s| vec![&*s.source, &*s.key]).collect();
+        let query = "given $s: string, $k: string; \
+                     match $source isa intel-source, has concept-id $id; $id == $s; \
+                           $x isa intel-statement, links (stated-by: $source), has record-key $xk; \
+                           $xk == $k; \
+                     fetch { \"key\": $xk, \"text\": $x.statement-text, \
+                             \"confidence\": $x.stix-confidence, \"from\": $x.stated-from, \
+                             \"until\": $x.stated-until };";
+        let mut said = BTreeMap::new();
+        for row in self.details(graph, query, &rows).await? {
+            let details = StatementDetails {
+                text: opt_str(&row, "text"),
+                confidence: row["confidence"].as_i64(),
+                from: datetime(&row, "from")?,
+                until: datetime(&row, "until")?,
+            };
+            said.insert(field(&row, "key")?, details);
+        }
+        Ok(said)
+    }
+
+    /// What the sources write about the records `keys`, by key.
+    pub async fn described(
+        &self,
+        graph: &dyn GraphReader,
+        keys: &BTreeSet<&str>,
+    ) -> Result<BTreeMap<String, RecordDetails>, DetectError> {
+        let records = keys.iter().filter_map(|key| self.record(key));
+        let rows: Vec<Vec<&str>> = records.map(|r| vec![&*r.source, &*r.key]).collect();
+        let query = "given $s: string, $k: string; \
+                     match $source isa intel-source, has concept-id $id; $id == $s; \
+                           intel-content (source: $source, record: $r); $r has record-key $rk; \
+                           $rk == $k; \
+                     fetch { \"key\": $rk, \"description\": $r.description, \
+                             \"author\": $r.report-author, \"published\": $r.published };";
+        let mut described = BTreeMap::new();
+        for row in self.details(graph, query, &rows).await? {
+            let details = RecordDetails {
+                description: opt_str(&row, "description"),
+                author: opt_str(&row, "author"),
+                published: datetime(&row, "published")?,
+            };
+            described.insert(field(&row, "key")?, details);
+        }
+        Ok(described)
+    }
+
+    /// Runs `query` over pairs of a source and a key. Without a pair nothing is run, so a
+    /// database whose schema has no sources is not asked for them.
+    async fn details(
+        &self,
+        graph: &dyn GraphReader,
+        query: &str,
+        rows: &[Vec<&str>],
+    ) -> Result<Vec<Value>, DetectError> {
+        if rows.is_empty() {
+            return Ok(vec![]);
+        }
+        read_rows(graph, query, &["s", "k"], rows).await
+    }
+
+    /// The `fields` of every match of `pattern`, in which `$source` is one of these sources,
+    /// and that source's id. Both are this module's own text, never input.
+    async fn of_each_source(
+        &self,
+        graph: &dyn GraphReader,
+        pattern: &str,
+        fields: &str,
+    ) -> Result<Vec<Value>, DetectError> {
+        let rows: Vec<Vec<&str>> = self.sources.keys().map(|id| vec![id.as_str()]).collect();
+        let query = format!(
+            "given $s: string; \
+             match $source isa intel-source, has concept-id $id; $id == $s; {pattern} \
+             fetch {{ \"source\": $id, {fields} }};"
+        );
+        read_rows(graph, &query, &["s"], &rows).await
+    }
+}
+
+/// The things that `records` are, by id. ATT&CK's match of a record comes from its own ids
+/// alone, so what it is does not change with another source. The records that match nothing
+/// are joined where they share a STIX id, or an ATT&CK id and kind, and never by name.
+fn group(records: Vec<RecordRow>) -> BTreeMap<String, Thing> {
+    /// The root of `n`'s tree.
+    fn root(parents: &[usize], mut n: usize) -> usize {
+        while parents[n] != n {
+            n = parents[n];
+        }
+        n
+    }
+    #[derive(PartialEq, Eq, Hash)]
+    enum Id<'a> {
+        Attack(&'a str),
+        Stix(&'a str),
+        OfKind(&'a str, Option<&'static str>),
+    }
+
+    let mut parents: Vec<usize> = (0..records.len()).collect();
+    let mut first: HashMap<Id, usize> = HashMap::new();
+    for (n, record) in records.iter().enumerate() {
+        let ids = match record.concept_id() {
+            Some(concept_id) => [Some(Id::Attack(concept_id)), None],
+            None => {
+                let attack = record.attack_id.as_deref();
+                [
+                    record.stix_id.as_deref().map(Id::Stix),
+                    attack.map(|id| Id::OfKind(id, id_kind(&record.kind))),
+                ]
+            }
+        };
+        for id in ids.into_iter().flatten() {
+            let other = *first.entry(id).or_insert(n);
+            let (a, b) = (root(&parents, n), root(&parents, other));
+            parents[a] = b;
+        }
+    }
+
+    let mut groups: BTreeMap<usize, Vec<RecordRow>> = BTreeMap::new();
+    let roots: Vec<usize> = (0..records.len()).map(|n| root(&parents, n)).collect();
+    for (root, record) in roots.into_iter().zip(records) {
+        groups.entry(root).or_default().push(record);
+    }
+    groups
+        .into_values()
+        .map(|mut records| {
+            records.sort_by(|a, b| (&a.source, &a.key).cmp(&(&b.source, &b.key)));
+            let concept_id = records[0].concept_id().map(String::from);
+            let least = |id: fn(&RecordRow) -> Option<&str>| records.iter().filter_map(id).min();
+            let id = concept_id
+                .as_deref()
+                .or_else(|| least(|r| r.stix_id.as_deref()))
+                .or_else(|| least(|r| Some(&r.key)))
+                .unwrap_or_default()
+                .to_string();
+            let thing = Thing {
+                id: id.clone(),
+                concept_id,
+                records,
+            };
+            (id, thing)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::super::resolve::How;
+    use super::*;
+
+    /// A record of the source `source` with a STIX id and an ATT&CK id, each empty for none.
+    fn record(source: &str, n: usize, kind: &str, stix_id: &str, attack_id: &str) -> RecordRow {
+        let some = |id: &str| (!id.is_empty()).then(|| id.to_string());
+        RecordRow {
+            key: format!("{source}:{n}"),
+            source: format!("intel/{source}"),
+            kind: kind.into(),
+            stix_id: some(stix_id),
+            attack_id: some(attack_id),
+            title: Some("Axiom".into()),
+            other_names: vec![],
+            matched: None,
+        }
+    }
+
+    fn is(mut record: RecordRow, concept_id: &str) -> RecordRow {
+        record.matched = Some(Match {
+            concept_id: concept_id.into(),
+            attack_id: Some("G0016".into()),
+            retired: false,
+            replaced_by: None,
+            how: How::AttackId,
+        });
+        record
+    }
+
+    /// The keys of each thing's records, by its id.
+    fn grouped(records: Vec<RecordRow>) -> Vec<(String, Vec<String>)> {
+        group(records)
+            .into_values()
+            .map(|t| (t.id, t.records.into_iter().map(|r| r.key).collect()))
+            .collect()
+    }
+
+    /// catches: two records joined by a name, or by one ATT&CK id across kinds.
+    #[test]
+    fn records_are_one_thing_only_by_a_shared_id() {
+        let cases = [
+            (("intrusion-set", "x", ""), ("intrusion-set", "x", ""), 1),
+            (("intrusion-set", "x", "G9"), ("threat-actor", "y", "G9"), 1),
+            (("malware", "x", "S9"), ("tool", "y", "S9"), 1),
+            (
+                ("attack-pattern", "x", "T9"),
+                ("course-of-action", "y", "T9"),
+                2,
+            ),
+            (("intrusion-set", "", ""), ("intrusion-set", "", ""), 2),
+        ];
+        for (a, b, things) in cases {
+            let records = vec![record("a", 1, a.0, a.1, a.2), record("b", 1, b.0, b.1, b.2)];
+            assert_eq!(group(records).len(), things, "{a:?} and {b:?}");
+        }
+    }
+
+    /// catches: a record that is an ATT&CK object only because another source says so, whose
+    /// meaning changes when that source goes.
+    #[test]
+    fn another_source_does_not_decide_what_a_record_is() {
+        let r = is(record("r", 1, "intrusion-set", "x", "G0016"), "stix/g");
+        let s = record("s", 1, "intrusion-set", "x", "");
+        let things = group(vec![r, s]);
+        assert_eq!(things["stix/g"].concept_id.as_deref(), Some("stix/g"));
+        assert_eq!(things["x"].concept_id, None);
+        assert_eq!(things["x"].records[0].key, "s:1");
+    }
+
+    /// catches: a group that is made without the record that joins its two halves.
+    #[test]
+    fn a_third_record_joins_two() {
+        let a = record("a", 1, "malware", "x", "");
+        let b = record("b", 1, "malware", "x", "S9");
+        let c = record("c", 1, "tool", "w", "S9");
+        let all = vec!["a:1".into(), "b:1".into(), "c:1".into()];
+        assert_eq!(grouped(vec![a, c, b]), [("w".to_string(), all)]);
+    }
+
+    /// catches: an inverted setting, or a class that is neither taken for a person's.
+    #[test]
+    fn who_may_read_restricted_sources() {
+        for (class, setting, access) in [
+            (ActorClass::Human, false, Access::All),
+            (ActorClass::Human, true, Access::All),
+            (ActorClass::Agent, false, Access::Unrestricted),
+            (ActorClass::Agent, true, Access::All),
+            (ActorClass::Host, false, Access::Unrestricted),
+        ] {
+            assert_eq!(Access::of(class, setting), access, "{class:?}, {setting}");
+        }
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::prop_config(256))]
+
+        /// catches: a group, or an id, that depends on the order in which sources were loaded.
+        #[test]
+        fn a_group_does_not_depend_on_order(
+            (records, shuffled) in proptest::collection::vec((0..4usize, 0..4usize, any::<bool>()), 0..9)
+                .prop_map(|ids| ids.iter().enumerate().map(|(n, (stix, attack, tool))| {
+                    let id = |prefix: &str, i: &usize| if *i == 0 { String::new() } else { format!("{prefix}{i}") };
+                    let kind = if *tool { "tool" } else { "intrusion-set" };
+                    record(["a", "b", "c"][n % 3], n, kind, &id("x", stix), &id("S", attack))
+                }).collect::<Vec<_>>())
+                .prop_flat_map(|records| (Just(records.clone()), Just(records).prop_shuffle()))
+        ) {
+            let count = records.len();
+            let things = group(records);
+            prop_assert_eq!(things.values().map(|t| t.records.len()).sum::<usize>(), count);
+            prop_assert_eq!(things, group(shuffled));
+        }
+    }
+}

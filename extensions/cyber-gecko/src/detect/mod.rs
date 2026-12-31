@@ -144,6 +144,7 @@ pub use request::{
     StixKind, TelemetryMapRequest, ThreatRequest, ThreatsRequest,
 };
 pub use sensors_read::sensors;
+pub(crate) use telemetry::strings;
 use telemetry::{
     AnalyticCheck, PairTelemetry, PlatformStatus, RequirementCheck, RequirementStatus,
 };

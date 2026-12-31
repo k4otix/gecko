@@ -6,6 +6,8 @@
 pub mod attack;
 #[cfg(feature = "cyber")]
 pub mod cyber;
+#[cfg(feature = "cyber")]
+pub mod sources;
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
