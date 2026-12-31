@@ -1763,3 +1763,81 @@ async fn an_answer_is_evidence_only_where_the_owner_says() {
         assert_eq!(card["entrenchment"], tier, "{status}, evidence {evidence}");
     }
 }
+
+/// Runs `playbooks/p` of `db`, which asserts a belief, and checks that the outcome names
+/// exactly `off` and that the run's page shows the belief; the run's id.
+async fn recorded_run(db: &Database, off: &[&str]) -> String {
+    let run = db.run_playbook("playbooks/p", agents()).await.expect("run");
+    assert!(run.execution.success(), "{run:?}");
+    assert_eq!(run.revoked_scopes, off, "{run:?}");
+    let page = db.run_detail(&run.run_id).await.expect("a page");
+    assert_eq!(page.run.beliefs.items.len(), 1, "{page:?}");
+    run.run_id
+}
+
+/// The `revoked_scopes` that the page of run `id` sends, or `None` when it sends no such key.
+async fn sent_scopes(db: &Database, id: &str) -> Option<Json> {
+    let page = db.run_detail(id).await.expect("a page");
+    let sent = serde_json::to_value(&page.run).unwrap();
+    sent.get("revoked_scopes").cloned()
+}
+
+const ASSERTS: &str = "mem.assert(\"a claim\", [])";
+
+/// catches: a run whose page never names what was off, or names every scope the playbook
+/// declares, or only a person's switches, or the switches as they are now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_page_keeps_the_scopes_that_were_off() {
+    let tmp = tempfile::tempdir().unwrap();
+    let name = unique("gecko_pb_off_page");
+    let _cleanup = Cleanup(name.clone());
+    let desk = Desk::new(&name);
+    let scopes = "scopes: [mem:observe, mem:assert, http:web]\n";
+    let bundle = write_bundle(tmp.path(), "rig", &[("p", scopes, ASSERTS)]);
+    desk.db.sync_okf(&bundle).await.expect("sync");
+    desk.connect_to(1, "");
+    let observe = async |on: bool| {
+        desk.db
+            .set_playbook_permission("playbooks/p", "mem:observe", on, None)
+            .await
+            .expect("switch");
+    };
+
+    observe(false).await;
+    let run = recorded_run(&desk.db, &["http:web", "mem:observe"]).await;
+    let both = Some(serde_json::json!(["http:web", "mem:observe"]));
+    assert_eq!(sent_scopes(&desk.db, &run).await, both);
+
+    observe(true).await;
+    assert_eq!(sent_scopes(&desk.db, &run).await, both, "it is history");
+}
+
+/// catches: an upgrade that makes a run with a scope off lose its beliefs, or loses the
+/// pages of runs, on a database made before the record, and a remedy that does not work.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_that_cannot_record_what_was_off_still_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let name = unique("gecko_pb_off_unkept");
+    let _cleanup = Cleanup(name.clone());
+    let db = runtime().database(&name);
+    let scopes = "scopes: [mem:assert, mem:recall]\n";
+    let bundle = write_bundle(tmp.path(), "rig", &[("p", scopes, ASSERTS)]);
+    db.sync_okf(&bundle).await.expect("sync");
+    db.set_playbook_permission("playbooks/p", "mem:recall", false, None)
+        .await
+        .expect("turn off");
+    shared()
+        .router(&name)
+        .apply_schema("undefine owns run-scope-off from doc-run; run-scope-off;")
+        .await
+        .expect("take the attribute away");
+
+    let before = recorded_run(&db, &["mem:recall"]).await;
+    assert_eq!(sent_scopes(&db, &before).await, None);
+
+    db.schema_init(None).await.expect("add the attribute");
+    let after = recorded_run(&db, &["mem:recall"]).await;
+    let kept = Some(serde_json::json!(["mem:recall"]));
+    assert_eq!(sent_scopes(&db, &after).await, kept);
+    assert_eq!(sent_scopes(&db, &before).await, None);
+}
