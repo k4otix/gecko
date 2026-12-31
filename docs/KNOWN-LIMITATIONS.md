@@ -244,6 +244,8 @@ whatever `okf_version` a bundle declares. Designs:
   garbage-collected (or retired) with no warning. A symlink is never followed. One named
   `*.md` or pointing at a directory gets a warning naming why (outside the root, broken, or
   inside it); a link to an asset is skipped quietly. A symlinked root `index.md` is not read.
+  A `*.md` entry that is no regular file, such as a FIFO, is not read either, with a warning; a
+  concept whose file becomes one is garbage-collected (or retired).
 - **Timestamps are RFC 3339.** A `date-time` needs seconds and an offset; a `full-date`
   (`2026-06-30`) means midnight UTC. chrono's RFC 3339 variants are accepted: lowercase
   `t`/`z`, fractional seconds, and a space between date and time. `2026-06-30T14:00Z` and a

@@ -875,6 +875,8 @@ fn has_non_finite(v: &serde_yaml::Value) -> bool {
 /// it, where the walk reaches it at its own path if it is part of the bundle. A skipped
 /// `.md` or directory symlink gets a warning naming why; a link to an asset, and a
 /// root-level reserved name ([`read_root_index`] reports that one), are skipped quietly.
+/// Any other `.md` entry that is not a regular file is skipped with a warning, since opening
+/// a FIFO would block.
 fn walk_md_files(
     dir: &Path,
     bundle_root: &Path,
@@ -916,7 +918,14 @@ fn walk_md_files(
         } else if file_type.is_dir() {
             results.extend(walk_md_files(&path, bundle_root, warnings)?);
         } else if path.extension().is_some_and(|ext| ext == "md") {
-            results.push(path);
+            if file_type.is_file() {
+                results.push(path);
+            } else {
+                warnings.push(format!(
+                    "'{}' is not a regular file; it is not read",
+                    path.display()
+                ));
+            }
         }
     }
     Ok(results)
@@ -2273,6 +2282,45 @@ Playbook body.
             .expect("a FIFO manifest does not block the parse")
             .unwrap();
         assert_eq!(name, dir_name(dir.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_markdown_entry_that_is_not_a_regular_file_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        create_minimal_bundle(dir.path());
+        let ids = |bundle: OkfBundle| -> Vec<String> {
+            bundle.concepts.into_iter().map(|c| c.concept_id).collect()
+        };
+        let without_fifos = ids(parse_bundle(dir.path()).unwrap());
+        for name in ["pipe.md", "pipe"] {
+            let status = std::process::Command::new("mkfifo")
+                .arg(dir.path().join(name))
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let root = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(parse_bundle(&root));
+        });
+        let bundle = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a FIFO named *.md does not block the parse")
+            .unwrap();
+        let about_fifos: Vec<_> = bundle
+            .warnings
+            .iter()
+            .filter(|w| w.contains("pipe"))
+            .collect();
+        assert!(
+            matches!(about_fifos[..], [w] if w.contains("pipe.md' is not a regular file")),
+            "{:?}",
+            bundle.warnings
+        );
+        assert!(!without_fifos.is_empty());
+        assert_eq!(ids(bundle), without_fifos);
     }
 
     #[test]
