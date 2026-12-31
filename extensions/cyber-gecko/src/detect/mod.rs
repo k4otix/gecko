@@ -2221,15 +2221,31 @@ fn replacement_of(edges: &BTreeMap<String, String>, start: &str) -> Option<Strin
     Some(current.to_string())
 }
 
-/// The attack-id of the live replacement of each concept in `starts` that has one,
-/// keyed by the start's concept id. A replacement is the end of the start's
-/// `revoked-by` chain when that end is a live `kind` (a fixed schema label) and
-/// carries an attack-id.
+/// The live object that replaces a retired one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replacement {
+    pub concept_id: String,
+    pub attack_id: String,
+}
+
+/// The attack-id of each of [`replacements`], keyed by the start's concept id.
 pub(crate) async fn live_replacements(
     graph: &dyn GraphReader,
     starts: &BTreeSet<String>,
     kind: &str,
 ) -> Result<BTreeMap<String, String>, DetectError> {
+    let found = replacements(graph, starts, kind).await?;
+    Ok(found.into_iter().map(|(s, r)| (s, r.attack_id)).collect())
+}
+
+/// The live replacement of each concept in `starts` that has one, keyed by the start's
+/// concept id. A replacement is the end of the start's `revoked-by` chain when that end is a
+/// live `kind` (a fixed schema label) and carries an attack-id.
+pub(crate) async fn replacements(
+    graph: &dyn GraphReader,
+    starts: &BTreeSet<String>,
+    kind: &str,
+) -> Result<BTreeMap<String, Replacement>, DetectError> {
     let mut edges = BTreeMap::new();
     for row in read(
         graph,
@@ -2269,9 +2285,15 @@ pub(crate) async fn live_replacements(
     Ok(ends
         .into_iter()
         .filter_map(|(start, end)| {
-            live_ends
-                .get(&end)
-                .map(|attack_id| (start.clone(), attack_id.clone()))
+            let attack_id = live_ends.get(&end)?.clone();
+            let concept_id = end;
+            Some((
+                start.clone(),
+                Replacement {
+                    concept_id,
+                    attack_id,
+                },
+            ))
         })
         .collect())
 }

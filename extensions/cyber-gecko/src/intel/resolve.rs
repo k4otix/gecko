@@ -11,7 +11,9 @@ use serde_json::Value;
 
 use super::labels::id_kind;
 use super::{Content, Marking, Record, source_id};
-use crate::detect::{DetectError, datetime, field, live_replacements, opt_str, read, read_rows};
+use crate::detect::{
+    DetectError, Replacement, datetime, field, opt_str, read, read_rows, replacements,
+};
 
 /// How many ids a list in a reply names.
 pub const MAX_LISTED: usize = 20;
@@ -33,8 +35,8 @@ pub struct Match {
     /// The object's ATT&CK id, which a retired one keeps as its former id.
     pub attack_id: Option<String>,
     pub retired: bool,
-    /// The ATT&CK id of the live object that replaces a retired one.
-    pub replaced_by: Option<String>,
+    /// The live object that replaces a retired one.
+    pub replaced_by: Option<Replacement>,
     pub how: How,
 }
 
@@ -205,7 +207,7 @@ pub async fn resolve(
         .map(|m| m.concept_id.clone())
         .collect();
     if !gone.is_empty() {
-        let replacements = live_replacements(graph, &gone, "cyber-object").await?;
+        let replacements = replacements(graph, &gone, "cyber-object").await?;
         for matched in matches.values_mut().filter(|m| m.retired) {
             matched.replaced_by = replacements.get(&matched.concept_id).cloned();
         }
@@ -234,7 +236,7 @@ pub async fn recognised(
             Some(m) if m.retired => {
                 retired.extend(m.attack_id.clone().map(|attack_id| RetiredId {
                     attack_id,
-                    replaced_by: m.replaced_by.clone(),
+                    replaced_by: m.replaced_by.clone().map(|r| r.attack_id),
                 }))
             }
             Some(_) => {}

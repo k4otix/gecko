@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use common::attack::{Attack, flagged, stix, technique};
 use common::cyber::{documents, on, rule, runtime, seeded, sync, sync_as, sync_attack};
 use common::{agent, as_actor, store};
+use cyber_gecko::detect::Replacement;
 use cyber_gecko::intel::Content;
 use cyber_gecko::intel::convert::convert;
 use cyber_gecko::intel::resolve::{
@@ -174,7 +175,10 @@ async fn the_order_of_matching() {
                 concept_id: concepts[&stix_id].clone(),
                 attack_id: Some(attack_id.into()),
                 retired,
-                replaced_by: (attack_id == "T1086").then(|| "T1059.001".into()),
+                replaced_by: (attack_id == "T1086").then(|| Replacement {
+                    concept_id: concepts[&of("T1059.001")].clone(),
+                    attack_id: "T1059.001".into(),
+                }),
                 how,
             };
             (object["id"].as_str().expect("an id").to_string(), matched)
