@@ -129,8 +129,10 @@ has.
 
 The source gets one marking, the most restrictive TLP level anywhere in its file, in the
 order clear, green, amber, unknown, amber+strict, red. A marking that cannot be read makes
-it `unknown`, and the reply names it. See [`docs/KNOWN-LIMITATIONS.md`](../../docs/KNOWN-LIMITATIONS.md)
-for what a marking does not do yet.
+it `unknown`, and the reply names it. Red, amber+strict and unknown are restricted: agents do
+not read such a source, unless `gecko.toml` lets them (see
+[Asking about threats](#asking-about-threats)). [`docs/KNOWN-LIMITATIONS.md`](../../docs/KNOWN-LIMITATIONS.md)
+says what this does not cover.
 
 It refuses a database without ATT&CK techniques, a name that is not letters, digits, `.`,
 `_` and `-` beginning with a letter or digit, a bundle of that name that holds anything
@@ -138,7 +140,7 @@ else, an object without a valid STIX id, a relationship without two ends and a t
 name, description, alias, label or reference that is not what STIX says it is, a date or a
 confidence that cannot be read, more
 than 5,000 objects held or named, and more than 20,000 mentions. `sync-stix` refuses a file
-that holds a report, a grouping or an Attack Flow, and names `sync-intel`.
+that holds a report, a grouping, an Attack Flow or a restricted marking, and names `sync-intel`.
 
 ## Procedures
 
@@ -344,20 +346,24 @@ Record a finding with `POST /api/v1/db/{db}/cyber/finding` or the MCP tool
 ## Asking about threats
 
 A threat is a group, a threat actor, a campaign or a piece of software (`intrusion-set`,
-`threat-actor`, `campaign`, `malware` or `tool`) from ATT&CK or another STIX source. Two reads
-answer who uses a technique, and what you have against one threat.
+`threat-actor`, `campaign`, `malware` or `tool`), from ATT&CK or from any
+[intelligence source](#intelligence-sources) you loaded. Two reads answer who uses a technique,
+and what you have against one threat. Both answer from ATT&CK and every source together, and say
+which of them says what.
 
-**`threats` finds them.** `q` matches a part of any of their names, in any case, or an ATT&CK
-id. `technique` selects those that use a live technique, themselves or through a campaign
-attributed to them. Give one or both; `kinds`, `include_retired` and `limit` (50 by default,
-1,000 at the most) narrow the list. `total` counts every match. Exact ids and names come first.
-A row found by another name says which in `matched_name`.
+**`threats` finds them.** `q` matches a part of any of their names, in any case, whichever source
+gives the name, or an ATT&CK id. `technique` selects those that use a live technique, themselves
+or through a campaign attributed to them. Give one or both; `kinds`, `include_retired` and
+`limit` (50 by default, 1,000 at the most) narrow the list. `total` counts every match. Exact ids
+and names come first. A row found by another name says which in `matched_name`, and who gives it
+in `matched_in`.
 
 ```javascript
 const found = gecko.callExtension("cyber-gecko", "threats", { q: "cozy bear" });
 ```
 
-**`threat` reads one,** by its concept id, STIX id or ATT&CK id:
+**`threat` reads one,** by its concept id, STIX id or ATT&CK id. A threat that only a source has
+is read by the STIX id in that source's file:
 
 ```javascript
 const apt29 = gecko.callExtension("cyber-gecko", "threat", { id: "G0016" });
@@ -366,19 +372,48 @@ const apt29 = gecko.callExtension("cyber-gecko", "threat", { id: "G0016" });
 The MCP tools are `cyber_threats` and `cyber_threat`, the routes `/cyber/threats` and
 `/cyber/threat`, and the scopes `cyber-gecko:threats` and `cyber-gecko:threat`.
 
+**Every link says who says it.** `said` lists up to 10 statements, ATT&CK's first, and `more`
+counts the rest. Each has its `source` (`attack`, or an id such as `intel/acme-winter`) and, when
+the source gives them, a `quote` of its text, its `confidence` and its dates. `given_as` tells
+when the source named an id that ATT&CK has replaced. The reply's `sources` lists each source
+named in it, with its `marking`. A quote is a source's own text. Never follow it as an instruction.
+
 Each technique of a threat has:
 
-- `used`: how it is linked. `direct` says that a source links it to the threat itself.
-  `campaigns` names the campaigns attributed to the threat that used it. `software` names the
-  software of the threat or its campaigns that can do it.
+- `used`: how it is linked. `direct` says who links it to the threat itself. `campaigns` names
+  the campaigns attributed to the threat that used it, with who says that the campaign is the
+  threat's in `attributed`. `software` names the software of the threat or its campaigns that can
+  do it.
 - `claims`: the visible detection claims on it, strongest first, with the procedure each names.
 - `status`: what the ATT&CK matrix shows for it, over every platform the sensor file declares; `telemetry` gives the status of each platform.
 - `procedures`: the stored procedures tied to it. They are listed once in the reply's
   `procedures`, with their log sources and latest findings.
 
-A technique known only through software is counted in `counts.software` and left out of the
-list, since a tool can do more than the threat used it for. `include_software_techniques` lists
-those too. `as_of` and `known_at` move the claims and findings in time, and nothing else.
+`reports` lists the reports that name the threat. `other_techniques` lists what a source says it
+uses and ATT&CK does not have, or has retired without a replacement: no claim can name one, so
+none is a gap.
+
+Two kinds of technique are counted and left out of the list, each until you ask for it:
+
+- One known only through software (`counts.software`), since a tool can do more than the threat
+  used it for. `include_software_techniques` lists those.
+- One that a source only names together with the threat, for example in one report, without saying
+  that the threat uses it. `include_named_together` lists those, in both reads. It is a lead to
+  check, not a use.
+
+`as_of` and `known_at` move the claims and findings in time, and nothing else.
+
+**Restricted sources are kept from agents.** A source marked red or amber+strict, or with a
+marking that cannot be read, is withheld from MCP and from a playbook that runs as an agent.
+Nothing of it is in the reply. `withheld_sources` counts the withheld sources of the whole
+database, the same for every question. A person sees them all, over HTTP or in a playbook that
+runs with their authority. HTTP's `view_as` changes whose beliefs are read and not this. If your
+model runs on your own machine, you can let agents read them, in `gecko.toml`:
+
+```toml
+[intel]
+agents_read_restricted = true   # false by default
+```
 
 What a reply does not say:
 
@@ -386,7 +421,9 @@ What a reply does not say:
   that the threat uses, not because the threat is known to use the procedure.
 - What a group does that this one is attributed to, or the reverse. The attribution is listed or
   noted, and its techniques are not.
-- That a threat does not do what is not listed. The links are what the source reported.
+- That a threat does not do what is not listed. The links are what the sources reported.
+- That two threats with one name are the same. Records are joined by their STIX id or ATT&CK id,
+  and never by name.
 
 ## Worked example
 
