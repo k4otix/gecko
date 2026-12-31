@@ -172,9 +172,12 @@ pub async fn resolve(
         .values()
         .filter_map(|r| r.attack_id.as_deref())
         .collect();
-    let by_stix = objects(graph, "stix-id", &stix_ids.collect()).await?;
-    let live = objects(graph, "attack-id", &attack_ids).await?;
-    let retired = objects(graph, "retired-attack-id", &attack_ids).await?;
+    let stix_ids = stix_ids.collect();
+    let (by_stix, live, retired) = tokio::try_join!(
+        objects(graph, "stix-id", &stix_ids),
+        objects(graph, "attack-id", &attack_ids),
+        objects(graph, "retired-attack-id", &attack_ids),
+    )?;
 
     let mut matches = BTreeMap::new();
     for (key, record) in records {

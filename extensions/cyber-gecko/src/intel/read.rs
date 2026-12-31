@@ -245,16 +245,33 @@ impl Intel {
 
         // Every kind is read and the rest is dropped here: a pattern that names the kinds
         // costs several times what the whole read does.
-        let rows = intel
-            .of_each_source(
-                graph,
-                "intel-content (source: $source, record: $r); $r has record-key $k;",
-                "\"key\": $k, \"kind\": $r.stix-kind, \"stix_id\": $r.stix-id, \
-                 \"attack_id\": $r.attack-id, \"title\": $r.title, \"names\": [ $r.other-name ]",
-            )
-            .await?;
+        let records = intel.of_each_source(
+            graph,
+            "intel-content (source: $source, record: $r); $r has record-key $k;",
+            "\"key\": $k, \"kind\": $r.stix-kind, \"stix_id\": $r.stix-id, \
+             \"attack_id\": $r.attack-id, \"title\": $r.title, \"names\": [ $r.other-name ]",
+        );
+        let statements = intel.of_each_source(
+            graph,
+            "$x isa intel-statement, \
+                 links (stated-by: $source, subject: $a, object: $b), \
+                 has record-key $k; \
+             $a has record-key $ak; $b has record-key $bk;",
+            "\"key\": $k, \"stix_id\": $x.stix-id, \"verb\": $x.stix-verb, \
+             \"subject\": $ak, \"object\": $bk",
+        );
+        let mentions = intel.of_each_source(
+            graph,
+            "intel-content (source: $source, record: $a); \
+             intel-mention (naming: $a, named: $b); \
+             $a has record-key $ak; $b has record-key $bk;",
+            "\"naming\": $ak, \"named\": $bk",
+        );
+        // These are most of what a question costs, and none waits for another.
+        let (record_rows, statements, mentions) = tokio::try_join!(records, statements, mentions)?;
+
         let mut records = Vec::new();
-        for row in &rows {
+        for row in &record_rows {
             let mut other_names = strings(row, "names").map_err(DetectError::Malformed)?;
             other_names.sort();
             let record = RecordRow {
@@ -274,18 +291,7 @@ impl Intel {
             }
         }
 
-        let rows = intel
-            .of_each_source(
-                graph,
-                "$x isa intel-statement, \
-                     links (stated-by: $source, subject: $a, object: $b), \
-                     has record-key $k; \
-                 $a has record-key $ak; $b has record-key $bk;",
-                "\"key\": $k, \"stix_id\": $x.stix-id, \"verb\": $x.stix-verb, \
-                 \"subject\": $ak, \"object\": $bk",
-            )
-            .await?;
-        for row in &rows {
+        for row in &statements {
             intel.statements.push(StatementRow {
                 key: field(row, "key")?,
                 stix_id: field(row, "stix_id")?,
@@ -298,16 +304,7 @@ impl Intel {
         let order = |s: &StatementRow| (s.source.clone(), s.stix_id.clone());
         intel.statements.sort_by_cached_key(order);
 
-        let rows = intel
-            .of_each_source(
-                graph,
-                "intel-content (source: $source, record: $a); \
-                 intel-mention (naming: $a, named: $b); \
-                 $a has record-key $ak; $b has record-key $bk;",
-                "\"naming\": $ak, \"named\": $bk",
-            )
-            .await?;
-        for row in &rows {
+        for row in &mentions {
             let named = intel.named.entry(field(row, "naming")?).or_default();
             named.insert(field(row, "named")?);
         }
