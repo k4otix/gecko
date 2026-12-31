@@ -449,7 +449,7 @@ fn names(attack: &Attack, n: usize, techniques: &[&str]) -> Value {
 const SUB: Relation = Relation::SubTechnique;
 
 /// catches: users of a sub-technique listed as users of the technique; a reversed relation; a
-/// sibling taken for a relative.
+/// sibling taken for a relative; a source that only holds such a user without its marking.
 #[tokio::test(flavor = "multi_thread")]
 async fn users_of_a_sub_technique_are_listed_apart() {
     let attack = attack();
@@ -469,6 +469,14 @@ async fn users_of_a_sub_technique_are_listed_apart() {
         actor(&attack, 2, "Of a sibling", &["T1059.003"]),
     ];
     loaded(&db, "acme", &objects.concat()).await;
+    loaded(&db, "holds", &[repeated(&attack, "G0016")]).await;
+    let found = threats(&db, using("T1059")).await;
+    let rows = &found.threats_by_related_technique;
+    let group = rows.iter().find(|t| title(&t.object) == "APT29");
+    let held_by = &group.expect("APT29").object.sources;
+    assert_eq!(held_by, &["attack", "intel/holds"]);
+    assert!(found.sources.iter().any(|s| s.id == "intel/holds"));
+
     let found = threats(&db, using("T1059.001")).await;
     assert_eq!(listed(&found), ["APT29"]);
     assert_eq!(listed_by_related(&found), ["Of the parent"]);
