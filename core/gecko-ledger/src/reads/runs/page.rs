@@ -17,6 +17,7 @@ use super::{
     RunFacts, RunRestsOn, RunRetrieval, RunView, RunWithdrawal, Section, started_at,
 };
 use crate::items::{self, Kind};
+use crate::run_scopes::revoked_scopes;
 use crate::tql::reads::runs::{self, Section as Part};
 use crate::{Result, row};
 
@@ -41,9 +42,10 @@ pub async fn run_page(scope: &ReadScope<'_>, run_id: &str) -> Result<RunView> {
         Some(id) => Some(concept(scope, id).await?),
         None => None,
     };
-    Ok(RunView {
+    let mut view = RunView {
         facts,
         concept,
+        revoked_scopes: Vec::new(),
         beliefs: beliefs(scope, capped(found.get(&Part::Beliefs))).await?,
         episodes: episodes(scope, capped(found.get(&Part::Episodes))).await?,
         observations: observations(scope, capped(found.get(&Part::Observations))).await?,
@@ -52,7 +54,11 @@ pub async fn run_page(scope: &ReadScope<'_>, run_id: &str) -> Result<RunView> {
         ended: ended(scope, run_id).await?,
         withdrawals: withdrawals(scope, run_id).await?,
         retrievals: retrievals(scope, capped(found.get(&Part::Retrievals))).await?,
-    })
+    };
+    // Last, since a database without the attribute refuses this read, and nothing says that
+    // the snapshot can be read again after that.
+    view.revoked_scopes = revoked_scopes(scope.snapshot, run_id).await?;
+    Ok(view)
 }
 
 /// The ids of one section's page, and whether more remain.

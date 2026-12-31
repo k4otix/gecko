@@ -24,6 +24,7 @@ mod recall;
 #[cfg(test)]
 mod recursion;
 mod row;
+mod run_scopes;
 mod schema;
 mod stored;
 mod tql;
@@ -34,6 +35,7 @@ pub use head::require_head;
 pub use index::{EmbeddingRebuild, EmbeddingStatus};
 pub use lexical::identifiers;
 pub use recall::{MAX_CHUNKS, Thresholds};
+pub use run_scopes::keeps_revoked_scopes;
 pub use schema::{SCHEMA, TIER_ROOTS, reserved_role};
 
 type Result<T> = std::result::Result<T, EpistemicError>;
