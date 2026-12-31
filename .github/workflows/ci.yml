@@ -22,6 +22,11 @@ env:
 permissions:
   contents: read
 
+# A new push to a pull request cancels the run of the push before it; runs on main all finish.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # Plan P5's one accepted tradeoff, enforced: a change to the pinned embedding
   # model (model_id in gecko-runtime/src/config.rs, or MODEL_REVISION in
@@ -120,8 +125,9 @@ jobs:
           echo "::error::After Tier-3 is green, add the 'tier3-validated' label to unblock this check."
           exit 1
 
-  build-and-test:
-    name: Build + test (Tier 1+2, candle-free, cyber-on)
+  # The lints, the structural guards, and the tests that need a build of their own.
+  checks:
+    name: Lints, guards and smaller test builds
     runs-on: ubuntu-latest
 
     # Pinned (not :latest) so the per-push job is reproducible; the runner
@@ -149,6 +155,8 @@ jobs:
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check Formatting
         run: scripts/ci-checks.sh fmt
@@ -235,6 +243,55 @@ jobs:
       - name: Guard — extensions depend only on gecko-extension-api
         run: scripts/ci-checks.sh extension-deps
 
+      # Sanity check: the model-free per-push job must never have populated the
+      # runtime model cache. The compiled feature boundary (P4) guarantees this
+      # structurally; this step just makes it observable in the logs.
+      - name: Guard — no model cache materialized
+        run: |
+          set -euo pipefail
+          DIR="$HOME/.cache/gecko/models"
+          if [ -d "$DIR" ] && [ -n "$(ls -A "$DIR" 2>/dev/null)" ]; then
+            echo "::error::$DIR is non-empty — the candle-free per-push job must never populate the model cache."
+            exit 1
+          fi
+          echo "OK: no model cache directory materialized."
+
+  # The whole workspace suite, split by a hash of each test's name.
+  test:
+    name: Test shard ${{ matrix.shard }}/2
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+
+    # Pinned (not :latest) so the per-push job is reproducible; the runner
+    # caches this layer across runs.
+    services:
+      typedb:
+        image: typedb/typedb:3.16.0-rc1
+        ports:
+          - 1729:1729
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: wasm32-wasip1
+
+      - name: Install nextest
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+        with:
+          tool: nextest
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
+
       # ONE candle-free command covers Tier 1 (--lib/--bins, serviceless) + Tier
       # 2 (tests/, against the real TypeDB service above, stub embedder) +
       # the cyber-entity schema-init assertion (needs `--features cyber`).
@@ -242,6 +299,8 @@ jobs:
       # compiles candle and never touches ~/.cache/gecko/models.
       - name: Test (Tier 1 + Tier 2, candle-free, cyber-on)
         run: scripts/ci-checks.sh test-workspace
+        env:
+          TEST_PARTITION: hash:${{ matrix.shard }}/2
 
       # Sanity check: the model-free per-push job must never have populated the
       # runtime model cache. The compiled feature boundary (P4) guarantees this
@@ -255,6 +314,23 @@ jobs:
             exit 1
           fi
           echo "OK: no model cache directory materialized."
+
+  # The required status check: its name is in branch protection, so it stays when the jobs
+  # it stands for change. `always()` makes it fail, not skip, when one of them does not pass:
+  # a skipped required check counts as passed.
+  build-and-test:
+    name: Build + test (Tier 1+2, candle-free, cyber-on)
+    runs-on: ubuntu-latest
+    needs: [checks, test]
+    if: always()
+    steps:
+      - name: Require every job to have passed
+        env:
+          CHECKS: ${{ needs.checks.result }}
+          TESTS: ${{ needs.test.result }}
+        run: |
+          echo "checks: $CHECKS, test shards: $TESTS"
+          [ "$CHECKS" = success ] && [ "$TESTS" = success ]
 
   # Compile-checks the candle-backed real-embedder surface, which the candle-free
   # build-and-test job never builds. Without this, a dependency bump that only
@@ -276,6 +352,7 @@ jobs:
         uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           key: real-embedder
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: cargo check (real-embedder)
         run: scripts/ci-checks.sh check-real-embedder
