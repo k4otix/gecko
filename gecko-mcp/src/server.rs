@@ -1001,9 +1001,10 @@ impl GeckoMcp {
 
     /// Runs a playbook concept in the sandbox and returns its run id, output and
     /// logs, and a `lifecycle` block when the playbook is not stable, is replaced
-    /// or is stale. `revoked_scopes` names the scopes a person had turned off, whose
-    /// calls were refused. A run's beliefs are an agent's: a write that names a method, or
-    /// ends a belief whose entrenchment is above `tool-derived`, fails that call in
+    /// or is stale. `revoked_scopes` names the declared scopes that were off, turned off
+    /// by a person or, for a connection or a folder, not approved; calls to them were
+    /// refused. A run's beliefs are an agent's: a write that names a method, or ends a
+    /// belief whose entrenchment is above `tool-derived`, fails that call in
     /// the playbook.
     #[tool(
         input_schema = schema_for_type::<RunInput>(),

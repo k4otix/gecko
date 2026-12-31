@@ -655,3 +655,28 @@ async fn pages_walk_every_visible_run_once_newest_first() {
     })
     .await;
 }
+
+/// catches: scopes that are never stored, or lost by a run's later batch, an unsorted page,
+/// and a scope shown on a run that had none off.
+#[tokio::test]
+async fn a_run_page_names_the_scopes_that_were_off() {
+    with_ledger(async |db| {
+        let ledger = db.ledger();
+        let playbook = || RunContext {
+            source: ProvenanceSource::ExecutableDoc {
+                concept_id: ConceptId::new("playbooks/p"),
+            },
+            ..agent("a")
+        };
+        let off = playbook().with_revoked_scopes(vec!["mem:observe".into(), "http:web".into()]);
+        let none = playbook();
+        for (ctx, text) in [(&off, "one"), (&off, "two"), (&none, "three")] {
+            ledger.assert(ctx, draft(ctx, text, &[])).await.unwrap();
+        }
+        let shown = page(db, "a", &off.run_id.to_string()).await;
+        assert_eq!(shown.revoked_scopes, ["http:web", "mem:observe"]);
+        let shown = page(db, "a", &none.run_id.to_string()).await;
+        assert!(shown.revoked_scopes.is_empty(), "{shown:?}");
+    })
+    .await;
+}

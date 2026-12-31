@@ -30,7 +30,7 @@ Every item has an id, an owner, a visibility (`private` or `team`), and `created
 | belief | text; method; optional confidence in [0, 1]; `valid_from`; optional `valid_to`; the actor class of its writer (from its run) |
 | anomaly | the hub of one contradiction; always `private`, but section 5.7 decides who sees it |
 
-A **run** has an id, an actor, an actor class, a kind, and the concept and tool it ran. Its *own time* is fixed when the host mints the call.
+A **run** has an id, an actor, an actor class, a kind, the concept and tool it ran, and the scopes its playbook declares that were off when it started. Its *own time* is fixed when the host mints the call.
 
 ### 2.2 Edges
 
@@ -479,7 +479,7 @@ Order: `created` descending, then `end` before `withdrawal`, then edge id descen
 
 ### 5.13 Run page
 
-The run's facts, its actor class among them, and what it wrote that the reader may see, in sections, each capped with a flag when there is more: beliefs; episodes; observations (those the reader owns, or whose summary they may read); contradictions (with at least two visible claims); rests-on, one row per edge; endings; withdrawals; retrievals (shown to their owner, and to anyone who sees a belief they informed). A contradiction, a rests-on or an ending that has since been withdrawn is marked. A run that wrote nothing the reader may see is `NotFound`.
+The run's facts, its actor class among them, the declared scopes that were off when it started, where the database records them, and what it wrote that the reader may see, in sections, each capped with a flag when there is more: beliefs; episodes; observations (those the reader owns, or whose summary they may read); contradictions (with at least two visible claims); rests-on, one row per edge; endings; withdrawals; retrievals (shown to their owner, and to anyone who sees a belief they informed). A contradiction, a rests-on or an ending that has since been withdrawn is marked. A run that wrote nothing the reader may see is `NotFound`.
 
 ## 6 Invariants
 

@@ -1089,7 +1089,8 @@ fn run_withdrawals() -> Vec<RunWithdrawal> {
     all
 }
 
-fn run_view() -> RunView {
+/// A run page with `revoked` off.
+fn run_view(revoked: &[&str]) -> RunView {
     fn section<T>(items: Vec<T>) -> Section<T> {
         Section {
             items,
@@ -1099,6 +1100,7 @@ fn run_view() -> RunView {
     RunView {
         facts: run_facts().remove(0),
         concept: run_concepts().pop(),
+        revoked_scopes: revoked.iter().map(|s| s.to_string()).collect(),
         beliefs: Section {
             items: vec![run_belief()],
             has_more: true,
@@ -3204,7 +3206,8 @@ fn fixtures() -> Vec<(&'static str, Value)> {
     for c in run_contradictions() {
         add("RunContradiction", v(c));
     }
-    let view = run_view();
+    let off: [&[&str]; 2] = [&["http:web", "mem:observe"], &[]];
+    let view = run_view(off[0]);
     add("RunBeliefSection", v(&view.beliefs));
     add("RunEpisodeSection", v(&view.episodes));
     add("RunRetrievalSection", v(&view.retrievals));
@@ -3213,8 +3216,8 @@ fn fixtures() -> Vec<(&'static str, Value)> {
     add("RunWithdrawalSection", v(&view.withdrawals));
     add("RunRestsOnSection", v(&view.rests_on));
     add("RunContradictionSection", v(&view.contradictions));
-    add("RunView", v(&view));
-    for more in [true, false] {
+    for (more, off) in [(true, off[0]), (false, off[1])] {
+        add("RunView", v(run_view(off)));
         add(
             "RunListOutcome",
             v(RunListOutcome {
@@ -3238,7 +3241,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
             v(RunDetail {
                 database: db(),
                 actor: actor(),
-                run: run_view(),
+                run: run_view(off),
             }),
         );
     }

@@ -10204,7 +10204,7 @@
             "description": "The playbook's OKF lifecycle, when it is not stable, is replaced, or is stale.\nThe run is never refused for it."
           },
           "revoked_scopes": {
-            "description": "The scopes the playbook declares that were off when the run started, turned off by a\nperson or, for a connection, not turned on for this program or not for a run with a\nperson's authority, by scope. Its calls to them were refused.",
+            "description": "The scopes the playbook declares that were off when the run started, turned off by a\nperson or, for a connection or a folder, not turned on for this program or not for a\nrun with a person's authority, by scope. Its calls to them were refused.",
             "items": {
               "type": "string"
             },
@@ -10481,6 +10481,13 @@
           },
           "retrievals": {
             "$ref": "#/components/schemas/RunRetrievalSection"
+          },
+          "revoked_scopes": {
+            "description": "The scopes the playbook declares that were off when the run started, sorted: turned\noff by a person or, for a connection or a folder, not approved for this program or\nnot usable with a person's authority. Absent when none was off, and when that was\nnot recorded: the run is of an earlier version, is no playbook run, or ran on a\ndatabase whose schema cannot hold it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "run_id": {
             "type": "string"

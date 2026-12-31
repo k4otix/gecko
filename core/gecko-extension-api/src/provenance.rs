@@ -128,6 +128,11 @@ pub struct RunContext {
     /// with [`with_class`](RunContext::with_class).
     #[serde(default)]
     pub class: ActorClass,
+    /// The scopes the run's playbook declares that were off when the run started. Empty
+    /// but for a playbook run, whose host sets them with
+    /// [`with_revoked_scopes`](RunContext::with_revoked_scopes).
+    #[serde(default)]
+    pub revoked_scopes: Vec<String>,
     /// What kind of op this run is, and what it is bound to.
     pub source: ProvenanceSource,
     /// Ingest-time anchor for this run.
@@ -146,6 +151,7 @@ impl RunContext {
             run_id: RunId::new(),
             actor,
             class: ActorClass::Agent,
+            revoked_scopes: Vec::new(),
             source,
             occurred_at,
             scratch: SharedScratch::default(),
@@ -165,6 +171,7 @@ impl RunContext {
             run_id,
             actor,
             class: ActorClass::Agent,
+            revoked_scopes: Vec::new(),
             source,
             occurred_at,
             scratch,
@@ -175,6 +182,15 @@ impl RunContext {
     #[must_use]
     pub fn with_class(self, class: ActorClass) -> Self {
         Self { class, ..self }
+    }
+
+    /// This context of a run that started with `revoked_scopes` off. Host code only.
+    #[must_use]
+    pub fn with_revoked_scopes(self, revoked_scopes: Vec<String>) -> Self {
+        Self {
+            revoked_scopes,
+            ..self
+        }
     }
 
     /// Holds an observation of a call this run made, and returns the id minted for it.
@@ -280,6 +296,7 @@ impl PartialEq for RunContext {
         self.run_id == other.run_id
             && self.actor == other.actor
             && self.class == other.class
+            && self.revoked_scopes == other.revoked_scopes
             && self.source == other.source
             && self.occurred_at == other.occurred_at
     }
@@ -382,6 +399,14 @@ mod tests {
             ActorClass::Human,
             "the host can raise it"
         );
+    }
+
+    /// catches: a layer that drops the scopes, unseen by the tests that compare contexts.
+    #[test]
+    fn contexts_that_differ_in_their_scopes_are_not_equal() {
+        let ctx = ctx(RunScratch::default());
+        let off = ctx.clone().with_revoked_scopes(vec!["mem:observe".into()]);
+        assert_ne!(off, ctx);
     }
 
     fn call(n: usize) -> ObservationDraft {

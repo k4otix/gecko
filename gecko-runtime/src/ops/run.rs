@@ -13,6 +13,7 @@ use gecko_extension_api::ledger::ActorClass;
 use gecko_extension_api::{ActorId, ConceptId, ProvenanceSource, RunContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
+use tracing::warn;
 use typedb_driver::concept::Value;
 use typedb_driver::given::{GivenRowEntry, GivenRows};
 
@@ -261,8 +262,8 @@ pub struct RunOutcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<PlaybookLifecycle>,
     /// The scopes the playbook declares that were off when the run started, turned off by a
-    /// person or, for a connection, not turned on for this program or not for a run with a
-    /// person's authority, by scope. Its calls to them were refused.
+    /// person or, for a connection or a folder, not turned on for this program or not for a
+    /// run with a person's authority, by scope. Its calls to them were refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revoked_scopes: Vec<String>,
 }
@@ -700,6 +701,23 @@ impl Database {
         }
         let mut revoked: Vec<String> = refused.iter().map(|r| r.scope.clone()).collect();
         revoked.sort();
+        // A batch that names the attribute fails on a database without it, so the run is
+        // not recorded as having scopes off there, rather than lose what it writes.
+        let run_ctx = if revoked.is_empty() {
+            run_ctx
+        } else if gecko_ledger::keeps_revoked_scopes(&*store)
+            .await
+            .map_err(|e| self.read_error(e, "reading what a run records"))?
+        {
+            run_ctx.with_revoked_scopes(revoked.clone())
+        } else {
+            warn!(
+                database = %self.name,
+                "the database cannot record which scopes were off for this run; \
+                 `gecko schema-init` adds what it lacks"
+            );
+            run_ctx
+        };
         let ext_cb = build_host_bridge(
             &run_ctx,
             &self.inner,

@@ -182,6 +182,13 @@ pub struct RunView {
     pub facts: RunFacts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concept: Option<RunConcept>,
+    /// The scopes the playbook declares that were off when the run started, sorted: turned
+    /// off by a person or, for a connection or a folder, not approved for this program or
+    /// not usable with a person's authority. Absent when none was off, and when that was
+    /// not recorded: the run is of an earlier version, is no playbook run, or ran on a
+    /// database whose schema cannot hold it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked_scopes: Vec<String>,
     pub beliefs: Section<RunBelief>,
     pub episodes: Section<RunEpisode>,
     pub observations: Section<ObservationSummary>,
