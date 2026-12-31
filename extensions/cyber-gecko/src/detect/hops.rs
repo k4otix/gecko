@@ -64,7 +64,7 @@ pub(super) struct Hops<'a> {
     pub software: BTreeMap<String, Uses<'a>>,
     pub techniques: BTreeMap<String, Uses<'a>>,
     /// The objects that ATT&CK's own links gave.
-    known: BTreeMap<String, ThreatRef>,
+    pub known: BTreeMap<String, ThreatRef>,
 }
 
 impl<'a> Hops<'a> {
@@ -192,47 +192,48 @@ impl<'a> Hops<'a> {
         }
         ways
     }
+}
 
-    /// How `ids` are shown. What only a source linked is read from ATT&CK, all in one query.
-    pub async fn references(
-        &self,
-        graph: &dyn GraphReader,
-        intel: &Intel,
-        ids: impl Iterator<Item = &String>,
-    ) -> Result<BTreeMap<String, ThreatRef>, DetectError> {
-        let mut found = BTreeMap::new();
-        let mut unread: Vec<Vec<&str>> = Vec::new();
-        for id in ids {
-            let thing = intel.things.get(id);
-            if let Some(known) = self.known.get(id) {
-                found.insert(id.clone(), known.clone());
-            } else if let Some(thing) = thing.filter(|t| t.concept_id.is_none()) {
-                let title = thing.title().map(|t| cut_chars(t, MAX_NAME_CHARS));
-                let theirs = ThreatRef {
-                    id: id.clone(),
-                    concept_id: None,
-                    attack_id: thing.attack_id().map(String::from),
-                    title,
-                };
-                found.insert(id.clone(), theirs);
-            } else {
-                unread.push(vec![id]);
-            }
+/// How a reply names `ids`: ATT&CK's objects in ATT&CK's words, and any other in a source's.
+/// Those of ATT&CK's that are not `known` yet are read, all in one query.
+pub(super) async fn references(
+    graph: &dyn GraphReader,
+    intel: &Intel,
+    known: &BTreeMap<String, ThreatRef>,
+    ids: impl Iterator<Item = &String>,
+) -> Result<BTreeMap<String, ThreatRef>, DetectError> {
+    let mut found = BTreeMap::new();
+    let mut unread: Vec<Vec<&str>> = Vec::new();
+    for id in ids {
+        let thing = intel.things.get(id);
+        if let Some(known) = known.get(id) {
+            found.insert(id.clone(), known.clone());
+        } else if let Some(thing) = thing.filter(|t| t.concept_id.is_none()) {
+            let title = thing.title().map(|t| cut_chars(t, MAX_NAME_CHARS));
+            let theirs = ThreatRef {
+                id: id.clone(),
+                concept_id: None,
+                attack_id: thing.attack_id().map(String::from),
+                title,
+            };
+            found.insert(id.clone(), theirs);
+        } else {
+            unread.push(vec![id]);
         }
-        if !unread.is_empty() {
-            let query = "given $id: string; \
-                 match $x isa cyber-object, has concept-id $c; $c == $id; \
-                 fetch { \"concept_id\": $c, \"attack_id\": $x.attack-id, \
-                         \"retired_attack_id\": $x.retired-attack-id, \"title\": $x.title };";
-            for row in read_rows(graph, query, &["id"], &unread).await? {
-                let mut read = threat_ref(&row)?;
-                let retired = || opt_str(&row, "retired_attack_id");
-                read.attack_id = read.attack_id.or_else(retired);
-                found.insert(read.id.clone(), read);
-            }
-        }
-        Ok(found)
     }
+    if !unread.is_empty() {
+        let query = "given $id: string; \
+             match $x isa cyber-object, has concept-id $c; $c == $id; \
+             fetch { \"concept_id\": $c, \"attack_id\": $x.attack-id, \
+                     \"retired_attack_id\": $x.retired-attack-id, \"title\": $x.title };";
+        for row in read_rows(graph, query, &["id"], &unread).await? {
+            let mut read = threat_ref(&row)?;
+            let retired = || opt_str(&row, "retired_attack_id");
+            read.attack_id = read.attack_id.or_else(retired);
+            found.insert(read.id.clone(), read);
+        }
+    }
+    Ok(found)
 }
 
 /// The sources that say every one of `links`.

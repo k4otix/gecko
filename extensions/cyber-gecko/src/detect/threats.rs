@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use gecko_extension_api::GraphReader;
 
 use super::catalog::{cut_chars, enrich, key_of, matches_q, matches_stix_id, scan};
+use super::hops::references;
 use super::links::{ATTACK, Linked, Stated, attack_source, only_named, reply_sources, sources_of};
 use super::procedures_read::no_technique;
 use super::request::{MAX_NAME_CHARS, MAX_OTHER_NAMES};
@@ -72,6 +73,12 @@ pub async fn threats(
     let used = |f: &Found| users.as_ref()?.used.get(&f.candidate.row.concept_id);
     let keys: BTreeSet<&str> = found.iter().filter_map(used).flat_map(Use::keys).collect();
     let details = intel.said(graph, &keys).await?;
+    let campaigns = found
+        .iter()
+        .filter_map(used)
+        .flat_map(|u| u.campaigns.keys());
+    let campaigns: BTreeSet<&String> = campaigns.collect();
+    let named = references(graph, &intel, &BTreeMap::new(), campaigns.into_iter()).await?;
     let uses: Vec<(Option<RowUse>, Vec<Named>)> = found
         .iter()
         .map(|f| {
@@ -82,6 +89,8 @@ pub async fn threats(
                     .iter()
                     .map(|(id, (uses, attributed))| ThroughCampaign {
                         id: id.clone(),
+                        attack_id: named.get(id).and_then(|c| c.attack_id.clone()),
+                        title: named.get(id).and_then(|c| c.title.clone()),
                         link: uses.link(&intel, &details),
                         attributed: attributed.link(&intel, &details),
                     })

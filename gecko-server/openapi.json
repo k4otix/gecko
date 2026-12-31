@@ -13193,6 +13193,13 @@
       "ThroughCampaign": {
         "description": "A link of a threat to a technique through a campaign, which two sources can state in parts.",
         "properties": {
+          "attack_id": {
+            "description": "Null when nobody gives it one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "attributed": {
             "$ref": "#/components/schemas/Link",
             "description": "Who says that the campaign is the threat's."
@@ -13213,10 +13220,19 @@
               "$ref": "#/components/schemas/Said"
             },
             "type": "array"
+          },
+          "title": {
+            "description": "ATT&CK's title of it, or else a source's; null when nobody gives it one.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
           "id",
+          "attack_id",
+          "title",
           "said",
           "more",
           "attributed"

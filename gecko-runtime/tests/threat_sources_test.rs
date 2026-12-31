@@ -387,6 +387,51 @@ async fn each_hop_of_a_row_names_its_own_source() {
     assert_eq!(said(&campaign.attributed), [("intel/acme", None)]);
 }
 
+/// catches: a campaign that the reply gives an id alone, which nothing else in it can name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_names_the_campaigns_it_goes_through() {
+    let attack = Attack::new();
+    let (db, _cleanup) = seeded("gecko_sources_campaigns", &attack.bundle()).await;
+    let (group, task) = (attack.id("G0016"), attack.id("T1053.005"));
+    let mut objects = vec![
+        named(theirs("campaign", 1, "C9001"), &"é".repeat(201)),
+        json!({ "type": "campaign", "id": id("campaign", 2) }),
+        // ATT&CK's own title stands, whatever a source calls it.
+        named(repeated(&attack, "C0024"), "Another name"),
+    ];
+    for n in [1, 2] {
+        let campaign = json!(id("campaign", n));
+        objects.push(states(10 + n, &campaign, "attributed-to", &group));
+        objects.push(states(20 + n, &campaign, "uses", &task));
+    }
+    loaded(&db, "acme", &objects).await;
+
+    let opts = ThreatsOpts {
+        kinds: Some(vec!["intrusion-set".into()]),
+        ..by_technique("T1053.005")
+    };
+    let found = threats(&db, opts).await;
+    assert_eq!(ids(&found), [&concept("intrusion-set", 1)]);
+    let used = found.threats[0].used.as_ref().expect("a use");
+    let campaigns: Vec<_> = used
+        .campaigns
+        .iter()
+        .map(|c| (c.id.clone(), c.attack_id.as_deref(), c.title.clone()))
+        .collect();
+    assert_eq!(
+        campaigns,
+        [
+            (id("campaign", 1), Some("C9001"), Some("é".repeat(200))),
+            (id("campaign", 2), None, None),
+            (
+                concept("campaign", 2),
+                Some("C0024"),
+                Some("A Compromise".into())
+            ),
+        ]
+    );
+}
+
 /// catches: a link that hides one of the two ids that ATT&CK has replaced.
 #[tokio::test(flavor = "multi_thread")]
 async fn both_replaced_ends_are_named() {
@@ -484,7 +529,7 @@ impl GraphReader for Counting<'_> {
     }
 }
 
-/// catches: a query for each source, user or statement.
+/// catches: a query for each source, user, campaign or statement.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_queries_do_not_grow() {
     let attack = Attack::new();
@@ -505,6 +550,10 @@ async fn the_queries_do_not_grow() {
             objects.push(states(200 + n, &tool, "uses", &attack.id("T1021")));
         }
         let group = attack.id("G0016");
+        if let Some(campaign) = ["C0030", "C0024"].get(source - 1).map(|c| attack.id(c)) {
+            objects.push(states(300, &campaign, "attributed-to", &group));
+            objects.push(states(301, &campaign, "uses", &attack.id("T1059.001")));
+        }
         objects.push(report(source, &[group.as_str().expect("an id")]));
         loaded(&db, &format!("s{source}"), &objects).await;
         let store = store(db.name()).await;
@@ -513,7 +562,8 @@ async fn the_queries_do_not_grow() {
             queries: AtomicUsize::new(0),
         };
         let technique = Some("T1059.001".to_string());
-        let req = ThreatsRequest::new(None, technique, None, false, false, None);
+        let kinds = ["intrusion-set".to_string()];
+        let req = ThreatsRequest::new(None, technique, Some(&kinds), false, false, None);
         let found = detect::threats(&graph, Access::All, &req.expect("a request")).await;
         let found = found.expect("threats");
         assert_eq!(found.total, 1 + 4 * source as u64);

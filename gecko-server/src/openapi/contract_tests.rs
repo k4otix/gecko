@@ -1647,10 +1647,18 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
     add("Via", v(via.clone()));
     let through_campaign = ThroughCampaign {
         id: "stix/campaign/c0024".into(),
+        attack_id: Some("C0024".into()),
+        title: Some("A Compromise".into()),
         link: link.clone(),
         attributed: link.clone(),
     };
     add("ThroughCampaign", v(through_campaign.clone()));
+    let unnamed = ThroughCampaign {
+        attack_id: None,
+        title: None,
+        ..through_campaign.clone()
+    };
+    add("ThroughCampaign", v(unnamed));
     let row_use = RowUse {
         direct: Some(link.clone()),
         campaigns: vec![through_campaign],

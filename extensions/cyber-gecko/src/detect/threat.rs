@@ -12,7 +12,7 @@ use gecko_extension_api::{ActorId, BitemporalPoint, GraphReader};
 
 use super::catalog::{cut_chars, object};
 use super::detections::check_status;
-use super::hops::{Closest, Hops, Uses};
+use super::hops::{Closest, Hops, Uses, references};
 use super::links::{
     ATTACK, Linked, MAX_QUOTE_CHARS, attack_source, only_named, reply_sources, sources_of,
 };
@@ -102,7 +102,7 @@ pub async fn threat(
     let linked = hops.campaigns.keys().chain(hops.attributed_to.keys());
     let linked = linked.chain(hops.attributed_from.keys());
     let linked = linked.chain(hops.software.keys()).chain(found.keys());
-    let references = hops.references(graph, &intel, linked).await?;
+    let references = references(graph, &intel, &hops.known, linked).await?;
     let mut apart: Vec<(&ThreatRef, Found)> = found
         .into_iter()
         .map(|(id, found)| Ok((reference(&references, &id)?, found)))

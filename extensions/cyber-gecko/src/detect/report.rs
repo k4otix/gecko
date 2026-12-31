@@ -1414,6 +1414,10 @@ pub struct Via {
 pub struct ThroughCampaign {
     /// The campaign's `id`.
     pub id: String,
+    /// Null when nobody gives it one.
+    pub attack_id: Option<String>,
+    /// ATT&CK's title of it, or else a source's; null when nobody gives it one.
+    pub title: Option<String>,
     /// Who says that the campaign used the technique.
     #[serde(flatten)]
     pub link: Link,
