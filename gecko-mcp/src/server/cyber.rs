@@ -602,7 +602,8 @@ impl GeckoMcp {
     /// names together with the technique is not a user of it. With `technique`,
     /// `threats_by_related_technique` lists those that use its parent or a sub-technique
     /// instead, each with the `relation`. That is not a use of the technique you asked for: say
-    /// which one it is. `total` counts all that match, whatever the limit, and
+    /// which one it is. A `via` without `used` is only named together with that one, which is no
+    /// use either. `total` counts all that match, whatever the limit, and
     /// `withheld_sources` the restricted sources that you may not read.
     #[tool(
         input_schema = schema_for_type::<CyberThreatsInput>(),
