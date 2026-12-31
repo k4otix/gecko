@@ -458,6 +458,31 @@ Two kinds of technique are counted and left out of the list, each until you ask 
   that the threat uses it. `include_named_together` lists those, in both reads. It is a lead to
   check, not a use.
 
+**A parent and its sub-techniques are kept apart, and shown beside each other.** One source names
+T1059 where another names T1059.001. No list, count or status takes one for the other, but the
+reads say when there is something to find there. Each related technique has its `relation` to the
+one you see it with:
+
+- `parent`: the one you see is a sub-technique of it. A rule for the parent may not see the
+  sub-technique.
+- `sub-technique`: it is a narrower kind of the one you see. A rule for it sees that kind alone.
+
+Two sub-techniques of one parent are not related.
+
+- In `threat` and `report`, a technique's `related_techniques` has each parent or sub-technique that
+  you hold something for, with its own `status` and at most 10 `rules` and 10 `procedures`;
+  `rules_more` and `procedures_more` count the rest. In `report` it also has those that another
+  source holds or names, in `also_in`. The field is absent when there are none. The `procedures`,
+  `rules` and `counts` of the reply leave them all out.
+- In `threats` with a `technique`, `threats_by_related_technique` lists the threats that use a related
+  technique and that nobody says use the one you asked for. `via` says which they use, and how.
+  `related_total` counts them all, and `total` none of them. `related_named_together_only` counts
+  those that a source only names together with a related technique; `include_named_together`
+  lists them too. `limit` applies to each list by itself.
+
+`report` does not say who uses a related technique. Before you conclude that nobody uses a technique,
+ask `threats` for it.
+
 **`reports` finds a source.** Without `q` it lists every one, the latest import first. `q` matches
 a part of a source's name, or of a title or another name of anything it holds, a part of an ATT&CK
 id or a CVE id, or the whole of a value: a hash, a domain, an address or a URL, defanged
