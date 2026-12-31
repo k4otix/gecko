@@ -16,7 +16,7 @@ use gecko_runtime::policy::{AllowedRoots, EditableRoots, absolute_required};
 use gecko_runtime::{ConnectionOpts, GeckoRuntime, OwnerFiles, RuntimeError, TlsMode};
 use gecko_server::config::ServerConfig;
 use gecko_server::jobs::{JobStore, SWEEP_INTERVAL};
-use gecko_server::startup::{self, Startup};
+use gecko_server::startup::{self, Given, Startup};
 use gecko_server::state::AppState;
 use gecko_server::token::{BearerToken, TokenSource, resolve_token};
 
@@ -134,6 +134,8 @@ fn main() -> ExitCode {
 /// The configuration both modes start from.
 struct Loaded {
     startup: Startup,
+    /// The text of gecko.toml that `startup` was read from.
+    text: String,
     port: u16,
 }
 
@@ -147,7 +149,11 @@ async fn load(cli: &Cli) -> Result<Loaded, BoxError> {
         .map_err(|e| format!("cannot read config {}: {e}", cli.config.display()))?;
     let startup = startup::read(&text, &cli.config, &PathEnv::from_process())?;
     let port = cli.port.unwrap_or(startup.server.port);
-    Ok(Loaded { startup, port })
+    Ok(Loaded {
+        startup,
+        text,
+        port,
+    })
 }
 
 /// The directories sync routes may read from: `[server] allowed_roots`, then the
@@ -212,6 +218,14 @@ async fn run(cli: Cli) -> Result<(), BoxError> {
         print_token(&token);
         return Ok(());
     }
+    let env = PathEnv::from_process();
+    let given = Given {
+        port: cli.port.is_some(),
+        address: cli.address.is_some(),
+        token: std::env::var_os(TOKEN_VAR).is_some(),
+    };
+    let overridden = startup::overridden(given, &env);
+    let started = startup::started_with(&cli.config, &loaded.text, overridden, env.clone())?;
     let (roots, editable) = roots(&loaded.startup.server, &cli.allow_root).await?;
 
     let listener =
@@ -233,12 +247,13 @@ async fn run(cli: Cli) -> Result<(), BoxError> {
         only: None,
     };
     let rt = GeckoRuntime::builder(loaded.startup.gecko, conn)
-        .with_owner_files(OwnerFiles::files(&cli.config, &PathEnv::from_process())?)
+        .with_owner_files(OwnerFiles::files(&cli.config, &env)?)
         .with_own_port(bound_port)
         .build();
     let state = AppState::new(rt, loaded.startup.server, token, bound_port, doctor)
         .with_roots(roots)
-        .with_editable(editable);
+        .with_editable(editable)
+        .with_started(started);
 
     tracing::info!("gecko-server listening on 127.0.0.1:{bound_port}");
     match &source {

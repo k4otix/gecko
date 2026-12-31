@@ -2,7 +2,9 @@
 
 use axum::extract::State;
 use gecko_runtime::doctor::{self, DoctorReport};
-use gecko_runtime::{DatabasesOutcome, DropOutcome, SchemaInitOutcome, StatusOutcome, Watermark};
+use gecko_runtime::{
+    DatabasesOutcome, DropOutcome, PendingConfig, SchemaInitOutcome, StatusOutcome, Watermark,
+};
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -106,6 +108,16 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         health,
     )
     .get(
+        "/api/v1/config/pending",
+        Op {
+            id: "pendingConfig",
+            summary: "The settings of gecko.toml that wait for a restart; needs no TypeDB",
+            tag: TAG,
+            errors: &[],
+        },
+        pending_config,
+    )
+    .get(
         "/api/v1/doctor",
         Op {
             id: "doctor",
@@ -179,6 +191,13 @@ async fn health(State(state): State<AppState>) -> ApiResult<Health> {
         allow_query: state.cfg.allow_query,
         allowed_roots: shown(state.roots.roots()),
         editable_roots: shown(state.editable.roots()),
+    }))
+}
+
+async fn pending_config(State(state): State<AppState>) -> ApiResult<PendingConfig> {
+    Ok(ApiJson(match &state.started {
+        Some(started) => started.pending().await,
+        None => PendingConfig::Unknown,
     }))
 }
 
@@ -320,6 +339,14 @@ mod tests {
         assert_eq!(a.body["actor"], "system");
         assert_eq!(a.body["allow_query"], false);
         assert_eq!(a.body["allowed_roots"], serde_json::json!([]));
+    }
+
+    /// catches: a server that does not know its file saying that nothing waits.
+    #[tokio::test]
+    async fn a_server_that_was_not_told_answers_unknown() {
+        let a = send(state(), authed(Method::GET, "/api/v1/config/pending")).await;
+        assert_eq!(a.status, 200, "{}", a.body);
+        assert_eq!(a.body, serde_json::json!({"state": "unknown"}));
     }
 
     #[tokio::test]
