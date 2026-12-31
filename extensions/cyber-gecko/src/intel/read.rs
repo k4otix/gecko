@@ -55,6 +55,8 @@ pub struct RecordRow {
     pub kind: String,
     pub stix_id: Option<String>,
     pub attack_id: Option<String>,
+    /// In upper case.
+    pub cve_id: Option<String>,
     pub title: Option<String>,
     /// Sorted.
     pub other_names: Vec<String>,
@@ -80,6 +82,16 @@ impl RecordRow {
         self.attack_id.as_deref().or(matched.attack_id.as_deref())
     }
 
+    /// Whether what it is about is a [`Thing`], which another source can have too.
+    fn is_of_a_thing(&self) -> bool {
+        id_kind(&self.kind).is_some() || self.is_vulnerability()
+    }
+
+    /// Whether it is a vulnerability, which ATT&CK has none of.
+    fn is_vulnerability(&self) -> bool {
+        self.kind == "vulnerability"
+    }
+
     /// The concept id of the ATT&CK object it counts as: the one that replaced it, if any.
     fn concept_id(&self) -> Option<&str> {
         let matched = self.matched.as_ref()?;
@@ -103,8 +115,11 @@ pub struct Thing {
 impl Thing {
     /// What it is, by the kinds within which an ATT&CK id is one object's.
     pub fn kind(&self) -> ThingKind {
-        let kind = self.records.first().and_then(|r| id_kind(&r.kind));
-        match kind {
+        let Some(first) = self.records.first() else {
+            return ThingKind::Other;
+        };
+        match id_kind(&first.kind) {
+            None if first.is_vulnerability() => ThingKind::Vulnerability,
             Some("actor") => ThingKind::Actor,
             Some("campaign") => ThingKind::Campaign,
             Some("software") => ThingKind::Software,
@@ -161,6 +176,7 @@ pub enum ThingKind {
     /// Malware or a tool.
     Software,
     Technique,
+    Vulnerability,
     Other,
 }
 
@@ -202,7 +218,7 @@ pub struct Intel {
     pub sources: BTreeMap<String, SourceInfo>,
     /// How many live sources of the database this reader may not see.
     pub withheld: usize,
-    /// By id: actors, campaigns, software, techniques and mitigations.
+    /// By id: actors, campaigns, software, techniques, mitigations and vulnerabilities.
     pub things: BTreeMap<String, Thing>,
     /// By source and STIX id.
     pub statements: Vec<StatementRow>,
@@ -249,7 +265,8 @@ impl Intel {
             graph,
             "intel-content (source: $source, record: $r); $r has record-key $k;",
             "\"key\": $k, \"kind\": $r.stix-kind, \"stix_id\": $r.stix-id, \
-             \"attack_id\": $r.attack-id, \"title\": $r.title, \"names\": [ $r.other-name ]",
+             \"attack_id\": $r.attack-id, \"cve_id\": $r.cve-id, \"title\": $r.title, \
+             \"names\": [ $r.other-name ]",
         );
         let statements = intel.of_each_source(
             graph,
@@ -280,11 +297,12 @@ impl Intel {
                 kind: field(row, "kind")?,
                 stix_id: opt_str(row, "stix_id"),
                 attack_id: opt_str(row, "attack_id"),
+                cve_id: opt_str(row, "cve_id"),
                 title: opt_str(row, "title"),
                 other_names,
                 matched: None,
             };
-            if id_kind(&record.kind).is_some() {
+            if record.is_of_a_thing() {
                 records.push(record);
             } else {
                 intel.others.insert(record.key.clone(), record);
@@ -309,8 +327,11 @@ impl Intel {
             named.insert(field(row, "named")?);
         }
 
+        // ATT&CK's sync keeps what else its file held, so a vulnerability could be found there
+        // by its STIX id, and would then be another thing than the same CVE of a source.
         let wanted: BTreeMap<String, Record> = records
             .iter()
+            .filter(|r| !r.is_vulnerability())
             .map(|r| {
                 let record = Record {
                     kind: r.kind.clone(),
@@ -477,7 +498,8 @@ impl Intel {
 
 /// The things that `records` are, by id. ATT&CK's match of a record comes from its own ids
 /// alone, so what it is does not change with another source. The records that match nothing
-/// are joined where they share a STIX id, or an ATT&CK id and kind, and never by name.
+/// are joined where they share a STIX id, an ATT&CK id and kind, or a CVE id, and never by
+/// name.
 fn group(records: Vec<RecordRow>) -> BTreeMap<String, Thing> {
     /// The root of `n`'s tree.
     fn root(parents: &[usize], mut n: usize) -> usize {
@@ -491,18 +513,20 @@ fn group(records: Vec<RecordRow>) -> BTreeMap<String, Thing> {
         Attack(&'a str),
         Stix(&'a str),
         OfKind(&'a str, Option<&'static str>),
+        Cve(&'a str),
     }
 
     let mut parents: Vec<usize> = (0..records.len()).collect();
     let mut first: HashMap<Id, usize> = HashMap::new();
     for (n, record) in records.iter().enumerate() {
         let ids = match record.concept_id() {
-            Some(concept_id) => [Some(Id::Attack(concept_id)), None],
+            Some(concept_id) => [Some(Id::Attack(concept_id)), None, None],
             None => {
                 let attack = record.attack_id.as_deref();
                 [
                     record.stix_id.as_deref().map(Id::Stix),
                     attack.map(|id| Id::OfKind(id, id_kind(&record.kind))),
+                    record.cve_id.as_deref().map(Id::Cve),
                 ]
             }
         };
@@ -566,9 +590,18 @@ mod tests {
             kind: kind.into(),
             stix_id: some(stix_id),
             attack_id: some(attack_id),
+            cve_id: None,
             title: Some("Axiom".into()),
             other_names: vec![],
             matched: None,
+        }
+    }
+
+    /// A vulnerability of the source `source`, all of them with one title.
+    fn vulnerability(source: &str, stix_id: &str, cve_id: &str) -> RecordRow {
+        RecordRow {
+            cve_id: (!cve_id.is_empty()).then(|| cve_id.to_string()),
+            ..record(source, 1, "vulnerability", stix_id, "")
         }
     }
 
@@ -608,6 +641,13 @@ mod tests {
         for (a, b, things) in cases {
             let records = vec![record("a", 1, a.0, a.1, a.2), record("b", 1, b.0, b.1, b.2)];
             assert_eq!(group(records).len(), things, "{a:?} and {b:?}");
+        }
+        for (cve_id, things) in [("CVE-2025-49704", 1), ("", 2)] {
+            let records = vec![
+                vulnerability("a", "x", cve_id),
+                vulnerability("b", "y", cve_id),
+            ];
+            assert_eq!(group(records).len(), things, "{cve_id:?}");
         }
     }
 
@@ -653,11 +693,18 @@ mod tests {
         /// catches: a group, or an id, that depends on the order in which sources were loaded.
         #[test]
         fn a_group_does_not_depend_on_order(
-            (records, shuffled) in proptest::collection::vec((0..4usize, 0..4usize, any::<bool>()), 0..9)
-                .prop_map(|ids| ids.iter().enumerate().map(|(n, (stix, attack, tool))| {
+            (records, shuffled) in proptest::collection::vec((0..4usize, 0..4usize, 0..3usize), 0..9)
+                .prop_map(|ids| ids.iter().enumerate().map(|(n, (stix, known, kind))| {
                     let id = |prefix: &str, i: &usize| if *i == 0 { String::new() } else { format!("{prefix}{i}") };
-                    let kind = if *tool { "tool" } else { "intrusion-set" };
-                    record(["a", "b", "c"][n % 3], n, kind, &id("x", stix), &id("S", attack))
+                    let source = ["a", "b", "c"][n % 3];
+                    match kind {
+                        0 => RecordRow {
+                            key: format!("{source}:{n}"),
+                            ..vulnerability(source, &id("v", stix), &id("CVE-", known))
+                        },
+                        1 => record(source, n, "tool", &id("x", stix), &id("S", known)),
+                        _ => record(source, n, "intrusion-set", &id("x", stix), &id("S", known)),
+                    }
                 }).collect::<Vec<_>>())
                 .prop_flat_map(|records| (Just(records.clone()), Just(records).prop_shuffle()))
         ) {
