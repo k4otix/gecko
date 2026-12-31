@@ -22,7 +22,7 @@ use gecko_runtime::{
     Audience, ClaimOpts, Database, DetectionOpts, ErrorCode, ErrorEnvelope, FindingFields,
     FindingOutcome, FindingsOpts, IntelSourceRow, Marking, MatrixOpts, NeighborhoodOpts,
     PrecisionOpts, PrecisionWindow, ProceduresOpts, RecordFindingOpts, RuntimeError,
-    StixCatalogOpts, Surface, SyncIntelOutcome, TelemetryMapOpts, ThreatOpts, ThreatsOpts,
+    StixCatalogOpts, SyncIntelOutcome, TelemetryMapOpts,
 };
 use serde_json::{Value, json};
 use stored::rows;
@@ -399,7 +399,7 @@ async fn order_does_not_matter() {
     assert_eq!(intel_rows(&other).await, b_alone);
 }
 
-/// What every read of the cyber extension answers.
+/// What every read of the cyber extension answers that takes ATT&CK alone.
 async fn answers(db: &Database, rule: &str) -> BTreeMap<&'static str, Value> {
     fn json<T: serde::Serialize>(answer: Result<T, RuntimeError>) -> Value {
         serde_json::to_value(answer.expect("an answer")).expect("JSON")
@@ -416,20 +416,10 @@ async fn answers(db: &Database, rule: &str) -> BTreeMap<&'static str, Value> {
         overlay: Some("G0016".into()),
         ..MatrixOpts::default()
     };
-    let threat = ThreatOpts {
-        id: "G0016".into(),
-        include_software_techniques: true,
-        ..ThreatOpts::default()
-    };
     let retired_too = StixCatalogOpts {
         include_retired: true,
         limit: Some(200),
         ..StixCatalogOpts::default()
-    };
-    let every_threat = ThreatsOpts {
-        q: Some("a".into()),
-        include_retired: true,
-        ..ThreatsOpts::default()
     };
     let precision = PrecisionOpts {
         logic_id: rule.into(),
@@ -454,14 +444,6 @@ async fn answers(db: &Database, rule: &str) -> BTreeMap<&'static str, Value> {
         ),
         ("recommend_sources", json(db.recommend_sources().await)),
         ("cyber_stix", json(db.cyber_stix(retired_too).await)),
-        (
-            "cyber_threats",
-            json(db.cyber_threats(Surface::Http, every_threat).await),
-        ),
-        (
-            "cyber_threat",
-            json(db.cyber_threat(Surface::Http, threat).await),
-        ),
         (
             "cyber_procedures",
             json(db.cyber_procedures(of("T1059.001")).await),
