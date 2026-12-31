@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use gecko_runtime::GeckoRuntime;
 use gecko_runtime::doctor::DoctorOpts;
 use gecko_runtime::policy::{AllowedRoots, EditableRoots};
+use gecko_runtime::{GeckoRuntime, StartedWith};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
@@ -27,6 +27,8 @@ pub struct AppState {
     pub roots: Arc<AllowedRoots>,
     /// The directories in which a playbook's file may be written; empty disables those routes.
     pub editable: Arc<EditableRoots>,
+    /// The settings the server started with; `None` when it was not told.
+    pub started: Option<StartedWith>,
     /// Permits for concurrent playbook runs.
     pub runs: Arc<Semaphore>,
     /// Every job the server holds, active and recently finished.
@@ -56,6 +58,7 @@ impl AppState {
             doctor: Arc::new(doctor),
             roots: Arc::new(AllowedRoots::default()),
             editable: Arc::new(EditableRoots::default()),
+            started: None,
             runs,
             jobs: JobStore::default(),
             shutdown: CancellationToken::new(),
@@ -71,6 +74,12 @@ impl AppState {
     /// This state with `editable` as the directories in which a playbook's file may be written.
     pub fn with_editable(mut self, editable: EditableRoots) -> AppState {
         self.editable = Arc::new(editable);
+        self
+    }
+
+    /// This state with `started` as what the server read from its `gecko.toml`.
+    pub fn with_started(mut self, started: StartedWith) -> AppState {
+        self.started = Some(started);
         self
     }
 }

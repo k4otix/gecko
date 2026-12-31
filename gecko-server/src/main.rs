@@ -9,17 +9,16 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser;
-use gecko_runtime::config::{PathEnv, cache_root};
+use gecko_runtime::config::PathEnv;
 use gecko_runtime::doctor::DoctorOpts;
 use gecko_runtime::logging::init_subscriber;
-use gecko_runtime::policy::{
-    AllowedRoots, EditableRoots, absolute_required, validate_absolute_paths,
-};
-use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime, OwnerFiles, RuntimeError, TlsMode};
+use gecko_runtime::policy::{AllowedRoots, EditableRoots, absolute_required};
+use gecko_runtime::{ConnectionOpts, GeckoRuntime, OwnerFiles, RuntimeError, TlsMode};
 use gecko_server::config::ServerConfig;
 use gecko_server::jobs::{JobStore, SWEEP_INTERVAL};
+use gecko_server::startup::{self, Given, Startup};
 use gecko_server::state::AppState;
-use gecko_server::token::{BearerToken, TokenSource, check_cache_root, resolve_token};
+use gecko_server::token::{BearerToken, TokenSource, resolve_token};
 
 /// The environment variable that carries the bearer token.
 const TOKEN_VAR: &str = "GECKO_SERVER_TOKEN";
@@ -134,14 +133,13 @@ fn main() -> ExitCode {
 
 /// The configuration both modes start from.
 struct Loaded {
-    gecko: GeckoConfig,
-    server: ServerConfig,
-    cache_root: Option<PathBuf>,
+    startup: Startup,
+    /// The text of gecko.toml that `startup` was read from.
+    text: String,
     port: u16,
 }
 
-/// Reads gecko.toml and runs the startup path checks: every configured path must be
-/// absolute, and so must the cache root, whether or not the semantic index is on.
+/// Reads gecko.toml and runs the startup path checks.
 async fn load(cli: &Cli) -> Result<Loaded, BoxError> {
     if let Some(ca_cert) = &cli.ca_cert {
         absolute_required("--ca-cert", ca_cert)?;
@@ -149,28 +147,11 @@ async fn load(cli: &Cli) -> Result<Loaded, BoxError> {
     let text = tokio::fs::read_to_string(&cli.config)
         .await
         .map_err(|e| format!("cannot read config {}: {e}", cli.config.display()))?;
-    let gecko = GeckoConfig::parse(&text, &cli.config)?;
-    let server = ServerConfig::parse(&text, &cli.config)?;
-    // The checks read the environment and may touch the filesystem, so they run off
-    // the async workers.
-    let (gecko, root) = tokio::task::spawn_blocking(move || {
-        let checked =
-            validate_absolute_paths(&gecko, &PathEnv::from_process()).and_then(
-                |()| match cache_root(&gecko) {
-                    Ok(root) => check_cache_root(&root).map(|()| Some(root)),
-                    Err(_) => Ok(None),
-                },
-            );
-        (gecko, checked)
-    })
-    .await
-    .map_err(|e| RuntimeError::internal("checking the startup configuration", e))?;
-    let cache_root = root?;
-    let port = cli.port.unwrap_or(server.port);
+    let startup = startup::read(&text, &cli.config, &PathEnv::from_process())?;
+    let port = cli.port.unwrap_or(startup.server.port);
     Ok(Loaded {
-        gecko,
-        server,
-        cache_root,
+        startup,
+        text,
         port,
     })
 }
@@ -212,8 +193,8 @@ fn env_token() -> Result<Option<String>, RuntimeError> {
 /// Resolves the token off the async workers, since it may read or create a file.
 async fn token(loaded: &Loaded) -> Result<(BearerToken, TokenSource), BoxError> {
     let env = env_token()?;
-    let server = loaded.server.clone();
-    let root = loaded.cache_root.clone();
+    let server = loaded.startup.server.clone();
+    let root = loaded.startup.cache_root.clone();
     let port = loaded.port;
     let resolved = tokio::task::spawn_blocking(move || {
         resolve_token(env.as_deref(), &server, root.as_deref(), port)
@@ -237,7 +218,15 @@ async fn run(cli: Cli) -> Result<(), BoxError> {
         print_token(&token);
         return Ok(());
     }
-    let (roots, editable) = roots(&loaded.server, &cli.allow_root).await?;
+    let env = PathEnv::from_process();
+    let given = Given {
+        port: cli.port.is_some(),
+        address: cli.address.is_some(),
+        token: std::env::var_os(TOKEN_VAR).is_some(),
+    };
+    let overridden = startup::overridden(given, &env);
+    let started = startup::started_with(&cli.config, &loaded.text, overridden, env.clone())?;
+    let (roots, editable) = roots(&loaded.startup.server, &cli.allow_root).await?;
 
     let listener =
         tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, loaded.port)))
@@ -257,13 +246,14 @@ async fn run(cli: Cli) -> Result<(), BoxError> {
         conn: conn.clone(),
         only: None,
     };
-    let rt = GeckoRuntime::builder(loaded.gecko, conn)
-        .with_owner_files(OwnerFiles::files(&cli.config, &PathEnv::from_process())?)
+    let rt = GeckoRuntime::builder(loaded.startup.gecko, conn)
+        .with_owner_files(OwnerFiles::files(&cli.config, &env)?)
         .with_own_port(bound_port)
         .build();
-    let state = AppState::new(rt, loaded.server, token, bound_port, doctor)
+    let state = AppState::new(rt, loaded.startup.server, token, bound_port, doctor)
         .with_roots(roots)
-        .with_editable(editable);
+        .with_editable(editable)
+        .with_started(started);
 
     tracing::info!("gecko-server listening on 127.0.0.1:{bound_port}");
     match &source {

@@ -177,7 +177,7 @@ Also change:
 }
 ```
 
-`--config` (an existing file) and `--database` are required. `--address`, `--username` (default `admin`), `--tls` and `--ca-cert` (an absolute path, only with `--tls`) reach TypeDB; the password comes from `--password` or `GECKO_TYPEDB_PASSWORD` (default `password`), and the flag wins. `--log-file <abs-path>` (or `GECKO_LOG_FILE`) appends structured JSONL tracing events (tool calls, recall diagnostics, and write metadata without belief text) alongside stderr logs. The actor comes from `gecko.toml` only.
+`--config` (an existing file) and `--database` are required. `--address`, `--username` (default `admin`), `--tls` and `--ca-cert` (an absolute path, only with `--tls`) reach TypeDB; the password comes from `--password` or `GECKO_TYPEDB_PASSWORD` (default `password`), and the flag wins. `--log-file <abs-path>` (or `GECKO_LOG_FILE`) appends structured JSONL tracing events (tool calls, recall diagnostics, and write metadata without belief text) alongside stderr logs. The actor comes from `gecko.toml` only. That file is read at the start: when a change since waits for a restart of the server, `status` has `config`, which names the settings, or says that the server would not start with the file as it is (see [Installing GECKO](docs/INSTALL.md#keys-in-credentialstoml)).
 
 `status`, `run`, `recall`, the two playbook reads (`playbooks`, `playbook`) and the five memory reads (`beliefs`, `belief`, `provenance`, `blast_radius`, `observations`) are always available. The `[mcp]` table in `gecko.toml` turns on the rest:
 
@@ -218,6 +218,8 @@ GECKO_SERVER_TOKEN=... gecko-server --config /abs/gecko.toml [--port 7429]
 ```
 
 `--address`, `--username`, `--password`, `--tls` and `--ca-cert` reach TypeDB as they do for `gecko-mcp`, and `--log-file <abs-path>` (or `GECKO_LOG_FILE`) appends structured JSONL request and memory events. Every request needs `Authorization: Bearer <token>` and an allowed `Host`. The token is read from the `GECKO_SERVER_TOKEN` environment variable, never from an argument; otherwise from `[server] token_file`, otherwise from `<cache root>/server/<port>.token`, which the server creates with mode `0600`. `gecko-server --config /abs/gecko.toml --print-token` prints the token and exits.
+
+`gecko.toml` is read at the start. `GET /api/v1/config/pending` names the settings changed since that wait for a restart (see [Installing GECKO](docs/INSTALL.md#keys-in-credentialstoml)).
 
 ```toml
 [server]

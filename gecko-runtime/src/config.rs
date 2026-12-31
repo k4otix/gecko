@@ -416,12 +416,16 @@ impl GeckoConfig {
 // dependency — is enforced there and covered by that module's own tests.
 mod checks;
 mod paths;
+mod pending;
 pub(crate) use checks::check_field;
 pub use checks::{CheckConfig, MAX_CHECK_OUTPUT_BYTES};
 #[doc(hidden)]
 pub use paths::ensure_cache_root;
-pub use paths::{PathEnv, PathSource, cache_dir, cache_root, model_path, path_sources};
+pub use paths::{
+    PathEnv, PathSource, cache_dir, cache_root, cache_root_in, model_path, path_sources,
+};
 pub(crate) use paths::{guest_cache_dir, model_dir_for, validate_model_id};
+pub use pending::{PendingConfig, StartedWith};
 
 /// The documented default `gecko.toml` written by `gecko init`. Reflects the
 /// struct defaults above so it round-trips through [`GeckoConfig::load`].
