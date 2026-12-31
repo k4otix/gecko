@@ -934,7 +934,10 @@ impl GeckoMcp {
                  `cyber_reports` lists the intelligence sources, or finds those that name an \
                  actor, a CVE id, a hash or another indicator; `cyber_report` reads one \
                  whole, with what the team has for each technique. Its `value`, `pattern` and \
-                 every title are the source's text too, and `named_by` alone is not a use.",
+                 every title are the source's text too, and `named_by` alone is not a use. What \
+                 `related_techniques` and `threats_by_related_technique` hold is about the parent \
+                 or a sub-technique of a technique: it is no coverage and no use of the technique \
+                 itself.",
             );
         }
         if self.offered.contains(&CYBER_WRITE_TOOLS[0]) {
