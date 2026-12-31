@@ -177,7 +177,7 @@ Also change:
 }
 ```
 
-`--config` (an existing file) and `--database` are required. `--address`, `--username` (default `admin`), `--tls` and `--ca-cert` (an absolute path, only with `--tls`) reach TypeDB; the password comes from `--password` or `GECKO_TYPEDB_PASSWORD` (default `password`), and the flag wins. `--log-file <abs-path>` (or `GECKO_LOG_FILE`) appends structured JSONL tracing events (tool calls, recall diagnostics, and write metadata without belief text) alongside stderr logs. The actor comes from `gecko.toml` only. That file is read at the start: when it has changed since, `status` has `config`, which names the settings that wait for a restart of the server.
+`--config` (an existing file) and `--database` are required. `--address`, `--username` (default `admin`), `--tls` and `--ca-cert` (an absolute path, only with `--tls`) reach TypeDB; the password comes from `--password` or `GECKO_TYPEDB_PASSWORD` (default `password`), and the flag wins. `--log-file <abs-path>` (or `GECKO_LOG_FILE`) appends structured JSONL tracing events (tool calls, recall diagnostics, and write metadata without belief text) alongside stderr logs. The actor comes from `gecko.toml` only. That file is read at the start: when a change since waits for a restart of the server, `status` has `config`, which names the settings, or says that the server would not start with the file as it is (see [Installing GECKO](docs/INSTALL.md#keys-in-credentialstoml)).
 
 `status`, `run`, `recall`, the two playbook reads (`playbooks`, `playbook`) and the five memory reads (`beliefs`, `belief`, `provenance`, `blast_radius`, `observations`) are always available. The `[mcp]` table in `gecko.toml` turns on the rest:
 

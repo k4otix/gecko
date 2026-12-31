@@ -967,9 +967,11 @@ impl GeckoMcp {
 
 #[tool_router]
 impl GeckoMcp {
-    /// Reports the database and the bundles synced into it. `config` appears when
-    /// gecko.toml has changed since this server started: it names the settings that
-    /// wait for a restart of this MCP server, which the person does.
+    /// Reports the database and the bundles synced into it. `config` compares
+    /// gecko.toml with what this server started with, and is absent when nothing
+    /// waits: `changed` names the settings that wait for a restart of this MCP
+    /// server, which the person does; `unusable` means that it would not start again
+    /// with the file as it is; `unknown` that the file did not answer.
     #[tool(
         input_schema = schema_for_type::<StatusInput>(),
         annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)

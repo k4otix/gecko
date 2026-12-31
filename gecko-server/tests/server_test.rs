@@ -249,8 +249,8 @@ fn serves_with_an_ephemeral_port_and_checks_host() {
     );
 }
 
-/// catches: the wrong file, start or override wired into the binary. The port is given by a flag,
-/// so its change waits for nothing.
+/// catches: the wrong file, start or override wired into the binary. The port is given by a flag
+/// and the token by a variable, so a change of either setting waits for nothing.
 #[test]
 fn an_edited_file_waits_for_a_restart() {
     const PENDING: &str = "/api/v1/config/pending";
@@ -265,7 +265,7 @@ fn an_edited_file_waits_for_a_restart() {
 
     let text = std::fs::read_to_string(setup.config()).unwrap();
     let edited = text.replace("127.0.0.1:1729", "127.0.0.1:1730")
-        + "\n[server]\nport = 7999\n[identity]\nactor = \"ann\"\n";
+        + "\n[server]\nport = 7999\ntoken_file = \"/t\"\n[identity]\nactor = \"ann\"\n";
     std::fs::write(setup.config(), edited).unwrap();
     assert_eq!(
         ask(&server),

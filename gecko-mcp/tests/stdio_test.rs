@@ -504,6 +504,16 @@ async fn status_names_what_waits_for_a_restart() {
     assert!(notes.contains("typedb.endpoint"), "{notes}");
     assert!(!notes.contains(common::LIVE), "{notes}");
     client.cancel().await.expect("client closes");
+
+    let client = spawn_mcp_with(&rig, &db.name, &["--address", common::LIVE], &[]).await;
+    let moved = rig.config_text.replace(common::LIVE, "127.0.0.1:1");
+    std::fs::write(&rig.config, moved).expect("edit gecko.toml");
+    let status = success(&call(&client, "status", json!({})).await);
+    assert!(
+        status.get("config").is_none(),
+        "the flag decides the address: {status}"
+    );
+    client.cancel().await.expect("client closes");
 }
 
 async fn tool_names(rig: &Rig) -> BTreeSet<String> {
