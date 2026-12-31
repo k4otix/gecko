@@ -7,150 +7,217 @@ use gecko_extension_api::GraphReader;
 use super::catalog::{cut_chars, enrich, key_of, matches_q, matches_stix_id, scan};
 use super::hops::references;
 use super::links::{ATTACK, Linked, Stated, attack_source, only_named, reply_sources, sources_of};
+use super::matrix::LiveTechnique;
 use super::procedures_read::no_technique;
+use super::related::{Family, shown_name};
 use super::request::{MAX_NAME_CHARS, MAX_OTHER_NAMES};
 use super::{
-    CatalogKey, DetectError, Named, RowUse, StixKind, StixRow, ThreatObject, ThreatRow, Threats,
-    ThreatsRequest, ThroughCampaign, field, live, live_replacements, read, read_rows,
-    retired_technique_message,
+    CatalogKey, DetectError, Named, RelatedThreatRow, RelatedUse, Relation, RowUse, StixKind,
+    StixRow, ThreatObject, ThreatRef, ThreatRow, Threats, ThreatsRequest, ThroughCampaign, field,
+    live, live_replacements, read_rows, retired_technique_message,
 };
-use crate::intel::read::{Access, Intel, RecordRow, Thing, ThingKind};
+use crate::intel::read::{Access, Intel, RecordRow, StatementDetails, Thing, ThingKind};
 use crate::procedures::resolve_techniques;
 
 /// The threats that `req` selects, the closest matches first, as ATT&CK and the sources that
 /// `access` allows have them. A group or threat actor uses a technique when it does so itself
 /// or a live campaign attributed to it does; what only its software can do is not its own use,
-/// and selects the software alone. Refuses a technique that is unknown or no longer live,
-/// which an empty list would hide.
+/// and selects the software alone. Those that use only a parent or a sub-technique of it are in
+/// a list of their own. Refuses a technique that is unknown or no longer live, which an empty
+/// list would hide.
 pub async fn threats(
     graph: &dyn GraphReader,
     access: Access,
     req: &ThreatsRequest,
 ) -> Result<Threats, DetectError> {
     let intel = Intel::read(graph, access).await?;
-    let users = match &req.technique {
+    let asked = match &req.technique {
         None => None,
-        Some(id) => {
-            let technique = live_technique(graph, id).await?;
-            Some(Users::read(graph, &intel, &technique).await?)
-        }
+        Some(id) => Some(Asked::read(graph, &intel, id).await?),
     };
+    let (mut only_named, mut related_only_named) = (0, 0);
     let mut found: Vec<Found> = Vec::new();
-    let mut only_named = 0;
     for candidate in candidates(graph, &intel, req).await? {
         let Some(found_as) = candidate.found(req) else {
             continue;
         };
-        if let Some(users) = &users {
-            let id = &candidate.row.concept_id;
-            let together = users.named_together(id);
-            if !users.used.contains_key(id) {
-                if together.is_empty() {
-                    continue;
-                }
-                only_named += 1;
-                if !req.include_named_together {
-                    continue;
-                }
-            }
+        let (exact, related) = match &asked {
+            None => (Tie::Uses, Tie::None),
+            Some(asked) => asked.ties(&candidate.row.concept_id),
+        };
+        if exact == Tie::Named {
+            only_named += 1;
+        }
+        if exact == Tie::None && related == Tie::Named {
+            related_only_named += 1;
         }
         found.push(Found {
             candidate,
             found_as,
+            exact,
+            related,
         });
     }
-    let last = |f: &Found| {
-        let users = users.as_ref();
-        users.is_some_and(|u| !u.used.contains_key(&f.candidate.row.concept_id))
-    };
-    found.sort_by_cached_key(|f| {
-        let key = &f.found_as.key;
-        (last(f), key.rank, !f.candidate.in_attack, key.clone())
+    let limit = req.limit.get();
+    let listed = |tie: Tie| tie == Tie::Uses || (tie == Tie::Named && req.include_named_together);
+    let threats = found.iter().filter(|f| listed(f.exact));
+    let (total, threats) = first(threats, |f| f.exact, limit);
+    // One that is only named together with both is told once, by the technique asked for.
+    let related = found.iter().filter(|f| match f.exact {
+        Tie::None => listed(f.related),
+        Tie::Named => f.related == Tie::Uses,
+        Tie::Uses => false,
     });
-    let total = found.len() as u64;
-    found.truncate(req.limit.get());
+    let (related_total, related) = first(related, |f| f.related, limit);
 
-    let used = |f: &Found| users.as_ref()?.used.get(&f.candidate.row.concept_id);
-    let keys: BTreeSet<&str> = found.iter().filter_map(used).flat_map(Use::keys).collect();
-    let details = intel.said(graph, &keys).await?;
-    let campaigns = found
-        .iter()
-        .filter_map(used)
-        .flat_map(|u| u.campaigns.keys());
-    let campaigns: BTreeSet<&String> = campaigns.collect();
-    let named = references(graph, &intel, &BTreeMap::new(), campaigns.into_iter()).await?;
-    let uses: Vec<(Option<RowUse>, Vec<Named>)> = found
-        .iter()
-        .map(|f| {
-            let shown = used(f).map(|used| RowUse {
-                direct: used.direct.as_ref().map(|by| by.link(&intel, &details)),
-                campaigns: used
-                    .campaigns
-                    .iter()
-                    .map(|(id, (uses, attributed))| ThroughCampaign {
-                        id: id.clone(),
-                        attack_id: named.get(id).and_then(|c| c.attack_id.clone()),
-                        title: named.get(id).and_then(|c| c.title.clone()),
-                        link: uses.link(&intel, &details),
-                        attributed: attributed.link(&intel, &details),
-                    })
-                    .collect(),
-            });
-            let id = &f.candidate.row.concept_id;
-            let together = users.as_ref().map(|u| u.named_together(id));
-            (shown, together.unwrap_or_default())
+    let asked_uses = |f: &Found| asked.as_ref()?.users.used.get(f.id());
+    let related_uses = |f: &&Found| {
+        let related = asked.iter().flat_map(|a| &a.related);
+        let uses = related.filter_map(|r| r.users.used.get(f.id()));
+        uses.collect::<Vec<_>>()
+    };
+    let uses = threats.iter().filter_map(|f| asked_uses(f));
+    let uses: Vec<&Use> = uses.chain(related.iter().flat_map(related_uses)).collect();
+    let write = Write::read(graph, &intel, &uses).await?;
+
+    let shown = threats.iter().chain(&related);
+    let mut rows: Vec<StixRow> = shown.map(|f| f.candidate.row.clone()).collect();
+    enrich(graph, &mut rows).await?;
+    let related_rows = rows.split_off(threats.len());
+    let threats: Vec<ThreatRow> = threats
+        .into_iter()
+        .zip(rows)
+        .map(|(f, row)| ThreatRow {
+            object: f.object(row),
+            matched_name: f.found_as.shown_name(),
+            matched_in: f.found_as.by.clone(),
+            used: asked_uses(f).map(|used| write.used(used)),
+            named_together: asked
+                .as_ref()
+                .map_or(vec![], |a| a.users.named_together(f.id())),
+        })
+        .collect();
+    let related: Vec<RelatedThreatRow> = related
+        .into_iter()
+        .zip(related_rows)
+        .map(|(f, row)| RelatedThreatRow {
+            object: f.object(row),
+            matched_name: f.found_as.shown_name(),
+            matched_in: f.found_as.by.clone(),
+            via: asked
+                .iter()
+                .flat_map(|a| &a.related)
+                .filter(|r| listed(r.users.tie(f.id())))
+                .map(|r| RelatedUse {
+                    concept_id: r.technique.concept_id.clone(),
+                    attack_id: r.technique.attack_id.clone(),
+                    name: shown_name(&r.technique),
+                    relation: r.relation,
+                    used: r.users.used.get(f.id()).map(|used| write.used(used)),
+                    named_together: r.users.named_together(f.id()),
+                })
+                .collect(),
         })
         .collect();
 
-    let mut rows = Vec::new();
-    let mut rest = Vec::new();
-    for f in found {
-        rows.push(f.candidate.row);
-        rest.push((f.candidate.thing, f.candidate.in_attack, f.found_as));
-    }
-    enrich(graph, &mut rows).await?;
-    let threats: Vec<ThreatRow> = rows
-        .into_iter()
-        .zip(rest)
-        .zip(uses)
-        .map(
-            |((mut row, (thing, in_attack, found_as)), (used, together))| {
-                row.description = None;
-                ThreatRow {
-                    object: ThreatObject::of(row, in_attack, thing),
-                    matched_name: found_as.name.map(|n| cut_chars(&n, MAX_NAME_CHARS)),
-                    matched_in: found_as.by,
-                    used,
-                    named_together: together,
-                }
-            },
-        )
-        .collect();
-
     let attack = attack_source(graph).await?;
-    let named: BTreeSet<String> = threats.iter().flat_map(sources_in).collect();
+    let named = sources_in(&threats, &related);
     Ok(Threats {
         total,
         withheld_sources: intel.withheld,
         sources: reply_sources(&named, &intel, attack),
-        named_together_only: users.is_some().then_some(only_named),
+        named_together_only: asked.is_some().then_some(only_named),
         threats,
+        threats_by_related_technique: related,
+        related_total: asked.is_some().then_some(related_total),
+        related_named_together_only: asked.is_some().then_some(related_only_named),
     })
 }
 
-/// Every source that `row` names.
-fn sources_in(row: &ThreatRow) -> Vec<String> {
-    let mut ids = row.object.sources.clone();
-    ids.extend(row.matched_in.clone());
-    ids.extend(row.named_together.iter().map(|n| n.source.clone()));
-    if let Some(used) = &row.used {
-        ids.extend(used.direct.iter().flat_map(sources_of));
-        for campaign in &used.campaigns {
-            ids.extend(sources_of(&campaign.link));
-            ids.extend(sources_of(&campaign.attributed));
+/// How many threats `found` has, and the first `limit` in the order of a reply: those whose
+/// `tie` is only a mention last.
+fn first<'f, 'a>(
+    found: impl Iterator<Item = &'f Found<'a>>,
+    tie: impl Fn(&Found) -> Tie,
+    limit: usize,
+) -> (u64, Vec<&'f Found<'a>>) {
+    let mut found: Vec<&Found> = found.collect();
+    found.sort_by_cached_key(|f| {
+        let key = &f.found_as.key;
+        let last = tie(f) != Tie::Uses;
+        (last, key.rank, !f.candidate.in_attack, key.clone())
+    });
+    let total = found.len() as u64;
+    found.truncate(limit);
+    (total, found)
+}
+
+/// Every source that the rows of either list name.
+fn sources_in(threats: &[ThreatRow], related: &[RelatedThreatRow]) -> BTreeSet<String> {
+    let rows = threats.iter().map(|t| (&t.object, &t.matched_in));
+    let rows = rows.chain(related.iter().map(|t| (&t.object, &t.matched_in)));
+    let mut ids: BTreeSet<String> = rows
+        .flat_map(|(object, matched_in)| object.sources.iter().chain(matched_in))
+        .cloned()
+        .collect();
+    let via = related.iter().flat_map(|t| &t.via);
+    let ties = threats.iter().map(|t| (&t.used, &t.named_together));
+    for (used, named) in ties.chain(via.map(|v| (&v.used, &v.named_together))) {
+        ids.extend(named.iter().map(|n| n.source.clone()));
+        if let Some(used) = used {
+            ids.extend(used.direct.iter().flat_map(sources_of));
+            for campaign in &used.campaigns {
+                ids.extend(sources_of(&campaign.link));
+                ids.extend(sources_of(&campaign.attributed));
+            }
         }
     }
     ids
+}
+
+/// Writes uses as a reply shows them.
+struct Write<'a> {
+    intel: &'a Intel,
+    said: BTreeMap<String, StatementDetails>,
+    /// The campaigns of the uses, by id.
+    campaigns: BTreeMap<String, ThreatRef>,
+}
+
+impl<'a> Write<'a> {
+    /// With what is said of `uses`, and the names of their campaigns.
+    async fn read(
+        graph: &dyn GraphReader,
+        intel: &'a Intel,
+        uses: &[&Use<'_>],
+    ) -> Result<Write<'a>, DetectError> {
+        let keys: BTreeSet<&str> = uses.iter().flat_map(|u| u.keys()).collect();
+        let campaigns: BTreeSet<&String> = uses.iter().flat_map(|u| u.campaigns.keys()).collect();
+        Ok(Write {
+            intel,
+            said: intel.said(graph, &keys).await?,
+            campaigns: references(graph, intel, &BTreeMap::new(), campaigns.into_iter()).await?,
+        })
+    }
+
+    fn used(&self, used: &Use<'_>) -> RowUse {
+        let link = |by: &Linked<'_>| by.link(self.intel, &self.said);
+        let campaigns = used.campaigns.iter();
+        RowUse {
+            direct: used.direct.as_ref().map(link),
+            campaigns: campaigns
+                .map(|(id, (uses, attributed))| {
+                    let campaign = self.campaigns.get(id);
+                    ThroughCampaign {
+                        id: id.clone(),
+                        attack_id: campaign.and_then(|c| c.attack_id.clone()),
+                        title: campaign.and_then(|c| c.title.clone()),
+                        link: link(uses),
+                        attributed: link(attributed),
+                    }
+                })
+                .collect(),
+        }
+    }
 }
 
 /// A threat that may be selected.
@@ -172,9 +239,87 @@ struct FoundAs {
     by: Option<String>,
 }
 
+impl FoundAs {
+    fn shown_name(&self) -> Option<String> {
+        let name = self.name.as_deref();
+        name.map(|n| cut_chars(n, MAX_NAME_CHARS))
+    }
+}
+
 struct Found<'a> {
     candidate: Candidate<'a>,
     found_as: FoundAs,
+    /// With the technique asked for; [`Tie::Uses`] when none was.
+    exact: Tie,
+    /// The closest with any technique related to that one.
+    related: Tie,
+}
+
+impl Found<'_> {
+    fn id(&self) -> &str {
+        &self.candidate.row.concept_id
+    }
+
+    /// What a reply shows of it, of its row once enriched.
+    fn object(&self, mut row: StixRow) -> ThreatObject {
+        row.description = None;
+        ThreatObject::of(row, self.candidate.in_attack, self.candidate.thing)
+    }
+}
+
+/// How a threat and a technique are tied, the closest last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Tie {
+    None,
+    /// A source names the two together, and nobody says that the threat uses it.
+    Named,
+    Uses,
+}
+
+/// Who uses the technique asked for, and who each one related to it.
+struct Asked<'a> {
+    users: Users<'a>,
+    related: Vec<RelatedUsers<'a>>,
+}
+
+struct RelatedUsers<'a> {
+    relation: Relation,
+    technique: LiveTechnique,
+    users: Users<'a>,
+}
+
+impl<'a> Asked<'a> {
+    /// Of the live technique with the ATT&CK id `id`.
+    async fn read(
+        graph: &dyn GraphReader,
+        intel: &'a Intel,
+        id: &str,
+    ) -> Result<Asked<'a>, DetectError> {
+        let technique = live_technique(graph, id).await?;
+        let family = Family::read(graph).await?;
+        let related = family.related(&technique);
+        let ids = related.iter().map(|(_, t)| t.concept_id.as_str());
+        let ids: Vec<&str> = [technique.as_str()].into_iter().chain(ids).collect();
+        let mut users = Users::read(graph, intel, &ids).await?.into_iter();
+        let asked = users.next();
+        let related = related.iter().zip(users);
+        Ok(Asked {
+            users: asked.ok_or_else(|| no_technique(id))?,
+            related: related
+                .map(|((relation, technique), users)| RelatedUsers {
+                    relation: *relation,
+                    technique: (*technique).clone(),
+                    users,
+                })
+                .collect(),
+        })
+    }
+
+    /// How the threat `id` is tied to the technique, and at most to one related to it.
+    fn ties(&self, id: &str) -> (Tie, Tie) {
+        let related = self.related.iter().map(|r| r.users.tie(id)).max();
+        (self.users.tie(id), related.unwrap_or(Tie::None))
+    }
 }
 
 /// Every threat of the kinds that `req` asks for, whatever its name.
@@ -366,68 +511,61 @@ struct Users<'a> {
 }
 
 impl<'a> Users<'a> {
-    /// Those of the technique with the concept id `technique`.
+    /// Those of each of `techniques`, by concept id, in that order.
     async fn read(
         graph: &dyn GraphReader,
         intel: &'a Intel,
-        technique: &str,
-    ) -> Result<Users<'a>, DetectError> {
-        let mut direct: BTreeMap<String, Linked> = BTreeMap::new();
+        techniques: &[&str],
+    ) -> Result<Vec<Users<'a>>, DetectError> {
+        let mut direct: BTreeMap<String, BTreeMap<String, Linked>> = BTreeMap::new();
         let query = "given $t: string; \
              match uses (user: $u, used: $o); $o has concept-id $oc; $oc == $t; \
-             fetch { \"user\": $u.concept-id };";
-        for row in read(graph, query, &["t"], &[technique]).await? {
-            direct.entry(field(&row, "user")?).or_default().attack = true;
+             fetch { \"user\": $u.concept-id, \"used\": $oc };";
+        let given: Vec<Vec<&str>> = techniques.iter().map(|t| vec![*t]).collect();
+        for row in read_rows(graph, query, &["t"], &given).await? {
+            let users = direct.entry(field(&row, "used")?).or_default();
+            users.entry(field(&row, "user")?).or_default().attack = true;
         }
         let uses = Stated::of(intel, "uses");
-        for (user, statement) in uses.to.get(technique).into_iter().flatten() {
-            let linked = direct.entry(user.id.clone()).or_default();
-            linked.stated.push(statement);
-        }
-
-        // Each campaign that uses it, with each actor it is attributed to.
-        let mut attributed: BTreeMap<(String, String), Linked> = BTreeMap::new();
-        let query = format!(
-            "given $u: string; \
-             match $c isa campaign, has concept-id $cc; $cc == $u; {} \
-                   attributed-to (attributee: $c, actor: $a); {} \
-             fetch {{ \"user\": $a.concept-id, \"campaign\": $cc }};",
-            live("c"),
-            live("a"),
-        );
-        let users: Vec<Vec<&str>> = direct.keys().map(|id| vec![id.as_str()]).collect();
-        for row in read_rows(graph, &query, &["u"], &users).await? {
-            let ends = (field(&row, "campaign")?, field(&row, "user")?);
-            attributed.entry(ends).or_default().attack = true;
-        }
-        let attributions = Stated::of(intel, "attributed-to");
-        for campaign in direct.keys() {
-            let is_campaign = |id: &String| {
-                let thing = intel.things.get(id);
-                thing.is_some_and(|t| t.kind() == ThingKind::Campaign && t.is_live())
-            };
-            let to = attributions.from.get(campaign.as_str());
-            for (actor, statement) in to.filter(|_| is_campaign(campaign)).into_iter().flatten() {
-                if actor.kind() == ThingKind::Actor && actor.is_live() {
-                    let ends = (campaign.clone(), actor.id.clone());
-                    attributed.entry(ends).or_default().stated.push(statement);
-                }
+        for technique in techniques {
+            let users = direct.entry(technique.to_string()).or_default();
+            for (user, statement) in uses.to.get(technique).into_iter().flatten() {
+                let linked = users.entry(user.id.clone()).or_default();
+                linked.stated.push(statement);
             }
         }
+        let users: BTreeSet<&str> = direct
+            .values()
+            .flat_map(|u| u.keys())
+            .map(|u| &**u)
+            .collect();
+        let attributed = attributed(graph, intel, &users).await?;
+        let all = techniques.iter().map(|technique| {
+            let mut used: BTreeMap<String, Use> = BTreeMap::new();
+            for (user, by) in direct.remove(*technique).unwrap_or_default() {
+                for (actor, attributed) in attributed.get(&user).into_iter().flatten() {
+                    let through = (by.clone(), attributed.clone());
+                    let of_actor = used.entry(actor.clone()).or_default();
+                    of_actor.campaigns.insert(user.clone(), through);
+                }
+                used.entry(user).or_default().direct = Some(by);
+            }
+            Users {
+                used,
+                together: intel.named_with(technique),
+            }
+        });
+        Ok(all.collect())
+    }
 
-        let mut used: BTreeMap<String, Use> = BTreeMap::new();
-        for ((campaign, actor), by) in attributed {
-            let through = (direct[&campaign].clone(), by);
-            let of_actor = used.entry(actor).or_default();
-            of_actor.campaigns.insert(campaign, through);
+    fn tie(&self, id: &str) -> Tie {
+        if self.used.contains_key(id) {
+            Tie::Uses
+        } else if self.together.contains_key(id) {
+            Tie::Named
+        } else {
+            Tie::None
         }
-        for (user, by) in direct {
-            used.entry(user).or_default().direct = Some(by);
-        }
-        Ok(Users {
-            used,
-            together: intel.named_with(technique),
-        })
     }
 
     /// The sources that name `id` together with the technique and do not say that it uses it.
@@ -435,4 +573,41 @@ impl<'a> Users<'a> {
         let together = self.together.get(id).map_or(&[][..], Vec::as_slice);
         only_named(together, self.used.get(id).and_then(|u| u.direct.as_ref()))
     }
+}
+
+/// Each actor that a campaign of `users` is attributed to, by the campaign's id, then by its own.
+async fn attributed<'a>(
+    graph: &dyn GraphReader,
+    intel: &'a Intel,
+    users: &BTreeSet<&str>,
+) -> Result<BTreeMap<String, BTreeMap<String, Linked<'a>>>, DetectError> {
+    let mut attributed: BTreeMap<String, BTreeMap<String, Linked>> = BTreeMap::new();
+    let query = format!(
+        "given $u: string; \
+         match $c isa campaign, has concept-id $cc; $cc == $u; {} \
+               attributed-to (attributee: $c, actor: $a); {} \
+         fetch {{ \"user\": $a.concept-id, \"campaign\": $cc }};",
+        live("c"),
+        live("a"),
+    );
+    let given: Vec<Vec<&str>> = users.iter().map(|id| vec![*id]).collect();
+    for row in read_rows(graph, &query, &["u"], &given).await? {
+        let actors = attributed.entry(field(&row, "campaign")?).or_default();
+        actors.entry(field(&row, "user")?).or_default().attack = true;
+    }
+    let attributions = Stated::of(intel, "attributed-to");
+    for campaign in users {
+        let thing = intel.things.get(*campaign);
+        if !thing.is_some_and(|t| t.kind() == ThingKind::Campaign && t.is_live()) {
+            continue;
+        }
+        for (actor, statement) in attributions.from.get(campaign).into_iter().flatten() {
+            if actor.kind() == ThingKind::Actor && actor.is_live() {
+                let actors = attributed.entry(campaign.to_string()).or_default();
+                let linked = actors.entry(actor.id.clone()).or_default();
+                linked.stated.push(statement);
+            }
+        }
+    }
+    Ok(attributed)
 }

@@ -765,8 +765,10 @@ when its evidence cites a successful observation and `llm` otherwise.
   `findings` and `without_findings`. `cyber_threat` loses `procedures` first, since
   `cyber_procedures` can give them again, then its longest lists. It keeps every source with its
   marking, and drops the sources' own names and descriptions of the threat only when the reply
-  is too long without the lists. `cyber_report` is cut the same way. Enterprise ATT&CK fits well
-  under the limit.
+  is too long without the lists. `cyber_report` is cut the same way. Both leave
+  `related_techniques` out of every technique before they cut a list, with
+  `related_techniques_truncated` and a note. `cyber_threats` cuts `threats_by_related_technique`
+  before `threats`. Enterprise ATT&CK fits well under the limit.
 - **The sample playbooks run over MCP are an agent's.** They name no `method`; a playbook
   that does fails in an agent's run. An agent cannot withdraw a claim or verdict above
   `tool-derived`.
@@ -1187,6 +1189,11 @@ their analytics need.
 - **A group with campaigns has two totals.** `/cyber/threat` counts the techniques of the
   campaigns attributed to a group, and the matrix overlay does not follow them. The reply
   notes this.
+- **At most 10 rules and 10 procedures are shown for a related technique,** in `/cyber/threat` and
+  `/cyber/report`. `rules_more` and `procedures_more` count the rest.
+- **A parent technique can have many related users.** In the measurement below, 46 threats use
+  T1059 itself, and another 608 only one of its sub-techniques. `related_total` counts them all,
+  and `limit` cuts the list.
 - **`/cyber/threats` takes no `view_as`,** since it reads no belief. `/cyber/threat` does.
 - **Measured on Enterprise ATT&CK 20.1** (local TypeDB, release build, the runtime's reads
   without HTTP, no claims or sensors, the median of five calls):
@@ -1196,6 +1203,18 @@ their analytics need.
   | `threats`, the users of T1059.001 | 55 ms | 166 ms, 30 KB |
   | `threat` G0016 with its campaigns' techniques | 61 ms, 89 KB | 196 ms, 500 KB |
   | the same with every switch | 61 ms, 157 KB | 197 ms, 586 KB |
+
+- **Related techniques cost little beside that.** Measured in the same way on a busy machine, with 31
+  made-up sources, sensors, 200 rules with a claim each and 50 procedures, against a build
+  without them:
+
+  | | Without | With |
+  |---|---|---|
+  | `threats`, the users of T1059 | 174 ms, 24 KB | 216 ms, 79 KB |
+  | the same, `limit` 1,000 and named together | 175 ms, 24 KB | 244 ms, 555 KB |
+  | `threats`, the users of T1059.001 | 177 ms, 30 KB | 208 ms, 47 KB |
+  | `threat` G0016 with every switch | 320 ms, 630 KB | 328 ms, 670 KB |
+  | `report` of a source with 150 techniques | 226 ms, 131 KB | 237 ms, 159 KB |
 
 ## cyber-gecko reports
 

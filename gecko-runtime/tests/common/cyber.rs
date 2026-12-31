@@ -5,12 +5,12 @@ use std::path::{Path, PathBuf};
 
 use gecko_runtime::config::ExtSel;
 use gecko_runtime::{
-    Database, ErrorCode, ErrorEnvelope, GeckoConfig, GeckoRuntime, QueryOpts, QueryPayload,
-    RuntimeError, SyncOkfOutcome,
+    Audience, ClaimOpts, Database, ErrorCode, ErrorEnvelope, GeckoConfig, GeckoRuntime, QueryOpts,
+    QueryPayload, RuntimeError, SyncOkfOutcome,
 };
 use serde_json::Value;
 
-use super::{Cleanup, LIVE, conn, unique};
+use super::{Cleanup, LIVE, agent, conn, tool, unique};
 
 #[path = "../../../gecko-bin/tests/common/walkthrough.rs"]
 pub mod walkthrough;
@@ -124,4 +124,24 @@ pub async fn text_of(db: &Database, id: &str) -> Value {
     .await;
     let found = all.iter().find(|b| b["id"] == id);
     found.unwrap_or_else(|| panic!("no belief {id}: {all:?}"))["text"].clone()
+}
+
+/// A private claim that `rule` detects `technique`.
+pub fn claim(rule: &str, technique: &str, procedure: Option<&str>) -> ClaimOpts {
+    ClaimOpts {
+        logic_id: rule.into(),
+        technique_id: technique.into(),
+        procedure_id: procedure.map(str::to_string),
+        method: None,
+        confidence: 0.8,
+        evidence: vec![],
+        visibility: Audience::Private,
+        source: tool("cyber_claim"),
+    }
+}
+
+/// Claims as `actor` and returns the belief's id.
+pub async fn claimed(db: &Database, actor: &str, opts: ClaimOpts) -> String {
+    let outcome = agent(db, actor).claim(opts).await.expect("a claim");
+    outcome.reply.belief_id
 }

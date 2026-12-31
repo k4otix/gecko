@@ -11,76 +11,87 @@ use gecko_extension_api::{ActorId, BitemporalPoint, GraphReader};
 use super::catalog::cut_chars;
 use super::detections::check_status;
 use super::matrix::{LiveTechnique, claim_order, coverage_notes, roll_up};
-use super::neighborhood::titles;
+use super::neighborhood::{ConceptTitle, titles};
 use super::procedures_read::StoredProcedures;
+use super::related::{Family, shown_name};
 use super::request::MAX_NAME_CHARS;
 use super::telemetry::{PairTelemetry, PlatformStatus, declared_platforms, telemetry};
 use super::{
-    CellStatus, DetectError, HeldTechnique, Pair, PlatformCheck, RuleRef, ThreatClaim,
-    ThreatProcedure, has_detection_strategies,
+    CellStatus, DetectError, HeldTechnique, Pair, PlatformCheck, RelatedProcedure,
+    RelatedTechnique, RuleRef, ThreatClaim, ThreatProcedure, has_detection_strategies,
 };
 
 const NO_STRATEGIES: &str = "the synced ATT&CK has no detection strategies (v18 or later has them), \
      so no sensor can be judged and every claimed technique is unassessed";
 
+/// The most rules, and the most procedures, that a related technique shows.
+const MAX_RELATED_HELD: usize = 10;
+
+/// Said when a reply has `related_techniques`.
+pub(super) const NOT_THE_ONE_IN_THE_ROW: &str = "a technique in `related_techniques` is the \
+     parent or a sub-technique of the one in the row, not that one; what is held for it does \
+     not count for the row";
+
 /// What is held for some techniques at a point.
-pub(super) struct Held {
+pub(super) struct Held<'a> {
+    family: &'a Family,
     stored: StoredProcedures,
     /// By the technique's concept id, strongest first.
     claims: BTreeMap<String, Vec<ThreatClaim>>,
     judged: BTreeMap<Pair, PairTelemetry>,
     /// The platforms that a sensor file declares.
     declared: BTreeSet<String>,
-    /// The live parent of each live sub-technique, by concept id.
-    parents: BTreeMap<String, String>,
+    /// The titles of the rules that claim one of the techniques or a related one, by concept id.
+    rules: BTreeMap<String, ConceptTitle>,
     has_strategies: bool,
 }
 
-impl Held {
-    /// What is held for `techniques`, by concept id, with the claims and findings holding at
-    /// `point` that `actor` may see.
+impl<'a> Held<'a> {
+    /// What is held for `techniques`, by concept id, and for those related to them, with the
+    /// claims and findings holding at `point` that `actor` may see.
     pub async fn read(
         graph: &dyn GraphReader,
         actor: &ActorId,
         point: &BitemporalPoint,
-        parents: BTreeMap<String, String>,
+        family: &'a Family,
         techniques: &BTreeSet<String>,
-    ) -> Result<Held, DetectError> {
+    ) -> Result<Held<'a>, DetectError> {
         let declared = declared_platforms(graph).await?;
         let has_strategies = has_detection_strategies(graph).await?;
         let stored = StoredProcedures::read(graph, actor, point).await?;
-        let pairs: BTreeSet<Pair> = techniques
+        let claims = claims_by_technique(&stored);
+        // A related technique without a claim is undetected, whatever the sensors show.
+        let related = techniques.iter().flat_map(|t| family.related(t));
+        let related = related
+            .map(|(_, t)| &t.concept_id)
+            .filter(|t| claims.contains_key(*t));
+        let judged: BTreeSet<&String> = techniques.iter().chain(related).collect();
+        let pairs: BTreeSet<Pair> = judged
             .iter()
-            .flat_map(|t| declared.iter().map(|p| (t.clone(), p.clone())))
+            .flat_map(|t| declared.iter().map(|p| (t.to_string(), p.clone())))
             .collect();
+        let claimed = judged.iter().filter_map(|t| claims.get(*t)).flatten();
+        let rules: BTreeSet<&String> = claimed.map(|c| &c.claim.logic_id).collect();
         let judged = telemetry(graph, &pairs, &declared).await?;
         Ok(Held {
-            claims: claims_by_technique(&stored),
+            family,
+            rules: titles(graph, rules.into_iter()).await?,
+            claims,
             stored,
             judged,
             declared,
-            parents,
             has_strategies,
         })
     }
 
-    /// `technique` with what is held for it. Its claims move into the answer, so each technique
-    /// is asked for once.
-    pub fn technique(&mut self, technique: LiveTechnique) -> HeldTechnique {
-        let claims = self.claims.remove(&technique.concept_id);
+    /// `technique` with what is held for it.
+    pub fn technique(&self, technique: &LiveTechnique) -> HeldTechnique {
+        let claims = self.claims.get(&technique.concept_id).cloned();
         let claims = claims.unwrap_or_default();
-        let on: Vec<(&String, PlatformStatus)> = self
-            .declared
-            .iter()
-            .map(|p| (p, status_on(&self.judged, &technique.concept_id, p)))
-            .collect();
-        let status = if claims.is_empty() {
-            CellStatus::Undetected
-        } else {
-            roll_up(on.iter().map(|(_, status)| *status))
-        };
+        let on = self.statuses(&technique.concept_id);
         HeldTechnique {
-            procedures: tied(&self.stored, &technique),
+            status: status(&claims, &on),
+            procedures: tied(&self.stored, technique),
             telemetry: on
                 .into_iter()
                 .filter(|(p, s)| {
@@ -91,35 +102,75 @@ impl Held {
                     status: check_status(s),
                 })
                 .collect(),
-            parent: self.parents.remove(&technique.concept_id),
-            concept_id: technique.concept_id,
-            attack_id: technique.attack_id,
-            name: technique.name.map(|n| cut_chars(&n, MAX_NAME_CHARS)),
-            status,
+            parent: self.family.parent(&technique.concept_id).map(String::from),
+            concept_id: technique.concept_id.clone(),
+            attack_id: technique.attack_id.clone(),
+            name: shown_name(technique),
             claims,
         }
     }
 
-    /// The rules that claim one of the `listed` techniques, by concept id.
-    pub async fn rules(
-        &self,
-        graph: &dyn GraphReader,
-        listed: &[&HeldTechnique],
-    ) -> Result<Vec<RuleRef>, DetectError> {
-        let claims = listed.iter().flat_map(|t| &t.claims);
-        let ids: BTreeSet<String> = claims.map(|c| c.claim.logic_id.clone()).collect();
-        let mut titles = titles(graph, ids.iter()).await?;
-        ids.into_iter()
-            .map(|id| {
-                let rule = titles.remove(&id).ok_or_else(|| {
-                    DetectError::Malformed(format!("the rule '{id}' has no concept row"))
-                })?;
-                Ok(RuleRef {
-                    concept_id: id,
-                    title: rule.title.map(|t| cut_chars(&t, MAX_NAME_CHARS)),
-                })
+    /// The parent and the sub-techniques of the technique `id`, each with what is held for it,
+    /// also when that is nothing.
+    pub fn related(&self, id: &str) -> Result<Vec<RelatedTechnique>, DetectError> {
+        let all = self.family.related(id).into_iter();
+        all.map(|(relation, technique)| {
+            let claims = self.claims.get(&technique.concept_id);
+            let claims = claims.map_or(&[][..], Vec::as_slice);
+            let mut seen = BTreeSet::new();
+            let mut rules: Vec<&str> = claims.iter().map(|c| c.claim.logic_id.as_str()).collect();
+            rules.retain(|rule| seen.insert(*rule));
+            let shown = rules.iter().take(MAX_RELATED_HELD);
+            let tied = tied(&self.stored, technique);
+            let procedures = self.stored.rows().iter();
+            Ok(RelatedTechnique {
+                concept_id: technique.concept_id.clone(),
+                attack_id: technique.attack_id.clone(),
+                name: shown_name(technique),
+                relation,
+                status: status(claims, &self.statuses(&technique.concept_id)),
+                rules: shown.map(|id| self.rule(id)).collect::<Result<_, _>>()?,
+                rules_more: rules.len().saturating_sub(MAX_RELATED_HELD),
+                procedures: procedures
+                    .filter(|p| tied.contains(&p.concept_id))
+                    .take(MAX_RELATED_HELD)
+                    .map(|p| RelatedProcedure {
+                        concept_id: p.concept_id.clone(),
+                        title: p.title.as_deref().map(|t| cut_chars(t, MAX_NAME_CHARS)),
+                        status: p.status.clone(),
+                        retired: p.retired,
+                    })
+                    .collect(),
+                procedures_more: tied.len().saturating_sub(MAX_RELATED_HELD),
             })
+        })
+        .collect()
+    }
+
+    /// The status of the telemetry of the technique `id` on each declared platform.
+    fn statuses(&self, id: &str) -> Vec<(&String, PlatformStatus)> {
+        let declared = self.declared.iter();
+        declared
+            .map(|p| (p, status_on(&self.judged, id, p)))
             .collect()
+    }
+
+    /// The rules that claim one of the `listed` techniques, by concept id.
+    pub fn rules(&self, listed: &[&HeldTechnique]) -> Result<Vec<RuleRef>, DetectError> {
+        let claims = listed.iter().flat_map(|t| &t.claims);
+        let ids: BTreeSet<&String> = claims.map(|c| &c.claim.logic_id).collect();
+        ids.into_iter().map(|id| self.rule(id)).collect()
+    }
+
+    fn rule(&self, id: &str) -> Result<RuleRef, DetectError> {
+        let rule = self
+            .rules
+            .get(id)
+            .ok_or_else(|| DetectError::Malformed(format!("the rule '{id}' has no concept row")))?;
+        Ok(RuleRef {
+            concept_id: id.into(),
+            title: rule.title.as_deref().map(|t| cut_chars(t, MAX_NAME_CHARS)),
+        })
     }
 
     /// The procedures tied to one of the `listed` techniques, by concept id.
@@ -146,6 +197,15 @@ impl Held {
             notes.push(NO_STRATEGIES.into());
         }
         notes
+    }
+}
+
+/// The status of a technique with `claims` whose telemetry is as `on` says.
+fn status(claims: &[ThreatClaim], on: &[(&String, PlatformStatus)]) -> CellStatus {
+    if claims.is_empty() {
+        CellStatus::Undetected
+    } else {
+        roll_up(on.iter().map(|(_, status)| *status))
     }
 }
 

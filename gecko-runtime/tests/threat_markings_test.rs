@@ -393,3 +393,18 @@ async fn a_stricter_import_is_withheld_at_once() {
     let gone = refused_report(&db, "acme").await;
     assert_eq!(gone, refused_report(&db, "nobody").await);
 }
+
+/// catches: a source that only the related threats name, without its marking.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_sees_a_related_users_marking() {
+    let (db, _cleanup) = database("gecko_markings_related", true).await;
+    let opts = ThreatsOpts {
+        technique: Some("T1059".into()),
+        ..ThreatsOpts::default()
+    };
+    let found = db.cyber_threats(Surface::Http, opts).await;
+    let found = found.expect("threats").threats;
+    assert!(!format!("{:?}", found.threats).contains("intel/red"));
+    let red = found.sources.iter().find(|s| s.id == "intel/red");
+    assert_eq!(red.expect("red").marking, Some(Marking::Red));
+}

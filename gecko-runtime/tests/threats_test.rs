@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use common::attack::{Attack, concept as concept_id, flagged, stix};
-use common::cyber::{on, rule, seeded, sync, sync_sensors};
+use common::cyber::{claim, claimed, on, rule, seeded, sync, sync_sensors};
 use common::{agent, as_actor, end_opts};
 use gecko_runtime::{
     Audience, ClaimOpts, Database, ErrorCode, ErrorEnvelope, FindingFields, FindingOutcome, Link,
@@ -175,25 +175,6 @@ fn technique_of<'a>(outcome: &'a ThreatOutcome, id: &str) -> &'a gecko_runtime::
 
 fn noted(outcome: &ThreatOutcome, part: &str) -> bool {
     outcome.threat.notes.iter().any(|n| n.contains(part))
-}
-
-fn claim(rule: &str, technique: &str, procedure: Option<&str>) -> ClaimOpts {
-    ClaimOpts {
-        logic_id: rule.into(),
-        technique_id: technique.into(),
-        procedure_id: procedure.map(str::to_string),
-        method: None,
-        confidence: 0.8,
-        evidence: vec![],
-        visibility: Audience::Private,
-        source: common::tool("cyber_claim"),
-    }
-}
-
-/// Claims as `actor` and returns the belief's id.
-async fn claimed(db: &Database, actor: &str, opts: ClaimOpts) -> String {
-    let outcome = agent(db, actor).claim(opts).await.expect("a claim");
-    outcome.reply.belief_id
 }
 
 /// Records as `actor` that a search saw `procedure` on Windows.

@@ -564,8 +564,30 @@ fn fit_lists(mut value: Value, lists: &[&str]) -> Result<Value, RuntimeError> {
     Ok(value)
 }
 
+/// `value` as a tool result, cut to fit [`MAX_RESULT_BYTES`] along `lists` in the order given:
+/// one is cut only when the reply is too long without all those before it.
+#[cfg(feature = "cyber")]
+pub(crate) fn ordered_result(value: Value, lists: &[&str]) -> CallToolResult {
+    match fit_ordered(value, lists) {
+        Ok(value) => ok_result(&value),
+        Err(e) => err_result(&e, vec![]),
+    }
+}
+
+#[cfg(feature = "cyber")]
+fn fit_ordered(mut value: Value, lists: &[&str]) -> Result<Value, RuntimeError> {
+    for list in lists {
+        if serialize(&value, "serializing the result")?.len() <= MAX_RESULT_BYTES {
+            break;
+        }
+        cut_list(&mut value, list)?;
+    }
+    Ok(value)
+}
+
 /// A threat as a tool result, cut to fit [`MAX_RESULT_BYTES`] as [`listed_result`] cuts, but
-/// after the first of `lists` the largest goes first, so that the small ones stay whole. Every
+/// what is held for related techniques goes before any list, and after the first of `lists` the
+/// largest goes first, so that the small ones stay whole. Every
 /// source keeps its id and marking: when the reply is too long without the lists, only what the
 /// sources call the threat is shortened, with a note.
 #[cfg(feature = "cyber")]
@@ -579,6 +601,10 @@ pub(crate) fn threat_result(value: Value, lists: &[&str]) -> CallToolResult {
 #[cfg(feature = "cyber")]
 fn fit_threat(mut value: Value, lists: &[&str]) -> Result<Value, RuntimeError> {
     let size = |v: &Value| serialize(v, "serializing the result").map(|json| json.len());
+    if size(&value)? <= MAX_RESULT_BYTES {
+        return Ok(value);
+    }
+    cut_related(&mut value);
     let whole = size(&value)?;
     if whole <= MAX_RESULT_BYTES {
         return Ok(value);
@@ -609,6 +635,21 @@ fn fit_threat(mut value: Value, lists: &[&str]) -> Result<Value, RuntimeError> {
     let note = "the reply was too long, so `says` has no `quote` and no `also_known_as`";
     add_note(&mut value, note.to_owned());
     Ok(value)
+}
+
+/// Leaves `related_techniques` out of every technique of `value`, and says so when one had any.
+#[cfg(feature = "cyber")]
+fn cut_related(value: &mut Value) {
+    let techniques = value.get_mut("techniques").and_then(Value::as_array_mut);
+    let techniques = techniques.into_iter().flatten();
+    let fields = techniques.filter_map(Value::as_object_mut);
+    let removed = fields.filter_map(|fields| fields.remove("related_techniques"));
+    if removed.count() > 0 {
+        value["related_techniques_truncated"] = Value::Bool(true);
+        let note = "the reply was too long, so `related_techniques` was left out of every \
+                    technique; that does not mean that nothing is held for them";
+        add_note(value, note.to_owned());
+    }
 }
 
 /// Cuts the array `list` of `value`, unless it is empty, to the leading entries with which

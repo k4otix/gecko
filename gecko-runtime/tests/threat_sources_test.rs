@@ -7,8 +7,8 @@ mod common;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use common::attack::{Attack, concept, flagged, stix};
-use common::cyber::{rule, seeded, sync};
+use common::attack::{Attack, concept, flagged, stix, technique as technique_of};
+use common::cyber::{claim, claimed, rule, seeded, sync, sync_attack};
 use common::sources::{
     id, loaded, marked, named, object, removed, repeated, report, states, theirs, verdict_on,
 };
@@ -645,6 +645,80 @@ async fn a_larger_report_takes_as_many_queries() {
         let used = found.techniques.iter().filter(|t| !t.used_by.is_empty());
         assert_eq!((used.count(), found.indicators.len()), (rows, rows));
         counts.push(graph.queries.into_inner());
+    }
+    assert_eq!(counts[0], counts[1]);
+}
+
+/// catches: users of a related technique missing, or `SCHEMA_MISSING`, before there were sources.
+#[tokio::test(flavor = "multi_thread")]
+async fn related_users_need_no_sources() {
+    let attack = Attack::new();
+    let (old, _cleanup) = before_sources("gecko_related_before", &attack).await;
+    let found = threats(&old, by_technique("T1059")).await;
+    assert_eq!((found.total, found.related_total), (0, Some(1)));
+}
+
+/// catches: a query for each parent or sub-technique.
+#[tokio::test(flavor = "multi_thread")]
+async fn related_techniques_take_no_more_queries() {
+    let mut attack = Attack::new();
+    let (db, _cleanup) = seeded("gecko_related_queries", &attack.bundle()).await;
+    sync(&db, &[("rule.md", rule())]).await.expect("a rule");
+    let (group, parent) = (attack.id("G0016"), attack.id("T1059"));
+    loaded(&db, "acme", &[states(1, &group, "uses", &parent)]).await;
+    claimed(&db, "ann", claim("rule", "T1059.001", None)).await;
+    let mut counts = Vec::new();
+    for subs in [1, 6] {
+        for n in 2..=subs {
+            let id = format!("T1059.0{:02}", 10 + n);
+            attack.0.push(technique_of(100 + n, &id, "Another shell"));
+            attack.link(&id, "subtechnique-of", "T1059");
+        }
+        sync_attack(&db, &attack.bundle()).await;
+        for n in 2..=subs {
+            let id = format!("T1059.0{:02}", 10 + n);
+            claimed(&db, "ann", claim("rule", &id, None)).await;
+        }
+        let store = store(db.name()).await;
+        let graph = Counting {
+            graph: &store,
+            queries: AtomicUsize::new(0),
+        };
+        let now = chrono::Utc::now();
+        let (ann, point) = (ActorId::new("ann"), BitemporalPoint::Present { now });
+        let req = ThreatRequest::new("G0016".into(), true, true).expect("a request");
+        let found = detect::threat(&graph, Access::All, &ann, &point, &req).await;
+        let found = found.expect("a threat");
+        let related = &listed(&found, "T1059").related_techniques;
+        assert_eq!(related.len(), subs as usize);
+        let mut queries = vec![graph.queries.swap(0, Ordering::Relaxed)];
+
+        let req = ReportRequest::new("acme".into()).expect("a request");
+        let found = detect::report(&graph, Access::All, &ann, &point, &req).await;
+        let found = found.expect("a report");
+        assert_eq!(found.techniques[0].related_techniques.len(), subs as usize);
+        queries.push(graph.queries.swap(0, Ordering::Relaxed));
+
+        // A user of each, so that there is something to read for each.
+        let users = (1..=subs as usize).flat_map(|n| {
+            let id = match n {
+                1 => "T1059.001".to_string(),
+                n => format!("T1059.0{:02}", 10 + n),
+            };
+            let actor = object("threat-actor", n, "An actor");
+            let uses = states(100 + n, &actor["id"], "uses", &attack.id(&id));
+            [actor, uses]
+        });
+        loaded(&db, "users", &users.collect::<Vec<_>>()).await;
+        let technique = Some("T1059".to_string());
+        let req = ThreatsRequest::new(None, technique, None, false, false, None);
+        let req = req.expect("a request");
+        graph.queries.store(0, Ordering::Relaxed);
+        let found = detect::threats(&graph, Access::All, &req).await;
+        // G0016 is not one of them: `acme` says that it uses T1059 itself.
+        assert_eq!(found.expect("threats").related_total, Some(subs as u64));
+        queries.push(graph.queries.swap(0, Ordering::Relaxed));
+        counts.push(queries);
     }
     assert_eq!(counts[0], counts[1]);
 }
