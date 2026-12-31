@@ -458,7 +458,7 @@ async fn an_agent_goes_from_a_name_to_what_we_have() {
     let malware = success(&call(&client, "cyber_threats", args).await);
     assert_eq!(malware["threats"], json!([]), "{malware}");
 
-    let id = &found["threats"][0]["concept_id"];
+    let id = &found["threats"][0]["id"];
     let threat = success(&call(&client, "cyber_threat", json!({ "id": id })).await);
     let technique = &threat["techniques"][0];
     assert_eq!(technique["attack_id"], "T1059.001", "{threat}");

@@ -158,7 +158,7 @@ async fn detect_bridge_claims_disposes_and_reports() {
     seed_detection_graph(&test_db).await;
 
     let (graph, edges) = detect_handles(&test_db);
-    let cb = cyber_extension_callback(graph, edges, run_ctx(LOGIC_ID), base());
+    let cb = cyber_extension_callback(graph, edges, run_ctx(LOGIC_ID), false, base());
 
     // Before any claim, T1059 is an undetected technique.
     let gaps = call(&cb, "coverage_gaps", json!({})).expect("coverage_gaps");
@@ -214,7 +214,7 @@ async fn precision_counts_a_revised_disposition_once() {
 
     let (graph, edges) = detect_handles(&test_db);
     let ctx = run_ctx(LOGIC_ID);
-    let cb = cyber_extension_callback(graph.clone(), edges, ctx.clone(), base());
+    let cb = cyber_extension_callback(graph.clone(), edges, ctx.clone(), false, base());
 
     let mut fp_belief = String::new();
     for verdict in ["false-positive", "true-positive"] {
@@ -258,7 +258,7 @@ async fn precision_with_no_asserted_dispositions_is_null() {
 
     let (graph, edges) = detect_handles(&test_db);
     let ctx = run_ctx(LOGIC_ID);
-    let cb = cyber_extension_callback(graph, edges.clone(), ctx.clone(), base());
+    let cb = cyber_extension_callback(graph, edges.clone(), ctx.clone(), false, base());
 
     // One false-positive disposition exists, but its belief is superseded by one
     // that drops the disposition edge, so no asserted disposition remains: 0/0 is
@@ -304,7 +304,7 @@ async fn detect_rejects_bad_input_instead_of_fabricating() {
 
     let (graph, edges) = detect_handles(&test_db);
     let beliefs = belief_count(graph.as_ref()).await;
-    let cb = cyber_extension_callback(graph.clone(), edges, run_ctx("x"), base());
+    let cb = cyber_extension_callback(graph.clone(), edges, run_ctx("x"), false, base());
 
     // A misspelt optional argument is refused by name, not dropped: the same claim
     // without it would be written.
@@ -537,7 +537,7 @@ impl Rig {
         attack::sync_fixture(&test_db).await;
         sync_playbooks(&test_db, logic_ids).await;
         let (graph, edges) = detect_handles(&test_db);
-        let cb = cyber_extension_callback(graph, edges, run_ctx(logic_ids[0]), base());
+        let cb = cyber_extension_callback(graph, edges, run_ctx(logic_ids[0]), false, base());
         let mut claims = Vec::new();
         for logic in logic_ids {
             let claimed = call(
@@ -1211,7 +1211,7 @@ async fn pre_current_bridge(name: &str) -> (TestDb, ExtensionCallback) {
     sync_sensor_file(&test_db, WINDOWS_FULL, sensors::DEFAULT_BUNDLE_NAME).await;
 
     let (graph, edges) = detect_handles(&test_db);
-    let cb = cyber_extension_callback(graph, edges, run_ctx(LOGIC_ID), base());
+    let cb = cyber_extension_callback(graph, edges, run_ctx(LOGIC_ID), false, base());
     (test_db, cb)
 }
 
@@ -1674,7 +1674,7 @@ async fn structure_bridge(test_db: &TestDb) -> ExtensionCallback {
     structure::sync_fixture(test_db).await;
     sync_playbooks(test_db, &[LOGIC_ID]).await;
     let (graph, edges) = detect_handles(test_db);
-    cyber_extension_callback(graph, edges, run_ctx(LOGIC_ID), base())
+    cyber_extension_callback(graph, edges, run_ctx(LOGIC_ID), false, base())
 }
 
 fn claim_technique(cb: &ExtensionCallback, attack_id: &str) {
@@ -1956,7 +1956,7 @@ async fn edited_structure_bridge(
         .await;
     sync_playbooks(test_db, &[LOGIC_ID]).await;
     let (graph, edges) = detect_handles(test_db);
-    cyber_extension_callback(graph, edges, run_ctx(LOGIC_ID), base())
+    cyber_extension_callback(graph, edges, run_ctx(LOGIC_ID), false, base())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2085,7 +2085,7 @@ async fn precision_reads_a_whole_float_window_and_refuses_one_past_the_ceiling()
     seed_detection_graph(&test_db).await;
 
     let (graph, edges) = detect_handles(&test_db);
-    let cb = cyber_extension_callback(graph, edges, run_ctx(LOGIC_ID), base());
+    let cb = cyber_extension_callback(graph, edges, run_ctx(LOGIC_ID), false, base());
 
     let prec = call(
         &cb,
@@ -2141,7 +2141,7 @@ async fn a_future_effective_claim_is_not_coverage() {
     seed_detection_graph(&test_db).await;
     let (graph, edges) = detect_handles(&test_db);
     let ctx = run_ctx(LOGIC_ID);
-    let cb = cyber_extension_callback(graph, edges.clone(), ctx.clone(), base());
+    let cb = cyber_extension_callback(graph, edges.clone(), ctx.clone(), false, base());
 
     let hour = chrono::Duration::hours(1);
     claim_with_window(
@@ -2165,7 +2165,7 @@ async fn an_expired_claim_reopens_the_gap() {
     seed_detection_graph(&test_db).await;
     let (graph, edges) = detect_handles(&test_db);
     let ctx = run_ctx(LOGIC_ID);
-    let cb = cyber_extension_callback(graph, edges.clone(), ctx.clone(), base());
+    let cb = cyber_extension_callback(graph, edges.clone(), ctx.clone(), false, base());
 
     let hour = chrono::Duration::hours(1);
     claim_with_window(
@@ -2201,7 +2201,7 @@ async fn a_corrected_disposition_leaves_precision() {
     seed_detection_graph(&test_db).await;
     let (graph, edges) = detect_handles(&test_db);
     let ctx = run_ctx(LOGIC_ID);
-    let cb = cyber_extension_callback(graph, edges, ctx.clone(), base());
+    let cb = cyber_extension_callback(graph, edges, ctx.clone(), false, base());
 
     let mut fp_belief = String::new();
     for verdict in ["false-positive", "true-positive"] {
@@ -2246,7 +2246,7 @@ async fn claim_platforms_ignores_a_claim_that_does_not_hold_now() {
     .await;
     let (graph, edges) = detect_handles(&test_db);
     let ctx = run_ctx(LOGIC_ID);
-    let cb = cyber_extension_callback(graph, edges.clone(), ctx.clone(), base());
+    let cb = cyber_extension_callback(graph, edges.clone(), ctx.clone(), false, base());
 
     let hour = chrono::Duration::hours(1);
     claim_with_window(
@@ -2300,7 +2300,7 @@ async fn a_team_claim_is_written_team() {
     let test_db = TestDb::new("gecko_test_detect");
     seed_detection_graph(&test_db).await;
     let (graph, edges) = detect_handles(&test_db);
-    let cb = cyber_extension_callback(graph.clone(), edges, run_ctx(LOGIC_ID), base());
+    let cb = cyber_extension_callback(graph.clone(), edges, run_ctx(LOGIC_ID), false, base());
     let claim = |visibility: Value| {
         let mut args = json!({ "logic_id": LOGIC_ID, "technique_id": attack::TECHNIQUE_ATTACK_ID,
                                "method": "external-tool", "confidence": 0.9 });
@@ -2506,7 +2506,13 @@ async fn blinded_ignores_another_actors_private_claim() {
     );
 
     let (graph, edges) = detect_handles(&rig.test_db);
-    let other = cyber_extension_callback(graph.clone(), edges, run_ctx_as("someone-else"), base());
+    let other = cyber_extension_callback(
+        graph.clone(),
+        edges,
+        run_ctx_as("someone-else"),
+        false,
+        base(),
+    );
     let blinded = call(&other, "blinded", json!({})).expect("blinded");
     assert_eq!(blinded["blinded_detections"], json!([]), "{blinded}");
     let steps = call(&other, "recommend_sources", json!({})).expect("recommend");
@@ -2539,8 +2545,20 @@ async fn a_fresh_actor_sees_team_claims_and_no_private_ones() {
     let test_db = TestDb::new("gecko_test_detect_fresh_actor");
     seed_detection_graph(&test_db).await;
     let (graph, edges) = detect_handles(&test_db);
-    let owner = cyber_extension_callback(graph.clone(), edges.clone(), run_ctx(LOGIC_ID), base());
-    let fresh = cyber_extension_callback(graph.clone(), edges, run_ctx_as("fresh-actor"), base());
+    let owner = cyber_extension_callback(
+        graph.clone(),
+        edges.clone(),
+        run_ctx(LOGIC_ID),
+        false,
+        base(),
+    );
+    let fresh = cyber_extension_callback(
+        graph.clone(),
+        edges,
+        run_ctx_as("fresh-actor"),
+        false,
+        base(),
+    );
     let claim = |visibility: &str| {
         call(
             &owner,
@@ -2786,7 +2804,7 @@ async fn a_detect_read_answers_from_one_snapshot() {
     let ctx = run_ctx(LOGIC_ID);
     let write = claim_t1059(store.clone(), edges.clone(), ctx.clone());
     let graph = Arc::new(WriteMidCall::new(store, write));
-    let cb = cyber_extension_callback(graph, edges, ctx, base());
+    let cb = cyber_extension_callback(graph, edges, ctx, false, base());
 
     let in_flight = call(&cb, "coverage_gaps", json!({})).expect("coverage_gaps");
     assert_eq!(
@@ -2813,7 +2831,7 @@ async fn a_blinded_read_answers_from_one_snapshot() {
     let (store, edges) = detect_store(&rig.test_db);
     let write = sync_sensors(Arc::new(Mutex::new(rig.test_db.router())), WINDOWS_FULL);
     let graph = Arc::new(WriteMidCall::new(store, write));
-    let cb = cyber_extension_callback(graph, edges, run_ctx(LOGIC_ID), base());
+    let cb = cyber_extension_callback(graph, edges, run_ctx(LOGIC_ID), false, base());
 
     let in_flight = call(&cb, "blinded", json!({})).expect("blinded");
     assert_eq!(
@@ -3059,8 +3077,10 @@ async fn a_promotion_and_a_revision_name_the_ending_and_keep_the_assumptions() {
     let ledger = ledger(&test_db);
     let agent = run_ctx_of("bot", ActorClass::Agent, LOGIC_ID);
     let human = run_ctx(LOGIC_ID);
-    let as_agent = cyber_extension_callback(store.clone(), edges.clone(), agent.clone(), base());
-    let as_human = cyber_extension_callback(store.clone(), edges.clone(), human.clone(), base());
+    let as_agent =
+        cyber_extension_callback(store.clone(), edges.clone(), agent.clone(), false, base());
+    let as_human =
+        cyber_extension_callback(store.clone(), edges.clone(), human.clone(), false, base());
     let write = |cb: &ExtensionCallback, func: &str, args: Value| {
         call(cb, func, args).unwrap_or_else(|e| panic!("{func}: {e}"))
     };
@@ -3337,7 +3357,7 @@ async fn an_agents_claim_takes_its_method_from_its_evidence() {
         )
         .await
         .expect("an observation");
-    let cb = cyber_extension_callback(store.clone(), edges, agent.clone(), base());
+    let cb = cyber_extension_callback(store.clone(), edges, agent.clone(), false, base());
     let claim = |extra: Value| {
         let mut args = json!({ "logic_id": LOGIC_ID, "confidence": 0.9,
                                "technique_id": attack::TECHNIQUE_ATTACK_ID });

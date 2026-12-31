@@ -13,9 +13,9 @@ use serde_json::Value;
 
 use super::catalog::{cut_chars, object};
 use super::detections::check_status;
+use super::links::{attack_source, by_attack};
 use super::matrix::{
     LiveTechnique, claim_order, coverage_notes, live_sub_techniques, live_techniques, roll_up,
-    stored_stix_if_any,
 };
 use super::neighborhood::titles;
 use super::overlay::{OverlayTarget, SOFTWARE_USERS, id_attribute, resolve_user};
@@ -23,11 +23,13 @@ use super::procedures_read::StoredProcedures;
 use super::request::MAX_NAME_CHARS;
 use super::telemetry::{PairTelemetry, PlatformStatus, declared_platforms, telemetry};
 use super::{
-    CellStatus, DetectError, Pair, PlatformCheck, ReferenceBasis, RuleRef, StixCollection,
-    StixKind, StixRow, Threat, ThreatBasis, ThreatClaim, ThreatCounts, ThreatProcedure, ThreatRef,
-    ThreatRequest, ThreatSoftware, ThreatSource, ThreatTechnique, ThreatUse, UsedBy, field,
-    has_detection_strategies, live, opt_str, read, read_rows,
+    AllCounts, AttributedRef, CellStatus, DetectError, LinkCounts, Pair, PlatformCheck,
+    ReferenceBasis, RuleRef, StixKind, Threat, ThreatBasis, ThreatClaim, ThreatCounts,
+    ThreatObject, ThreatProcedure, ThreatRef, ThreatRequest, ThreatSoftware, ThreatSource,
+    ThreatTechnique, ThreatUse, UsedBy, Via, field, has_detection_strategies, live, opt_str, read,
+    read_rows,
 };
+use crate::intel::read::Access;
 
 /// The longest description a threat shows, in characters.
 const MAX_DESCRIPTION_CHARS: usize = 2000;
@@ -44,6 +46,7 @@ const NOT_HOW: &str = "this does not say how the threat performed a technique";
 /// may see. Refuses an id of something that uses no techniques or is no longer live.
 pub async fn threat(
     graph: &dyn GraphReader,
+    _access: Access,
     actor: &ActorId,
     point: &BitemporalPoint,
     req: &ThreatRequest,
@@ -78,7 +81,7 @@ pub async fn threat(
         .collect();
     let judged = telemetry(graph, &pairs, &declared).await?;
 
-    let mut counts = ThreatCounts::default();
+    let mut counts = LinkCounts::default();
     let mut listed = Vec::new();
     for (technique, used) in techniques {
         let closest = Closest::of(&used);
@@ -117,6 +120,7 @@ pub async fn threat(
             attack_id: technique.attack_id,
             name: technique.name.map(|n| cut_chars(&n, MAX_NAME_CHARS)),
             used,
+            named_together: vec![],
             status,
             claims,
         });
@@ -124,7 +128,7 @@ pub async fn threat(
 
     let rules = rules(graph, &listed).await?;
     let procedures = procedures(&stored, &listed);
-    let source = source(graph, &target.concept_id).await?;
+    let attack = attack_source(graph).await?;
 
     let mut notes = coverage_notes(None, &declared, None);
     if !strategies {
@@ -149,7 +153,10 @@ pub async fn threat(
         notes.push(NOT_IN_THE_OVERLAY.into());
     }
     // Ids, not titles: a title is text from a file, and a note is this reply's own words.
-    let ids = |of: &[ThreatRef]| of.iter().map(label).collect::<Vec<_>>().join(", ");
+    let ids = |of: &[AttributedRef]| {
+        let labels = of.iter().map(|other| label(&other.threat));
+        labels.collect::<Vec<_>>().join(", ")
+    };
     let (to, from) = (ids(&links.attributed_to), ids(&links.attributed_from));
     if target.stix_type == StixKind::Campaign.as_str() {
         if !to.is_empty() {
@@ -175,16 +182,29 @@ pub async fn threat(
             documents: ReferenceBasis::Current,
             attack: ReferenceBasis::Current,
             sensors: ReferenceBasis::Current,
+            sources: ReferenceBasis::Current,
         },
+        withheld_sources: 0,
         threat: shown,
-        source,
+        sources: vec![ThreatSource {
+            source: attack,
+            says: None,
+        }],
+        reports: vec![],
         campaigns: links.campaigns,
         attributed_to: links.attributed_to,
         software: links.software,
         techniques: listed,
+        other_techniques: vec![],
         rules,
         procedures,
-        counts,
+        counts: ThreatCounts {
+            attack: counts,
+            all_sources: AllCounts {
+                links: counts,
+                ..AllCounts::default()
+            },
+        },
         notes,
     })
 }
@@ -209,16 +229,18 @@ async fn target(graph: &dyn GraphReader, id: &str) -> Result<OverlayTarget, Dete
 }
 
 /// `target`'s row of the catalog, with a bounded title and description.
-async fn shown(graph: &dyn GraphReader, target: &OverlayTarget) -> Result<StixRow, DetectError> {
+async fn shown(
+    graph: &dyn GraphReader,
+    target: &OverlayTarget,
+) -> Result<ThreatObject, DetectError> {
     let kind = StixKind::parse(&target.stix_type).ok_or_else(|| {
         DetectError::Malformed(format!("no kind of threat is a `{}`", target.stix_type))
     })?;
     let mut row = object(graph, kind, &target.concept_id).await?;
-    row.title = row.title.map(|t| cut_chars(&t, MAX_NAME_CHARS));
     row.description = row
         .description
         .map(|d| cut_chars(&d, MAX_DESCRIPTION_CHARS));
-    Ok(row)
+    Ok(ThreatObject::of(row))
 }
 
 /// The closest link of a threat to a technique, the closest first.
@@ -231,7 +253,7 @@ enum Closest {
 
 impl Closest {
     fn of(used: &ThreatUse) -> Closest {
-        if used.direct {
+        if used.direct.is_some() {
             Closest::Direct
         } else if !used.campaigns.is_empty() {
             Closest::Campaign
@@ -245,11 +267,11 @@ impl Closest {
 #[derive(Default)]
 struct Links {
     /// Attributed to it.
-    campaigns: Vec<ThreatRef>,
+    campaigns: Vec<AttributedRef>,
     /// The groups and actors it is attributed to.
-    attributed_to: Vec<ThreatRef>,
+    attributed_to: Vec<AttributedRef>,
     /// The groups attributed to it.
-    attributed_from: Vec<ThreatRef>,
+    attributed_from: Vec<AttributedRef>,
     software: Vec<ThreatSoftware>,
     /// How each technique is linked, by concept id.
     used: BTreeMap<String, ThreatUse>,
@@ -268,28 +290,31 @@ impl Links {
         let to = attributed(graph, "actor", "attributee", &target.concept_id).await?;
         links.attributed_to = to.into_iter().map(|(_, other)| other).collect();
 
-        // The adversaries whose acts count: the threat, then its campaigns by their label.
-        let mut users: BTreeMap<&str, Option<&str>> =
-            BTreeMap::from([(target.concept_id.as_str(), None)]);
+        // The adversaries whose acts count, and whether each is a campaign of the threat.
+        let mut users: BTreeMap<&str, bool> = BTreeMap::from([(target.concept_id.as_str(), false)]);
         for campaign in &links.campaigns {
-            users.insert(&campaign.concept_id, Some(label(campaign)));
+            users.insert(&campaign.threat.id, true);
         }
+        let through = |id: &str| Via {
+            id: id.to_string(),
+            link: by_attack(),
+        };
 
         let mut software: BTreeMap<String, ThreatSoftware> = BTreeMap::new();
         if SOFTWARE_USERS.contains(&target.stix_type.as_str()) {
             let is_software = "{ $x isa malware; } or { $x isa tool; };";
             for row in used_by(graph, users.keys().copied(), is_software).await? {
                 let found = threat_ref(&row)?;
-                let entry =
-                    software
-                        .entry(found.concept_id.clone())
-                        .or_insert_with(|| ThreatSoftware {
-                            software: found,
-                            used_by: UsedBy::default(),
-                        });
-                match users.get(field(&row, "user")?.as_str()) {
-                    Some(Some(campaign)) => entry.used_by.campaigns.push(campaign.to_string()),
-                    _ => entry.used_by.direct = true,
+                let entry = software
+                    .entry(found.id.clone())
+                    .or_insert_with(|| ThreatSoftware {
+                        software: found,
+                        used_by: UsedBy::default(),
+                    });
+                let user = field(&row, "user")?;
+                match users.get(user.as_str()) {
+                    Some(true) => entry.used_by.campaigns.push(through(&user)),
+                    _ => entry.used_by.direct = Some(by_attack()),
                 }
             }
         }
@@ -299,11 +324,11 @@ impl Links {
         for row in used_by(graph, reaching, "$x isa attack-pattern;").await? {
             let user = field(&row, "user")?;
             let used = links.used.entry(field(&row, "concept_id")?).or_default();
-            match (users.get(user.as_str()), software.get(&user)) {
-                (Some(None), _) => used.direct = true,
-                (Some(Some(campaign)), _) => used.campaigns.push(campaign.to_string()),
-                (None, Some(tool)) => used.software.push(label(&tool.software).to_string()),
-                (None, None) => {
+            match (users.get(user.as_str()), software.contains_key(&user)) {
+                (Some(false), _) => used.direct = Some(by_attack()),
+                (Some(true), _) => used.campaigns.push(through(&user)),
+                (None, true) => used.software.push(through(&user)),
+                (None, false) => {
                     return Err(DetectError::Malformed(format!(
                         "a link of a user that was not asked for: {row}"
                     )));
@@ -312,14 +337,14 @@ impl Links {
         }
 
         for used in links.used.values_mut() {
-            used.campaigns.sort();
+            used.campaigns.sort_by(|a, b| a.id.cmp(&b.id));
             used.campaigns.dedup();
-            used.software.sort();
+            used.software.sort_by(|a, b| a.id.cmp(&b.id));
             used.software.dedup();
         }
         links.software = software.into_values().collect();
         for tool in &mut links.software {
-            tool.used_by.campaigns.sort();
+            tool.used_by.campaigns.sort_by(|a, b| a.id.cmp(&b.id));
             tool.used_by.campaigns.dedup();
         }
         links
@@ -336,7 +361,7 @@ async fn attributed(
     role: &str,
     of: &str,
     id: &str,
-) -> Result<Vec<(String, ThreatRef)>, DetectError> {
+) -> Result<Vec<(String, AttributedRef)>, DetectError> {
     let query = format!(
         "given $id: string; \
          match $o has concept-id $oc; $oc == $id; attributed-to ({of}: $o, {role}: $x); \
@@ -348,9 +373,15 @@ async fn attributed(
     let mut found = read(graph, &query, &["id"], &[id])
         .await?
         .iter()
-        .map(|row| Ok((field(row, "type")?, threat_ref(row)?)))
+        .map(|row| {
+            let other = AttributedRef {
+                threat: threat_ref(row)?,
+                link: by_attack(),
+            };
+            Ok((field(row, "type")?, other))
+        })
         .collect::<Result<Vec<_>, DetectError>>()?;
-    found.sort_by(|a, b| by_id(&a.1, &b.1));
+    found.sort_by(|a, b| by_id(&a.1.threat, &b.1.threat));
     found.dedup();
     Ok(found)
 }
@@ -374,27 +405,23 @@ async fn used_by<'a>(
 }
 
 fn threat_ref(row: &Value) -> Result<ThreatRef, DetectError> {
+    let concept_id = field(row, "concept_id")?;
     Ok(ThreatRef {
-        concept_id: field(row, "concept_id")?,
+        id: concept_id.clone(),
+        concept_id: Some(concept_id),
         attack_id: opt_str(row, "attack_id"),
         title: opt_str(row, "title").map(|t| cut_chars(&t, MAX_NAME_CHARS)),
     })
 }
 
-/// How a list of ids names `of`: its ATT&CK id, or its concept id without one.
+/// How a note names `of`: its ATT&CK id, or its id without one.
 fn label(of: &ThreatRef) -> &str {
-    of.attack_id.as_deref().unwrap_or(&of.concept_id)
+    of.attack_id.as_deref().unwrap_or(&of.id)
 }
 
-/// By ATT&CK id, then those without one by concept id.
+/// By ATT&CK id, then those without one by id.
 fn by_id(a: &ThreatRef, b: &ThreatRef) -> std::cmp::Ordering {
-    let key = |r: &ThreatRef| {
-        (
-            r.attack_id.is_none(),
-            r.attack_id.clone(),
-            r.concept_id.clone(),
-        )
-    };
+    let key = |r: &ThreatRef| (r.attack_id.is_none(), r.attack_id.clone(), r.id.clone());
     key(a).cmp(&key(b))
 }
 
@@ -486,51 +513,6 @@ fn procedures(stored: &StoredProcedures, techniques: &[ThreatTechnique]) -> Vec<
         .collect()
 }
 
-/// The bundles that contain the concept `id`, and the STIX collection they hold.
-async fn source(graph: &dyn GraphReader, id: &str) -> Result<ThreatSource, DetectError> {
-    let bundles = read(
-        graph,
-        "given $id: string; \
-         match $m isa concept, has concept-id $c; $c == $id; \
-               containment (container: $b, member: $m); $b isa bundle, has bundle-name $n; \
-         fetch { \"bundle\": $n };",
-        &["id"],
-        &[id],
-    )
-    .await?
-    .iter()
-    .map(|row| field(row, "bundle"))
-    .collect::<Result<BTreeSet<String>, _>>()?;
-
-    let query = format!(
-        "match $m isa cyber-object, has concept-type \"x-mitre-collection\", has concept-id $c; {} \
-               containment (container: $b, member: $m); $b isa bundle, has bundle-name $n; \
-         fetch {{ \"concept_id\": $c, \"bundle\": $n, \"metadata\": $m.metadata-json }};",
-        live("m")
-    );
-    let mut collections: BTreeMap<String, StixCollection> = BTreeMap::new();
-    for row in read(graph, &query, &[], &[]).await? {
-        if !bundles.contains(&field(&row, "bundle")?) {
-            continue;
-        }
-        let stix = stored_stix_if_any(&row)?.unwrap_or_default();
-        let text = |name: &str| stix.get(name).and_then(Value::as_str).map(str::to_string);
-        // One without a name says nothing about where the threat comes from.
-        if let Some(name) = text("name") {
-            let version = text("x_mitre_version");
-            collections.insert(field(&row, "concept_id")?, StixCollection { name, version });
-        }
-    }
-    let collection = match collections.len() {
-        1 => collections.into_values().next(),
-        _ => None,
-    };
-    Ok(ThreatSource {
-        bundles: bundles.into_iter().collect(),
-        collection,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::testing::ScriptedReader;
@@ -568,7 +550,6 @@ mod tests {
             vec![], // claims that name one
             vec![], // claims
             vec![], // analytics
-            vec![json!({ "bundle": "attack" })],
             vec![], // collections
         ]
     }
@@ -577,7 +558,14 @@ mod tests {
         let req = ThreatRequest::new("G1".into(), false).expect("request");
         let now = chrono::Utc::now();
         let point = BitemporalPoint::Present { now };
-        let reply = threat(graph, &ActorId::new("ann"), &point, &req).await;
+        let reply = threat(
+            graph,
+            Access::Unrestricted,
+            &ActorId::new("ann"),
+            &point,
+            &req,
+        )
+        .await;
         reply.expect("a threat")
     }
 

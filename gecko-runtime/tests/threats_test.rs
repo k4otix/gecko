@@ -7,13 +7,13 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, TimeDelta, Utc};
-use common::attack::{Attack, flagged, stix};
+use common::attack::{Attack, concept as concept_id, flagged, stix};
 use common::cyber::{on, rule, seeded, sync};
 use common::{agent, as_actor, end_opts};
 use gecko_runtime::{
-    Audience, ClaimOpts, Database, ErrorCode, ErrorEnvelope, FindingFields, FindingOutcome,
-    MatrixOpts, ProceduresOpts, RecordFindingOpts, RunOpts, TelemetryMapOpts, ThreatOpts,
-    ThreatOutcome, ThreatsOpts, ThreatsOutcome,
+    Audience, ClaimOpts, Database, ErrorCode, ErrorEnvelope, FindingFields, FindingOutcome, Link,
+    MatrixOpts, ProceduresOpts, RecordFindingOpts, RunOpts, Surface, TelemetryMapOpts, ThreatOpts,
+    ThreatOutcome, ThreatsOpts, ThreatsOutcome, Via,
 };
 use serde_json::json;
 
@@ -25,23 +25,48 @@ fn by_technique(technique: &str) -> ThreatsOpts {
 }
 
 async fn threats(db: &Database, opts: ThreatsOpts) -> ThreatsOutcome {
-    db.cyber_threats(opts).await.expect("threats")
+    db.cyber_threats(Surface::Http, opts)
+        .await
+        .expect("threats")
 }
 
 async fn refusal(db: &Database, opts: ThreatsOpts) -> ErrorEnvelope {
-    let refused = db.cyber_threats(opts).await.expect_err("refused");
+    let refused = db
+        .cyber_threats(Surface::Http, opts)
+        .await
+        .expect_err("refused");
     refused.to_envelope()
 }
 
-/// Each row's ATT&CK id, whether it uses the technique itself, and by which campaigns.
+/// Whether ATT&CK is who says so.
+fn attack_says(link: &Link) -> bool {
+    link.said.iter().any(|s| s.source == "attack")
+}
+
+/// The ids that ATT&CK links.
+fn through(links: &[Via]) -> Vec<&str> {
+    let links = links.iter().filter(|v| attack_says(&v.link));
+    links.map(|v| v.id.as_str()).collect()
+}
+
+/// The concept ids of the fixture's C0024 and S0154.
+const C0024: &str = "stix/campaign/72000000-0000-4000-8000-000000000002";
+const S0154: &str = "stix/malware/72000000-0000-4000-8000-000000000003";
+
+/// Each row's ATT&CK id, whether ATT&CK says that it uses the technique itself, and by which
+/// campaigns.
 fn users(outcome: &ThreatsOutcome) -> Vec<(&str, bool, Vec<&str>)> {
     let rows = outcome.threats.threats.iter();
     rows.map(|row| {
         let used = row.used.as_ref().expect("how it uses the technique");
         (
             row.object.attack_id.as_deref().expect("an ATT&CK id"),
-            used.direct,
-            used.campaigns.iter().map(String::as_str).collect(),
+            used.direct.as_ref().is_some_and(attack_says),
+            used.campaigns
+                .iter()
+                .filter(|c| attack_says(&c.link) && attack_says(&c.attributed))
+                .map(|c| c.id.as_str())
+                .collect(),
         )
     })
     .collect()
@@ -57,7 +82,7 @@ async fn a_technique_gives_its_users() {
     let through = threats(&db, by_technique("T1053.005")).await;
     assert_eq!(
         users(&through),
-        [("G0016", false, vec!["C0024"]), ("C0024", true, vec![])]
+        [("G0016", false, vec![C0024]), ("C0024", true, vec![])]
     );
     let software = threats(&db, by_technique("T1105")).await;
     assert_eq!(users(&software), [("S0154", true, vec![])]);
@@ -101,10 +126,10 @@ async fn a_name_and_a_technique_narrow_together() {
         ..by_technique(technique)
     };
     let both = threats(&db, cozy("T1053.005")).await;
-    assert_eq!(users(&both), [("G0016", false, vec!["C0024"])]);
+    assert_eq!(users(&both), [("G0016", false, vec![C0024])]);
     assert_eq!(both.threats.total, 1);
     assert_eq!(
-        both.threats.threats[0].object.matched_name.as_deref(),
+        both.threats.threats[0].matched_name.as_deref(),
         Some("Cozy Bear")
     );
     assert_eq!(threats(&db, cozy("T1105")).await.threats.total, 0);
@@ -129,7 +154,9 @@ fn of(id: &str) -> ThreatOpts {
 }
 
 async fn threat(db: &Database, id: &str) -> ThreatOutcome {
-    db.cyber_threat(of(id)).await.expect("a threat")
+    db.cyber_threat(Surface::Http, of(id))
+        .await
+        .expect("a threat")
 }
 
 /// The listed techniques' ATT&CK ids, in order.
@@ -235,7 +262,10 @@ async fn agrees(db: &Database, as_of: Option<DateTime<Utc>>) -> ThreatOutcome {
         as_of,
         ..of("G0016")
     };
-    let outcome = db.cyber_threat(read).await.expect("a threat");
+    let outcome = db
+        .cyber_threat(Surface::Http, read)
+        .await
+        .expect("a threat");
     let opts = MatrixOpts {
         overlay: Some("G0016".into()),
         as_of,
@@ -290,7 +320,8 @@ async fn agrees(db: &Database, as_of: Option<DateTime<Utc>>) -> ThreatOutcome {
             assert_eq!(shown.expect("listed").latest_findings, findings, "{what}");
         }
     }
-    let direct = outcome.threat.techniques.iter().filter(|t| t.used.direct);
+    let direct = outcome.threat.techniques.iter();
+    let direct = direct.filter(|t| t.used.direct.as_ref().is_some_and(attack_says));
     let marked = matrix
         .techniques
         .iter()
@@ -300,7 +331,7 @@ async fn agrees(db: &Database, as_of: Option<DateTime<Utc>>) -> ThreatOutcome {
         ids(marked.map(|c| &c.concept_id))
     );
     let summary = matrix.overlay.expect("an overlay").direct;
-    let counted = outcome.threat.counts.direct;
+    let counted = outcome.threat.counts.attack.direct;
     assert_eq!(
         [
             counted.live,
@@ -386,10 +417,11 @@ async fn how_a_technique_is_linked_stays_apart() {
     let outcome = threat(&db, "G0016").await;
     assert_eq!(listed(&outcome), ["T1059.001", "T1053.005"]);
     let used = &technique_of(&outcome, "T1059.001").used;
-    assert_eq!((used.direct, used.campaigns.len()), (true, 0));
+    assert!(used.direct.as_ref().is_some_and(attack_says));
+    assert!(used.campaigns.is_empty());
     let used = &technique_of(&outcome, "T1053.005").used;
-    assert!(!used.direct);
-    assert_eq!(used.campaigns, ["C0024"]);
+    assert_eq!(used.direct, None);
+    assert_eq!(through(&used.campaigns), [C0024]);
     let software: Vec<_> = outcome
         .threat
         .software
@@ -398,21 +430,21 @@ async fn how_a_technique_is_linked_stays_apart() {
             let by = &s.used_by;
             (
                 s.software.attack_id.as_deref(),
-                by.direct,
-                by.campaigns.clone(),
+                by.direct.as_ref().is_some_and(attack_says),
+                through(&by.campaigns),
             )
         })
         .collect();
     assert_eq!(
         software,
         [
-            (Some("S0002"), false, vec!["C0024".to_string()]),
+            (Some("S0002"), false, vec![C0024]),
             (Some("S0154"), true, vec![])
         ]
     );
     let campaigns: Vec<_> = outcome.threat.campaigns.iter().collect();
     assert_eq!(campaigns.len(), 1);
-    assert_eq!(campaigns[0].title.as_deref(), Some("A Compromise"));
+    assert_eq!(campaigns[0].threat.title.as_deref(), Some("A Compromise"));
 }
 
 /// catches: a read that works for groups only.
@@ -421,17 +453,17 @@ async fn a_campaign_and_a_tool_can_be_asked_about() {
     let (db, _cleanup) = seeded("gecko_threat_kinds", &Attack::new().bundle()).await;
     let campaign = threat(&db, "C0024").await;
     assert_eq!(listed(&campaign), ["T1053.005"]);
-    assert!(technique_of(&campaign, "T1053.005").used.direct);
+    assert!(technique_of(&campaign, "T1053.005").used.direct.is_some());
     let of = &campaign.threat.attributed_to;
     assert_eq!(of.len(), 1);
-    assert_eq!(of[0].attack_id.as_deref(), Some("G0016"));
+    assert_eq!(of[0].threat.attack_id.as_deref(), Some("G0016"));
     let counted = "listed for G0016 too, under `campaigns`";
     assert!(noted(&campaign, counted), "{:?}", campaign.threat.notes);
     assert!(!noted(&campaign, "not listed for the other"));
 
     let software = threat(&db, "S0154").await;
     assert_eq!(listed(&software), ["T1105"]);
-    assert!(technique_of(&software, "T1105").used.direct);
+    assert!(technique_of(&software, "T1105").used.direct.is_some());
     assert!(software.threat.software.is_empty() && software.threat.campaigns.is_empty());
 }
 
@@ -447,9 +479,13 @@ async fn a_reply_names_its_source_and_its_parts_once() {
     sync(&db, &files).await.expect("reg changes");
 
     let outcome = threat(&db, "G0016").await;
-    let source = &outcome.threat.source;
-    assert_eq!(source.bundles.len(), 1, "{source:?}");
-    let collection = source.collection.as_ref().expect("a collection");
+    let [source] = &outcome.threat.sources[..] else {
+        panic!("one source: {:?}", outcome.threat.sources);
+    };
+    assert_eq!(source.source.id, "attack");
+    let [collection] = &source.source.collections[..] else {
+        panic!("one collection: {source:?}");
+    };
     assert_eq!(collection.name, "Enterprise ATT&CK");
     assert_eq!(collection.version.as_deref(), Some("20.1"));
 
@@ -515,16 +551,18 @@ async fn one_technique_with_every_link_is_listed_once() {
     let outcome = threat(&db, "G0016").await;
     assert_eq!(listed(&outcome), ["T1059.001", "T1053.005"]);
     let used = &technique_of(&outcome, "T1059.001").used;
-    assert!(used.direct);
-    assert_eq!(used.campaigns, ["C0024", "C0025"]);
-    assert_eq!(used.software, ["S0154"]);
-    let counts = outcome.threat.counts;
+    assert!(used.direct.as_ref().is_some_and(attack_says));
+    let c0025 = concept_id("campaign", 14);
+    assert_eq!(through(&used.campaigns), [C0024, &c0025]);
+    assert_eq!(through(&used.software), [S0154]);
+    let counts = outcome.threat.counts.attack;
     let live = [
         counts.direct.live,
         counts.campaigns.live,
         counts.software.live,
     ];
     assert_eq!(live, [1, 1, 1]);
+    assert_eq!(outcome.threat.counts.all_sources.links, counts);
 }
 
 /// catches: techniques left out without a word.
@@ -533,7 +571,7 @@ async fn software_only_techniques_are_counted_and_left_out() {
     let (db, _cleanup) = seeded("gecko_threat_software", &Attack::new().bundle()).await;
     let left_out = threat(&db, "G0016").await;
     assert_eq!(listed(&left_out), ["T1059.001", "T1053.005"]);
-    assert_eq!(left_out.threat.counts.software.live, 1);
+    assert_eq!(left_out.threat.counts.attack.software.live, 1);
     assert!(
         noted(&left_out, "1 technique "),
         "{:?}",
@@ -543,9 +581,9 @@ async fn software_only_techniques_are_counted_and_left_out() {
         include_software_techniques: true,
         ..of("G0016")
     };
-    let all = db.cyber_threat(all).await.expect("a threat");
+    let all = db.cyber_threat(Surface::Http, all).await.expect("a threat");
     assert_eq!(listed(&all), ["T1059.001", "T1053.005", "T1105"]);
-    assert_eq!(technique_of(&all, "T1105").used.software, ["S0154"]);
+    assert_eq!(through(&technique_of(&all, "T1105").used.software), [S0154]);
     assert_eq!(all.threat.counts, left_out.threat.counts);
     assert!(!noted(&all, "include_software_techniques"));
 }
@@ -592,7 +630,7 @@ async fn an_adversary_without_links_is_an_empty_reply() {
     let outcome = threat(&db, &stix_id).await.threat;
     assert_eq!(outcome.threat.title.as_deref(), Some("Nobody Yet"));
     assert_eq!(outcome.threat.stix_id.as_deref(), Some(stix_id.as_str()));
-    assert_eq!(outcome.source.collection, None);
+    assert!(outcome.sources[0].source.collections.is_empty());
     assert!(outcome.techniques.is_empty() && outcome.software.is_empty());
     assert!(outcome.campaigns.is_empty() && outcome.attributed_to.is_empty());
     let last = outcome.notes.last().expect("a note");
@@ -611,7 +649,7 @@ async fn a_threat_is_found_by_any_of_its_ids() {
     let by_attack_id = threat(&db, "G0016").await;
     assert_eq!(by_attack_id.threat.threat.title.as_deref(), Some("APT29"));
     assert_eq!(by_attack_id.threat.threat.also_known_as, ["Cozy Bear"]);
-    assert_eq!(threat(&db, &found.concept_id).await, by_attack_id);
+    assert_eq!(threat(&db, &found.id).await, by_attack_id);
     let stix_id = found.stix_id.expect("a STIX id");
     assert_eq!(threat(&db, &stix_id).await, by_attack_id);
 }
@@ -639,7 +677,11 @@ async fn an_id_that_is_not_a_threat() {
         (" ", ErrorCode::InvalidInput, "blank"),
         (long.as_str(), ErrorCode::InvalidInput, "1024"),
     ] {
-        let refused = db.cyber_threat(of(id)).await.expect_err(id).to_envelope();
+        let refused = db
+            .cyber_threat(Surface::Http, of(id))
+            .await
+            .expect_err(id)
+            .to_envelope();
         assert_eq!(refused.code, code, "{id}: {refused:?}");
         assert!(refused.message.contains(says), "{id}: {refused:?}");
         if code == ErrorCode::InvalidInput {

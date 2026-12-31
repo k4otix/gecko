@@ -15,6 +15,11 @@ pub fn stix(kind: &str, n: u32, attack_id: &str, name: &str) -> Value {
     })
 }
 
+/// The concept id of the object that [`stix`] makes.
+pub fn concept(kind: &str, n: u32) -> String {
+    format!("stix/{kind}/72000000-0000-4000-8000-{n:012}")
+}
+
 pub fn technique(n: u32, attack_id: &str, name: &str) -> Value {
     let mut t = stix("attack-pattern", n, attack_id, name);
     t["x_mitre_platforms"] = json!(["Windows"]);

@@ -22,7 +22,7 @@ use gecko_runtime::{
     Audience, ClaimOpts, Database, DetectionOpts, ErrorCode, ErrorEnvelope, FindingFields,
     FindingOutcome, FindingsOpts, IntelSourceRow, Marking, MatrixOpts, NeighborhoodOpts,
     PrecisionOpts, PrecisionWindow, ProceduresOpts, RecordFindingOpts, RuntimeError,
-    StixCatalogOpts, SyncIntelOutcome, TelemetryMapOpts, ThreatOpts, ThreatsOpts,
+    StixCatalogOpts, Surface, SyncIntelOutcome, TelemetryMapOpts, ThreatOpts, ThreatsOpts,
 };
 use serde_json::{Value, json};
 use stored::rows;
@@ -454,8 +454,14 @@ async fn answers(db: &Database, rule: &str) -> BTreeMap<&'static str, Value> {
         ),
         ("recommend_sources", json(db.recommend_sources().await)),
         ("cyber_stix", json(db.cyber_stix(retired_too).await)),
-        ("cyber_threats", json(db.cyber_threats(every_threat).await)),
-        ("cyber_threat", json(db.cyber_threat(threat).await)),
+        (
+            "cyber_threats",
+            json(db.cyber_threats(Surface::Http, every_threat).await),
+        ),
+        (
+            "cyber_threat",
+            json(db.cyber_threat(Surface::Http, threat).await),
+        ),
         (
             "cyber_procedures",
             json(db.cyber_procedures(of("T1059.001")).await),

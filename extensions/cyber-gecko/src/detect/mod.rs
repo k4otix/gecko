@@ -102,6 +102,7 @@ mod detections;
 mod error;
 mod finding;
 mod findings_read;
+mod links;
 mod matrix;
 mod navigator;
 mod neighborhood;
@@ -166,6 +167,8 @@ use gecko_extension_api::{
 };
 use serde_json::Value;
 
+use crate::intel::read::Access;
+
 const CYBER_EXT: &str = "cyber-gecko";
 /// The detect functions a playbook may call through the bridge.
 #[doc(hidden)]
@@ -188,7 +191,9 @@ pub const DETECT_FNS: [&str; 14] = [
 
 /// Wraps `base` so cyber-gecko's detect host imports reach the read-only `graph`,
 /// each detect read through one snapshot of it, and the belief-edge writer `edges`.
-/// Every other extension call falls through to `base`.
+/// Every other extension call falls through to `base`. A run with a person's authority reads
+/// every intelligence source, and an agent's the restricted ones only with
+/// `agents_read_restricted`, the owner's setting.
 ///
 /// This is the sync→async seam: the sandbox host-call bridge is synchronous but
 /// the graph and writer are async, so each detect call is driven to completion on
@@ -199,8 +204,10 @@ pub fn cyber_extension_callback(
     graph: Arc<dyn GraphSnapshots>,
     edges: Arc<dyn LedgerEdgeWriter>,
     ctx: RunContext,
+    agents_read_restricted: bool,
     base: ExtensionCallback,
 ) -> ExtensionCallback {
+    let access = Access::of(ctx.class, agents_read_restricted);
     let handle = tokio::runtime::Handle::current();
     Arc::new(move |ext_name: &str, func_name: &str, args: Value| {
         if ext_name == CYBER_EXT && DETECT_FNS.contains(&func_name) {
@@ -209,7 +216,14 @@ pub fn cyber_extension_callback(
             let ctx = ctx.clone();
             let func = func_name.to_string();
             return tokio::task::block_in_place(|| {
-                handle.block_on(dispatch(graph.as_ref(), edges.as_ref(), &ctx, &func, args))
+                handle.block_on(dispatch(
+                    graph.as_ref(),
+                    edges.as_ref(),
+                    &ctx,
+                    access,
+                    &func,
+                    args,
+                ))
             });
         }
         base(ext_name, func_name, args)
@@ -409,6 +423,7 @@ async fn dispatch(
     graph: &dyn GraphSnapshots,
     edges: &dyn LedgerEdgeWriter,
     ctx: &RunContext,
+    access: Access,
     func: &str,
     args: Value,
 ) -> Result<Value, String> {
@@ -462,7 +477,7 @@ async fn dispatch(
         }
         DetectCall::Threats(req) => {
             let snap = snapshot(graph).await?;
-            to_json(threats(snap.as_ref(), &req).await)
+            to_json(threats(snap.as_ref(), access, &req).await)
         }
         DetectCall::Threat {
             req,
@@ -471,7 +486,7 @@ async fn dispatch(
         } => {
             let point = BitemporalPoint::resolve(as_of, known_at, now);
             let snap = snapshot(graph).await?;
-            to_json(threat(snap.as_ref(), actor, &point, &req).await)
+            to_json(threat(snap.as_ref(), access, actor, &point, &req).await)
         }
     }
 }
@@ -3237,10 +3252,17 @@ mod tests {
             ("precision", json!({ "logic_id": "d", "window": 60 })),
         ] {
             let store = CountingStore::default();
-            dispatch(&store, &NoEdges, &ctx, func, args.clone())
-                .await
-                .expect_err("fails at the read");
-            dispatch(&store, &NoEdges, &ctx, func, args)
+            dispatch(
+                &store,
+                &NoEdges,
+                &ctx,
+                Access::Unrestricted,
+                func,
+                args.clone(),
+            )
+            .await
+            .expect_err("fails at the read");
+            dispatch(&store, &NoEdges, &ctx, Access::Unrestricted, func, args)
                 .await
                 .expect_err("fails at the read");
             assert_eq!(store.counts(), (2, 0), "{func}: (snapshots, direct reads)");
@@ -3267,7 +3289,7 @@ mod tests {
             ),
         ] {
             let store = CountingStore::default();
-            dispatch(&store, &NoEdges, &ctx, func, args)
+            dispatch(&store, &NoEdges, &ctx, Access::Unrestricted, func, args)
                 .await
                 .expect_err("fails at the read");
             let (snapshots, direct) = store.counts();
@@ -3275,9 +3297,16 @@ mod tests {
             assert!(direct >= 1, "{func} reads the store");
         }
         let store = CountingStore::default();
-        dispatch(&store, &NoEdges, &ctx, "blinded", json!({ "x": 1 }))
-            .await
-            .expect_err("refused");
+        dispatch(
+            &store,
+            &NoEdges,
+            &ctx,
+            Access::Unrestricted,
+            "blinded",
+            json!({ "x": 1 }),
+        )
+        .await
+        .expect_err("refused");
         assert_eq!(store.counts(), (0, 0), "a refused call opens nothing");
     }
 
@@ -3594,7 +3623,7 @@ mod tests {
             ),
         ] {
             let store = CountingStore::default();
-            let err = dispatch(&store, &NoEdges, &agent, func, args)
+            let err = dispatch(&store, &NoEdges, &agent, Access::Unrestricted, func, args)
                 .await
                 .expect_err("refused");
             assert!(err.contains("names no method"), "{func}: {err}");

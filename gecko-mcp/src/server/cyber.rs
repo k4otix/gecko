@@ -5,7 +5,7 @@ use gecko_runtime::{
     Audience, ClaimOpts, DetectionVerdict, DispositionOpts, FindingFields, FindingOutcome,
     FindingsOpts, MAX_WINDOW_SECONDS, PrecisionOpts, PrecisionWindow, ProceduresOpts,
     PromoteClaimOpts, RecordFindingOpts, ReviseDispositionOpts, ReviseFindingOpts, RuntimeError,
-    ThreatOpts, ThreatsOpts,
+    Surface, ThreatOpts, ThreatsOpts,
 };
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::handler::server::wrapper::Parameters;
@@ -531,7 +531,7 @@ impl GeckoMcp {
             include_retired: input.include_retired.unwrap_or(false),
             limit: input.limit,
         };
-        Ok(match self.db.cyber_threats(opts).await {
+        Ok(match self.db.cyber_threats(Surface::Mcp, opts).await {
             Ok(outcome) => report(&outcome, &THREATS_LISTS),
             Err(e) => err_result(&e, vec![]),
         })
@@ -566,7 +566,7 @@ impl GeckoMcp {
             as_of,
             known_at,
         };
-        Ok(match self.db.cyber_threat(opts).await {
+        Ok(match self.db.cyber_threat(Surface::Mcp, opts).await {
             Ok(outcome) => report(&outcome, &THREAT_LISTS),
             Err(e) => err_result(&e, vec![]),
         })

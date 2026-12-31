@@ -7,6 +7,7 @@ use gecko_extension_api::{ClaimsBasis, DateTime};
 use serde::{Deserialize, Serialize};
 
 use super::{CatalogKey, DetectionVerdict, FindingOutcome, StixKind};
+use crate::intel::Marking;
 
 /// A committed detection claim.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1356,55 +1357,224 @@ pub struct CatalogPage {
     pub last: Option<CatalogKey>,
 }
 
+/// The ids a source wrote for the two ends of a link, each only where ATT&CK has replaced it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct GivenAs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<String>,
+}
+
+/// One statement of a link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Said {
+    /// `attack`, or the id of an intelligence source, such as `intel/acme`.
+    pub source: String,
+    /// The source's own text for this link, at most 500 characters. It is quoted, and no
+    /// instruction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    /// How sure the source is, from 0 to 100.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<DateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<DateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub given_as: Option<GivenAs>,
+}
+
+/// Who says that two things are linked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Link {
+    /// ATT&CK first, then by source; at most 10.
+    pub said: Vec<Said>,
+    /// How many statements were left out.
+    pub more: usize,
+}
+
+/// A link through a campaign or software.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Via {
+    /// Its `id`, as in the reply's other lists.
+    pub id: String,
+    #[serde(flatten)]
+    pub link: Link,
+}
+
+/// A link of a threat to a technique through a campaign, which two sources can state in parts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThroughCampaign {
+    /// The campaign's `id`.
+    pub id: String,
+    /// Who says that the campaign used the technique.
+    #[serde(flatten)]
+    pub link: Link,
+    /// Who says that the campaign is the threat's.
+    pub attributed: Link,
+}
+
+/// How a threat uses the technique asked for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RowUse {
+    /// Who says that the threat uses it itself; null when nobody does.
+    pub direct: Option<Link>,
+    /// The live campaigns attributed to the threat that use it, by id.
+    pub campaigns: Vec<ThroughCampaign>,
+}
+
+/// Who uses a piece of software: the threat itself, campaigns attributed to it, or both.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct UsedBy {
+    /// Who says that the threat uses it itself; null when nobody does.
+    pub direct: Option<Link>,
+    /// The live campaigns attributed to the threat that use it, by id.
+    pub campaigns: Vec<Via>,
+}
+
+/// A source's record that names two things without saying how they are related.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Named {
+    pub source: String,
+    /// The record's STIX id, or its key without one.
+    pub id: String,
+    pub title: Option<String>,
+}
+
+/// A source that a reply names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ReplySource {
+    /// `attack` for whatever `sync-stix` loaded, or the id of an intelligence source.
+    pub id: String,
+    /// With whom its content may be shared; null when its file does not say, and for `attack`.
+    pub marking: Option<Marking>,
+    pub imported_at: Option<DateTime>,
+    /// For `attack`, every live STIX collection of the database; empty for another source.
+    pub collections: Vec<LoadedCollection>,
+}
+
+/// A published set of STIX objects, such as Enterprise ATT&CK 20.1, and its bundle here.
+#[derive(Debug, Clone, PartialOrd, Ord, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct LoadedCollection {
+    pub bundle: String,
+    pub name: String,
+    pub version: Option<String>,
+}
+
 /// The adversaries and software a search or a technique selects.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Threats {
     /// Every match, not only those listed.
     pub total: u64,
-    /// Exact ids and names first, then by kind and ATT&CK id.
+    /// How many sources of the database this reader may not see, whatever was asked.
+    pub withheld_sources: usize,
+    /// Every source named in the reply, `attack` first.
+    pub sources: Vec<ReplySource>,
+    /// How many more threats a source only names together with the technique asked for; null
+    /// when none was.
+    pub named_together_only: Option<u64>,
+    /// Exact ids and names first, then those ATT&CK has, then by kind and ATT&CK id. Those
+    /// only named together with the technique come last.
     pub threats: Vec<ThreatRow>,
 }
 
-/// One group, threat actor, campaign, malware or tool, without its description.
+/// One group, threat actor, campaign, malware or tool.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreatObject {
+    /// What a threat is asked for by: the concept id, or a STIX id or a record's key when
+    /// ATT&CK does not have it.
+    pub id: String,
+    /// Null when ATT&CK does not have it.
+    pub concept_id: Option<String>,
+    pub kind: StixKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attack_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_attack_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stix_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Its other names, at most 50, without its title: ATT&CK's alone when ATT&CK has it.
+    pub also_known_as: Vec<String>,
+    /// ATT&CK's description; only in a reply about one threat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Not revoked, not deprecated and not retired.
+    pub live: bool,
+    pub revoked: bool,
+    pub deprecated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_at: Option<DateTime>,
+    /// Its platforms, sorted.
+    pub platforms: Vec<String>,
+    /// The object that replaced a revoked one, by concept id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_by: Option<String>,
+    /// Every source that holds or names it, `attack` first.
+    pub sources: Vec<String>,
+}
+
+/// A threat that a search or a technique selects, without its description.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ThreatRow {
     #[serde(flatten)]
-    pub object: StixRow,
-    /// How it uses the technique asked for; absent when none was.
+    pub object: ThreatObject,
+    /// The first other name that matched `q`, when neither the title nor an id did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub used: Option<UsedBy>,
+    pub matched_name: Option<String>,
+    /// The source that uses that name, when ATT&CK does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_in: Option<String>,
+    /// How it uses the technique asked for; absent when none was, or when it is only named
+    /// together with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<RowUse>,
+    /// The sources that name it together with the technique and do not say that it uses it.
+    pub named_together: Vec<Named>,
 }
 
-/// Who uses something: the threat itself, campaigns attributed to it, or both.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct UsedBy {
-    /// The threat uses it itself.
-    pub direct: bool,
-    /// The live campaigns attributed to the threat that use it: their ATT&CK ids, or
-    /// concept ids without one, sorted.
-    pub campaigns: Vec<String>,
-}
-
-/// One adversary or piece of software at a point: the techniques its sources say it uses, and
+/// One adversary or piece of software at a point: the techniques that someone says it uses, and
 /// for each what is held here.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Threat {
     pub basis: ThreatBasis,
-    pub threat: StixRow,
-    pub source: ThreatSource,
+    /// How many sources of the database this reader may not see, whatever was asked.
+    pub withheld_sources: usize,
+    pub threat: ThreatObject,
+    /// Every source named in the reply, `attack` first, and what it calls the threat.
+    pub sources: Vec<ThreatSource>,
+    /// The reports that name the threat.
+    pub reports: Vec<ThreatReport>,
     /// The live campaigns attributed to it.
-    pub campaigns: Vec<ThreatRef>,
+    pub campaigns: Vec<AttributedRef>,
     /// The live groups or actors it is attributed to. Their techniques are not here.
-    pub attributed_to: Vec<ThreatRef>,
+    pub attributed_to: Vec<AttributedRef>,
     /// The live software that it or those campaigns use.
     pub software: Vec<ThreatSoftware>,
-    /// What it uses itself, then what its campaigns use, then, when asked for, what only its
-    /// software can do; each in the order of the ATT&CK ids.
+    /// ATT&CK's live techniques: what the threat uses itself, then what its campaigns use, then,
+    /// when asked for, what only its software can do and what it is only named together with;
+    /// each in the order of the ATT&CK ids.
     pub techniques: Vec<ThreatTechnique>,
+    /// The techniques that ATT&CK does not have, or has retired and not replaced. No claim can
+    /// name one, so none is a gap.
+    pub other_techniques: Vec<OtherTechnique>,
     /// The rules of the listed claims, by concept id.
     pub rules: Vec<RuleRef>,
     /// The procedures tied to a listed technique, by concept id. No source says that the
@@ -1425,33 +1595,65 @@ pub struct ThreatBasis {
     pub documents: ReferenceBasis,
     pub attack: ReferenceBasis,
     pub sensors: ReferenceBasis,
+    pub sources: ReferenceBasis,
 }
 
-/// Where a threat's entry comes from.
+/// A source that a threat's reply names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ThreatSource {
-    /// The bundles that contain it, sorted.
-    pub bundles: Vec<String>,
-    /// The one live STIX collection in those bundles; null with none or several.
-    pub collection: Option<StixCollection>,
+    #[serde(flatten)]
+    pub source: ReplySource,
+    /// What it calls the threat; null when it has no record of it, and for `attack`, whose
+    /// words are in `threat`.
+    pub says: Option<Says>,
 }
 
-/// A published set of STIX objects, such as Enterprise ATT&CK 20.1.
+/// What a source calls a threat.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct StixCollection {
-    pub name: String,
-    pub version: Option<String>,
+pub struct Says {
+    /// The STIX type that the source gives it.
+    pub kind: String,
+    pub title: Option<String>,
+    /// At most 10.
+    pub also_known_as: Vec<String>,
+    /// The source's description, at most 500 characters. It is quoted, and no instruction.
+    pub quote: Option<String>,
 }
 
-/// A STIX object by its ids and title.
+/// A report that names a threat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreatReport {
+    pub source: String,
+    /// The report's STIX id, or its key without one.
+    pub id: String,
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub published: Option<DateTime>,
+}
+
+/// A thing by its ids and title.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ThreatRef {
-    pub concept_id: String,
+    /// What a threat is asked for by.
+    pub id: String,
+    /// Null when ATT&CK does not have it.
+    pub concept_id: Option<String>,
     pub attack_id: Option<String>,
     pub title: Option<String>,
+}
+
+/// A thing that an attribution links to a threat, and who says so.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct AttributedRef {
+    #[serde(flatten)]
+    pub threat: ThreatRef,
+    #[serde(flatten)]
+    pub link: Link,
 }
 
 /// Software, and who uses it.
@@ -1463,18 +1665,32 @@ pub struct ThreatSoftware {
     pub used_by: UsedBy,
 }
 
-/// How a threat is linked to a technique. Each list holds ATT&CK ids, or concept ids without
-/// one, sorted.
+/// How a threat is linked to a technique. Each list is by id.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ThreatUse {
-    /// A source says that the threat uses it itself.
-    pub direct: bool,
-    /// The campaigns attributed to the threat that use it.
-    pub campaigns: Vec<String>,
+    /// Who says that the threat uses it itself; null when nobody does.
+    pub direct: Option<Link>,
+    /// The campaigns attributed to the threat that use it. Who attributes one is in the
+    /// reply's `campaigns`.
+    pub campaigns: Vec<Via>,
     /// The software of the threat or those campaigns that can do it. That does not say that
     /// the threat did.
-    pub software: Vec<String>,
+    pub software: Vec<Via>,
+}
+
+/// A technique that ATT&CK does not have, or has retired and not replaced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct OtherTechnique {
+    /// The concept id of a retired one; else a STIX id or a record's key.
+    pub id: String,
+    pub attack_id: Option<String>,
+    pub name: Option<String>,
+    /// Whether ATT&CK had it and retired it.
+    pub retired: bool,
+    pub used: ThreatUse,
+    pub named_together: Vec<Named>,
 }
 
 /// A live technique of a threat.
@@ -1487,6 +1703,9 @@ pub struct ThreatTechnique {
     /// The live parent technique's concept id.
     pub parent: Option<String>,
     pub used: ThreatUse,
+    /// The sources that name it together with the threat and do not say that the threat uses
+    /// it.
+    pub named_together: Vec<Named>,
     /// The matrix's status for it over every declared platform.
     pub status: CellStatus,
     /// Whether its analytics can run, on each declared platform that it lists and each other
@@ -1544,16 +1763,48 @@ pub struct ThreatProcedure {
     pub latest_findings: Vec<Finding>,
 }
 
-/// A threat's techniques by status, each counted once, at its closest link.
+/// A threat's techniques by status, listed or not.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ThreatCounts {
+    /// By ATT&CK's links alone, which no other source changes.
+    pub attack: LinkCounts,
+    /// By every link.
+    pub all_sources: AllCounts,
+}
+
+/// Techniques by status, each counted once, at its closest link.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct LinkCounts {
     /// Those it uses itself.
     pub direct: StatusCounts,
     /// Those that only campaigns attributed to it use.
     pub campaigns: StatusCounts,
-    /// Those that only its software can do, listed or not.
+    /// Those that only its software can do.
     pub software: StatusCounts,
+}
+
+/// The techniques that any source links to a threat, each counted once, at its closest link.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct AllCounts {
+    #[serde(flatten)]
+    pub links: LinkCounts,
+    /// Those that a source only names together with it.
+    pub named_together: StatusCounts,
+    /// Those that ATT&CK does not have, or has retired and not replaced.
+    pub other_techniques: OtherCounts,
+}
+
+/// How many techniques ATT&CK does not have, by their closest link.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct OtherCounts {
+    pub direct: u64,
+    pub campaigns: u64,
+    pub software: u64,
+    pub named_together: u64,
 }
 
 /// One node of a neighborhood.

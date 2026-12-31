@@ -359,6 +359,7 @@ pub(crate) async fn build_host_bridge(
             store as Arc<dyn gecko_extension_api::GraphSnapshots>,
             cyber_edges,
             run_ctx.clone(),
+            false,
             mem_cb,
         )
     } else {

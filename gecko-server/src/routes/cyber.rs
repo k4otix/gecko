@@ -18,7 +18,7 @@ use gecko_runtime::{
     ProceduresOpts, ProceduresOutcome, PromoteClaimOpts, PromoteClaimOutcome, ProvenanceSource,
     RecordFindingOpts, RecordFindingOutcome, RemoveIntelOutcome, ReviseDispositionOpts,
     ReviseDispositionOutcome, ReviseFindingOpts, ReviseFindingOutcome, SensorsOutcome,
-    SourceRecommendationOutcome, StixCatalogOpts, StixCatalogOutcome, TelemetryMapOpts,
+    SourceRecommendationOutcome, StixCatalogOpts, StixCatalogOutcome, Surface, TelemetryMapOpts,
     TelemetryMapOutcome, ThreatOpts, ThreatOutcome, ThreatsOpts, ThreatsOutcome, kebab,
 };
 use schemars::JsonSchema;
@@ -975,7 +975,7 @@ async fn threats(
     PlainDb(db): PlainDb,
     ApiQuery(q): ApiQuery<ThreatsQuery>,
 ) -> ApiResult<ThreatsOutcome> {
-    Ok(ApiJson(db.cyber_threats(q.into()).await?))
+    Ok(ApiJson(db.cyber_threats(Surface::Http, q.into()).await?))
 }
 
 async fn threat(
@@ -983,7 +983,7 @@ async fn threat(
     ReadDb { db, .. }: ReadDb,
     ApiQuery(q): ApiQuery<ThreatQuery>,
 ) -> ApiResult<ThreatOutcome> {
-    Ok(ApiJson(db.cyber_threat(q.into()).await?))
+    Ok(ApiJson(db.cyber_threat(Surface::Http, q.into()).await?))
 }
 
 async fn stix(

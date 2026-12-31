@@ -1379,7 +1379,7 @@ async fn threats_over_http() {
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["error"]["field"], "view_as", "{body}");
 
-    let id = found["threats"][0]["concept_id"].as_str().expect("an id");
+    let id = found["threats"][0]["id"].as_str().expect("an id");
     let claims = async |query: &str| {
         let (status, threat) = get(&format!("threat?id={id}{query}")).await;
         assert_eq!(status, 200, "{query}: {threat}");
