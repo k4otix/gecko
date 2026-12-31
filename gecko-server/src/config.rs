@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use gecko_runtime::RuntimeError;
 use gecko_runtime::policy::absolute_required;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// The port the server binds on 127.0.0.1 when neither `--port` nor `[server] port`
 /// names one.
@@ -24,7 +24,7 @@ fn default_max_concurrent_runs() -> NonZeroUsize {
 }
 
 /// The `[server]` table. Absent means port 7429, no browser origins and no query route.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     /// The port bound on 127.0.0.1.

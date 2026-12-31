@@ -13,6 +13,7 @@ pub mod openapi;
 pub(crate) mod prop;
 pub mod routes;
 pub mod security;
+pub mod startup;
 pub mod state;
 pub mod token;
 

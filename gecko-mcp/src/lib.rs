@@ -10,6 +10,7 @@ pub mod config;
 pub(crate) mod prop;
 mod result;
 mod server;
+pub mod startup;
 
 pub use config::{McpConfig, ToolPolicy, validate_startup};
 pub use gecko_runtime::policy::validate_database_name;

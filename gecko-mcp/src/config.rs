@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use gecko_runtime::RuntimeError;
 use gecko_runtime::config::{GeckoConfig, PathEnv};
 use gecko_runtime::policy::{AllowedRoots, validate_absolute_paths};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 const DEFAULT_MAX_CONCURRENT_RUNS: usize = 4;
 
@@ -15,7 +15,7 @@ fn four() -> NonZeroUsize {
 }
 
 /// The `[mcp]` table. Absent means every gated tool stays off.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpConfig {
     /// Whether the `query` tool is offered.

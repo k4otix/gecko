@@ -198,7 +198,7 @@ pub fn cache_root(cfg: &GeckoConfig) -> Result<PathBuf, RuntimeError> {
 }
 
 /// [`cache_root`] with the environment variables in `env`.
-fn cache_root_in(cfg: &GeckoConfig, env: &PathEnv) -> Result<PathBuf, RuntimeError> {
+pub fn cache_root_in(cfg: &GeckoConfig, env: &PathEnv) -> Result<PathBuf, RuntimeError> {
     resolve_cache_dir(
         env.gecko_cache_dir.as_deref(),
         cfg.cache_dir.as_deref(),
