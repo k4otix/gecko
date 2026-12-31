@@ -199,6 +199,10 @@ pub(crate) struct CyberThreatsInput {
     /// Includes revoked, deprecated and retired ones; `false` when absent.
     #[serde(default)]
     pub(crate) include_retired: Option<bool>,
+    /// With `technique`, adds those that a source only names together with it, last. That is
+    /// not a use. `false` when absent; `named_together_only` counts them.
+    #[serde(default)]
+    pub(crate) include_named_together: Option<bool>,
     /// The most rows to list, 1 to 1,000; 50 when absent.
     #[serde(default)]
     pub(crate) limit: Option<usize>,
@@ -529,6 +533,7 @@ impl GeckoMcp {
             technique: input.technique,
             kinds: input.kinds,
             include_retired: input.include_retired.unwrap_or(false),
+            include_named_together: input.include_named_together.unwrap_or(false),
             limit: input.limit,
         };
         Ok(match self.db.cyber_threats(Surface::Mcp, opts).await {

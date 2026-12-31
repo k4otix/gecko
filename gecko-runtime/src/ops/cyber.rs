@@ -520,6 +520,9 @@ pub struct ThreatsOpts {
     pub kinds: Option<Vec<String>>,
     /// Includes revoked, deprecated and retired threats.
     pub include_retired: bool,
+    /// With `technique`, lists the threats that a source only names together with it too. They
+    /// are counted either way.
+    pub include_named_together: bool,
     /// The most rows to list, 1 to 1,000; 50 when absent.
     pub limit: Option<usize>,
 }
@@ -973,6 +976,7 @@ impl Database {
             opts.technique,
             opts.kinds.as_deref(),
             opts.include_retired,
+            opts.include_named_together,
             opts.limit,
         )
         .map_err(|e| self.detect_error(e, doing))?;

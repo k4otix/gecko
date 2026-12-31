@@ -331,7 +331,14 @@ pub fn detect_arg_names(func: &str) -> Option<&'static [&'static str]> {
         "precision" => &["logic_id", "window"],
         "procedures" => &["technique", "as_of", "known_at"],
         "findings" => &["procedure", "technique", "hunt", "as_of", "known_at"],
-        "threats" => &["q", "technique", "kinds", "include_retired", "limit"],
+        "threats" => &[
+            "q",
+            "technique",
+            "kinds",
+            "include_retired",
+            "include_named_together",
+            "limit",
+        ],
         "threat" => &["id", "include_software_techniques", "as_of", "known_at"],
         "coverage_gaps" | "blinded" | "recommend_sources" => &[],
         _ => return None,
@@ -2041,6 +2048,7 @@ fn threats_request(args: &Value) -> Result<ThreatsRequest, String> {
         opt_id(args, "technique")?,
         kinds.as_deref(),
         opt_flag(args, "include_retired")?,
+        opt_flag(args, "include_named_together")?,
         opt_count(args, "limit")?,
     )
     .map_err(|e| e.to_string())

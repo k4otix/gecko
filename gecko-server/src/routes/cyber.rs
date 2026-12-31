@@ -255,6 +255,8 @@ pub struct ThreatsQuery {
     pub kinds: Option<String>,
     /// Includes revoked, deprecated and retired ones; `false` when absent.
     pub include_retired: Option<bool>,
+    /// With `technique`, adds those that a source only names together with it, last; `false` when absent. `named_together_only` counts them.
+    pub include_named_together: Option<bool>,
     /// The most rows to list, `1..=1000`; 50 when absent.
     pub limit: Option<usize>,
 }
@@ -267,6 +269,7 @@ impl From<ThreatsQuery> for ThreatsOpts {
             technique: q.technique,
             kinds: kinds.map(|k| k.split(',').map(str::to_string).collect()),
             include_retired: q.include_retired.unwrap_or(false),
+            include_named_together: q.include_named_together.unwrap_or(false),
             limit: q.limit,
         }
     }

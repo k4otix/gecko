@@ -95,6 +95,70 @@ pub struct Thing {
     pub records: Vec<RecordRow>,
 }
 
+impl Thing {
+    /// What it is, by the kinds within which an ATT&CK id is one object's.
+    pub fn kind(&self) -> ThingKind {
+        let kind = self.records.first().and_then(|r| id_kind(&r.kind));
+        match kind {
+            Some("actor") => ThingKind::Actor,
+            Some("campaign") => ThingKind::Campaign,
+            Some("software") => ThingKind::Software,
+            Some("attack-pattern") => ThingKind::Technique,
+            _ => ThingKind::Other,
+        }
+    }
+
+    /// Whether ATT&CK has not retired it, or has replaced it. What ATT&CK lacks is live.
+    pub fn is_live(&self) -> bool {
+        let matched = self.records.iter().filter_map(|r| r.matched.as_ref());
+        self.concept_id.is_none()
+            || matched
+                .clone()
+                .any(|m| !m.retired || m.replaced_by.is_some())
+    }
+
+    /// ATT&CK's id of it, or else the first that a source gives.
+    pub fn attack_id(&self) -> Option<&str> {
+        self.records.iter().find_map(|r| match &r.matched {
+            Some(m) => match &m.replaced_by {
+                Some(by) => Some(by.attack_id.as_str()),
+                None => m.attack_id.as_deref(),
+            },
+            None => r.attack_id.as_deref(),
+        })
+    }
+
+    /// The first title that a source gives it.
+    pub fn title(&self) -> Option<&str> {
+        self.records.iter().find_map(|r| r.title.as_deref())
+    }
+
+    /// Every name that a source gives it, with the source.
+    pub fn names(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.records.iter().flat_map(|r| {
+            let names = r.title.iter().chain(&r.other_names);
+            names.map(|name| (name.as_str(), r.source.as_str()))
+        })
+    }
+
+    /// The sources that hold or name it, sorted.
+    pub fn sources(&self) -> BTreeSet<&str> {
+        self.records.iter().map(|r| r.source.as_str()).collect()
+    }
+}
+
+/// What a thing is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThingKind {
+    /// A group or a threat actor.
+    Actor,
+    Campaign,
+    /// Malware or a tool.
+    Software,
+    Technique,
+    Other,
+}
+
 /// One relationship that a source states.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatementRow {

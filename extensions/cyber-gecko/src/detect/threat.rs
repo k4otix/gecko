@@ -240,7 +240,7 @@ async fn shown(
     row.description = row
         .description
         .map(|d| cut_chars(&d, MAX_DESCRIPTION_CHARS));
-    Ok(ThreatObject::of(row))
+    Ok(ThreatObject::of(row, true, None))
 }
 
 /// The closest link of a threat to a technique, the closest first.

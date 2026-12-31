@@ -19309,6 +19309,15 @@
             }
           },
           {
+            "description": "With `technique`, adds those that a source only names together with it, last; `false` when absent. `named_together_only` counts them.",
+            "in": "query",
+            "name": "include_named_together",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "description": "Includes revoked, deprecated and retired ones; `false` when absent.",
             "in": "query",
             "name": "include_retired",
