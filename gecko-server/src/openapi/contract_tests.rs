@@ -47,11 +47,11 @@ use gecko_runtime::{
     TimelinePage,
 };
 use gecko_runtime::{
-    AllCounts, AttributedRef, GivenAs, Link, LinkCounts, LoadedCollection, Named, OtherCounts,
-    OtherTechnique, PlatformCheck, ReplySource, RowUse, RuleRef, Said, Says, Threat, ThreatBasis,
-    ThreatClaim, ThreatCounts, ThreatObject, ThreatOutcome, ThreatProcedure, ThreatRef,
-    ThreatReport, ThreatRow, ThreatSoftware, ThreatSource, ThreatTechnique, ThreatUse, Threats,
-    ThreatsOutcome, ThroughCampaign, UsedBy, Via,
+    AllCounts, AttributedRef, GivenAs, HeldTechnique, Link, LinkCounts, LoadedCollection, Named,
+    OtherCounts, OtherTechnique, PlatformCheck, ReplySource, RowUse, RuleRef, Said, Says, Threat,
+    ThreatBasis, ThreatClaim, ThreatCounts, ThreatObject, ThreatOutcome, ThreatProcedure,
+    ThreatRef, ThreatReport, ThreatRow, ThreatSoftware, ThreatSource, ThreatTechnique, ThreatUse,
+    Threats, ThreatsOutcome, ThroughCampaign, UsedBy, Via,
 };
 use gecko_runtime::{
     CellStatus, ClaimCell, ClaimsBasis, Matrix, MatrixBasis, MatrixCell, MatrixOutcome, MatrixRow,
@@ -1901,26 +1901,31 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
     };
     add("ThreatClaim", v(unspecified.clone()));
     let technique = ThreatTechnique {
-        concept_id: "stix/attack-pattern/t1053-005".into(),
-        attack_id: Some("T1053.005".into()),
-        name: Some("Scheduled Task".into()),
-        parent: Some("stix/attack-pattern/t1053".into()),
+        held: HeldTechnique {
+            concept_id: "stix/attack-pattern/t1053-005".into(),
+            attack_id: Some("T1053.005".into()),
+            name: Some("Scheduled Task".into()),
+            parent: Some("stix/attack-pattern/t1053".into()),
+            status: CellStatus::Blind,
+            telemetry: vec![check],
+            claims: vec![through, unspecified],
+            procedures: strings(&["procedures/schtasks-remote"]),
+        },
         used: used.clone(),
         named_together: vec![in_a_report],
-        status: CellStatus::Blind,
-        telemetry: vec![check],
-        claims: vec![through, unspecified],
-        procedures: strings(&["procedures/schtasks-remote"]),
     };
     add("ThreatTechnique", v(technique.clone()));
     let bare = ThreatTechnique {
-        attack_id: None,
-        name: None,
-        parent: None,
-        status: CellStatus::Undetected,
-        telemetry: vec![],
-        claims: vec![],
-        procedures: vec![],
+        held: HeldTechnique {
+            attack_id: None,
+            name: None,
+            parent: None,
+            status: CellStatus::Undetected,
+            telemetry: vec![],
+            claims: vec![],
+            procedures: vec![],
+            ..technique.held.clone()
+        },
         ..technique.clone()
     };
     add("ThreatTechnique", v(bare.clone()));

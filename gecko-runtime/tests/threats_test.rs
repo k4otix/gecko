@@ -163,13 +163,13 @@ async fn threat(db: &Database, id: &str) -> ThreatOutcome {
 fn listed(outcome: &ThreatOutcome) -> Vec<&str> {
     let techniques = outcome.threat.techniques.iter();
     techniques
-        .map(|t| t.attack_id.as_deref().expect("an ATT&CK id"))
+        .map(|t| t.held.attack_id.as_deref().expect("an ATT&CK id"))
         .collect()
 }
 
 fn technique_of<'a>(outcome: &'a ThreatOutcome, id: &str) -> &'a gecko_runtime::ThreatTechnique {
     let mut techniques = outcome.threat.techniques.iter();
-    let found = techniques.find(|t| t.attack_id.as_deref() == Some(id));
+    let found = techniques.find(|t| t.held.attack_id.as_deref() == Some(id));
     found.unwrap_or_else(|| panic!("{id} is not listed: {outcome:?}"))
 }
 
@@ -273,25 +273,28 @@ async fn agrees(db: &Database, as_of: Option<DateTime<Utc>>) -> ThreatOutcome {
     };
     let matrix = db.cyber_matrix(opts).await.expect("matrix").matrix;
     for t in &outcome.threat.techniques {
-        let what = format!("{:?} at {as_of:?}", t.attack_id);
+        let what = format!("{:?} at {as_of:?}", t.held.attack_id);
         let cell = matrix
             .techniques
             .iter()
-            .find(|c| c.concept_id == t.concept_id);
+            .find(|c| c.concept_id == t.held.concept_id);
         let cell = cell.expect("a cell");
-        assert_eq!(t.status, cell.status, "{what}");
-        let claims: Vec<_> = t.claims.iter().map(|c| c.claim.clone()).collect();
+        assert_eq!(t.held.status, cell.status, "{what}");
+        let claims: Vec<_> = t.held.claims.iter().map(|c| c.claim.clone()).collect();
         assert_eq!(claims, cell.claims, "{what}");
 
         let opts = TelemetryMapOpts {
             platform: Some("Windows".into()),
-            start: Some(t.concept_id.clone()),
+            start: Some(t.held.concept_id.clone()),
             as_of,
             known_at: None,
         };
         let map = db.cyber_telemetry_map(opts).await.expect("map").map;
-        let there = map.techniques.iter().find(|m| m.concept_id == t.concept_id);
-        let shown = t.telemetry.iter().find(|p| p.platform == "Windows");
+        let there = map
+            .techniques
+            .iter()
+            .find(|m| m.concept_id == t.held.concept_id);
+        let shown = t.held.telemetry.iter().find(|p| p.platform == "Windows");
         assert_eq!(
             shown.expect("Windows").status,
             there.expect("in the map").telemetry.status,
@@ -299,7 +302,7 @@ async fn agrees(db: &Database, as_of: Option<DateTime<Utc>>) -> ThreatOutcome {
         );
 
         let opts = ProceduresOpts {
-            technique: t.attack_id.clone(),
+            technique: t.held.attack_id.clone(),
             as_of,
             known_at: None,
         };
@@ -310,7 +313,7 @@ async fn agrees(db: &Database, as_of: Option<DateTime<Utc>>) -> ThreatOutcome {
             .into_iter()
             .map(|p| (p.concept_id, p.latest_findings))
             .collect();
-        assert_eq!(ids(&t.procedures), ids(stored.keys()), "{what}");
+        assert_eq!(ids(&t.held.procedures), ids(stored.keys()), "{what}");
         for (id, findings) in stored {
             let shown = outcome
                 .threat
@@ -327,7 +330,7 @@ async fn agrees(db: &Database, as_of: Option<DateTime<Utc>>) -> ThreatOutcome {
         .iter()
         .filter(|c| c.overlay.is_some_and(|o| o.direct));
     assert_eq!(
-        ids(direct.map(|t| &t.concept_id)),
+        ids(direct.map(|t| &t.held.concept_id)),
         ids(marked.map(|c| &c.concept_id))
     );
     let summary = matrix.overlay.expect("an overlay").direct;
@@ -377,8 +380,8 @@ async fn a_threat_agrees_with_the_other_reads() {
     let now = agrees(&db, None).await;
     assert_eq!(listed(&now), ["T1059.001", "T1053.005"]);
     let powershell = technique_of(&now, "T1059.001");
-    assert_eq!(powershell.status, CellStatus::Blind);
-    let telemetry: Vec<_> = powershell.telemetry.iter().collect();
+    assert_eq!(powershell.held.status, CellStatus::Blind);
+    let telemetry: Vec<_> = powershell.held.telemetry.iter().collect();
     assert_eq!(
         telemetry
             .iter()
@@ -390,9 +393,9 @@ async fn a_threat_agrees_with_the_other_reads() {
         ]
     );
     let task = technique_of(&now, "T1053.005");
-    assert_eq!(task.procedures, ["reg", "seen"]);
+    assert_eq!(task.held.procedures, ["reg", "seen"]);
     let claims = |t: &gecko_runtime::ThreatTechnique| -> BTreeSet<String> {
-        ids(t.claims.iter().map(|c| &c.claim.belief_id))
+        ids(t.held.claims.iter().map(|c| &c.claim.belief_id))
     };
     assert_eq!(claims(task), BTreeSet::from([through.clone()]));
     let seen = now
@@ -493,11 +496,11 @@ async fn a_reply_names_its_source_and_its_parts_once() {
     assert_eq!(rules.len(), 1, "{rules:?}");
     assert_eq!(rules[0].concept_id, "rule-a");
     assert_eq!(rules[0].title.as_deref(), Some("A rule"));
-    let named = &technique_of(&outcome, "T1053.005").claims[0];
+    let named = &technique_of(&outcome, "T1053.005").held.claims[0];
     assert_eq!(named.claim.belief_id, through);
     assert_eq!(named.procedure.as_deref(), Some("reg"));
     assert_eq!(named.definition_changed, Some(true));
-    let unnamed = &technique_of(&outcome, "T1059.001").claims[0];
+    let unnamed = &technique_of(&outcome, "T1059.001").held.claims[0];
     assert_eq!(
         (&unnamed.procedure, unnamed.definition_changed),
         (&None, None)
@@ -594,7 +597,7 @@ async fn another_actors_private_beliefs_change_nothing() {
     let (db, _cleanup) = prepared("gecko_threat_private", &Attack::new()).await;
     let own = claimed(&db, "ann", claim("rule-a", "T1059.001", None)).await;
     let before = threat(&db, "G0016").await;
-    let claims = &technique_of(&before, "T1059.001").claims;
+    let claims = &technique_of(&before, "T1059.001").held.claims;
     assert_eq!(claims[0].claim.belief_id, own);
     claimed(&db, "bob", claim("rule-b", "T1053.005", Some("reg"))).await;
     sighted(&db, "bob", "seen").await;
@@ -610,8 +613,8 @@ async fn without_a_sensor_file_nothing_is_assessed() {
     claimed(&db, "ann", claim("rule-a", "T1059.001", None)).await;
     let outcome = threat(&db, "G0016").await;
     let technique = technique_of(&outcome, "T1059.001");
-    assert_eq!(technique.status, gecko_runtime::CellStatus::Unassessed);
-    assert!(technique.telemetry.is_empty());
+    assert_eq!(technique.held.status, gecko_runtime::CellStatus::Unassessed);
+    assert!(technique.held.telemetry.is_empty());
     assert!(noted(&outcome, "no sensor file is synced"));
 }
 

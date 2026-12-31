@@ -613,7 +613,7 @@ async fn refusal(db: &Database, id: &str) -> ErrorEnvelope {
 
 fn technique<'a>(threat: &'a Threat, attack_id: &str) -> Option<&'a ThreatTechnique> {
     let mut all = threat.techniques.iter();
-    all.find(|t| t.attack_id.as_deref() == Some(attack_id))
+    all.find(|t| t.held.attack_id.as_deref() == Some(attack_id))
 }
 
 fn listed<'a>(threat: &'a Threat, attack_id: &str) -> &'a ThreatTechnique {
@@ -747,7 +747,7 @@ async fn a_threat_that_only_a_source_has() {
     assert_eq!((&found.threat.concept_id, found.threat.live), (&None, true));
     assert_eq!(found.threat.title.as_deref(), Some("Newcomer"));
     let powershell = listed(&found, "T1059.001");
-    assert_eq!(powershell.status, CellStatus::Undetected);
+    assert_eq!(powershell.held.status, CellStatus::Undetected);
     sync(&db, &[("rule.md", rule())]).await.expect("a rule");
     let claim = ClaimOpts {
         logic_id: "rule".into(),
@@ -762,8 +762,8 @@ async fn a_threat_that_only_a_source_has() {
     agent(&db, "ann").claim(claim).await.expect("a claim");
     let found = threat(&db, of(&id("threat-actor", 1))).await;
     let powershell = listed(&found, "T1059.001");
-    assert_eq!(powershell.status, CellStatus::Unassessed);
-    assert_eq!(powershell.claims.len(), 1);
+    assert_eq!(powershell.held.status, CellStatus::Unassessed);
+    assert_eq!(powershell.held.claims.len(), 1);
     assert_eq!(found.rules[0].concept_id, "rule");
     assert_eq!(found.counts.all_sources.links.direct.live, 1);
     assert_eq!(found.counts.attack, Default::default());
@@ -872,7 +872,7 @@ async fn named_together_in_a_threat() {
     };
     let found = threat(&db, asked).await;
     let last = found.techniques.last().expect("techniques");
-    assert_eq!(last.attack_id.as_deref(), Some("T1021"));
+    assert_eq!(last.held.attack_id.as_deref(), Some("T1021"));
     assert_eq!(
         (last.used.clone(), last.named_together.len()),
         (Default::default(), 2)

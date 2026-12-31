@@ -13169,12 +13169,12 @@
           "attack_id",
           "name",
           "parent",
-          "used",
-          "named_together",
           "status",
           "telemetry",
           "claims",
-          "procedures"
+          "procedures",
+          "used",
+          "named_together"
         ],
         "type": "object"
       },

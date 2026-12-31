@@ -1701,15 +1701,23 @@ pub struct OtherTechnique {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ThreatTechnique {
+    #[serde(flatten)]
+    pub held: HeldTechnique,
+    pub used: ThreatUse,
+    /// The sources that name it together with the threat and do not say that the threat uses
+    /// it.
+    pub named_together: Vec<Named>,
+}
+
+/// A live technique, with what is held here for it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct HeldTechnique {
     pub concept_id: String,
     pub attack_id: Option<String>,
     pub name: Option<String>,
     /// The live parent technique's concept id.
     pub parent: Option<String>,
-    pub used: ThreatUse,
-    /// The sources that name it together with the threat and do not say that the threat uses
-    /// it.
-    pub named_together: Vec<Named>,
     /// The matrix's status for it over every declared platform.
     pub status: CellStatus,
     /// Whether its analytics can run, on each declared platform that it lists and each other
