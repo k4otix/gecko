@@ -388,8 +388,17 @@ command, `databases`, `drop` and `status` included, with guidance to remove the 
   identifier in the recall's text, with a score of 0. A write
   never downloads the model, and `auto_fetch` applies only to recall, `gecko model fetch`
   and rebuild.
-- **The first write in a process pays the one-time load of a staged model** from disk, on
-  the blocking pool and before the write transaction opens.
+- **The first text recall or belief write in a process pays for loading a staged model** from
+  disk, on the blocking pool and before the write transaction opens, and so does the first after
+  10 minutes without one, when an idle process has dropped the model. Measured on a Mac, that
+  took about 0.25 s with the file in the system's cache and 2 to 3 s without.
+- **On macOS a process keeps about 540 MB after it drops the model,** of 1.3 GB, because the
+  system's allocator caches freed blocks. Started with `MallocLargeCache=0` in its environment
+  it keeps about 20 MB. Linux was not measured.
+- **Removing the staged files affects a running process** once it has dropped the model: a write
+  commits without an embedding, and a text recall fails, or downloads the model again when
+  `auto_fetch` is on, while writes wait for the download. A write that begins at the moment of
+  the drop can start that download itself.
 - **An embedder failure never fails a write.** The belief commits without the pair and logs
   a warning, and a rebuild fills it in.
 - **A refusal decided inside the transaction still pays for one embed,** since the text is
@@ -479,8 +488,8 @@ timeout. A run cannot recover, because its graph handle keeps the lost driver, s
 client retries the run. A credential or configuration failure inside a graph operation
 is still a storage error.
 
-The first embeds after startup wait, on blocking-pool threads, while the model loads,
-or downloads when `auto_fetch` is on. If that download fails while runs are waiting,
+The first embeds after startup, or after 10 idle minutes, wait on blocking-pool threads
+while the model loads, or downloads when `auto_fetch` is on. If that download fails while runs are waiting,
 each waiting run retries it in turn.
 
 ## What holds, and time

@@ -8,9 +8,9 @@
 //! ~1.3GB is loaded from disk, never `include_bytes!`'d.
 //!
 //! ## Lazy load
-//! Construction touches NO files. The model + tokenizer load on the FIRST embed,
-//! once, and are reused for the rest of the process (a `Mutex<Option<_>>` cell). A
-//! documentation-only run (`enabled=[]`, no beliefs → no embed) never loads it.
+//! Construction touches NO files. The model + tokenizer load on the FIRST embed and
+//! are reused until none has begun for `MODEL_IDLE`; the next embed loads them again
+//! (an `IdleCell`). A documentation-only run (`enabled=[]`, no beliefs → no embed) never loads it.
 //! On first embed, if the model dir is absent: `auto_fetch=false` (default) yields
 //! an actionable error pointing at `gecko model fetch` — never a silent 1.3GB
 //! pull; `auto_fetch=true` fetches then loads.
@@ -23,7 +23,7 @@
 //!   so downstream cosine is a plain dot product.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use candle_core::{Device, IndexOp, Tensor};
 use candle_nn::VarBuilder;
@@ -31,10 +31,14 @@ use candle_transformers::models::bert::{BertModel, Config as BertConfig, DTYPE};
 use gecko_extension_api::{Embedder, EpistemicError};
 use tokenizers::Tokenizer;
 
+use crate::idle::IdleCell;
 use crate::{QUERY_PREFIX, fetch, l2_normalize};
 
 /// `bge-large-en-v1.5` output dimensionality.
 const BGE_DIM: usize = 1024;
+
+/// How long the model stays in memory after the last embed began.
+const MODEL_IDLE: Duration = Duration::from_secs(10 * 60);
 
 /// The real candle/BERT embedder. See the module docs for the lazy-load and
 /// runtime-asset contracts.
@@ -49,14 +53,12 @@ pub struct CandleEmbedder {
     auto_fetch: bool,
     /// Optional mirror base URL for acquisition (`None` ⇒ HuggingFace).
     source: Option<String>,
-    /// The lazily-loaded model+tokenizer, populated on first embed and reused.
-    /// Held as an `Arc` so a concurrent embed can clone out the handle and run its
-    /// forward pass WITHOUT holding the mutex (the mutex guards only the one-time
-    /// load; the loaded state is immutable and shared read-only thereafter).
-    loaded: Mutex<Option<Arc<Loaded>>>,
+    /// The model+tokenizer, loaded by an embed and dropped when idle. An embed runs on
+    /// its own handle, without the cell's lock, so concurrent embeds parallelize.
+    loaded: IdleCell<Loaded>,
 }
 
-/// The loaded state: constructed once on first embed.
+/// The loaded state, immutable and shared by concurrent embeds.
 struct Loaded {
     model: BertModel,
     tokenizer: Tokenizer,
@@ -77,30 +79,20 @@ impl CandleEmbedder {
             model_dir: model_dir.into(),
             auto_fetch,
             source,
-            loaded: Mutex::new(None),
+            loaded: IdleCell::new(MODEL_IDLE),
         }
     }
 
-    /// Whether the model has been loaded yet (for the lazy-load assertion in
+    /// Whether the model is in memory now (for the lazy-load assertion in
     /// tests: constructing + a doc-only run must leave this `false`). `Err` if
     /// the internal lock is poisoned (a prior panic mid-load), rather than
     /// panicking itself.
     pub fn is_loaded(&self) -> Result<bool, EpistemicError> {
-        Ok(self.lock_loaded()?.is_some())
-    }
-
-    /// Locks `self.loaded`, mapping mutex poisoning to a caller-visible `Err`
-    /// instead of panicking.
-    fn lock_loaded(
-        &self,
-    ) -> Result<std::sync::MutexGuard<'_, Option<Arc<Loaded>>>, EpistemicError> {
-        self.loaded
-            .lock()
-            .map_err(|_| EpistemicError::Embedding("embedder mutex poisoned".into()))
+        self.loaded.is_loaded()
     }
 
     /// Resolves + verifies the model dir (fetching if allowed), then loads the
-    /// weights, tokenizer, and config. Called once, under the lock.
+    /// weights, tokenizer, and config. Called under the cell's lock.
     fn load(&self) -> Result<Loaded, EpistemicError> {
         let weights = self.model_dir.join("model.safetensors");
         if !fetch::is_cached(&self.model_dir) {
@@ -162,18 +154,9 @@ impl CandleEmbedder {
     }
 
     /// Runs the BERT forward pass over `text`, CLS-pools, and L2-normalizes.
-    /// Loads the model on first call (lazy), reusing it thereafter.
+    /// Loads the model when it is not in memory.
     fn embed_pooled(&self, text: &str) -> Result<Vec<f32>, EpistemicError> {
-        // Hold the mutex only for the one-time lazy load, then clone out the shared
-        // handle and DROP the guard — the forward pass below runs lock-free, so
-        // concurrent embeds parallelize instead of serializing on the mutex.
-        let loaded = {
-            let mut guard = self.lock_loaded()?;
-            if guard.is_none() {
-                *guard = Some(Arc::new(self.load()?));
-            }
-            Arc::clone(guard.as_ref().expect("just loaded"))
-        };
+        let loaded = self.loaded.get_or_load(|| self.load())?;
 
         let encoding = loaded
             .tokenizer

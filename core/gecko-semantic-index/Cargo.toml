@@ -37,6 +37,7 @@ serde_json = { workspace = true }
 ureq = "3"
 sha2 = { workspace = true }
 anyhow = { workspace = true }
+tracing = { workspace = true }
 
 # Real embedder deps — behind `real-embedder`, so the default build never compiles
 # candle. `bge-large-en-v1.5` runs in-process (BERT) on CPU.
