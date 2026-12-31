@@ -1707,6 +1707,10 @@ pub struct ThreatTechnique {
     /// The sources that name it together with the threat and do not say that the threat uses
     /// it.
     pub named_together: Vec<Named>,
+    /// What is held here for its parent and its sub-techniques: each with a rule or a
+    /// procedure. None of it counts for this technique. Absent when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_techniques: Vec<RelatedTechnique>,
 }
 
 /// A live technique, with what is held here for it.
@@ -1739,6 +1743,37 @@ pub enum Relation {
     Parent,
     /// A narrower technique: a rule for it sees one variant of the one shown.
     SubTechnique,
+}
+
+/// The parent or a sub-technique of a technique, with what is held here for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RelatedTechnique {
+    pub concept_id: String,
+    pub attack_id: Option<String>,
+    pub name: Option<String>,
+    pub relation: Relation,
+    /// Its own status, as its own row would have it.
+    pub status: CellStatus,
+    /// The rules that claim it, strongest claim first, at most 10.
+    pub rules: Vec<RuleRef>,
+    /// How many more rules claim it.
+    pub rules_more: usize,
+    /// The procedures tied to it, by concept id, at most 10.
+    pub procedures: Vec<RelatedProcedure>,
+    /// How many more procedures are tied to it.
+    pub procedures_more: usize,
+}
+
+/// A procedure tied to a related technique.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RelatedProcedure {
+    pub concept_id: String,
+    pub title: Option<String>,
+    /// Its lifecycle status as its file writes it; absent means stable.
+    pub status: Option<String>,
+    pub retired: bool,
 }
 
 /// A technique's telemetry status on one platform.
@@ -2004,6 +2039,27 @@ pub struct ReportTechnique {
     #[serde(flatten)]
     pub named: NamedBy,
     /// The other sources that hold or name it, `attack` first.
+    pub also_in: Vec<String>,
+    /// Its parent and its sub-techniques, each with a rule, a procedure or another source that
+    /// has it. None of it counts for this technique. Absent when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_techniques: Vec<ReportRelatedTechnique>,
+}
+
+impl RelatedTechnique {
+    /// Whether a rule or a procedure is held for it.
+    pub(super) fn is_held(&self) -> bool {
+        !self.rules.is_empty() || !self.procedures.is_empty()
+    }
+}
+
+/// The parent or a sub-technique of a technique that a source names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ReportRelatedTechnique {
+    #[serde(flatten)]
+    pub related: RelatedTechnique,
+    /// The other intelligence sources that hold or name it. ATT&CK has it too.
     pub also_in: Vec<String>,
 }
 

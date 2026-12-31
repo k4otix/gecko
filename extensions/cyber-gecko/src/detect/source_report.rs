@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use gecko_extension_api::{ActorId, BitemporalPoint, GraphReader};
 
 use super::catalog::cut_chars;
-use super::held::Held;
+use super::held::{Held, NOT_THE_ONE_IN_THE_ROW};
 use super::hops::references;
 use super::links::{ATTACK, Linked, MAX_QUOTE_CHARS, attack_source, reply_sources, said};
 use super::related::Family;
@@ -19,8 +19,9 @@ use super::source_reports::{MAX_VALUE_CHARS, Part, counts, parts};
 use super::threat::by_id;
 use super::{
     DetectError, HeldReport, HeldTechnique, NamedBy, ReferenceBasis, ReportCounts, ReportIndicator,
-    ReportOther, ReportOtherTechnique, ReportRequest, ReportStatement, ReportTechnique,
-    ReportThreat, ReportVulnerability, SourceReport, StatusCounts, ThreatBasis, ThreatRef, Via,
+    ReportOther, ReportOtherTechnique, ReportRelatedTechnique, ReportRequest, ReportStatement,
+    ReportTechnique, ReportThreat, ReportVulnerability, SourceReport, StatusCounts, ThreatBasis,
+    ThreatRef, Via,
 };
 use crate::intel::read::{Access, Intel, RecordDetails, RecordRow, StatementDetails};
 
@@ -34,6 +35,8 @@ const ONLY_NAMED: &str = "a technique without `used_by` is only named in this so
      not a use";
 const THE_TEAMS_PROCEDURES: &str = "a procedure is listed because it is tied to a technique \
      named here; it is the team's, and this source does not say that anyone used it";
+const WHO_USES_A_RELATED_ONE: &str = "some techniques named here have a parent or \
+     sub-techniques in ATT&CK, which others may use; `threats` with the technique shows who";
 const WHO_ELSE_LINKS: &str = "`used_by` and `statements` are this source's word alone; the \
      `threat` of a user shows who else says so";
 
@@ -111,12 +114,21 @@ pub async fn report(
         })?;
         let technique = held.technique(technique);
         by_status.add(technique.status);
+        let related = held.related(id)?.into_iter();
+        let related = related
+            .map(|related| ReportRelatedTechnique {
+                also_in: rows.also_in_sources(&related.concept_id),
+                related,
+            })
+            .filter(|r| r.related.is_held() || !r.also_in.is_empty())
+            .collect();
         listed.push(ReportTechnique {
             held: technique,
             replaced_ids: replaced_ids(&records),
             used_by: rows.used_by(id),
             named: rows.named_by(id),
             also_in: rows.also_in(id),
+            related_techniques: related,
         });
     }
     listed.sort_by_cached_key(|t| {
@@ -140,6 +152,13 @@ pub async fn report(
     let mut other_users = other_techniques.iter().map(|t| &t.used_by);
     if users.any(|by| by.is_empty()) || other_users.any(|by| by.is_empty()) {
         notes.push(ONLY_NAMED.into());
+    }
+    if listed.iter().any(|t| !t.related_techniques.is_empty()) {
+        notes.push(NOT_THE_ONE_IN_THE_ROW.into());
+    }
+    let mut ids = listed.iter().map(|t| &t.held.concept_id);
+    if ids.any(|id| !family.related(id).is_empty()) {
+        notes.push(WHO_USES_A_RELATED_ONE.into());
     }
     if !procedures.is_empty() {
         notes.push(THE_TEAMS_PROCEDURES.into());
@@ -236,6 +255,13 @@ impl Rows<'_> {
         let attack = thing.concept_id.is_some().then_some(ATTACK);
         let others = thing.sources().into_iter().filter(|s| *s != self.source);
         attack.into_iter().chain(others).map(String::from).collect()
+    }
+
+    /// The other intelligence sources that hold or name the thing `id`.
+    fn also_in_sources(&self, id: &str) -> Vec<String> {
+        let mut sources = self.also_in(id);
+        sources.retain(|source| source != ATTACK);
+        sources
     }
 
     fn used_by(&self, id: &str) -> Vec<Via> {
@@ -451,7 +477,10 @@ fn replaced_ids(records: &[&RecordRow]) -> Vec<String> {
 fn sources_in(report: &SourceReport) -> BTreeSet<String> {
     let threats = report.threats.iter().chain(&report.software);
     let threats = threats.map(|t| &t.also_in);
-    let techniques = report.techniques.iter().map(|t| &t.also_in);
+    let techniques = report.techniques.iter();
+    let related = techniques.clone().flat_map(|t| &t.related_techniques);
+    let techniques = techniques.map(|t| &t.also_in);
+    let techniques = techniques.chain(related.map(|r| &r.also_in));
     let others = report.other_techniques.iter().map(|t| &t.also_in);
     let vulnerabilities = report.vulnerabilities.iter().map(|v| &v.also_in);
     let all = threats.chain(techniques).chain(others);

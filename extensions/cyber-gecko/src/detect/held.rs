@@ -17,12 +17,20 @@ use super::related::Family;
 use super::request::MAX_NAME_CHARS;
 use super::telemetry::{PairTelemetry, PlatformStatus, declared_platforms, telemetry};
 use super::{
-    CellStatus, DetectError, HeldTechnique, Pair, PlatformCheck, RuleRef, ThreatClaim,
-    ThreatProcedure, has_detection_strategies,
+    CellStatus, DetectError, HeldTechnique, Pair, PlatformCheck, RelatedProcedure,
+    RelatedTechnique, RuleRef, ThreatClaim, ThreatProcedure, has_detection_strategies,
 };
 
 const NO_STRATEGIES: &str = "the synced ATT&CK has no detection strategies (v18 or later has them), \
      so no sensor can be judged and every claimed technique is unassessed";
+
+/// The most rules, and the most procedures, that a related technique shows.
+const MAX_RELATED_HELD: usize = 10;
+
+/// Said when a reply has `related_techniques`.
+pub(super) const NOT_THE_ONE_IN_THE_ROW: &str = "a technique in `related_techniques` is the \
+     parent or a sub-technique of the one in the row, not that one; what is held for it does \
+     not count for the row";
 
 /// What is held for some techniques at a point.
 pub(super) struct Held<'a> {
@@ -80,17 +88,9 @@ impl<'a> Held<'a> {
     pub fn technique(&self, technique: &LiveTechnique) -> HeldTechnique {
         let claims = self.claims.get(&technique.concept_id).cloned();
         let claims = claims.unwrap_or_default();
-        let on: Vec<(&String, PlatformStatus)> = self
-            .declared
-            .iter()
-            .map(|p| (p, status_on(&self.judged, &technique.concept_id, p)))
-            .collect();
-        let status = if claims.is_empty() {
-            CellStatus::Undetected
-        } else {
-            roll_up(on.iter().map(|(_, status)| *status))
-        };
+        let on = self.statuses(&technique.concept_id);
         HeldTechnique {
+            status: status(&claims, &on),
             procedures: tied(&self.stored, technique),
             telemetry: on
                 .into_iter()
@@ -105,13 +105,54 @@ impl<'a> Held<'a> {
             parent: self.family.parent(&technique.concept_id).map(String::from),
             concept_id: technique.concept_id.clone(),
             attack_id: technique.attack_id.clone(),
-            name: technique
-                .name
-                .as_deref()
-                .map(|n| cut_chars(n, MAX_NAME_CHARS)),
-            status,
+            name: name(technique),
             claims,
         }
+    }
+
+    /// The parent and the sub-techniques of the technique `id`, each with what is held for it,
+    /// also when that is nothing.
+    pub fn related(&self, id: &str) -> Result<Vec<RelatedTechnique>, DetectError> {
+        let all = self.family.related(id).into_iter();
+        all.map(|(relation, technique)| {
+            let claims = self.claims.get(&technique.concept_id);
+            let claims = claims.map_or(&[][..], Vec::as_slice);
+            let mut seen = BTreeSet::new();
+            let mut rules: Vec<&str> = claims.iter().map(|c| c.claim.logic_id.as_str()).collect();
+            rules.retain(|rule| seen.insert(*rule));
+            let shown = rules.iter().take(MAX_RELATED_HELD);
+            let tied = tied(&self.stored, technique);
+            let procedures = self.stored.rows().iter();
+            Ok(RelatedTechnique {
+                concept_id: technique.concept_id.clone(),
+                attack_id: technique.attack_id.clone(),
+                name: name(technique),
+                relation,
+                status: status(claims, &self.statuses(&technique.concept_id)),
+                rules: shown.map(|id| self.rule(id)).collect::<Result<_, _>>()?,
+                rules_more: rules.len().saturating_sub(MAX_RELATED_HELD),
+                procedures: procedures
+                    .filter(|p| tied.contains(&p.concept_id))
+                    .take(MAX_RELATED_HELD)
+                    .map(|p| RelatedProcedure {
+                        concept_id: p.concept_id.clone(),
+                        title: p.title.as_deref().map(|t| cut_chars(t, MAX_NAME_CHARS)),
+                        status: p.status.clone(),
+                        retired: p.retired,
+                    })
+                    .collect(),
+                procedures_more: tied.len().saturating_sub(MAX_RELATED_HELD),
+            })
+        })
+        .collect()
+    }
+
+    /// The status of the telemetry of the technique `id` on each declared platform.
+    fn statuses(&self, id: &str) -> Vec<(&String, PlatformStatus)> {
+        let declared = self.declared.iter();
+        declared
+            .map(|p| (p, status_on(&self.judged, id, p)))
+            .collect()
     }
 
     /// The rules that claim one of the `listed` techniques, by concept id.
@@ -157,6 +198,20 @@ impl<'a> Held<'a> {
         }
         notes
     }
+}
+
+/// The status of a technique with `claims` whose telemetry is as `on` says.
+fn status(claims: &[ThreatClaim], on: &[(&String, PlatformStatus)]) -> CellStatus {
+    if claims.is_empty() {
+        CellStatus::Undetected
+    } else {
+        roll_up(on.iter().map(|(_, status)| *status))
+    }
+}
+
+fn name(technique: &LiveTechnique) -> Option<String> {
+    let name = technique.name.as_deref();
+    name.map(|n| cut_chars(n, MAX_NAME_CHARS))
 }
 
 /// The status of a technique's telemetry on `platform`.

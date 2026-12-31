@@ -51,12 +51,12 @@ pub use cyber_gecko::detect::{
 pub use cyber_gecko::detect::{
     AllCounts, AttributedRef, GivenAs, HeldReport, HeldTechnique, Link, LinkCounts,
     LoadedCollection, Matched, MatchedKind, Named, NamedBy, OtherCounts, OtherTechnique,
-    PlatformCheck, ReplySource, ReportCounts, ReportIndicator, ReportOther, ReportOtherTechnique,
-    ReportStatement, ReportTechnique, ReportThreat, ReportVulnerability, RowUse, RuleRef, Said,
-    Says, SourceCounts, SourceReport, SourceReportRow, SourceReports, Threat, ThreatBasis,
-    ThreatClaim, ThreatCounts, ThreatObject, ThreatProcedure, ThreatRef, ThreatReport, ThreatRow,
-    ThreatSoftware, ThreatSource, ThreatTechnique, ThreatUse, Threats, ThroughCampaign, UsedBy,
-    Via,
+    PlatformCheck, RelatedProcedure, RelatedTechnique, Relation, ReplySource, ReportCounts,
+    ReportIndicator, ReportOther, ReportOtherTechnique, ReportRelatedTechnique, ReportStatement,
+    ReportTechnique, ReportThreat, ReportVulnerability, RowUse, RuleRef, Said, Says, SourceCounts,
+    SourceReport, SourceReportRow, SourceReports, Threat, ThreatBasis, ThreatClaim, ThreatCounts,
+    ThreatObject, ThreatProcedure, ThreatRef, ThreatReport, ThreatRow, ThreatSoftware,
+    ThreatSource, ThreatTechnique, ThreatUse, Threats, ThroughCampaign, UsedBy, Via,
 };
 #[cfg(feature = "cyber")]
 pub use cyber_gecko::detect::{

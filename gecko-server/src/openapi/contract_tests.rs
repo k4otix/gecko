@@ -49,12 +49,13 @@ use gecko_runtime::{
 use gecko_runtime::{
     AllCounts, AttributedRef, GivenAs, HeldReport, HeldTechnique, Link, LinkCounts,
     LoadedCollection, Matched, MatchedKind, Named, NamedBy, OtherCounts, OtherTechnique,
-    PlatformCheck, ReplySource, ReportCounts, ReportIndicator, ReportOther, ReportOtherTechnique,
-    ReportOutcome, ReportStatement, ReportTechnique, ReportThreat, ReportVulnerability,
-    ReportsOutcome, RowUse, RuleRef, Said, Says, SourceCounts, SourceReport, SourceReportRow,
-    SourceReports, Threat, ThreatBasis, ThreatClaim, ThreatCounts, ThreatObject, ThreatOutcome,
-    ThreatProcedure, ThreatRef, ThreatReport, ThreatRow, ThreatSoftware, ThreatSource,
-    ThreatTechnique, ThreatUse, Threats, ThreatsOutcome, ThroughCampaign, UsedBy, Via,
+    PlatformCheck, RelatedProcedure, RelatedTechnique, Relation, ReplySource, ReportCounts,
+    ReportIndicator, ReportOther, ReportOtherTechnique, ReportOutcome, ReportRelatedTechnique,
+    ReportStatement, ReportTechnique, ReportThreat, ReportVulnerability, ReportsOutcome, RowUse,
+    RuleRef, Said, Says, SourceCounts, SourceReport, SourceReportRow, SourceReports, Threat,
+    ThreatBasis, ThreatClaim, ThreatCounts, ThreatObject, ThreatOutcome, ThreatProcedure,
+    ThreatRef, ThreatReport, ThreatRow, ThreatSoftware, ThreatSource, ThreatTechnique, ThreatUse,
+    Threats, ThreatsOutcome, ThroughCampaign, UsedBy, Via,
 };
 use gecko_runtime::{
     CellStatus, ClaimCell, ClaimsBasis, Matrix, MatrixBasis, MatrixCell, MatrixOutcome, MatrixRow,
@@ -1957,6 +1958,44 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
         ..through.clone()
     };
     add("ThreatClaim", v(unspecified.clone()));
+    let related_procedure = RelatedProcedure {
+        concept_id: "procedures/schtasks-remote".into(),
+        title: Some("Remote scheduled task".into()),
+        status: Some("draft".into()),
+        retired: false,
+    };
+    add("RelatedProcedure", v(&related_procedure));
+    let gone = RelatedProcedure {
+        title: None,
+        status: None,
+        retired: true,
+        ..related_procedure.clone()
+    };
+    add("RelatedProcedure", v(&gone));
+    let related = RelatedTechnique {
+        concept_id: "stix/attack-pattern/t1053".into(),
+        attack_id: Some("T1053".into()),
+        name: Some("Scheduled Task/Job".into()),
+        relation: Relation::Parent,
+        status: CellStatus::Covered,
+        rules: vec![RuleRef {
+            concept_id: "detections/x".into(),
+            title: Some("A rule".into()),
+        }],
+        rules_more: 2,
+        procedures: vec![related_procedure, gone],
+        procedures_more: 1,
+    };
+    add("RelatedTechnique", v(&related));
+    let bare_related = RelatedTechnique {
+        attack_id: None,
+        name: None,
+        relation: Relation::SubTechnique,
+        rules: vec![],
+        procedures: vec![],
+        ..related.clone()
+    };
+    add("RelatedTechnique", v(&bare_related));
     let technique = ThreatTechnique {
         held: HeldTechnique {
             concept_id: "stix/attack-pattern/t1053-005".into(),
@@ -1970,6 +2009,7 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
         },
         used: used.clone(),
         named_together: vec![in_a_report],
+        related_techniques: vec![related, bare_related],
     };
     add("ThreatTechnique", v(technique.clone()));
     let bare = ThreatTechnique {
@@ -1983,6 +2023,7 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
             procedures: vec![],
             ..technique.held.clone()
         },
+        related_techniques: vec![],
         ..technique.clone()
     };
     add("ThreatTechnique", v(bare.clone()));
@@ -2047,7 +2088,7 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
     add("ThreatCounts", v(counts));
     report_fixtures(
         add,
-        &technique.held,
+        &technique,
         &rule,
         &procedure,
         basis,
@@ -2091,7 +2132,7 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
 /// The components of one source's report, with both sides of each optional field.
 fn report_fixtures(
     add: &mut impl FnMut(&'static str, Value),
-    technique: &HeldTechnique,
+    technique: &ThreatTechnique,
     rule: &RuleRef,
     procedure: &ThreatProcedure,
     basis: ThreatBasis,
@@ -2151,12 +2192,24 @@ fn report_fixtures(
         also_in: vec![],
         ..threat.clone()
     };
+    let related = technique.related_techniques.iter();
+    let related: Vec<ReportRelatedTechnique> = related
+        .map(|related| ReportRelatedTechnique {
+            related: related.clone(),
+            also_in: strings(&["intel/other"]),
+        })
+        .collect();
     let technique = ReportTechnique {
-        held: technique.clone(),
+        held: technique.held.clone(),
         replaced_ids: strings(&["T1086"]),
         used_by: used_by.clone(),
         named: named.clone(),
         also_in: also_in.clone(),
+        related_techniques: related.clone(),
+    };
+    let bare_technique = ReportTechnique {
+        related_techniques: vec![],
+        ..technique.clone()
     };
     let other_technique = ReportOtherTechnique {
         id: "attack-pattern--1".into(),
@@ -2230,6 +2283,8 @@ fn report_fixtures(
         add("ReportThreat", v(row));
     }
     add("ReportTechnique", v(&technique));
+    add("ReportTechnique", v(&bare_technique));
+    add("ReportRelatedTechnique", v(&related[0]));
     for row in [&other_technique, &bare_other_technique] {
         add("ReportOtherTechnique", v(row));
     }
@@ -2602,6 +2657,9 @@ fn matrix_fixtures(add: &mut impl FnMut(&'static str, Value)) {
         CellStatus::Undetected,
     ] {
         add("CellStatus", v(status));
+    }
+    for relation in [Relation::Parent, Relation::SubTechnique] {
+        add("Relation", v(relation));
     }
     for basis in [
         ClaimsBasis::Current,

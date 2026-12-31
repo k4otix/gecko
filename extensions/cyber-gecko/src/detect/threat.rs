@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use gecko_extension_api::{ActorId, BitemporalPoint, GraphReader};
 
 use super::catalog::{cut_chars, object};
-use super::held::Held;
+use super::held::{Held, NOT_THE_ONE_IN_THE_ROW};
 use super::hops::{Closest, Hops, Uses, references};
 use super::links::{
     ATTACK, Linked, MAX_QUOTE_CHARS, attack_source, only_named, reply_sources, sources_of,
@@ -21,9 +21,9 @@ use super::request::MAX_NAME_CHARS;
 use super::threats::row_of;
 use super::{
     AllCounts, AttributedRef, CellStatus, DetectError, HeldTechnique, LinkCounts, Named,
-    OtherCounts, OtherTechnique, ReferenceBasis, Says, StixKind, Threat, ThreatBasis, ThreatCounts,
-    ThreatObject, ThreatRef, ThreatReport, ThreatRequest, ThreatSoftware, ThreatSource,
-    ThreatTechnique, ThreatUse, UsedBy, Via,
+    OtherCounts, OtherTechnique, ReferenceBasis, RelatedTechnique, Says, StixKind, Threat,
+    ThreatBasis, ThreatCounts, ThreatObject, ThreatRef, ThreatReport, ThreatRequest,
+    ThreatSoftware, ThreatSource, ThreatTechnique, ThreatUse, UsedBy, Via,
 };
 use crate::intel::read::{
     Access, Intel, RecordDetails, RecordRow, StatementDetails, Thing, ThingKind,
@@ -141,9 +141,12 @@ pub async fn threat(
         if !is_listed(&found) {
             continue;
         }
+        let mut related = held.related(&technique.concept_id)?;
+        related.retain(RelatedTechnique::is_held);
         listed.push(ThreatTechnique {
             used: write.used(&found.used),
             named_together: found.named_together,
+            related_techniques: related,
             held: technique,
         });
     }
@@ -207,6 +210,9 @@ pub async fn threat(
     }
     if named_together {
         notes.push(NAMED_TOGETHER.into());
+    }
+    if listed.iter().any(|t| !t.related_techniques.is_empty()) {
+        notes.push(NOT_THE_ONE_IN_THE_ROW.into());
     }
     if two_sources > 0 {
         notes.push(format!(

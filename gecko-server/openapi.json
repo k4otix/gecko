@@ -8888,6 +8888,117 @@
         ],
         "type": "object"
       },
+      "RelatedProcedure": {
+        "description": "A procedure tied to a related technique.",
+        "properties": {
+          "concept_id": {
+            "type": "string"
+          },
+          "retired": {
+            "type": "boolean"
+          },
+          "status": {
+            "description": "Its lifecycle status as its file writes it; absent means stable.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "concept_id",
+          "title",
+          "status",
+          "retired"
+        ],
+        "type": "object"
+      },
+      "RelatedTechnique": {
+        "description": "The parent or a sub-technique of a technique, with what is held here for it.",
+        "properties": {
+          "attack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "procedures": {
+            "description": "The procedures tied to it, by concept id, at most 10.",
+            "items": {
+              "$ref": "#/components/schemas/RelatedProcedure"
+            },
+            "type": "array"
+          },
+          "procedures_more": {
+            "description": "How many more procedures are tied to it.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "relation": {
+            "$ref": "#/components/schemas/Relation"
+          },
+          "rules": {
+            "description": "The rules that claim it, strongest claim first, at most 10.",
+            "items": {
+              "$ref": "#/components/schemas/RuleRef"
+            },
+            "type": "array"
+          },
+          "rules_more": {
+            "description": "How many more rules claim it.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "$ref": "#/components/schemas/CellStatus",
+            "description": "Its own status, as its own row would have it."
+          }
+        },
+        "required": [
+          "concept_id",
+          "attack_id",
+          "name",
+          "relation",
+          "status",
+          "rules",
+          "rules_more",
+          "procedures",
+          "procedures_more"
+        ],
+        "type": "object"
+      },
+      "Relation": {
+        "description": "What a related technique is to the one it is shown for.",
+        "oneOf": [
+          {
+            "const": "parent",
+            "description": "The technique that the one shown is a sub-technique of: a rule for it may not see the\nsub-technique.",
+            "type": "string"
+          },
+          {
+            "const": "sub-technique",
+            "description": "A narrower technique: a rule for it sees one variant of the one shown.",
+            "type": "string"
+          }
+        ]
+      },
       "RemoveIntelOutcome": {
         "description": "The result of removing one intelligence source.",
         "properties": {
@@ -9484,6 +9595,79 @@
         ],
         "type": "object"
       },
+      "ReportRelatedTechnique": {
+        "description": "The parent or a sub-technique of a technique that a source names.",
+        "properties": {
+          "also_in": {
+            "description": "The other intelligence sources that hold or name it. ATT&CK has it too.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "attack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "procedures": {
+            "description": "The procedures tied to it, by concept id, at most 10.",
+            "items": {
+              "$ref": "#/components/schemas/RelatedProcedure"
+            },
+            "type": "array"
+          },
+          "procedures_more": {
+            "description": "How many more procedures are tied to it.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "relation": {
+            "$ref": "#/components/schemas/Relation"
+          },
+          "rules": {
+            "description": "The rules that claim it, strongest claim first, at most 10.",
+            "items": {
+              "$ref": "#/components/schemas/RuleRef"
+            },
+            "type": "array"
+          },
+          "rules_more": {
+            "description": "How many more rules claim it.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "$ref": "#/components/schemas/CellStatus",
+            "description": "Its own status, as its own row would have it."
+          }
+        },
+        "required": [
+          "concept_id",
+          "attack_id",
+          "name",
+          "relation",
+          "status",
+          "rules",
+          "rules_more",
+          "procedures",
+          "procedures_more",
+          "also_in"
+        ],
+        "type": "object"
+      },
       "ReportStatement": {
         "description": "One relationship that a source states.",
         "properties": {
@@ -9567,6 +9751,13 @@
             "description": "The procedures tied to it, by concept id.",
             "items": {
               "type": "string"
+            },
+            "type": "array"
+          },
+          "related_techniques": {
+            "description": "Its parent and its sub-techniques, each with a rule, a procedure or another source that\nhas it. None of it counts for this technique. Absent when there is none.",
+            "items": {
+              "$ref": "#/components/schemas/ReportRelatedTechnique"
             },
             "type": "array"
           },
@@ -14000,6 +14191,13 @@
             "description": "The procedures tied to it, by concept id.",
             "items": {
               "type": "string"
+            },
+            "type": "array"
+          },
+          "related_techniques": {
+            "description": "What is held here for its parent and its sub-techniques: each with a rule or a\nprocedure. None of it counts for this technique. Absent when there is none.",
+            "items": {
+              "$ref": "#/components/schemas/RelatedTechnique"
             },
             "type": "array"
           },
