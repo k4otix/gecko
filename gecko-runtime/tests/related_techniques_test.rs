@@ -5,14 +5,16 @@
 mod common;
 
 use chrono::{DateTime, Utc};
-use common::attack::{Attack, flagged, technique};
+use common::attack::{Attack, flagged, stix, technique};
 use common::cyber::{claim, claimed, on, rule, seeded, sync, sync_attack, sync_sensors};
-use common::sources::{loaded, marked, repeated};
+use common::sources::{id, loaded, marked, object, repeated, report as report_on, states};
 use common::{Cleanup, as_actor};
 use gecko_runtime::{
-    CellStatus, Database, Marking, MatrixOpts, RelatedTechnique, Relation, ReportOpts,
-    ReportTechnique, RuleRef, SourceReport, Surface, Threat, ThreatOpts, ThreatTechnique,
+    CellStatus, Database, Link, Marking, MatrixOpts, RelatedTechnique, Relation, ReportOpts,
+    ReportTechnique, RuleRef, SourceReport, Surface, Threat, ThreatObject, ThreatOpts,
+    ThreatTechnique, Threats, ThreatsOpts,
 };
+use serde_json::Value;
 
 const NOT_THE_ONE_NAMED: &str = "is the parent or a sub-technique of the one in the row";
 const ASK_THREATS: &str = "`threats` with the technique shows who";
@@ -377,4 +379,287 @@ async fn siblings_and_retired_ones_are_not_related() {
     let found = report(&db, "acme").await;
     let sub = named(&found, "T1059.001");
     assert_eq!((&sub.held.parent, related(sub)), (&None, vec![]));
+}
+
+fn using(technique: &str) -> ThreatsOpts {
+    ThreatsOpts {
+        technique: Some(technique.into()),
+        ..ThreatsOpts::default()
+    }
+}
+
+/// `opts` with those that are only named together with a technique.
+fn with_named(opts: ThreatsOpts) -> ThreatsOpts {
+    ThreatsOpts {
+        include_named_together: true,
+        ..opts
+    }
+}
+
+async fn threats(db: &Database, opts: ThreatsOpts) -> Threats {
+    let outcome = db.cyber_threats(Surface::Http, opts).await;
+    outcome.expect("threats").threats
+}
+
+fn title(object: &ThreatObject) -> &str {
+    object.title.as_deref().expect("a title")
+}
+
+fn listed(found: &Threats) -> Vec<&str> {
+    found.threats.iter().map(|t| title(&t.object)).collect()
+}
+
+fn listed_by_related(found: &Threats) -> Vec<&str> {
+    let rows = found.threats_by_related_technique.iter();
+    rows.map(|t| title(&t.object)).collect()
+}
+
+/// The related techniques of the row `name`, by ATT&CK id, and whether it uses each.
+fn via<'a>(found: &'a Threats, name: &str) -> Vec<(&'a str, Relation, bool)> {
+    let mut rows = found.threats_by_related_technique.iter();
+    let row = rows.find(|t| title(&t.object) == name).expect(name);
+    let via = row.via.iter();
+    via.map(|v| {
+        let id = v.attack_id.as_deref().expect("an id");
+        (id, v.relation, v.used.is_some())
+    })
+    .collect()
+}
+
+/// A source's actor `n` that uses `techniques`, with the statements.
+fn actor(attack: &Attack, n: usize, name: &str, techniques: &[&str]) -> Vec<Value> {
+    let actor = object("threat-actor", n, name);
+    let uses = techniques
+        .iter()
+        .enumerate()
+        .map(|(i, t)| states(n * 100 + i, &actor["id"], "uses", &attack.id(t)));
+    let uses: Vec<Value> = uses.collect();
+    [vec![actor], uses].concat()
+}
+
+/// A report that names the actor `n` and `techniques`.
+fn names(attack: &Attack, n: usize, techniques: &[&str]) -> Value {
+    let mut ids = vec![id("threat-actor", n)];
+    let techniques = techniques.iter().map(|t| attack.id(t));
+    ids.extend(techniques.map(|id| id.as_str().expect("an id").to_string()));
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    report_on(n, &ids)
+}
+
+const SUB: Relation = Relation::SubTechnique;
+
+/// catches: users of a sub-technique listed as users of the technique; a reversed relation; a
+/// sibling taken for a relative.
+#[tokio::test(flavor = "multi_thread")]
+async fn users_of_a_sub_technique_are_listed_apart() {
+    let attack = attack();
+    let (db, _cleanup) = seeded("gecko_related_users", &attack.bundle()).await;
+    let found = threats(&db, using("T1059")).await;
+    assert_eq!((found.total, listed(&found)), (0, vec![]));
+    assert_eq!(listed_by_related(&found), ["APT29"]);
+    assert_eq!(via(&found, "APT29"), [("T1059.001", SUB, true)]);
+    let used = found.threats_by_related_technique[0].via[0].used.as_ref();
+    let direct = used.and_then(|u| u.direct.as_ref()).expect("used directly");
+    let says: Vec<&str> = direct.said.iter().map(|s| s.source.as_str()).collect();
+    assert_eq!(says, ["attack"]);
+    assert_eq!(found.related_total, Some(1));
+
+    let objects = [
+        actor(&attack, 1, "Of the parent", &["T1059"]),
+        actor(&attack, 2, "Of a sibling", &["T1059.003"]),
+    ];
+    loaded(&db, "acme", &objects.concat()).await;
+    let found = threats(&db, using("T1059.001")).await;
+    assert_eq!(listed(&found), ["APT29"]);
+    assert_eq!(listed_by_related(&found), ["Of the parent"]);
+    let parent = [("T1059", Relation::Parent, true)];
+    assert_eq!(via(&found, "Of the parent"), parent);
+    assert_eq!(found.related_total, Some(1));
+}
+
+/// catches: a threat that is counted nowhere, or twice; one that a source names with both told
+/// as a user of a related one.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_threat_is_placed_by_what_it_does() {
+    let attack = attack();
+    let (db, _cleanup) = seeded("gecko_related_placed", &attack.bundle()).await;
+    let (parent, sub) = ("T1059", "T1059.001");
+    let mut objects = [
+        actor(&attack, 1, "A1", &[parent]),
+        actor(&attack, 2, "A2", &[sub]),
+        actor(&attack, 3, "A3", &[sub]),
+        actor(&attack, 4, "A4", &[]),
+        // Sorts first by name and by id.
+        actor(&attack, 0, "A 5", &[]),
+        actor(&attack, 6, "A6", &[parent, sub]),
+    ]
+    .concat();
+    objects.extend([
+        names(&attack, 3, &[parent]),
+        names(&attack, 4, &[parent, sub]),
+        names(&attack, 0, &[sub]),
+    ]);
+    loaded(&db, "acme", &objects).await;
+
+    let found = threats(&db, using(parent)).await;
+    assert_eq!(listed(&found), ["A1", "A6"]);
+    assert_eq!((found.total, found.named_together_only), (2, Some(2)));
+    assert_eq!(listed_by_related(&found), ["APT29", "A2", "A3"]);
+    let related = (found.related_total, found.related_named_together_only);
+    assert_eq!(related, (Some(3), Some(1)));
+
+    let found = threats(&db, with_named(using(parent))).await;
+    assert_eq!(listed(&found), ["A1", "A6", "A3", "A4"]);
+    assert_eq!((found.total, found.named_together_only), (4, Some(2)));
+    assert_eq!(listed_by_related(&found), ["APT29", "A2", "A3", "A 5"]);
+    let related = (found.related_total, found.related_named_together_only);
+    assert_eq!(related, (Some(4), Some(1)));
+    let a3 = found.threats.iter().find(|t| title(&t.object) == "A3");
+    let a3 = a3.expect("A3");
+    assert_eq!((&a3.used, a3.named_together.len()), (&None, 1));
+    assert_eq!(via(&found, "A3"), [(sub, SUB, true)]);
+    assert_eq!(via(&found, "A 5"), [(sub, SUB, false)]);
+}
+
+/// catches: the numbers for the technique itself moved by who uses a related one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_numbers_of_the_technique_itself_do_not_move() {
+    let attack = attack();
+    let (db, _cleanup) = seeded("gecko_related_exact", &attack.bundle()).await;
+    loaded(&db, "acme", &actor(&attack, 1, "A1", &["T1059"])).await;
+    let exact = async || {
+        let found = threats(&db, using("T1059")).await;
+        (found.total, found.named_together_only, found.threats)
+    };
+    let before = exact().await;
+    assert_eq!(before.0, 1);
+    let mut objects = actor(&attack, 2, "A2", &["T1059.001"]);
+    objects.extend(actor(&attack, 3, "A3", &[]));
+    objects.push(names(&attack, 3, &["T1059.001"]));
+    loaded(&db, "beta", &objects).await;
+    assert_eq!(exact().await, before);
+}
+
+/// catches: a mention told as a use.
+#[tokio::test(flavor = "multi_thread")]
+async fn via_has_mentions_only_when_asked() {
+    let attack = attack();
+    let (db, _cleanup) = seeded("gecko_related_mention", &attack.bundle()).await;
+    let mut objects = actor(&attack, 1, "A1", &["T1059.001"]);
+    objects.push(names(&attack, 1, &["T1059.003"]));
+    loaded(&db, "acme", &objects).await;
+    let found = threats(&db, using("T1059")).await;
+    assert_eq!(via(&found, "A1"), [("T1059.001", SUB, true)]);
+    let found = threats(&db, with_named(using("T1059"))).await;
+    let both = [("T1059.001", SUB, true), ("T1059.003", SUB, false)];
+    assert_eq!(via(&found, "A1"), both);
+}
+
+/// catches: use through a campaign lost, or told as the threat's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_campaigns_use_keeps_its_hops() {
+    let mut attack = attack();
+    attack.link("C0030", "uses", "T1059.003");
+    let (db, _cleanup) = seeded("gecko_related_campaign", &attack.bundle()).await;
+    let (campaign, group) = (attack.id("C0030"), attack.id("G0016"));
+    let attributed = states(1, &campaign, "attributed-to", &group);
+    loaded(&db, "acme", &[attributed]).await;
+
+    let found = threats(&db, using("T1059")).await;
+    let rows = &found.threats_by_related_technique;
+    let row = rows.iter().find(|t| title(&t.object) == "APT29");
+    let uses = row.expect("APT29").via.iter().map(|v| {
+        let used = v.used.as_ref().expect("used");
+        let campaigns = used.campaigns.iter().map(|c| {
+            let says = |link: &Link| -> Vec<String> {
+                link.said.iter().map(|s| s.source.clone()).collect()
+            };
+            (c.attack_id.as_deref(), says(&c.link), says(&c.attributed))
+        });
+        let campaigns: Vec<_> = campaigns.collect();
+        (v.attack_id.as_deref(), used.direct.is_some(), campaigns)
+    });
+    let says = |source: &str| vec![source.to_string()];
+    let through = (Some("C0030"), says("attack"), says("intel/acme"));
+    assert_eq!(
+        uses.collect::<Vec<_>>(),
+        [
+            (Some("T1059.001"), true, vec![]),
+            (Some("T1059.003"), false, vec![through])
+        ]
+    );
+    assert!(found.sources.iter().any(|s| s.id == "intel/acme"));
+}
+
+/// catches: one limit for both lists, or a total that a filter or the limit does not reach, or
+/// reaches wrongly.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_filters_and_the_limit_apply_to_each_list() {
+    let mut attack = attack();
+    let ended = stix("intrusion-set", 20, "G0020", "An Old Group");
+    attack.0.push(flagged(ended, "x_mitre_deprecated"));
+    attack.link("G0020", "uses", "T1059.001");
+    let (db, _cleanup) = seeded("gecko_related_filters", &attack.bundle()).await;
+    let objects = [
+        actor(&attack, 1, "Exact 1", &["T1059"]),
+        actor(&attack, 2, "Exact 2", &["T1059"]),
+        actor(&attack, 3, "Exact 3", &["T1059"]),
+        actor(&attack, 4, "Related 4", &["T1059.001"]),
+        actor(&attack, 5, "Related 5", &["T1059.001"]),
+    ];
+    loaded(&db, "acme", &objects.concat()).await;
+
+    let opts = ThreatsOpts {
+        limit: Some(2),
+        ..using("T1059")
+    };
+    let found = threats(&db, opts).await;
+    assert_eq!(listed(&found), ["Exact 1", "Exact 2"]);
+    assert_eq!(listed_by_related(&found), ["APT29", "Related 4"]);
+    assert_eq!((found.total, found.related_total), (3, Some(3)));
+
+    let opts = ThreatsOpts {
+        q: Some("related 5".into()),
+        ..using("T1059")
+    };
+    let found = threats(&db, opts).await;
+    assert_eq!(listed_by_related(&found), ["Related 5"]);
+    assert_eq!((found.total, found.related_total), (0, Some(1)));
+
+    let opts = ThreatsOpts {
+        kinds: Some(vec!["campaign".into()]),
+        ..using("T1059")
+    };
+    let found = threats(&db, opts).await;
+    assert_eq!(listed_by_related(&found), Vec::<&str>::new());
+    assert_eq!(found.related_total, Some(0));
+
+    let opts = ThreatsOpts {
+        include_retired: true,
+        ..using("T1059")
+    };
+    let found = threats(&db, opts).await;
+    assert!(listed_by_related(&found).contains(&"An Old Group"));
+    assert_eq!(found.related_total, Some(4));
+}
+
+/// catches: a 0 that says nobody where nothing was asked, or null where nobody was found.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_technique_there_is_no_related_list() {
+    let (db, _cleanup) = seeded("gecko_related_no_technique", &attack().bundle()).await;
+    let numbers = |found: &Threats| {
+        let listed = found.threats_by_related_technique.len();
+        (
+            listed,
+            found.related_total,
+            found.related_named_together_only,
+        )
+    };
+    let by_name = ThreatsOpts {
+        q: Some("apt29".into()),
+        ..ThreatsOpts::default()
+    };
+    assert_eq!(numbers(&threats(&db, by_name).await), (0, None, None));
+    let alone = threats(&db, using("T1105")).await;
+    assert_eq!(numbers(&alone), (0, Some(0), Some(0)));
 }

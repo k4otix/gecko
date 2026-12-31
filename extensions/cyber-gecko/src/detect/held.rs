@@ -13,7 +13,7 @@ use super::detections::check_status;
 use super::matrix::{LiveTechnique, claim_order, coverage_notes, roll_up};
 use super::neighborhood::{ConceptTitle, titles};
 use super::procedures_read::StoredProcedures;
-use super::related::Family;
+use super::related::{Family, shown_name};
 use super::request::MAX_NAME_CHARS;
 use super::telemetry::{PairTelemetry, PlatformStatus, declared_platforms, telemetry};
 use super::{
@@ -105,7 +105,7 @@ impl<'a> Held<'a> {
             parent: self.family.parent(&technique.concept_id).map(String::from),
             concept_id: technique.concept_id.clone(),
             attack_id: technique.attack_id.clone(),
-            name: name(technique),
+            name: shown_name(technique),
             claims,
         }
     }
@@ -126,7 +126,7 @@ impl<'a> Held<'a> {
             Ok(RelatedTechnique {
                 concept_id: technique.concept_id.clone(),
                 attack_id: technique.attack_id.clone(),
-                name: name(technique),
+                name: shown_name(technique),
                 relation,
                 status: status(claims, &self.statuses(&technique.concept_id)),
                 rules: shown.map(|id| self.rule(id)).collect::<Result<_, _>>()?,
@@ -207,11 +207,6 @@ fn status(claims: &[ThreatClaim], on: &[(&String, PlatformStatus)]) -> CellStatu
     } else {
         roll_up(on.iter().map(|(_, status)| *status))
     }
-}
-
-fn name(technique: &LiveTechnique) -> Option<String> {
-    let name = technique.name.as_deref();
-    name.map(|n| cut_chars(n, MAX_NAME_CHARS))
 }
 
 /// The status of a technique's telemetry on `platform`.

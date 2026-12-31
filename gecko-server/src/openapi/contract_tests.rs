@@ -49,13 +49,13 @@ use gecko_runtime::{
 use gecko_runtime::{
     AllCounts, AttributedRef, GivenAs, HeldReport, HeldTechnique, Link, LinkCounts,
     LoadedCollection, Matched, MatchedKind, Named, NamedBy, OtherCounts, OtherTechnique,
-    PlatformCheck, RelatedProcedure, RelatedTechnique, Relation, ReplySource, ReportCounts,
-    ReportIndicator, ReportOther, ReportOtherTechnique, ReportOutcome, ReportRelatedTechnique,
-    ReportStatement, ReportTechnique, ReportThreat, ReportVulnerability, ReportsOutcome, RowUse,
-    RuleRef, Said, Says, SourceCounts, SourceReport, SourceReportRow, SourceReports, Threat,
-    ThreatBasis, ThreatClaim, ThreatCounts, ThreatObject, ThreatOutcome, ThreatProcedure,
-    ThreatRef, ThreatReport, ThreatRow, ThreatSoftware, ThreatSource, ThreatTechnique, ThreatUse,
-    Threats, ThreatsOutcome, ThroughCampaign, UsedBy, Via,
+    PlatformCheck, RelatedProcedure, RelatedTechnique, RelatedThreatRow, RelatedUse, Relation,
+    ReplySource, ReportCounts, ReportIndicator, ReportOther, ReportOtherTechnique, ReportOutcome,
+    ReportRelatedTechnique, ReportStatement, ReportTechnique, ReportThreat, ReportVulnerability,
+    ReportsOutcome, RowUse, RuleRef, Said, Says, SourceCounts, SourceReport, SourceReportRow,
+    SourceReports, Threat, ThreatBasis, ThreatClaim, ThreatCounts, ThreatObject, ThreatOutcome,
+    ThreatProcedure, ThreatRef, ThreatReport, ThreatRow, ThreatSoftware, ThreatSource,
+    ThreatTechnique, ThreatUse, Threats, ThreatsOutcome, ThroughCampaign, UsedBy, Via,
 };
 use gecko_runtime::{
     CellStatus, ClaimCell, ClaimsBasis, Matrix, MatrixBasis, MatrixCell, MatrixOutcome, MatrixRow,
@@ -1769,6 +1769,35 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
         named_together: vec![],
     };
     add("ThreatRow", v(named.clone()));
+    let related_use = RelatedUse {
+        concept_id: "stix/attack-pattern/t1053".into(),
+        attack_id: Some("T1053".into()),
+        name: Some("Scheduled Task/Job".into()),
+        relation: Relation::Parent,
+        used: using.used.clone(),
+        named_together: using.named_together.clone(),
+    };
+    add("RelatedUse", v(&related_use));
+    let related_named = RelatedUse {
+        attack_id: None,
+        name: None,
+        used: None,
+        ..related_use.clone()
+    };
+    add("RelatedUse", v(&related_named));
+    let related = RelatedThreatRow {
+        object: using.object.clone(),
+        matched_name: using.matched_name.clone(),
+        matched_in: using.matched_in.clone(),
+        via: vec![related_use, related_named],
+    };
+    add("RelatedThreatRow", v(&related));
+    let bare_related = RelatedThreatRow {
+        matched_name: None,
+        matched_in: None,
+        ..related.clone()
+    };
+    add("RelatedThreatRow", v(&bare_related));
     let threats = ThreatsOutcome {
         database: "d".into(),
         threats: Threats {
@@ -1777,12 +1806,18 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
             sources: vec![attack.clone(), acme.clone()],
             named_together_only: Some(2),
             threats: vec![using, named],
+            threats_by_related_technique: vec![related, bare_related],
+            related_total: Some(5),
+            related_named_together_only: Some(1),
         },
     };
     add("ThreatsOutcome", v(threats.clone()));
     let by_name = ThreatsOutcome {
         threats: Threats {
             named_together_only: None,
+            threats_by_related_technique: vec![],
+            related_total: None,
+            related_named_together_only: None,
             ..threats.threats
         },
         ..threats

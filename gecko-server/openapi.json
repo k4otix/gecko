@@ -8984,6 +8984,150 @@
         ],
         "type": "object"
       },
+      "RelatedThreatRow": {
+        "description": "A threat that a parent or a sub-technique of the technique asked for selects.",
+        "properties": {
+          "also_known_as": {
+            "description": "Its other names, at most 50, without its title: ATT&CK's alone when ATT&CK has it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "attack_id": {
+            "type": "string"
+          },
+          "concept_id": {
+            "description": "Null when ATT&CK does not have it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deprecated": {
+            "type": "boolean"
+          },
+          "description": {
+            "description": "ATT&CK's description; only in a reply about one threat.",
+            "type": "string"
+          },
+          "id": {
+            "description": "What a threat is asked for by: the concept id, or a STIX id or a record's key when\nATT&CK does not have it.",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/StixKind"
+          },
+          "live": {
+            "description": "Not revoked, not deprecated and not retired.",
+            "type": "boolean"
+          },
+          "matched_in": {
+            "description": "The source that uses that name, when ATT&CK does not.",
+            "type": "string"
+          },
+          "matched_name": {
+            "description": "The first other name that matched `q`, when neither the title nor an id did.",
+            "type": "string"
+          },
+          "platforms": {
+            "description": "Its platforms, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "replaced_by": {
+            "description": "The object that replaced a revoked one, by concept id.",
+            "type": "string"
+          },
+          "retired_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "retired_attack_id": {
+            "type": "string"
+          },
+          "revoked": {
+            "type": "boolean"
+          },
+          "sources": {
+            "description": "Every source that holds or names it, `attack` first.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "stix_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "via": {
+            "description": "The related techniques that it uses: the parent first, then by ATT&CK id. Those it is\nonly named together with are here only when asked for.",
+            "items": {
+              "$ref": "#/components/schemas/RelatedUse"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "concept_id",
+          "kind",
+          "also_known_as",
+          "live",
+          "revoked",
+          "deprecated",
+          "platforms",
+          "sources",
+          "via"
+        ],
+        "type": "object"
+      },
+      "RelatedUse": {
+        "description": "A related technique, and how a threat uses it.",
+        "properties": {
+          "attack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "named_together": {
+            "description": "The sources that name the threat together with it and do not say that it uses it.",
+            "items": {
+              "$ref": "#/components/schemas/Named"
+            },
+            "type": "array"
+          },
+          "relation": {
+            "$ref": "#/components/schemas/Relation"
+          },
+          "used": {
+            "$ref": "#/components/schemas/RowUse",
+            "description": "How the threat uses it; absent when it is only named together with it."
+          }
+        },
+        "required": [
+          "concept_id",
+          "attack_id",
+          "name",
+          "relation",
+          "named_together"
+        ],
+        "type": "object"
+      },
       "Relation": {
         "description": "What a related technique is to the one it is shown for.",
         "oneOf": [
@@ -14281,6 +14425,24 @@
               "null"
             ]
           },
+          "related_named_together_only": {
+            "description": "How many more threats a source only names together with a related technique; null when\nno technique was asked for.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "related_total": {
+            "description": "Every match by a related technique, not only those listed; null when no technique was\nasked for.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "sources": {
             "description": "Every source named in the reply, `attack` first.",
             "items": {
@@ -14292,6 +14454,13 @@
             "description": "Exact ids and names first, then those ATT&CK has, then by kind and ATT&CK id. Those\nonly named together with the technique come last.",
             "items": {
               "$ref": "#/components/schemas/ThreatRow"
+            },
+            "type": "array"
+          },
+          "threats_by_related_technique": {
+            "description": "The threats that use a parent or a sub-technique of the technique asked for, and that\nnobody says use that one: in the order of `threats`, and cut to the same limit by\nitself. None of them counts in `total`.",
+            "items": {
+              "$ref": "#/components/schemas/RelatedThreatRow"
             },
             "type": "array"
           },
@@ -14314,7 +14483,10 @@
           "withheld_sources",
           "sources",
           "named_together_only",
-          "threats"
+          "threats",
+          "threats_by_related_technique",
+          "related_total",
+          "related_named_together_only"
         ],
         "type": "object"
       },

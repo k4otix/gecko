@@ -649,6 +649,15 @@ async fn a_larger_report_takes_as_many_queries() {
     assert_eq!(counts[0], counts[1]);
 }
 
+/// catches: users of a related technique missing, or `SCHEMA_MISSING`, before there were sources.
+#[tokio::test(flavor = "multi_thread")]
+async fn related_users_need_no_sources() {
+    let attack = Attack::new();
+    let (old, _cleanup) = before_sources("gecko_related_before", &attack).await;
+    let found = threats(&old, by_technique("T1059")).await;
+    assert_eq!((found.total, found.related_total), (0, Some(1)));
+}
+
 /// catches: a query for each parent or sub-technique.
 #[tokio::test(flavor = "multi_thread")]
 async fn related_techniques_take_no_more_queries() {
@@ -688,6 +697,26 @@ async fn related_techniques_take_no_more_queries() {
         let found = detect::report(&graph, Access::All, &ann, &point, &req).await;
         let found = found.expect("a report");
         assert_eq!(found.techniques[0].related_techniques.len(), subs as usize);
+        queries.push(graph.queries.swap(0, Ordering::Relaxed));
+
+        // A user of each, so that there is something to read for each.
+        let users = (1..=subs as usize).flat_map(|n| {
+            let id = match n {
+                1 => "T1059.001".to_string(),
+                n => format!("T1059.0{:02}", 10 + n),
+            };
+            let actor = object("threat-actor", n, "An actor");
+            let uses = states(100 + n, &actor["id"], "uses", &attack.id(&id));
+            [actor, uses]
+        });
+        loaded(&db, "users", &users.collect::<Vec<_>>()).await;
+        let technique = Some("T1059".to_string());
+        let req = ThreatsRequest::new(None, technique, None, false, false, None);
+        let req = req.expect("a request");
+        graph.queries.store(0, Ordering::Relaxed);
+        let found = detect::threats(&graph, Access::All, &req).await;
+        // G0016 is not one of them: `acme` says that it uses T1059 itself.
+        assert_eq!(found.expect("threats").related_total, Some(subs as u64));
         queries.push(graph.queries.swap(0, Ordering::Relaxed));
         counts.push(queries);
     }

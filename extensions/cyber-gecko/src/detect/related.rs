@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 
 use gecko_extension_api::GraphReader;
 
+use super::catalog::cut_chars;
 use super::matrix::{LiveTechnique, live_sub_techniques, live_techniques};
+use super::request::MAX_NAME_CHARS;
 use super::{DetectError, Relation};
 
 /// The live techniques, and the live parent of each live sub-technique.
@@ -62,6 +64,12 @@ impl Family {
         });
         related
     }
+}
+
+/// The name of `technique` as a reply shows it.
+pub(super) fn shown_name(technique: &LiveTechnique) -> Option<String> {
+    let name = technique.name.as_deref();
+    name.map(|n| cut_chars(n, MAX_NAME_CHARS))
 }
 
 #[cfg(test)]

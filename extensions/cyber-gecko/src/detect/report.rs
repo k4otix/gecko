@@ -1493,6 +1493,48 @@ pub struct Threats {
     /// Exact ids and names first, then those ATT&CK has, then by kind and ATT&CK id. Those
     /// only named together with the technique come last.
     pub threats: Vec<ThreatRow>,
+    /// The threats that use a parent or a sub-technique of the technique asked for, and that
+    /// nobody says use that one: in the order of `threats`, and cut to the same limit by
+    /// itself. None of them counts in `total`.
+    pub threats_by_related_technique: Vec<RelatedThreatRow>,
+    /// Every match by a related technique, not only those listed; null when no technique was
+    /// asked for.
+    pub related_total: Option<u64>,
+    /// How many more threats a source only names together with a related technique; null when
+    /// no technique was asked for.
+    pub related_named_together_only: Option<u64>,
+}
+
+/// A threat that a parent or a sub-technique of the technique asked for selects.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RelatedThreatRow {
+    #[serde(flatten)]
+    pub object: ThreatObject,
+    /// The first other name that matched `q`, when neither the title nor an id did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_name: Option<String>,
+    /// The source that uses that name, when ATT&CK does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_in: Option<String>,
+    /// The related techniques that it uses: the parent first, then by ATT&CK id. Those it is
+    /// only named together with are here only when asked for.
+    pub via: Vec<RelatedUse>,
+}
+
+/// A related technique, and how a threat uses it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RelatedUse {
+    pub concept_id: String,
+    pub attack_id: Option<String>,
+    pub name: Option<String>,
+    pub relation: Relation,
+    /// How the threat uses it; absent when it is only named together with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<RowUse>,
+    /// The sources that name the threat together with it and do not say that it uses it.
+    pub named_together: Vec<Named>,
 }
 
 /// One group, threat actor, campaign, malware or tool.
