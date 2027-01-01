@@ -112,9 +112,9 @@ pre-review:
 # (test-serviceless is left out: test-workspace runs the same tests from the same build)
 # pre-review plus CI's TypeDB tests, six at a time unless NEXTEST_TEST_THREADS says otherwise; needs a TypeDB already on localhost:1729 (run `just up` first)
 pre-review-it:
-    NEXTEST_TEST_THREADS="${NEXTEST_TEST_THREADS:-6}" scripts/ci-checks.sh static test-runtime-no-orchestrate test-openapi-contract typedb
+    NEXTEST_TEST_THREADS="${NEXTEST_TEST_THREADS:-6}" scripts/ci-checks.sh static test-runtime-no-orchestrate test-openapi-contract test-skills typedb
 
-# CI's network checks (cargo audit, cargo deny) and the candle compile check, kept out of pre-review
+# CI's network checks (cargo audit, cargo deny, the skills' PDF tests) and the candle compile check, kept out of pre-review
 pre-review-extra:
     scripts/ci-checks.sh network candle
 

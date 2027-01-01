@@ -37,3 +37,6 @@ models/
 /.agents
 /.claude/skills/review-handoff
 CLAUDE.local.md
+
+# Python
+__pycache__/
