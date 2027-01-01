@@ -248,7 +248,7 @@ class Finish(unittest.TestCase):
                      '<img src="//a.example">', "see https://a.example/held",
                      # Inline code whose bounds are not where they seem.
                      "a ` b\n` ![x](u) `", "``a` ![x](u) `b``", "\\` ![x](u) `", "| ` | ![x](u) | ` |",
-                     "`a | b` ![x](u) `c`", "| ` | ` b ` ![x](u) ` c ` |", "see www.a.example/held"):
+                     "`a | b` ![x](u) `c`", "| ` | ` b ` ![x](u) ` c ` |", "see _www.a.example/held_"):
             with self.subTest(body), self.assertRaisesRegex(finish.Refused, "hunts/a.md"):
                 self.write(body=body)
         for field in ("title", "description", "hypothesis"):
@@ -264,7 +264,17 @@ class Finish(unittest.TestCase):
     # catches: the post's words made into a picture or a heading of the sheet
     def test_a_line_of_a_sheet_is_text(self):
         self.assertEqual(finish.one_line("a\n# b ![x](u) <img> \\[y]"), "a # b !\\[x\\](u) \\<img> \\\\\\[y\\]")
-        self.assertEqual(finish.one_line("http://a.example www.b.example"), "http\\://a.example www\\.b.example")
+        self.assertEqual(finish.one_line("http://a.example _www.b.example_"),
+                         "http\\://a.example _www\\.b.example_")
+
+    # catches: a path that was refused, shown as it came
+    def test_the_sheet_shows_a_refused_path_as_text(self):
+        work = self.work_with_one_of_each()
+        steps.save(work / "drafts.json", {"files": [self.hunt("a\n# b ![x](u)")]})
+        finish.sheet(work)
+        sheet = (work / "review.md").read_text()
+        self.assertIn("## a # b !\\[x\\](u)", sheet)
+        self.assertNotIn("![x]", sheet)
 
     # catches: a draft that a sync takes as accepted, or whose program is not the template's
     def test_a_written_hunt_is_a_draft_with_the_fixed_program(self):

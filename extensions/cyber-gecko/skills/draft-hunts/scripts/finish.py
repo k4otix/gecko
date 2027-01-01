@@ -23,7 +23,7 @@ from the arguments you pass to `gecko run`.
 
 
 # What a viewer of Markdown makes a picture, a link or a tag of: it can send what the drafter read to an address.
-LIVE = re.compile(r"\]\(|\]:|<[A-Za-z/!?]|(?:https?|ftp)://|\bwww\.", re.IGNORECASE)
+LIVE = re.compile(r"\]\(|\]:|<[A-Za-z/!?]|(?:https?|ftp)://|www\.", re.IGNORECASE)
 
 
 class Refused(Exception):
@@ -172,7 +172,7 @@ def _checked(behaviour: dict, by_eye: list[int]) -> str:
 def one_line(text: str) -> str:
     """The text on one line, in which no viewer of Markdown finds a picture, a link or a tag."""
     line = re.sub(r"(\\*)([<\[\]])", r"\1\1\\\2", " ".join(text.split()))
-    return re.sub(r"(?i)(://)|(?<=\bwww)(\.)", r"\\\g<0>", line)
+    return re.sub(r"(?i)(://)|(?<=www)(\.)", r"\\\g<0>", line)
 
 
 def _behaviour(behaviour: dict, by_eye: list[int]) -> list[str]:
@@ -186,7 +186,7 @@ def _behaviour(behaviour: dict, by_eye: list[int]) -> list[str]:
 
 def _draft(draft: dict, statements: list[dict], errors: list[dict], behaviours: dict, by_eye: list[int]) -> list[str]:
     """One draft: what contradicts the report first, then what is from it, then what was added."""
-    lines = [f"## {draft['path']}", "", one_line(draft.get("hypothesis") or draft["title"]), ""]
+    lines = [f"## {one_line(draft['path'])}", "", one_line(draft.get("hypothesis") or draft["title"]), ""]
     of = {kind: [s for s in statements if s["kind"] == kind] for kind in steps.STATEMENT_KINDS}
     told, false, added = of["from the report"], of["contradicts the report"], of["added"]
     if false:
