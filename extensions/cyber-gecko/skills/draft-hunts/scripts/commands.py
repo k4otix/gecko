@@ -31,10 +31,10 @@ def _groups(behaviours: dict, groups: list[dict], title) -> list[str]:
     for at, group in enumerate(groups, 1):
         lines += [f"## {title(at, group)}", "", one_line(group["why"]), ""]
         if group.get("procedures"):
-            lines += [f"Uses what is held: {', '.join(group['procedures'])}", ""]
+            lines += [f"Uses what is held: {one_line(', '.join(group['procedures']))}", ""]
         for n in group["behaviours"]:
             b = behaviours[n]
-            lines.append(f"- {n}. {one_line(b['what'])} ({b['technique'] or 'no technique'})")
+            lines.append(f"- {n}. {one_line(b['what'])} ({one_line(b['technique'] or 'no technique')})")
             lines.append(f"  - {one_line(b['held'])}")
             if b["says"] not in (None, "says it"):
                 lines.append(f"  - the judge: {b['says']}: {one_line(b['says_why'])}")

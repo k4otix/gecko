@@ -22,8 +22,19 @@ from the arguments you pass to `gecko run`.
 """
 
 
+# What a viewer of Markdown makes a picture, a link or a tag of: it can send what the drafter read to an address.
+LIVE = re.compile(r"\]\(|\]:|<[A-Za-z/!?]|https?://", re.IGNORECASE)
+
+
 class Refused(Exception):
     """Nothing of the reply was written."""
+
+
+def _live(text: str) -> bool:
+    """Whether a viewer could make more of the text than text. Inline code is not looked at, where its bounds are
+    sure: each line has them in pairs of one backtick, and no `|` in it can end a table's cell."""
+    unsure = re.search(r"``|\\`", text) or any(line.count("`") % 2 for line in text.splitlines())
+    return LIVE.search(text if unsure else re.sub(r"`[^`|\n]*`", " ", text)) is not None
 
 
 def _document(draft: dict, source: dict) -> str:
@@ -32,7 +43,8 @@ def _document(draft: dict, source: dict) -> str:
     for key in ("techniques", "platforms", "visible_in", "hypothesis", "procedures"):
         if key in draft:
             fields[key] = draft[key]
-    fields["sources"] = [{"resource": source["resource"], "title": source["title"]}]
+    title = "A threat report" if _live(source["title"]) else source["title"]
+    fields["sources"] = [{"resource": source["resource"], "title": title}]
     closing = ""
     if kind == "hunts":
         fields |= {"engine": "quickjs", "scopes": ["cyber-gecko:record_finding"]}
@@ -60,6 +72,9 @@ def write(work: Path, bundle: Path, drafts: dict) -> list[str]:
             raise Refused(wrong)
         if "```" in draft["body"] or "~~~" in draft["body"]:
             raise Refused(f"{path} has a code block; give queries as text or inline code")
+        if any(_live(text) for value in draft.values() for text in ([value] if isinstance(value, str) else value)):
+            raise Refused(f"{path} has a link, a picture or a tag: name addresses in words, and put a "
+                          "`<placeholder>` into inline code that stands on one line")
         documents[path] = _document(draft, source)
     for path, text in documents.items():
         (bundle / path).parent.mkdir(exist_ok=True)
@@ -148,7 +163,8 @@ def _checked(behaviour: dict, by_eye: list[int]) -> str:
 
 
 def one_line(text: str) -> str:
-    return " ".join(text.split())
+    """The text on one line, in which no viewer of Markdown finds a picture, a link or a tag."""
+    return re.sub(r"(\\*)([<\[\]])", r"\1\1\\\2", " ".join(text.split()))
 
 
 def _behaviour(behaviour: dict, by_eye: list[int]) -> list[str]:

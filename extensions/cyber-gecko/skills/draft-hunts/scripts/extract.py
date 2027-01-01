@@ -10,7 +10,7 @@ import urllib.request
 from html.parser import HTMLParser
 from pathlib import Path
 
-from quotes import plain
+from quotes import words
 
 MOST_BYTES = 50 * 1024 * 1024
 FEWEST_WORDS = 200
@@ -36,23 +36,31 @@ NO_PYPDF = ("a PDF needs `pypdf`: run `python3 -m venv draft-hunts-env && draft-
 
 
 class Page(HTMLParser):
-    """`text` is for the reader; `all_text` also has what `text` leaves out."""
+    """`text` is for the reader. `shown` also has the parts of the page that `text` leaves out, `hidden` the
+    comments and attributes, and `all_text` both, in their order."""
 
     def __init__(self):
         super().__init__()
-        self.text, self.all_text, self.title = [], [], ""
+        self.text, self.shown, self.hidden, self.all_text, self.title = [], [], [], [], ""
         self.skipped, self.pre, self.in_title, self.pictures = [], 0, False, 0
 
+    def _hide(self, text):
+        self.hidden.append(f"\n{text}\n")
+        self.all_text.append(f"\n{text}\n")
+
     def _add(self, text):
+        self.shown.append(text)
         self.all_text.append(text)
         if not self.skipped and not self.in_title:
             self.text.append(text)
 
     def handle_comment(self, data):
-        self.all_text.append(f"\n{data}\n")
+        self._hide(data)
 
     def handle_starttag(self, tag, attrs):
-        self.all_text += [f"\n{value}\n" for name, value in attrs if name in SHOWN_ATTRIBUTES and value]
+        for name, value in attrs:
+            if name in SHOWN_ATTRIBUTES and value:
+                self._hide(value)
         if tag in LEFT_OUT:
             self.skipped.append(tag)
         elif tag == "title" and not self.title:
@@ -120,7 +128,8 @@ def _html(content: bytes):
     page = Page()
     page.feed(content.decode(charset[1].decode() if charset else "utf-8", errors="replace"))
     page.close()
-    return _tidy("".join(page.text)), "".join(page.all_text), " ".join(page.title.split()), page.pictures
+    marked = ["".join(some) for some in (page.shown, page.hidden, page.all_text)]
+    return _tidy("".join(page.text)), marked, " ".join(page.title.split()), page.pictures
 
 
 def _pdf(content: bytes):
@@ -140,7 +149,7 @@ def _pdf(content: bytes):
             part.add_page(page)
         part.write(out)
         parts[f"pages-{start + 1:03}-{end:03}.pdf"] = out.getvalue()
-    return text, f"{title}\n{text}", title, parts
+    return text, [f"{title}\n{text}"], title, parts
 
 
 def extract(source: str, work: Path, **more) -> None:
@@ -149,15 +158,15 @@ def extract(source: str, work: Path, **more) -> None:
     if content.startswith(b"%PDF"):
         name, pictures = "post.pdf", None
         try:
-            text, all_text, title, parts = _pdf(content)
+            text, marked, title, parts = _pdf(content)
         except Stop:
             raise
         except Exception as failed:
             raise Stop(f"the PDF cannot be read ({type(failed).__name__})") from None
     else:
         name, parts = "post.html", {}
-        text, all_text, title, pictures = _html(content)
-    if RESTRICTED.search(plain(all_text)):
+        text, marked, title, pictures = _html(content)
+    if any(RESTRICTED.search(words(some)) for some in marked):
         raise Stop("restricted: the post is marked TLP:RED or TLP:AMBER+STRICT, and is given to no model")
     lengths = (len(line.split()) for line in text.splitlines())
     if sum(n for n in lengths if n >= WORDS_IN_A_SENTENCE) < FEWEST_WORDS:
