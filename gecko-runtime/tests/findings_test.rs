@@ -1244,6 +1244,8 @@ async fn a_hidden_finding_is_not_told() {
         let absent = read_refusal(&bob, absent).await;
         assert_eq!(told.code, ErrorCode::NotFound, "{told:?}");
         assert_eq!(told.message.replace(id, "'absent'"), absent.message);
+        let words = "has its file in a synced bundle";
+        assert!(absent.message.contains(words), "{absent:?}");
     }
     let out = read(&ann, by_hunt("h")).await;
     let gone = json!({ "concept_id": "h", "title": null, "hypothesis": null, "retired": true });
