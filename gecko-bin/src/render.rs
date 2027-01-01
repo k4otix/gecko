@@ -877,12 +877,12 @@ mod tests {
             ..outcome(gecko_runtime::ExecutionOutcome::succeeded(json!(null), 1))
         };
         for (scopes, warning) in [
-            (&["mem:end"][..], "ran with mem:end turned off"),
+            (&["mem:end"][..], "ran with mem:end off"),
             (
                 &["mem:assert", "mem:end"],
-                "ran with mem:assert, mem:end turned off",
+                "ran with mem:assert, mem:end off",
             ),
-            (&["mem:a\u{1b}[31m"], "ran with mem:a\\u{1b}[31m turned off"),
+            (&["mem:a\u{1b}[31m"], "ran with mem:a\\u{1b}[31m off"),
         ] {
             assert_eq!(
                 revoked_warning(&run(scopes)),
