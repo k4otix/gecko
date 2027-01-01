@@ -366,3 +366,25 @@ define
   relation intel-mention @doc("Ties a record, most often a report, to another that it names without saying how they are related."),
       relates naming @card(1) @doc("The record that names the other."),
       relates named @card(1) @doc("The record that is named.");
+
+  # ── the steps of an Attack Flow ──
+  attribute flow-scope @doc("What an Attack Flow describes, as its file writes it: an incident, a campaign, a threat actor, an attack tree or an emulation plan."), value string;
+  attribute step-tactic @doc("The id of the tactic that a step of an Attack Flow names, as its file writes it."), value string;
+  attribute step-confidence @doc("How sure the source is that a step of an Attack Flow happened, from 0 to 100."), value integer @range(0..100);
+  attribute step-began @doc("When a step of an Attack Flow began, as the source has it."), value datetime;
+  attribute step-ended @doc("When a step of an Attack Flow ended, as the source has it."), value datetime;
+  attribute next-when @doc("When the later step follows: at the start of the flow, then, or when the condition before it is true or false."), value string @values("start", "then", "true", "false");
+
+  entity intel-record
+      owns flow-scope @card(0..1),
+      owns step-tactic @card(0..1),
+      owns step-confidence @card(0..1),
+      owns step-began @card(0..1),
+      owns step-ended @card(0..1),
+      plays intel-next:before,
+      plays intel-next:after;
+
+  relation intel-next @doc("One arrow of an Attack Flow: the order that its source gives two of its steps, or the flow and a step that it starts with."),
+      owns next-when @card(1),
+      relates before @card(1) @doc("The step that comes first, or the flow."),
+      relates after @card(1) @doc("The step that follows.");

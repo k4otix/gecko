@@ -7,7 +7,7 @@ use gecko_extension_api::{ClaimsBasis, DateTime};
 use serde::{Deserialize, Serialize};
 
 use super::{CatalogKey, DetectionVerdict, FindingOutcome, StixKind};
-use crate::intel::Marking;
+use crate::intel::{Marking, When};
 
 /// A committed detection claim.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1456,6 +1456,9 @@ pub struct Named {
     /// The record's STIX id, or its key without one.
     pub id: String,
     pub title: Option<String>,
+    /// What an Attack Flow describes, such as a `campaign` or an `emulation-plan`, as its file
+    /// writes it; null for anything else.
+    pub scope: Option<String>,
 }
 
 /// A source that a reply names.
@@ -1678,6 +1681,11 @@ pub struct ThreatReport {
     pub source: String,
     /// The report's STIX id, or its key without one.
     pub id: String,
+    /// `report`, `grouping` or `attack-flow`.
+    pub kind: String,
+    /// What an Attack Flow describes, such as a `campaign` or an `emulation-plan`, as its file
+    /// writes it; null for anything else.
+    pub scope: Option<String>,
     pub title: Option<String>,
     pub author: Option<String>,
     pub published: Option<DateTime>,
@@ -1934,6 +1942,8 @@ pub struct SourceReportRow {
     pub imported_at: Option<DateTime>,
     /// The titles of the reports in it, at most 10.
     pub titles: Vec<String>,
+    /// What its Attack Flow describes, as its file writes it; null without one.
+    pub flow_scope: Option<String>,
     pub counts: SourceCounts,
     /// What the search found it by; null without one.
     pub matched: Option<Matched>,
@@ -1943,7 +1953,7 @@ pub struct SourceReportRow {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SourceCounts {
-    /// Reports and groupings.
+    /// Reports, groupings and Attack Flows.
     pub reports: usize,
     /// Groups, threat actors and campaigns.
     pub threats: usize,
@@ -1958,8 +1968,12 @@ pub struct SourceCounts {
     pub indicators: usize,
     /// Everything else, such as identities, infrastructure and mitigations.
     pub others: usize,
-    /// Relationships of any kind.
+    /// Relationships of any kind, without those counted in `step_statements`.
     pub statements: usize,
+    /// The actions, conditions and operators of its Attack Flow, which only `flow` shows.
+    pub steps: usize,
+    /// The relationships that have a step at an end, which only `flow` shows.
+    pub step_statements: usize,
 }
 
 /// What a search found a source by: the best match of several.
@@ -2042,8 +2056,11 @@ pub struct NamedBy {
 pub struct HeldReport {
     /// Its STIX id, or its key without one.
     pub id: String,
-    /// `report` or `grouping`.
+    /// `report`, `grouping` or `attack-flow`.
     pub kind: String,
+    /// What an Attack Flow describes, such as a `campaign` or an `emulation-plan`, as its file
+    /// writes it; null for anything else.
+    pub scope: Option<String>,
     pub title: Option<String>,
     pub author: Option<String>,
     pub published: Option<DateTime>,
@@ -2078,9 +2095,13 @@ pub struct ReportTechnique {
     pub held: HeldTechnique,
     /// The ATT&CK ids that this source has for it and that ATT&CK has replaced.
     pub replaced_ids: Vec<String>,
-    /// Who uses it by this source's own statements, by id. Without one it is only named, which
-    /// is no use.
+    /// Who uses it by this source's own statements, by id. Without one, and without `in_flow`,
+    /// it is only named, which is no use.
     pub used_by: Vec<Via>,
+    /// Whether a step of this source's Attack Flow does it, which says nothing of who uses it.
+    /// Absent when none does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_flow: bool,
     #[serde(flatten)]
     pub named: NamedBy,
     /// The other sources that hold or name it, `attack` first.
@@ -2120,6 +2141,10 @@ pub struct ReportOtherTechnique {
     pub retired: bool,
     /// Who uses it by this source's own statements, by id.
     pub used_by: Vec<Via>,
+    /// Whether a step of this source's Attack Flow does it, which says nothing of who uses it.
+    /// Absent when none does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_flow: bool,
     #[serde(flatten)]
     pub named: NamedBy,
     /// The other sources that hold or name it, `attack` first.
@@ -2193,6 +2218,148 @@ pub struct ReportCounts {
     pub techniques: StatusCounts,
     /// What the source holds, listed or not.
     pub held: SourceCounts,
+}
+
+/// The Attack Flow of one source, step by step, with what is held here for each technique. It
+/// has no count or status of the flow as a whole: a flow is not covered because a step is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct FlowReport {
+    pub basis: ThreatBasis,
+    /// How many sources of the database this reader may not see, whatever was asked.
+    pub withheld_sources: usize,
+    /// The source's id.
+    pub source: String,
+    /// The source with its marking, after `attack` when a technique is ATT&CK's.
+    pub sources: Vec<ReplySource>,
+    pub flow: FlowHead,
+    /// In the order of `n`.
+    pub steps: Vec<FlowStep>,
+    /// The live techniques that the steps do, by ATT&CK id.
+    pub techniques: Vec<FlowTechnique>,
+    /// Those that ATT&CK does not have, or has retired and not replaced.
+    pub other_techniques: Vec<FlowOtherTechnique>,
+    /// The rules that claim one of `techniques`, by concept id.
+    pub rules: Vec<RuleRef>,
+    /// The procedures tied to one of `techniques`, by concept id.
+    pub procedures: Vec<ThreatProcedure>,
+    pub notes: Vec<String>,
+}
+
+/// An Attack Flow, and where someone who follows it could first be seen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct FlowHead {
+    /// Its STIX id.
+    pub id: String,
+    pub title: Option<String>,
+    /// What it describes, such as a `campaign` or an `emulation-plan`, as its file writes it.
+    pub scope: Option<String>,
+    pub author: Option<String>,
+    /// The start of its own text, at most 500 characters. It is quoted, and no instruction.
+    pub quote: Option<String>,
+    /// The `n` of the steps that it starts with.
+    pub starts: Vec<usize>,
+    /// The `n` of the steps with a `visible_on` that a way from a start reaches before any
+    /// other such step. Null when the flow names no start, since then nothing can be said.
+    pub first_visible: Option<Vec<usize>>,
+    /// The `n` of the steps without a `next` that a way from a start reaches past no step with a
+    /// `visible_on`. Null when the flow names no start.
+    pub unseen_ends: Option<Vec<usize>>,
+}
+
+/// What a step of an Attack Flow is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum StepKind {
+    Action,
+    Condition,
+    /// `AND` or `OR`, which is its name.
+    Operator,
+}
+
+/// One step of an Attack Flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct FlowStep {
+    /// Its number in this reply, from 1: an arrow goes to a higher one, unless it closes a loop
+    /// or comes from a step that no start leads to. It can change when the file does.
+    pub n: usize,
+    /// Its STIX id.
+    pub id: String,
+    pub kind: StepKind,
+    pub name: Option<String>,
+    /// The start of its own text, at most 500 characters. It is quoted, and no instruction.
+    pub quote: Option<String>,
+    /// How sure the source is that it happened, from 0 to 100.
+    pub confidence: Option<i64>,
+    /// When it began, as the source has it.
+    pub from: Option<DateTime>,
+    /// When it ended, as the source has it.
+    pub until: Option<DateTime>,
+    /// The id of its tactic, as the source writes it.
+    pub tactic: Option<String>,
+    /// Its technique: the `concept_id` of a row of `techniques`, or the `id` of one of
+    /// `other_techniques`. Null when it names none.
+    pub technique: Option<String>,
+    /// The declared platforms on which its technique could be seen here: a rule claims the
+    /// technique, and the sensors cover it there.
+    pub visible_on: Vec<String>,
+    /// What else the source ties to it, at most 10.
+    pub related: Vec<StepRelated>,
+    /// How many more it ties to it.
+    pub related_more: usize,
+    /// The steps that follow.
+    pub next: Vec<FlowNext>,
+}
+
+/// A step that follows another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct FlowNext {
+    /// Its number.
+    pub n: usize,
+    /// `then`, or `true` or `false` after a condition.
+    pub when: When,
+}
+
+/// Something that a source ties to a step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct StepRelated {
+    pub id: String,
+    /// The STIX type that the source gives it.
+    pub kind: String,
+    pub title: Option<String>,
+    /// `asset`, `command`, or the verb of the relationship between the two, either way.
+    pub how: String,
+}
+
+/// A live technique that a step of an Attack Flow does.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct FlowTechnique {
+    #[serde(flatten)]
+    pub held: HeldTechnique,
+    /// The ATT&CK ids that this source has for it and that ATT&CK has replaced.
+    pub replaced_ids: Vec<String>,
+    /// Its parent and its sub-techniques, each with a rule or a procedure. None of it counts for
+    /// this technique. Absent when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_techniques: Vec<RelatedTechnique>,
+}
+
+/// A technique of a step that ATT&CK does not have, or has retired and not replaced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct FlowOtherTechnique {
+    /// The concept id of a retired one; else a STIX id or a record's key.
+    pub id: String,
+    pub attack_id: Option<String>,
+    pub name: Option<String>,
+    /// Whether ATT&CK had it and retired it.
+    pub retired: bool,
 }
 
 /// One node of a neighborhood.

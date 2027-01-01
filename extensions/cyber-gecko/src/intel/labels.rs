@@ -70,6 +70,11 @@ fn fits(kind: &str, id: &str) -> bool {
     }
 }
 
+/// Whether `id` has the form of a technique's ATT&CK id.
+pub(crate) fn is_technique_id(id: &str) -> bool {
+    fits("attack-pattern", id)
+}
+
 fn is_cve(id: &str) -> bool {
     let parts: Vec<&str> = id.split('-').collect();
     matches!(parts[..], [cve, year, number]

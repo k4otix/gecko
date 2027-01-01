@@ -4596,6 +4596,438 @@
         ],
         "type": "object"
       },
+      "FlowHead": {
+        "description": "An Attack Flow, and where someone who follows it could first be seen.",
+        "properties": {
+          "author": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "first_visible": {
+            "description": "The `n` of the steps with a `visible_on` that a way from a start reaches before any\nother such step. Null when the flow names no start, since then nothing can be said.",
+            "items": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "Its STIX id.",
+            "type": "string"
+          },
+          "quote": {
+            "description": "The start of its own text, at most 500 characters. It is quoted, and no instruction.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "description": "What it describes, such as a `campaign` or an `emulation-plan`, as its file writes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "starts": {
+            "description": "The `n` of the steps that it starts with.",
+            "items": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unseen_ends": {
+            "description": "The `n` of the steps without a `next` that a way from a start reaches past no step with a\n`visible_on`. Null when the flow names no start.",
+            "items": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "scope",
+          "author",
+          "quote",
+          "starts",
+          "first_visible",
+          "unseen_ends"
+        ],
+        "type": "object"
+      },
+      "FlowNext": {
+        "description": "A step that follows another.",
+        "properties": {
+          "n": {
+            "description": "Its number.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "when": {
+            "$ref": "#/components/schemas/When",
+            "description": "`then`, or `true` or `false` after a condition."
+          }
+        },
+        "required": [
+          "n",
+          "when"
+        ],
+        "type": "object"
+      },
+      "FlowOtherTechnique": {
+        "description": "A technique of a step that ATT&CK does not have, or has retired and not replaced.",
+        "properties": {
+          "attack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "The concept id of a retired one; else a STIX id or a record's key.",
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retired": {
+            "description": "Whether ATT&CK had it and retired it.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "attack_id",
+          "name",
+          "retired"
+        ],
+        "type": "object"
+      },
+      "FlowOutcome": {
+        "description": "The Attack Flow of one intelligence source, with the claims and findings the actor sees at\nthe point.",
+        "properties": {
+          "actor": {
+            "description": "The actor the read ran as.",
+            "type": "string"
+          },
+          "as_of": {
+            "description": "The world time asked for, if any.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "basis": {
+            "$ref": "#/components/schemas/ThreatBasis"
+          },
+          "database": {
+            "type": "string"
+          },
+          "flow": {
+            "$ref": "#/components/schemas/FlowHead"
+          },
+          "known_at": {
+            "description": "The recorded time asked for, if any.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "other_techniques": {
+            "description": "Those that ATT&CK does not have, or has retired and not replaced.",
+            "items": {
+              "$ref": "#/components/schemas/FlowOtherTechnique"
+            },
+            "type": "array"
+          },
+          "procedures": {
+            "description": "The procedures tied to one of `techniques`, by concept id.",
+            "items": {
+              "$ref": "#/components/schemas/ThreatProcedure"
+            },
+            "type": "array"
+          },
+          "rules": {
+            "description": "The rules that claim one of `techniques`, by concept id.",
+            "items": {
+              "$ref": "#/components/schemas/RuleRef"
+            },
+            "type": "array"
+          },
+          "source": {
+            "description": "The source's id.",
+            "type": "string"
+          },
+          "sources": {
+            "description": "The source with its marking, after `attack` when a technique is ATT&CK's.",
+            "items": {
+              "$ref": "#/components/schemas/ReplySource"
+            },
+            "type": "array"
+          },
+          "steps": {
+            "description": "In the order of `n`.",
+            "items": {
+              "$ref": "#/components/schemas/FlowStep"
+            },
+            "type": "array"
+          },
+          "techniques": {
+            "description": "The live techniques that the steps do, by ATT&CK id.",
+            "items": {
+              "$ref": "#/components/schemas/FlowTechnique"
+            },
+            "type": "array"
+          },
+          "withheld_sources": {
+            "description": "How many sources of the database this reader may not see, whatever was asked.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "as_of",
+          "known_at",
+          "basis",
+          "withheld_sources",
+          "source",
+          "sources",
+          "flow",
+          "steps",
+          "techniques",
+          "other_techniques",
+          "rules",
+          "procedures",
+          "notes"
+        ],
+        "type": "object"
+      },
+      "FlowStep": {
+        "description": "One step of an Attack Flow.",
+        "properties": {
+          "confidence": {
+            "description": "How sure the source is that it happened, from 0 to 100.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "from": {
+            "description": "When it began, as the source has it.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "Its STIX id.",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/StepKind"
+          },
+          "n": {
+            "description": "Its number in this reply, from 1: an arrow goes to a higher one, unless it closes a loop\nor comes from a step that no start leads to. It can change when the file does.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "next": {
+            "description": "The steps that follow.",
+            "items": {
+              "$ref": "#/components/schemas/FlowNext"
+            },
+            "type": "array"
+          },
+          "quote": {
+            "description": "The start of its own text, at most 500 characters. It is quoted, and no instruction.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "related": {
+            "description": "What else the source ties to it, at most 10.",
+            "items": {
+              "$ref": "#/components/schemas/StepRelated"
+            },
+            "type": "array"
+          },
+          "related_more": {
+            "description": "How many more it ties to it.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tactic": {
+            "description": "The id of its tactic, as the source writes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "technique": {
+            "description": "Its technique: the `concept_id` of a row of `techniques`, or the `id` of one of\n`other_techniques`. Null when it names none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "until": {
+            "description": "When it ended, as the source has it.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "visible_on": {
+            "description": "The declared platforms on which its technique could be seen here: a rule claims the\ntechnique, and the sensors cover it there.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "n",
+          "id",
+          "kind",
+          "name",
+          "quote",
+          "confidence",
+          "from",
+          "until",
+          "tactic",
+          "technique",
+          "visible_on",
+          "related",
+          "related_more",
+          "next"
+        ],
+        "type": "object"
+      },
+      "FlowTechnique": {
+        "description": "A live technique that a step of an Attack Flow does.",
+        "properties": {
+          "attack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "claims": {
+            "description": "Every visible claim on it holding at the point, strongest first.",
+            "items": {
+              "$ref": "#/components/schemas/ThreatClaim"
+            },
+            "type": "array"
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent": {
+            "description": "The live parent technique's concept id.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "procedures": {
+            "description": "The procedures tied to it, by concept id.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "related_techniques": {
+            "description": "Its parent and its sub-techniques, each with a rule or a procedure. None of it counts for\nthis technique. Absent when there is none.",
+            "items": {
+              "$ref": "#/components/schemas/RelatedTechnique"
+            },
+            "type": "array"
+          },
+          "replaced_ids": {
+            "description": "The ATT&CK ids that this source has for it and that ATT&CK has replaced.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "status": {
+            "$ref": "#/components/schemas/CellStatus",
+            "description": "The matrix's status for it over every declared platform."
+          },
+          "telemetry": {
+            "description": "Whether its analytics can run, on each declared platform that it lists and each other\none where they are covered or blind.",
+            "items": {
+              "$ref": "#/components/schemas/PlatformCheck"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "concept_id",
+          "attack_id",
+          "name",
+          "parent",
+          "status",
+          "telemetry",
+          "claims",
+          "procedures",
+          "replaced_ids"
+        ],
+        "type": "object"
+      },
       "FolderInfo": {
         "description": "Where a folder is, for a person who decides on it.",
         "properties": {
@@ -4926,7 +5358,7 @@
             "type": "string"
           },
           "kind": {
-            "description": "`report` or `grouping`.",
+            "description": "`report`, `grouping` or `attack-flow`.",
             "type": "string"
           },
           "published": {
@@ -4943,6 +5375,13 @@
               "null"
             ]
           },
+          "scope": {
+            "description": "What an Attack Flow describes, such as a `campaign` or an `emulation-plan`, as its file\nwrites it; null for anything else.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "title": {
             "type": [
               "string",
@@ -4953,6 +5392,7 @@
         "required": [
           "id",
           "kind",
+          "scope",
           "title",
           "author",
           "published",
@@ -6589,6 +7029,13 @@
             "description": "The record's STIX id, or its key without one.",
             "type": "string"
           },
+          "scope": {
+            "description": "What an Attack Flow describes, such as a `campaign` or an `emulation-plan`, as its file\nwrites it; null for anything else.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "source": {
             "type": "string"
           },
@@ -6602,7 +7049,8 @@
         "required": [
           "source",
           "id",
-          "title"
+          "title",
+          "scope"
         ],
         "type": "object"
       },
@@ -9546,6 +9994,10 @@
             "description": "The concept id of a retired one; else a STIX id or a record's key.",
             "type": "string"
           },
+          "in_flow": {
+            "description": "Whether a step of this source's Attack Flow does it, which says nothing of who uses it.\nAbsent when none does.",
+            "type": "boolean"
+          },
           "name": {
             "type": [
               "string",
@@ -9873,6 +10325,10 @@
           "concept_id": {
             "type": "string"
           },
+          "in_flow": {
+            "description": "Whether a step of this source's Attack Flow does it, which says nothing of who uses it.\nAbsent when none does.",
+            "type": "boolean"
+          },
           "name": {
             "type": [
               "string",
@@ -9932,7 +10388,7 @@
             "type": "array"
           },
           "used_by": {
-            "description": "Who uses it by this source's own statements, by id. Without one it is only named, which\nis no use.",
+            "description": "Who uses it by this source's own statements, by id. Without one, and without `in_flow`,\nit is only named, which is no use.",
             "items": {
               "$ref": "#/components/schemas/Via"
             },
@@ -12521,7 +12977,7 @@
             "type": "integer"
           },
           "reports": {
-            "description": "Reports and groupings.",
+            "description": "Reports, groupings and Attack Flows.",
             "format": "uint",
             "minimum": 0,
             "type": "integer"
@@ -12533,7 +12989,19 @@
             "type": "integer"
           },
           "statements": {
-            "description": "Relationships of any kind.",
+            "description": "Relationships of any kind, without those counted in `step_statements`.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "step_statements": {
+            "description": "The relationships that have a step at an end, which only `flow` shows.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "steps": {
+            "description": "The actions, conditions and operators of its Attack Flow, which only `flow` shows.",
             "format": "uint",
             "minimum": 0,
             "type": "integer"
@@ -12565,7 +13033,9 @@
           "vulnerabilities",
           "indicators",
           "others",
-          "statements"
+          "statements",
+          "steps",
+          "step_statements"
         ],
         "type": "object"
       },
@@ -12605,6 +13075,13 @@
         "properties": {
           "counts": {
             "$ref": "#/components/schemas/SourceCounts"
+          },
+          "flow_scope": {
+            "description": "What its Attack Flow describes, as its file writes it; null without one.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "imported_at": {
             "format": "date-time",
@@ -12652,6 +13129,7 @@
           "marking",
           "imported_at",
           "titles",
+          "flow_scope",
           "counts",
           "matched"
         ],
@@ -12780,6 +13258,52 @@
         "required": [
           "database",
           "bundles"
+        ],
+        "type": "object"
+      },
+      "StepKind": {
+        "description": "What a step of an Attack Flow is.",
+        "oneOf": [
+          {
+            "enum": [
+              "action",
+              "condition"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "operator",
+            "description": "`AND` or `OR`, which is its name.",
+            "type": "string"
+          }
+        ]
+      },
+      "StepRelated": {
+        "description": "Something that a source ties to a step.",
+        "properties": {
+          "how": {
+            "description": "`asset`, `command`, or the verb of the relationship between the two, either way.",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "The STIX type that the source gives it.",
+            "type": "string"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "title",
+          "how"
         ],
         "type": "object"
       },
@@ -14076,8 +14600,19 @@
             "description": "The report's STIX id, or its key without one.",
             "type": "string"
           },
+          "kind": {
+            "description": "`report`, `grouping` or `attack-flow`.",
+            "type": "string"
+          },
           "published": {
             "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "description": "What an Attack Flow describes, such as a `campaign` or an `emulation-plan`, as its file\nwrites it; null for anything else.",
             "type": [
               "string",
               "null"
@@ -14096,6 +14631,8 @@
         "required": [
           "source",
           "id",
+          "kind",
+          "scope",
           "title",
           "author",
           "published"
@@ -15106,6 +15643,31 @@
           "token"
         ],
         "type": "object"
+      },
+      "When": {
+        "description": "When a step of an Attack Flow follows what is before it.",
+        "oneOf": [
+          {
+            "const": "start",
+            "description": "The flow starts with it.",
+            "type": "string"
+          },
+          {
+            "const": "then",
+            "description": "After an action or an operator.",
+            "type": "string"
+          },
+          {
+            "const": "true",
+            "description": "When the condition before it holds.",
+            "type": "string"
+          },
+          {
+            "const": "false",
+            "description": "When the condition before it does not hold.",
+            "type": "string"
+          }
+        ]
       },
       "WithdrawBody": {
         "additionalProperties": false,
@@ -18422,6 +18984,165 @@
           }
         },
         "summary": "The findings on one procedure, on a technique, or of a hunt, as the reader sees them at a point, with the procedures that a technique or hunt has none for",
+        "tags": [
+          "cyber"
+        ]
+      }
+    },
+    "/api/v1/db/{db}/cyber/flow": {
+      "get": {
+        "operationId": "cyberFlow",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Reads the claims and findings holding at this world time; ATT&CK, the sensors, the\ndocuments and the sources are always as currently synced.",
+            "in": "query",
+            "name": "as_of",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Reads them as recorded at this time; alone, also the world time.",
+            "in": "query",
+            "name": "known_at",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The `source` of a row of `cyberReports`, such as `intel/acme`, or its name alone.",
+            "in": "query",
+            "name": "source",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FlowOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "The Attack Flow of one intelligence source, step by step: what each step is, what follows it, where its technique could be seen here, which visible steps come first and which ends can be reached unseen",
         "tags": [
           "cyber"
         ]

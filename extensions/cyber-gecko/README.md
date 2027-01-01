@@ -103,7 +103,8 @@ gecko intel-sources --database attack
 gecko remove-intel acme-winter --database attack
 ```
 
-A source is one STIX 2.1 file that you chose: a report, or a MISP event converted to STIX.
+A source is one STIX 2.1 file that you chose: a report, a MISP event converted to STIX, or an
+[Attack Flow](https://center-for-threat-informed-defense.github.io/attack-flow/).
 `sync-intel` loads it into the database that already holds ATT&CK, and keeps what it says
 apart from ATT&CK and from every other source. It is one document, `intel/<name>`; the
 objects in the file are not documents, count towards no coverage, and are not gaps.
@@ -119,7 +120,9 @@ retired and without its content.
 | `object_refs`, such as a report's | A mention of each object |
 | A MISP galaxy label with an ATT&CK id | A mention of the record with that id |
 | A `threat-actor`, `malpedia` or similar label without an id | A mention of a record with only a name |
-| `x-mitre-*` objects, Attack Flow, sightings, revoked objects, any other type or reference | Nothing; the reply counts them |
+| An Attack Flow | A record of the flow, which mentions every object in the file but its steps; one of each action, condition and operator; and the order between them |
+| A step's technique, assets and command | A mention of each. Of a technique that the file gives only an id, a record with that id |
+| `x-mitre-*` objects, sightings, revoked objects, the steps of a flow in a file without one, any other type or reference | Nothing; the reply counts them |
 | An observable that has no value gecko reads, such as a MAC address, a certificate or a file with only an SSDEEP hash | A record without its value; the reply counts it as `value: <type>` |
 
 An object is matched to ATT&CK's by its STIX id, or by its ATT&CK id and kind, and to another
@@ -139,7 +142,8 @@ It refuses a database without ATT&CK techniques, a name that is not letters, dig
 else, an object without a valid STIX id, a relationship without two ends and a type, a
 name, description, alias, label or reference that is not what STIX says it is, a date or a
 confidence that cannot be read, more
-than 5,000 objects held or named, and more than 20,000 mentions. `sync-stix` refuses a file
+than 5,000 objects held or named, more than 20,000 mentions, a second Attack Flow, an operator
+that is neither `AND` nor `OR`, and more than 20,000 arrows between steps. `sync-stix` refuses a file
 that holds a report, a grouping, an Attack Flow or a restricted marking, and names `sync-intel`.
 
 ### Loading a MISP event
@@ -442,7 +446,7 @@ A threat is a group, a threat actor, a campaign or a piece of software (`intrusi
 `threat-actor`, `campaign`, `malware` or `tool`), from ATT&CK or from any
 [intelligence source](#intelligence-sources) you loaded. Two reads answer who uses a technique,
 and what you have against one threat. Both answer from ATT&CK and every source together, and say
-which of them says what. Two more find a source and read it whole.
+which of them says what. Three more find a source, read it whole, and read its Attack Flow in order.
 
 **`threats` finds them.** `q` matches a part of any of their names, in any case, whichever source
 gives the name, or an ATT&CK id. `technique` selects those that use a live technique, themselves
@@ -538,12 +542,13 @@ const event = gecko.callExtension("cyber-gecko", "report", { source: "sharepoint
 ```
 
 It lists the reports, threats, software, techniques, vulnerabilities and indicators in the file,
-`others` for the rest, and every relationship in `statements`, whatever its verb. Each technique
+`others` for the rest, and every relationship in `statements`, whatever its verb, but those of a
+flow's steps. Each technique
 has the `claims`, `status`, `telemetry` and `procedures` that `threat` shows for it. And:
 
 - `used_by` says who uses a technique by this source's own statements, and `named_by` which of
   its reports or indicators name it. A technique with `named_by` alone is only named, which is
-  not a use.
+  not a use. `in_flow` is true when a step of its Attack Flow does it.
 - `also_in` says who else has the thing: `attack`, or other sources. It does not say that they
   link it to the same threat. `threat` shows that, in `said`. It is also empty for a thing that
   the source has by name alone, such as an actor from a `threat-actor` galaxy: `threats` finds
@@ -554,12 +559,51 @@ has the `claims`, `status`, `telemetry` and `procedures` that `threat` shows for
 At most 200 indicators are listed; `counts.held` counts them all, and a note says how many are
 left out. They are listed and compared with nothing.
 
-The MCP tools are `cyber_reports` and `cyber_report`, which takes the source as `id`. The routes are
-`/cyber/reports` and `/cyber/report?source=`, and the scopes `cyber-gecko:reports` and
-`cyber-gecko:report`.
+**`flow` reads a source's Attack Flow step by step:** what was done, in which order, and where you
+could first see it.
 
-`as_of` and `known_at` move the claims and findings of `threat` and `report` in time, and nothing
-else.
+```javascript
+const flow = gecko.callExtension("cyber-gecko", "flow", { source: "sharepoint-2025" });
+```
+
+Say the file tells of an exploited server (1), then a web shell (2), and after it either a stolen
+key (3) or PowerShell (4), which ends in a dumped password store (5). You have one rule, for
+PowerShell, and a sensor that covers it on Windows:
+
+```jsonc
+{ "flow": { "title": "A made-up intrusion", "starts": [1], "first_visible": [4], "unseen_ends": [3] },
+  "steps": [
+    { "n": 2, "kind": "action", "name": "Drop a web shell", "technique": "stix/attack-pattern/…",
+      "visible_on": [], "next": [{ "n": 3, "when": "then" }, { "n": 4, "when": "then" }] },
+    { "n": 4, "kind": "action", "name": "Run PowerShell", "technique": "stix/attack-pattern/…",
+      "visible_on": ["Windows"], "next": [{ "n": 5, "when": "then" }] } ] }
+```
+
+So they can steal the key unseen, and steps 1 and 2 come before anything you would see: hunt there.
+
+- `n` is a step's number in this reply. An arrow goes to a higher number, unless it closes a loop or
+  comes from a step that no start leads to. `next` says what follows, and `when`: `then`, or `true`
+  or `false` after a condition.
+- `visible_on` lists the platforms on which a rule claims the step's technique and your sensors cover
+  it. A rule for a technique may still not see this way of doing it.
+- `first_visible` has the visible steps that some way through the flow meets first, and `unseen_ends`
+  the ends that some way reaches past no visible step. Both are null when the flow names no start. They are
+  about your rules and sensors, and say nothing of what was found: each of `procedures` has its `latest_findings`.
+- `technique` is the `concept_id` of a row of `techniques`, which has what `threat` shows for it, or the
+  `id` of one of `other_techniques`. A technique is one row, however many steps do it.
+- `related` has at most 10 of the other things that the source ties to the step: an `asset`, a
+  `command`, or the verb of a relationship.
+
+There is no status of the flow as a whole: it is not covered because some of its steps are. And a
+step is not a use of its technique by an actor, even in a file that names one. `threats` and `threat`
+take it for no use.
+
+The MCP tools are `cyber_reports`, `cyber_report` and `cyber_flow`; the last two take the source as
+`id`. The routes are `/cyber/reports`, `/cyber/report?source=` and `/cyber/flow?source=`, and the scopes
+`cyber-gecko:reports`, `cyber-gecko:report` and `cyber-gecko:flow`.
+
+`as_of` and `known_at` move the claims and findings of `threat`, `report` and `flow` in time, and
+nothing else.
 
 **Restricted sources are kept from agents.** A source marked red or amber+strict, or with a
 marking that cannot be read, is withheld from MCP and from a playbook that runs as an agent.

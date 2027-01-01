@@ -97,6 +97,27 @@ pub fn red_report() -> String {
     .to_string()
 }
 
+/// A source, marked red, that holds an Attack Flow of one step.
+#[allow(dead_code)]
+pub fn red_flow() -> String {
+    let step = "attack-action--99000000-0000-4000-8000-000000000003";
+    json!({
+        "type": "bundle",
+        "id": "bundle--99000000-0000-4000-8000-000000000000",
+        "objects": [
+            {
+                "type": "attack-flow",
+                "id": "attack-flow--99000000-0000-4000-8000-000000000002",
+                "name": "A red flow",
+                "labels": ["tlp:red"],
+                "start_refs": [step],
+            },
+            { "type": "attack-action", "id": step, "name": "A step", "technique_id": "T1053.005" },
+        ],
+    })
+    .to_string()
+}
+
 /// The bundle as STIX JSON text.
 pub fn bundle() -> String {
     let execution = tactic(1, "TA0002", "execution", "Execution");

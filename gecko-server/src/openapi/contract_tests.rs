@@ -47,15 +47,17 @@ use gecko_runtime::{
     TimelinePage,
 };
 use gecko_runtime::{
-    AllCounts, AttributedRef, GivenAs, HeldReport, HeldTechnique, Link, LinkCounts,
+    AllCounts, AttributedRef, FlowHead, FlowNext, FlowOtherTechnique, FlowOutcome, FlowReport,
+    FlowStep, FlowTechnique, GivenAs, HeldReport, HeldTechnique, Link, LinkCounts,
     LoadedCollection, Matched, MatchedKind, Named, NamedBy, OtherCounts, OtherTechnique,
     PlatformCheck, RelatedProcedure, RelatedTechnique, RelatedThreatRow, RelatedUse, Relation,
     ReplySource, ReportCounts, ReportIndicator, ReportOther, ReportOtherTechnique, ReportOutcome,
     ReportRelatedTechnique, ReportStatement, ReportTechnique, ReportThreat, ReportVulnerability,
     ReportsOutcome, RowUse, RuleRef, Said, Says, SourceCounts, SourceReport, SourceReportRow,
-    SourceReports, Threat, ThreatBasis, ThreatClaim, ThreatCounts, ThreatObject, ThreatOutcome,
-    ThreatProcedure, ThreatRef, ThreatReport, ThreatRow, ThreatSoftware, ThreatSource,
-    ThreatTechnique, ThreatUse, Threats, ThreatsOutcome, ThroughCampaign, UsedBy, Via,
+    SourceReports, StepKind, StepRelated, Threat, ThreatBasis, ThreatClaim, ThreatCounts,
+    ThreatObject, ThreatOutcome, ThreatProcedure, ThreatRef, ThreatReport, ThreatRow,
+    ThreatSoftware, ThreatSource, ThreatTechnique, ThreatUse, Threats, ThreatsOutcome,
+    ThroughCampaign, UsedBy, Via, When,
 };
 use gecko_runtime::{
     CellStatus, ClaimCell, ClaimsBasis, Matrix, MatrixBasis, MatrixCell, MatrixOutcome, MatrixRow,
@@ -1681,10 +1683,12 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
         source: "intel/acme".into(),
         id: "report--1".into(),
         title: Some("A report".into()),
+        scope: Some("campaign".into()),
     };
     add("Named", v(in_a_report.clone()));
     let in_an_untitled = Named {
         title: None,
+        scope: None,
         ..in_a_report.clone()
     };
     add("Named", v(in_an_untitled));
@@ -1849,6 +1853,8 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
         indicators: 7,
         others: 8,
         statements: 9,
+        steps: 10,
+        step_statements: 11,
     };
     add("SourceCounts", v(held));
     let found = SourceReportRow {
@@ -1856,6 +1862,7 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
         marking: Some(Marking::Amber),
         imported_at: Some(at),
         titles: strings(&["A report"]),
+        flow_scope: Some("campaign".into()),
         counts: held,
         matched: Some(matched),
     };
@@ -1864,6 +1871,7 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
         marking: None,
         imported_at: None,
         titles: vec![],
+        flow_scope: None,
         matched: None,
         ..found.clone()
     };
@@ -1912,13 +1920,17 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
     add("ThreatSource", v(acme.clone()));
     let report = ThreatReport {
         source: "intel/acme".into(),
-        id: "report--1".into(),
+        id: "attack-flow--1".into(),
+        kind: "attack-flow".into(),
+        scope: Some("campaign".into()),
         title: Some("A report".into()),
         author: Some("Acme".into()),
         published: Some(at),
     };
     add("ThreatReport", v(report.clone()));
     let bare_report = ThreatReport {
+        kind: "report".into(),
+        scope: None,
         title: None,
         author: None,
         published: None,
@@ -2188,14 +2200,17 @@ fn report_fixtures(
         },
     }];
     let report = HeldReport {
-        id: "report--1".into(),
-        kind: "report".into(),
+        id: "attack-flow--1".into(),
+        kind: "attack-flow".into(),
+        scope: Some("campaign".into()),
         title: Some("A report".into()),
         author: Some("Acme".into()),
         published: at,
         quote: Some("They came in.".into()),
     };
     let bare_report = HeldReport {
+        kind: "report".into(),
+        scope: None,
         title: None,
         author: None,
         published: None,
@@ -2238,11 +2253,13 @@ fn report_fixtures(
         held: technique.held.clone(),
         replaced_ids: strings(&["T1086"]),
         used_by: used_by.clone(),
+        in_flow: true,
         named: named.clone(),
         also_in: also_in.clone(),
         related_techniques: related.clone(),
     };
     let bare_technique = ReportTechnique {
+        in_flow: false,
         related_techniques: vec![],
         ..technique.clone()
     };
@@ -2252,6 +2269,7 @@ fn report_fixtures(
         name: Some("Something New".into()),
         retired: false,
         used_by,
+        in_flow: true,
         named: named.clone(),
         also_in: also_in.clone(),
     };
@@ -2259,6 +2277,7 @@ fn report_fixtures(
         attack_id: None,
         name: None,
         retired: true,
+        in_flow: false,
         ..other_technique.clone()
     };
     let hole = ReportVulnerability {
@@ -2334,6 +2353,7 @@ fn report_fixtures(
     }
     add("ReportStatement", v(&statement));
     add("ReportCounts", v(counts));
+    flow_fixtures(add, &basis, attack, rule, procedure, &technique);
     let outcome = ReportOutcome {
         database: "d".into(),
         actor: "alice".into(),
@@ -2366,6 +2386,151 @@ fn report_fixtures(
         ..outcome
     };
     add("ReportOutcome", v(&now));
+}
+
+/// The Attack Flow's components: every variant of each enum and both sides of each optional
+/// field.
+fn flow_fixtures(
+    add: &mut impl FnMut(&'static str, Value),
+    basis: &ThreatBasis,
+    attack: &ReplySource,
+    rule: &RuleRef,
+    procedure: &ThreatProcedure,
+    technique: &ReportTechnique,
+) {
+    let at = Some(chrono::DateTime::UNIX_EPOCH);
+    for when in [When::Start, When::Then, When::True, When::False] {
+        add("When", v(when));
+    }
+    for kind in [StepKind::Action, StepKind::Condition, StepKind::Operator] {
+        add("StepKind", v(kind));
+    }
+    let next = FlowNext {
+        n: 2,
+        when: When::Then,
+    };
+    add("FlowNext", v(next));
+    let asset = StepRelated {
+        id: "attack-asset--1".into(),
+        kind: "attack-asset".into(),
+        title: Some("A server".into()),
+        how: "asset".into(),
+    };
+    add("StepRelated", v(&asset));
+    let untitled = StepRelated {
+        title: None,
+        ..asset.clone()
+    };
+    add("StepRelated", v(&untitled));
+    let step = FlowStep {
+        n: 1,
+        id: "attack-action--1".into(),
+        kind: StepKind::Action,
+        name: Some("Get in".into()),
+        quote: Some("By mail.".into()),
+        confidence: Some(70),
+        from: at,
+        until: at,
+        tactic: Some("TA0001".into()),
+        technique: Some("stix/attack-pattern/t1059-001".into()),
+        visible_on: strings(&["Windows"]),
+        related: vec![asset, untitled],
+        related_more: 1,
+        next: vec![next],
+    };
+    add("FlowStep", v(&step));
+    let bare_step = FlowStep {
+        kind: StepKind::Condition,
+        name: None,
+        quote: None,
+        confidence: None,
+        from: None,
+        until: None,
+        tactic: None,
+        technique: None,
+        visible_on: vec![],
+        related: vec![],
+        next: vec![],
+        ..step.clone()
+    };
+    add("FlowStep", v(&bare_step));
+    let whole = FlowHead {
+        id: "attack-flow--1".into(),
+        title: Some("A flow".into()),
+        scope: Some("campaign".into()),
+        author: Some("Acme".into()),
+        quote: Some("How they got in.".into()),
+        starts: vec![1],
+        first_visible: Some(vec![1]),
+        unseen_ends: Some(vec![2]),
+    };
+    add("FlowHead", v(&whole));
+    let bare_head = FlowHead {
+        title: None,
+        scope: None,
+        author: None,
+        quote: None,
+        starts: vec![],
+        first_visible: None,
+        unseen_ends: None,
+        ..whole.clone()
+    };
+    add("FlowHead", v(&bare_head));
+    let done = FlowTechnique {
+        held: technique.held.clone(),
+        replaced_ids: strings(&["T1086"]),
+        related_techniques: technique
+            .related_techniques
+            .iter()
+            .map(|t| t.related.clone())
+            .collect(),
+    };
+    add("FlowTechnique", v(&done));
+    let alone = FlowTechnique {
+        related_techniques: vec![],
+        ..done.clone()
+    };
+    add("FlowTechnique", v(&alone));
+    let other = FlowOtherTechnique {
+        id: "attack-pattern--1".into(),
+        attack_id: Some("T9999".into()),
+        name: Some("Something New".into()),
+        retired: true,
+    };
+    add("FlowOtherTechnique", v(&other));
+    let bare_other = FlowOtherTechnique {
+        attack_id: None,
+        name: None,
+        retired: false,
+        ..other.clone()
+    };
+    add("FlowOtherTechnique", v(&bare_other));
+    let outcome = FlowOutcome {
+        database: "d".into(),
+        actor: "alice".into(),
+        as_of: at,
+        known_at: at,
+        flow: FlowReport {
+            basis: *basis,
+            withheld_sources: 1,
+            source: "intel/acme".into(),
+            sources: vec![attack.clone()],
+            flow: whole,
+            steps: vec![step, bare_step],
+            techniques: vec![done, alone],
+            other_techniques: vec![other, bare_other],
+            rules: vec![rule.clone()],
+            procedures: vec![procedure.clone()],
+            notes: strings(&["the flow is a plan"]),
+        },
+    };
+    add("FlowOutcome", v(&outcome));
+    let now = FlowOutcome {
+        as_of: None,
+        known_at: None,
+        ..outcome
+    };
+    add("FlowOutcome", v(&now));
 }
 
 /// The STIX catalog and neighborhood components: every variant of each enum and both

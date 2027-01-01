@@ -309,6 +309,12 @@ impl GeckoExtension for CyberGecko {
                     "Read one threat intelligence source whole: what it holds and states, who else has each thing, and what is held for each of its techniques"
                         .to_string(),
             },
+            HostImportDef {
+                name: "flow".to_string(),
+                description:
+                    "Read the Attack Flow of one threat intelligence source step by step, with where its activity could first be seen here"
+                        .to_string(),
+            },
         ]
     }
 

@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 use cyber_gecko::intel::convert::convert;
 use cyber_gecko::intel::write::import_writes;
-use cyber_gecko::intel::{MAX_MENTIONS, MAX_OBJECTS};
+use cyber_gecko::intel::{MAX_MENTIONS, MAX_NEXT, MAX_OBJECTS};
 use libfuzzer_sys::fuzz_target;
 
 /// The most characters of a file's text in a key of `left_out`, with what precedes it, and
@@ -27,6 +27,10 @@ fuzz_target!(|data: &[u8]| {
     }
     for (naming, named) in &content.mentions {
         assert!(records.contains_key(naming) && records.contains_key(named));
+    }
+    assert!(content.next.len() <= MAX_NEXT);
+    for (before, after, _) in &content.next {
+        assert!(records.contains_key(before) && records.contains_key(after));
     }
     assert!(content.left_out.len() <= MAX_COUNTS, "{}", content.left_out.len());
     let shown: BTreeSet<&String> = content

@@ -7,6 +7,8 @@ pub mod attack;
 #[cfg(feature = "cyber")]
 pub mod cyber;
 #[cfg(feature = "cyber")]
+pub mod flows;
+#[cfg(feature = "cyber")]
 pub mod sources;
 
 use std::sync::Arc;

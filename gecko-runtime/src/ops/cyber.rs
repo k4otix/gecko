@@ -6,13 +6,14 @@ use chrono::{DateTime, Utc};
 use cyber_gecko::detect::{
     self, Blinded, CatalogFilter, CatalogKey, CatalogRequest, ClaimReply, ClaimRequest,
     CoverageGaps, Derived, DetectError, DetectionBasis, DetectionDetail, DetectionVerdict,
-    DispositionReply, DispositionRequest, FindingFields, Findings, FindingsBy, GraphEdge,
-    GraphNode, Matrix, MatrixRequest, NavigatorLayer, NeighborhoodBasis, NeighborhoodRequest,
-    Precision, PrecisionRequest, PrecisionWindow, Procedures, ProceduresRequest, PromoteClaimReply,
-    PromoteClaimRequest, RecordFindingReply, RecordFindingRequest, ReportRequest, ReportsRequest,
-    ReviseDispositionReply, ReviseDispositionRequest, ReviseFindingReply, ReviseFindingRequest,
-    RuleSummary, Sensors, SourceRecommendation, SourceReport, SourceReports, StixRow, TelemetryMap,
-    TelemetryMapRequest, Threat, ThreatRequest, Threats, ThreatsRequest, Truncation,
+    DispositionReply, DispositionRequest, FindingFields, Findings, FindingsBy, FlowReport,
+    GraphEdge, GraphNode, Matrix, MatrixRequest, NavigatorLayer, NeighborhoodBasis,
+    NeighborhoodRequest, Precision, PrecisionRequest, PrecisionWindow, Procedures,
+    ProceduresRequest, PromoteClaimReply, PromoteClaimRequest, RecordFindingReply,
+    RecordFindingRequest, ReportRequest, ReportsRequest, ReviseDispositionReply,
+    ReviseDispositionRequest, ReviseFindingReply, ReviseFindingRequest, RuleSummary, Sensors,
+    SourceRecommendation, SourceReport, SourceReports, StixRow, TelemetryMap, TelemetryMapRequest,
+    Threat, ThreatRequest, Threats, ThreatsRequest, Truncation,
 };
 use cyber_gecko::intel::read::Access;
 use gecko_extension_api::ledger::{Audience, Method};
@@ -587,7 +588,7 @@ pub struct ReportsOutcome {
     pub reports: SourceReports,
 }
 
-/// The arguments of [`Database::cyber_report`].
+/// The arguments of [`Database::cyber_report`] and [`Database::cyber_flow`].
 #[derive(Debug, Clone, Default)]
 pub struct ReportOpts {
     /// The source's id or its name alone: `intel/acme` or `acme`.
@@ -612,6 +613,22 @@ pub struct ReportOutcome {
     pub known_at: Option<DateTime<Utc>>,
     #[serde(flatten)]
     pub report: SourceReport,
+}
+
+/// The Attack Flow of one intelligence source, with the claims and findings the actor sees at
+/// the point.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct FlowOutcome {
+    pub database: String,
+    /// The actor the read ran as.
+    pub actor: String,
+    /// The world time asked for, if any.
+    pub as_of: Option<DateTime<Utc>>,
+    /// The recorded time asked for, if any.
+    pub known_at: Option<DateTime<Utc>>,
+    #[serde(flatten)]
+    pub flow: FlowReport,
 }
 
 /// The arguments of [`Database::cyber_procedures`].
@@ -1118,6 +1135,32 @@ impl Database {
             as_of: opts.as_of,
             known_at: opts.known_at,
             report,
+        })
+    }
+
+    /// The Attack Flow of one intelligence source, step by step, with where its activity could
+    /// first be seen here. A source that [`cyber_report`](Self::cyber_report) does not find is
+    /// not found here either, nor is one that holds no flow.
+    pub async fn cyber_flow(
+        &self,
+        surface: Surface,
+        opts: ReportOpts,
+    ) -> Result<FlowOutcome, RuntimeError> {
+        let doing = "reading an Attack Flow";
+        require_cyber(&self.inner.extensions()?)?;
+        let req = ReportRequest::new(opts.source).map_err(|e| self.detect_error(e, doing))?;
+        let point = BitemporalPoint::resolve(opts.as_of, opts.known_at, Utc::now());
+        let actor = ActorId::new(self.actor.as_str());
+        let reader = self.snapshot(doing).await?;
+        let flow = detect::flow(&reader, self.intel_access(surface), &actor, &point, &req)
+            .await
+            .map_err(|e| self.detect_read_error(e, doing))?;
+        Ok(FlowOutcome {
+            database: self.name.clone(),
+            actor: self.actor.to_string(),
+            as_of: opts.as_of,
+            known_at: opts.known_at,
+            flow,
         })
     }
 

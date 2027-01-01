@@ -185,6 +185,7 @@ async fn the_list_is_counted_and_ordered() {
         indicators: 2,
         others: 3,
         statements: 2,
+        ..SourceCounts::default()
     };
     assert_eq!(found.reports[0].counts, counts);
     assert_eq!(found.reports[1].counts.statements, 1);
