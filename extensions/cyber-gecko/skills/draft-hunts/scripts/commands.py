@@ -93,6 +93,8 @@ def _missing(settings: gecko.Settings) -> list[str]:
         wrong.append("`claude` is not on the PATH")
     elif subprocess.run(["claude", "--version"], capture_output=True, stdin=subprocess.DEVNULL).returncode:
         wrong.append("`claude --version` fails")
+    if "://" not in settings.source and not Path(settings.source).is_file():
+        wrong.append(f"there is no file {settings.source}")
     if settings.source.lower().endswith(".pdf") and not find_spec("pypdf"):
         wrong.append(extract.NO_PYPDF)
     if settings.sensors and not Path(settings.sensors).is_file():

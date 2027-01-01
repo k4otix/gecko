@@ -1143,6 +1143,17 @@ settings parses `gecko.toml`, or its own file, itself.
 - "Today" is today in UTC, for the end of a period and for `age_days`. East of UTC, a period
   that ends on the local date is refused until that date starts in UTC.
 
+## cyber-gecko drafts from a report
+
+- No person has judged the drafts of the skill `draft-hunts`. Models did, for a made-up company.
+- The judge of the drafts compares them with the report and not with the truth. What the report has
+  wrong, a draft can repeat, beside its quote.
+- What the sheet lists as doubted is another model's memory. Nobody has measured how often it is
+  right, and nothing is changed by it.
+- The pictures of a web page are not looked at, and a marking that only a picture shows is not seen.
+- A draft is checked against the bundle and the database as they were when `draft` ran. The sync
+  that follows decides.
+
 ## cyber-gecko telemetry map
 
 `GET /cyber/telemetry-map` (`Database::cyber_telemetry_map`): the techniques a start

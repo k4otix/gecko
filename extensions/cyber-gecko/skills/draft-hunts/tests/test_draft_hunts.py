@@ -433,9 +433,9 @@ class Commands(unittest.TestCase):
         self.answers["techniques"] = False
         code, said = self.start("absent.html")
         self.assertEqual(code, 1)
-        for part in ("`claude`", "`gecko-mcp` did not list its tools: the config is wrong", "ATT&CK"):
+        for part in ("`claude`", "`gecko-mcp` did not list its tools: the config is wrong", "ATT&CK",
+                     "there is no file", "absent.html"):
             self.assertIn(part, said)
-        self.assertNotIn("absent.html", said)
         self.assertFalse(self.work.exists())
 
     # catches: a config without cyber, found out after the reader is paid for
