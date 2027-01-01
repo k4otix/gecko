@@ -65,6 +65,11 @@ def write_bundle(held: dict[str, bytes], folder: Path) -> None:
         (folder / path).write_bytes(content)
 
 
+def copy_of(settings: Settings, work: Path) -> Path:
+    """Where a copy of the bundle goes: GECKO takes a bundle's name from its folder when `bundle.json` gives none."""
+    return work / "copy" / Path(settings.bundle).name
+
+
 def run(settings: Settings, *command: str) -> dict:
     """The JSON that one GECKO command prints, an error's included."""
     done = subprocess.run([settings.gecko, "--config", settings.config, "--database", settings.database, "--json",

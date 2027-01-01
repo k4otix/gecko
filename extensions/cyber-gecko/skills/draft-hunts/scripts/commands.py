@@ -180,8 +180,7 @@ def draft(work: Path, settings: gecko.Settings, doubts: bool) -> None:
     steps.forget(work, "drafts")
     bundle = Path(settings.bundle)
     held = gecko.read_bundle(bundle)
-    # GECKO takes a bundle's name from its folder when `bundle.json` gives none.
-    copy = work / "copy" / bundle.name
+    copy = gecko.copy_of(settings, work)
     shutil.rmtree(copy.parent, ignore_errors=True)
     gecko.write_bundle(held, copy)
     _sound(settings, copy)
