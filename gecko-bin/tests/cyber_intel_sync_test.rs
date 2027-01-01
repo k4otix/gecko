@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, TimeZone, Utc};
 use cyber_gecko::intel::write::{import_writes, removal_writes};
-use cyber_gecko::intel::{Content, Marking, Record, Statement, empty_okf, to_okf};
+use cyber_gecko::intel::{Content, Marking, Record, Statement, When, empty_okf, to_okf};
 use gecko_engine::db::graph_store::RouterGraphStore;
 use gecko_engine::db::router::DbError;
 use gecko_engine::okf::parser::parse_bundle;
@@ -188,6 +188,50 @@ fn rows_of_one(name: &str, tlp: &str) -> Vec<(String, Value)> {
     ]
 }
 
+const FLOW: &str = "attack-flow--66666666-6666-4666-8666-666666666666";
+const ACTION: &str = "attack-action--77777777-7777-4777-8777-777777777777";
+const CONDITION: &str = "attack-condition--88888888-8888-4888-8888-888888888888";
+
+/// A flow of an action and a condition that leads back to it both ways, with every field and
+/// every kind of arrow.
+fn flow() -> Content {
+    let record = |id: &str| Record {
+        kind: id.split_once("--").unwrap().0.into(),
+        stix_id: Some(id.into()),
+        ..Record::default()
+    };
+    let flow = Record {
+        scope: Some("campaign".into()),
+        ..record(FLOW)
+    };
+    let action = Record {
+        tactic: Some("TA0001".into()),
+        step_confidence: Some(70),
+        began: Some(at(1)),
+        ended: Some(at(2)),
+        ..record(ACTION)
+    };
+    Content {
+        records: [
+            (FLOW, flow),
+            (ACTION, action),
+            (CONDITION, record(CONDITION)),
+        ]
+        .map(|(k, r)| (k.to_string(), r))
+        .into(),
+        next: [
+            (FLOW, ACTION, When::Start),
+            (ACTION, ACTION, When::Then),
+            (ACTION, CONDITION, When::Then),
+            (CONDITION, ACTION, When::True),
+            (CONDITION, ACTION, When::False),
+        ]
+        .map(|(a, b, when)| (a.to_string(), b.to_string(), when))
+        .into(),
+        ..Content::default()
+    }
+}
+
 fn graph(db: &TestDb) -> Arc<dyn GraphReader> {
     Arc::new(RouterGraphStore::new(Arc::new(Mutex::new(db.router()))))
 }
@@ -256,6 +300,65 @@ async fn database() -> (TestDb, Arc<dyn GraphReader>) {
     attack::sync_fixture(&db).await;
     let graph = graph(&db);
     (db, graph)
+}
+
+/// catches: an arrow or a field of a step not written, or two arrows between one pair of
+/// steps stored as one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flow_reads_back_as_written() {
+    let (db, graph) = database().await;
+    import(&db, "acme", &flow(), 1).await;
+    let k = |id: &str| format!("acme:{id}");
+    let mut want = vec![
+        (
+            "source intel/acme".to_string(),
+            json!({ "concept-id": "intel/acme", "body": "", "concept-type": "intel-source", "title": "acme" }),
+        ),
+        (
+            format!("record {}", k(FLOW)),
+            json!({ "record-key": k(FLOW), "stix-kind": "attack-flow", "stix-id": FLOW, "flow-scope": "campaign" }),
+        ),
+        (
+            format!("record {}", k(ACTION)),
+            json!({
+                "record-key": k(ACTION), "stix-kind": "attack-action", "stix-id": ACTION,
+                "step-tactic": "TA0001", "step-confidence": 70,
+                "step-began": "2026-03-01T08:30:00.000000000",
+                "step-ended": "2026-03-02T08:30:00.000000000",
+            }),
+        ),
+        (
+            format!("record {}", k(CONDITION)),
+            json!({ "record-key": k(CONDITION), "stix-kind": "attack-condition", "stix-id": CONDITION }),
+        ),
+    ];
+    for id in [FLOW, ACTION, CONDITION] {
+        want.push((format!("content intel/acme | {}", k(id)), json!({})));
+    }
+    for (before, after, when) in [
+        (FLOW, ACTION, "start"),
+        (ACTION, ACTION, "then"),
+        (ACTION, CONDITION, "then"),
+        (CONDITION, ACTION, "true"),
+        (CONDITION, ACTION, "false"),
+    ] {
+        let key = format!("next {} | {}", k(before), k(after));
+        want.push((key, json!({ "next-when": when })));
+    }
+    want.sort_by_key(|(key, has)| (key.clone(), has.to_string()));
+    assert_eq!(rows(graph.as_ref()).await, want);
+}
+
+/// catches: an arrow left without its ends, after which every import fails at its commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_flow_leaves_no_arrow() {
+    let (db, graph) = database().await;
+    import(&db, "acme", &flow(), 1).await;
+    let loaded = rows(graph.as_ref()).await;
+    import(&db, "acme", &flow(), 2).await;
+    assert_eq!(rows(graph.as_ref()).await, loaded, "loaded again");
+    remove(&db, "acme").await;
+    assert_eq!(rows(graph.as_ref()).await, []);
 }
 
 /// catches: a field not written, or written to the wrong attribute.

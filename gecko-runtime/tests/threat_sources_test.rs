@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::attack::{Attack, concept, flagged, stix, technique as technique_of};
-use common::cyber::{claim, claimed, rule, seeded, sync, sync_attack};
+use common::cyber::{before_section, claim, claimed, rule, seeded, sync, sync_attack};
 use common::sources::{
     id, loaded, marked, named, object, removed, repeated, report, states, theirs, verdict_on,
 };
@@ -458,33 +458,14 @@ async fn both_replaced_ends_are_named() {
     assert_eq!(as_written.object.as_deref(), Some("T1086"));
 }
 
-/// A database whose schema is cyber's without the types of intelligence sources.
-async fn before_sources(prefix: &str, attack: &Attack) -> (Database, common::Cleanup) {
-    use cyber_gecko::stix::{cyber_post_sync, to_okf};
-    use gecko_extension_api::GeckoExtension;
-    let name = common::unique(prefix);
-    let cleanup = common::Cleanup(name.clone());
-    let bare = common::cyber::runtime(&[]).database(&name);
-    bare.schema_init(None).await.expect("memory's schema");
-    let mut router = common::shared().router(&name);
-    let cyber = cyber_gecko::CyberGecko::new().schema().to_string();
-    let (before, _) = cyber
-        .split_once("  # ── what intelligence sources say ──")
-        .expect("the schema's last section");
-    router.apply_schema(before).await.expect("apply a schema");
-    let (bundle, relationships) = to_okf(&attack.bundle()).expect("ATT&CK");
-    let writes = cyber_post_sync(&relationships);
-    let roots = gecko_ledger::TIER_ROOTS;
-    let synced = gecko_engine::syncer::bundle::sync_bundle(&mut router, &bundle, &writes, roots);
-    synced.await.expect("sync ATT&CK");
-    (common::cyber::runtime(&["cyber"]).database(&name), cleanup)
-}
+/// Where the schema's section on sources begins.
+const SOURCES: &str = "  # ── what intelligence sources say ──";
 
 /// catches: `SCHEMA_MISSING` from a database that answered before there were sources.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_database_older_than_sources_answers() {
     let attack = Attack::new();
-    let (old, _old) = before_sources("gecko_sources_before", &attack).await;
+    let (old, _old) = before_section("gecko_sources_before", &attack, SOURCES).await;
     let (new, _new) = seeded("gecko_sources_none", &attack.bundle()).await;
     for opts in [by_technique("T1053.005"), by_name("cozy")] {
         let mut answer = threats(&old, opts.clone()).await;
@@ -653,7 +634,7 @@ async fn a_larger_report_takes_as_many_queries() {
 #[tokio::test(flavor = "multi_thread")]
 async fn related_users_need_no_sources() {
     let attack = Attack::new();
-    let (old, _cleanup) = before_sources("gecko_related_before", &attack).await;
+    let (old, _cleanup) = before_section("gecko_related_before", &attack, SOURCES).await;
     let found = threats(&old, by_technique("T1059")).await;
     assert_eq!((found.total, found.related_total), (0, Some(1)));
 }

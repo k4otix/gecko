@@ -27,6 +27,20 @@ pub fn import_writes(name: &str, content: &Content) -> Vec<GraphWrite> {
             .map(|(naming, named)| vec![key(name, naming), key(name, named)])
             .collect(),
     ));
+    writes.push(each(
+        "given $a: string, $b: string, $w: string; \
+         match $x isa intel-record, has record-key $xk; $xk == $a; \
+               $y isa intel-record, has record-key $yk; $yk == $b; \
+         insert $n isa intel-next, links (before: $x, after: $y), has next-when == $w;",
+        &["a", "b", "w"],
+        content
+            .next
+            .iter()
+            .map(|(before, after, when)| {
+                vec![key(name, before), key(name, after), when.as_str().into()]
+            })
+            .collect(),
+    ));
     writes.retain(|w| !w.rows.is_empty());
     writes
 }
@@ -47,7 +61,7 @@ pub fn removal_writes(name: &str) -> Vec<GraphWrite> {
 }
 
 /// Takes the source `name` off its records, then deletes every record without a source, with
-/// its statements and mentions. That covers the records of a source whose bundle another
+/// its statements, mentions and arrows. That covers the records of a source whose bundle another
 /// sync took over, too.
 fn sweep(name: &str) -> Vec<GraphWrite> {
     const ORPHAN: &str = "match $r isa intel-record; not { intel-content (record: $r); };";
@@ -65,6 +79,9 @@ fn sweep(name: &str) -> Vec<GraphWrite> {
         )),
         GraphWrite::plain(format!(
             "{ORPHAN} $x isa intel-mention, links ($r); delete $x;"
+        )),
+        GraphWrite::plain(format!(
+            "{ORPHAN} $x isa intel-next, links ($r); delete $x;"
         )),
         GraphWrite::plain(format!("{ORPHAN} delete $r;")),
     ]
@@ -92,7 +109,7 @@ fn record_writes(name: &str, content: &Content) -> Vec<GraphWrite> {
         set("intel-record", attr, value_type, rows.collect())
     };
     type Text = fn(&Record) -> Option<&str>;
-    let texts: [(&str, Text); 9] = [
+    let texts: [(&str, Text); 11] = [
         ("stix-id", |r| r.stix_id.as_deref()),
         ("attack-id", |r| r.attack_id.as_deref()),
         ("cve-id", |r| r.cve_id.as_deref()),
@@ -100,6 +117,8 @@ fn record_writes(name: &str, content: &Content) -> Vec<GraphWrite> {
         ("description", |r| r.description.as_deref()),
         ("stix-pattern", |r| r.pattern.as_deref()),
         ("report-author", |r| r.author.as_deref()),
+        ("flow-scope", |r| r.scope.as_deref()),
+        ("step-tactic", |r| r.tactic.as_deref()),
         ("ioc-type", |r| r.observable.as_ref().map(|o| o.0)),
         ("ioc-value", |r| r.observable.as_ref().map(|o| o.1.as_str())),
     ];
@@ -117,10 +136,22 @@ fn record_writes(name: &str, content: &Content) -> Vec<GraphWrite> {
             .into_iter()
             .collect()
     }));
-    writes.push(attribute("valid-until", "datetime", &|r| {
-        time(r.valid_until)
+    writes.push(attribute("step-confidence", "integer", &|r| {
+        r.step_confidence
+            .map(GraphValue::Long)
+            .into_iter()
+            .collect()
     }));
-    writes.push(attribute("published", "datetime", &|r| time(r.published)));
+    type Time = fn(&Record) -> Option<DateTime<Utc>>;
+    let times: [(&str, Time); 4] = [
+        ("valid-until", |r| r.valid_until),
+        ("published", |r| r.published),
+        ("step-began", |r| r.began),
+        ("step-ended", |r| r.ended),
+    ];
+    for (attr, at) in times {
+        writes.push(attribute(attr, "datetime", &|r| time(at(r))));
+    }
     writes
 }
 

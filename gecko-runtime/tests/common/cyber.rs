@@ -10,6 +10,7 @@ use gecko_runtime::{
 };
 use serde_json::Value;
 
+use super::attack::Attack;
 use super::{Cleanup, LIVE, agent, conn, tool, unique};
 
 #[path = "../../../gecko-bin/tests/common/walkthrough.rs"]
@@ -43,6 +44,27 @@ pub async fn seeded(prefix: &str, stix: &str) -> (Database, Cleanup) {
     let db = runtime(&["cyber"]).database(&name);
     sync_attack(&db, stix).await;
     (db, cleanup)
+}
+
+/// A throwaway database that holds `attack` and whose schema is cyber's before the section
+/// `heading`, as an earlier version left it.
+pub async fn before_section(prefix: &str, attack: &Attack, heading: &str) -> (Database, Cleanup) {
+    use cyber_gecko::stix::{cyber_post_sync, to_okf};
+    use gecko_extension_api::GeckoExtension;
+    let name = unique(prefix);
+    let cleanup = Cleanup(name.clone());
+    let bare = runtime(&[]).database(&name);
+    bare.schema_init(None).await.expect("memory's schema");
+    let mut router = super::shared().router(&name);
+    let cyber = cyber_gecko::CyberGecko::new().schema().to_string();
+    let (before, _) = cyber.split_once(heading).expect("the section");
+    router.apply_schema(before).await.expect("apply a schema");
+    let (bundle, relationships) = to_okf(&attack.bundle()).expect("ATT&CK");
+    let writes = cyber_post_sync(&relationships);
+    let roots = gecko_ledger::TIER_ROOTS;
+    let synced = gecko_engine::syncer::bundle::sync_bundle(&mut router, &bundle, &writes, roots);
+    synced.await.expect("sync ATT&CK");
+    (runtime(&["cyber"]).database(&name), cleanup)
 }
 
 /// A procedure's file, its lists as YAML writes them.

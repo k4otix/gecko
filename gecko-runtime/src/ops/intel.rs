@@ -153,7 +153,8 @@ impl Database {
     /// stays, retired.
     pub async fn remove_intel(&self, source: &str) -> Result<RemoveIntelOutcome, RuntimeError> {
         let doing = "removing an intelligence source";
-        require_cyber(&self.inner.extensions()?)?;
+        let extensions = self.inner.extensions()?;
+        require_cyber(&extensions)?;
         validate_intel_source_name(source)?;
         let mut db = self.inner.router(&self.name);
         self.require_database("").await?;
@@ -171,6 +172,14 @@ impl Database {
                 message: format!("the database has no source `{source}`"),
             });
         };
+        // The writes name every type that hangs from a record, and the source may be of a
+        // version that had fewer. Comes after what refuses, which changes nothing.
+        apply_all_schemas(&mut db, &extensions, None)
+            .await
+            .map_err(|e| {
+                self.inner
+                    .with_mode(e.context("Failed to ensure database schema"))
+            })?;
         let writes = removal_writes(source);
         let result = sync_bundle_applied(&mut db, &empty_okf(source), &writes, None)
             .await

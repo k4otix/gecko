@@ -37,6 +37,12 @@ pub async fn rows(graph: &dyn GraphReader) -> Vec<(String, Value)> {
              $r has record-key $a; $o has record-key $b; \
              fetch { \"a\": $a, \"b\": $b, \"has\": { $x.* } };",
         ),
+        (
+            "next",
+            "match $x isa intel-next, links (before: $r, after: $o); \
+             $r has record-key $a; $o has record-key $b; \
+             fetch { \"a\": $a, \"b\": $b, \"has\": { $x.* } };",
+        ),
     ];
     let mut out = Vec::new();
     for (what, query) in queries {
