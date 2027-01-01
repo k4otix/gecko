@@ -3,14 +3,15 @@
 //! A source is one STIX file that a person chose: a report, or an event of a MISP server. It
 //! is one bundle with one concept, an `intel-source`, both named `intel/<name>`. Each object
 //! the file holds or names becomes an `intel-record` of that source, each relationship an
-//! `intel-statement`, and each object that a report or another record names an
-//! `intel-mention`. Those are not concepts: they are in no list of documents, no coverage
+//! `intel-statement`, each object that a report or another record names an
+//! `intel-mention`, and each arrow of an Attack Flow an `intel-next`. Those are not concepts: they are in no list of documents, no coverage
 //! counts them, and no belief can refer to them.
 //!
 //! [`Content`] is what one file says. [`to_okf`] gives the concept and [`write::import_writes`]
 //! the rest, for one sync, so a source is replaced whole or not at all.
 
 pub mod convert;
+mod flow;
 mod labels;
 pub(crate) mod marking;
 pub mod read;
@@ -31,8 +32,22 @@ pub const MAX_OBJECTS: usize = 5_000;
 /// again for each attribute it is part of.
 pub const MAX_MENTIONS: usize = 20_000;
 
+/// The most arrows that a file's Attack Flow may have between its steps.
+pub const MAX_NEXT: usize = 20_000;
+
+/// The STIX type of an Attack Flow: the order in which someone did things, or might.
+pub const FLOW: &str = "attack-flow";
+
+/// Whether `kind` is the STIX type of a step of an Attack Flow.
+pub fn is_step(kind: &str) -> bool {
+    matches!(
+        kind,
+        "attack-action" | "attack-condition" | "attack-operator"
+    )
+}
+
 /// Changes when a file would be stored otherwise than before.
-const INTEL_MAPPING_VERSION: &str = "1";
+const INTEL_MAPPING_VERSION: &str = "2";
 
 /// What one file says.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -43,6 +58,9 @@ pub struct Content {
     pub statements: BTreeMap<String, Statement>,
     /// The record that names, and the record it names.
     pub mentions: BTreeSet<(String, String)>,
+    /// The arrows of the file's Attack Flow: a step, or the flow itself for a step that it
+    /// starts with, and the step that follows.
+    pub next: BTreeSet<(String, String, When)>,
     /// How many things of each kind were not stored.
     pub left_out: BTreeMap<String, usize>,
     pub marking: Option<Marking>,
@@ -72,6 +90,40 @@ pub struct Record {
     /// Who wrote a report, by name.
     pub author: Option<String>,
     pub published: Option<DateTime<Utc>>,
+    /// What an Attack Flow describes, such as a campaign, as its file writes it.
+    pub scope: Option<String>,
+    /// The tactic id that a step gives, as written.
+    pub tactic: Option<String>,
+    /// How sure the source is that a step happened, from 0 to 100.
+    pub step_confidence: Option<i64>,
+    pub began: Option<DateTime<Utc>>,
+    pub ended: Option<DateTime<Utc>>,
+}
+
+/// When a step of an Attack Flow follows what is before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum When {
+    /// The flow starts with it.
+    Start,
+    /// After an action or an operator.
+    Then,
+    /// When the condition before it holds.
+    True,
+    /// When the condition before it does not hold.
+    False,
+}
+
+impl When {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            When::Start => "start",
+            When::Then => "then",
+            When::True => "true",
+            When::False => "false",
+        }
+    }
 }
 
 /// One relationship, between two records by their keys.

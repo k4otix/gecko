@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::labels::{Named, attack_id, cve_id, galaxy_label, id_kind};
 use super::marking::marking;
-use super::{Content, MAX_MENTIONS, MAX_OBJECTS, Record, Statement};
+use super::{Content, FLOW, MAX_MENTIONS, MAX_OBJECTS, Record, Statement, flow, is_step};
 use crate::stix::{get_str, sco_ioc};
 
 /// STIX 2.1's domain objects, which become records.
@@ -96,14 +96,16 @@ pub fn convert(json: &str) -> Result<Content, String> {
     let held = std::mem::take(&mut file.held);
     file.records(&held)?;
     file.statements(&held)?;
+    file.steps(&held)?;
     file.references(&held)?;
     file.labels(&held)?;
+    file.flow_names();
     file.check_size()?;
     Ok(file.content)
 }
 
-struct File<'a> {
-    content: Content,
+pub(super) struct File<'a> {
+    pub(super) content: Content,
     /// The one object kept for each STIX id.
     held: BTreeMap<&'a str, &'a Value>,
 }
@@ -139,12 +141,15 @@ impl<'a> File<'a> {
     }
 
     fn records(&mut self, held: &BTreeMap<&str, &Value>) -> Result<(), String> {
+        let has_flow = flow::is_held(held)?;
         for (&id, &obj) in held {
             let kind = kind_of(id).unwrap_or_default();
             if kind == "relationship" {
                 continue;
             }
-            if !is_record_kind(kind) {
+            // A step or an asset says nothing without the flow that it belongs to.
+            let in_a_flow = flow::KINDS.contains(&kind) && (has_flow || kind == FLOW);
+            if !is_record_kind(kind) && !in_a_flow {
                 self.left_out("", kind);
                 continue;
             }
@@ -157,6 +162,7 @@ impl<'a> File<'a> {
             let (title, description) = match kind {
                 "note" => ("abstract", "content"),
                 "opinion" => ("name", "explanation"),
+                "attack-operator" => ("operator", "description"),
                 _ => ("name", "description"),
             };
             let mut other_names = strings(obj, id, "aliases")?;
@@ -165,7 +171,12 @@ impl<'a> File<'a> {
             if observable.is_none() && OBSERVABLE_KINDS.contains(&kind) {
                 self.left_out("value: ", kind);
             }
-            let record = Record {
+            let pattern = text(obj, id, "pattern")?;
+            let is_condition = kind == "attack-condition";
+            if is_condition && pattern.is_some() {
+                self.left_out("value: ", kind);
+            }
+            let mut record = Record {
                 kind: kind.to_string(),
                 stub: false,
                 stix_id: Some(id.to_string()),
@@ -174,12 +185,14 @@ impl<'a> File<'a> {
                 title: text(obj, id, title)?,
                 description: text(obj, id, description)?,
                 other_names,
-                pattern: text(obj, id, "pattern")?,
+                pattern: pattern.filter(|_| !is_condition),
                 valid_until: date(obj, id, "valid_until")?,
                 observable,
                 author: None,
                 published: date(obj, id, "published")?,
+                ..Record::default()
             };
+            flow::describe(&mut record, obj, id)?;
             self.content.records.insert(id.to_string(), record);
         }
         Ok(())
@@ -198,24 +211,11 @@ impl<'a> File<'a> {
             let (subject, object) = (end("source_ref")?, end("target_ref")?);
             let verb = text(obj, id, "relationship_type")?
                 .ok_or_else(|| format!("{id} has no `relationship_type`"))?;
-            let confidence = match obj.get("confidence") {
-                None | Some(Value::Null) => None,
-                Some(value) => Some(
-                    value
-                        .as_i64()
-                        .filter(|n| (0..=100).contains(n))
-                        .ok_or_else(|| {
-                            format!(
-                                "{id} has a `confidence` that is not a whole number from 0 to 100"
-                            )
-                        })?,
-                ),
-            };
             let statement = Statement {
                 subject: subject.to_string(),
                 object: object.to_string(),
                 text: text(obj, id, "description")?,
-                confidence,
+                confidence: confidence(obj, id)?,
                 start: date(obj, id, "start_time")?,
                 stop: date(obj, id, "stop_time")?,
                 verb,
@@ -241,6 +241,7 @@ impl<'a> File<'a> {
     fn references(&mut self, held: &BTreeMap<&str, &Value>) -> Result<(), String> {
         for (&id, &obj) in held {
             let is_statement = self.content.statements.contains_key(id);
+            let kind = kind_of(id).unwrap_or_default();
             if !is_statement && !self.content.records.contains_key(id) {
                 continue;
             }
@@ -248,13 +249,14 @@ impl<'a> File<'a> {
                 match field.as_str() {
                     "object_marking_refs" => {}
                     _ if value.is_null() => {}
+                    _ if flow::reads(kind, field) => {}
                     "source_ref" | "target_ref" if is_statement => {}
-                    "object_refs" if !is_statement => {
+                    "object_refs" if !is_statement && !is_step(kind) => {
                         for named in strings(obj, id, field)? {
                             self.mention(held, id, &named)?;
                         }
                     }
-                    "created_by_ref" if kind_of(id) == Some("report") => {
+                    "created_by_ref" if kind == "report" || kind == FLOW => {
                         let author = value
                             .as_str()
                             .filter(|author| kind_of(author) == Some("identity"))
@@ -285,7 +287,8 @@ impl<'a> File<'a> {
 
     /// What the galaxy labels of each object name. A label on a record is a mention by it,
     /// so the one on an attribute of an event is tied to that attribute; any other label has
-    /// no record to name from, and is counted.
+    /// no record to name from, and is counted, as is one on a step of a flow, which names its
+    /// technique otherwise.
     fn labels(&mut self, held: &BTreeMap<&str, &Value>) -> Result<(), String> {
         // The keys of the records with an ATT&CK id, by that id and its [`id_kind`].
         let mut with_id: HashMap<(String, Option<&str>), Vec<String>> = HashMap::new();
@@ -296,7 +299,8 @@ impl<'a> File<'a> {
             }
         }
         for (&id, &obj) in held {
-            let is_record = self.content.records.contains_key(id);
+            let is_step = kind_of(id).is_some_and(is_step);
+            let is_record = self.content.records.contains_key(id) && !is_step;
             // Labels that differ only in the name beside an id name the same records.
             let mut ids_named = HashSet::new();
             for label in strings(obj, id, "labels")? {
@@ -385,7 +389,7 @@ impl<'a> File<'a> {
 
     /// Refuses a file that names more than one source may have: what it only names is stored
     /// too.
-    fn check_size(&self) -> Result<(), String> {
+    pub(super) fn check_size(&self) -> Result<(), String> {
         if self.content.records.len() > MAX_OBJECTS {
             return Err(format!(
                 "the file holds and names more than {MAX_OBJECTS} objects, which is the most one \
@@ -403,13 +407,13 @@ impl<'a> File<'a> {
 
     /// Whether the object `id` is a record, or can be a stub: the file does not hold it, and
     /// its type is one that is stored.
-    fn can_name(&self, held: &BTreeMap<&str, &Value>, id: &str) -> bool {
+    pub(super) fn can_name(&self, held: &BTreeMap<&str, &Value>, id: &str) -> bool {
         self.content.records.contains_key(id)
             || (!held.contains_key(id) && kind_of(id).is_some_and(is_record_kind))
     }
 
     /// Adds a stub for `id` unless it is a record already.
-    fn name(&mut self, id: &str) {
+    pub(super) fn name(&mut self, id: &str) {
         self.content
             .records
             .entry(id.to_string())
@@ -421,7 +425,7 @@ impl<'a> File<'a> {
             });
     }
 
-    fn left_out(&mut self, what: &str, name: &str) {
+    pub(super) fn left_out(&mut self, what: &str, name: &str) {
         count(&mut self.content.left_out, what, name);
     }
 }
@@ -446,7 +450,7 @@ fn is_record_kind(kind: &str) -> bool {
 }
 
 /// The type of a STIX id, `<type>--<uuid>`, or `None` when it is not one.
-fn kind_of(id: &str) -> Option<&str> {
+pub(super) fn kind_of(id: &str) -> Option<&str> {
     let (kind, uuid) = id.split_once("--")?;
     let kind_ok = (3..=250).contains(&kind.len())
         && kind
@@ -457,12 +461,12 @@ fn kind_of(id: &str) -> Option<&str> {
     (kind_ok && uuid_ok).then_some(kind)
 }
 
-fn flag(obj: &Value, field: &str) -> bool {
+pub(super) fn flag(obj: &Value, field: &str) -> bool {
     obj.get(field).and_then(Value::as_bool) == Some(true)
 }
 
 /// The text in `field` of the object `id`, or `None` when it has none.
-fn text(obj: &Value, id: &str, field: &str) -> Result<Option<String>, String> {
+pub(super) fn text(obj: &Value, id: &str, field: &str) -> Result<Option<String>, String> {
     match obj.get(field) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.clone())),
@@ -471,7 +475,7 @@ fn text(obj: &Value, id: &str, field: &str) -> Result<Option<String>, String> {
 }
 
 /// The texts in the list `field` of the object `id`, none when it has no such list.
-fn strings(obj: &Value, id: &str, field: &str) -> Result<BTreeSet<String>, String> {
+pub(super) fn strings(obj: &Value, id: &str, field: &str) -> Result<BTreeSet<String>, String> {
     let wrong = || format!("{id} has a `{field}` that is not a list of texts");
     match obj.get(field) {
         None | Some(Value::Null) => Ok(BTreeSet::new()),
@@ -484,7 +488,21 @@ fn strings(obj: &Value, id: &str, field: &str) -> Result<BTreeSet<String>, Strin
     }
 }
 
-fn date(obj: &Value, id: &str, field: &str) -> Result<Option<DateTime<Utc>>, String> {
+/// How sure the source is of the object `id`, or `None` when it does not say.
+pub(super) fn confidence(obj: &Value, id: &str) -> Result<Option<i64>, String> {
+    match obj.get("confidence") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_i64()
+            .filter(|n| (0..=100).contains(n))
+            .map(Some)
+            .ok_or_else(|| {
+                format!("{id} has a `confidence` that is not a whole number from 0 to 100")
+            }),
+    }
+}
+
+pub(super) fn date(obj: &Value, id: &str, field: &str) -> Result<Option<DateTime<Utc>>, String> {
     let wrong = || format!("{id} has a `{field}` that is not an RFC 3339 time");
     match obj.get(field) {
         None | Some(Value::Null) => Ok(None),
