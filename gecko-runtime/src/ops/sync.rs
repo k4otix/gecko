@@ -218,38 +218,14 @@ impl Database {
         &self,
         prepared: PreparedOkfSync,
     ) -> Result<SyncOkfOutcome, RuntimeError> {
-        let PreparedOkfSync {
-            mut manifest,
-            extensions,
-            origin,
-        } = prepared;
-        if !Arc::ptr_eq(&origin, &self.inner) {
-            return Err(RuntimeError::InvalidInput {
-                field: "prepared".to_string(),
-                message: format!(
-                    "bundle '{}' was prepared by another runtime; prepare it with the runtime \
-                     that owns database '{}'",
-                    manifest.bundle_name, self.name
-                ),
-            });
-        }
+        self.own(&prepared)?;
         self.observer.event(RuntimeEvent::BundleConceptsFound {
             kind: BundleKind::Okf,
-            count: manifest.concepts.len(),
-            bundle_name: manifest.bundle_name.clone(),
+            count: prepared.manifest.concepts.len(),
+            bundle_name: prepared.manifest.bundle_name.clone(),
             database: self.name.clone(),
         });
-        self.report_warnings(&manifest.warnings);
-        let typing = {
-            let extensions = Arc::clone(&extensions);
-            blocking("document typing", move || {
-                documents::type_documents(&mut manifest, &extensions).map(|w| (manifest, w))
-            })
-            .await?
-        };
-        let (mut manifest, typed) = typing?;
-        self.report_warnings(&typed);
-        manifest.warnings.extend(typed);
+        let (mut manifest, extensions) = self.typed(prepared).await?;
 
         let mut db = self.inner.router(&self.name);
         apply_all_schemas(&mut db, &extensions, None)
@@ -293,8 +269,48 @@ impl Database {
         })
     }
 
+    /// Refuses a bundle that another runtime prepared.
+    pub(crate) fn own(&self, prepared: &PreparedOkfSync) -> Result<(), RuntimeError> {
+        if Arc::ptr_eq(&prepared.origin, &self.inner) {
+            return Ok(());
+        }
+        Err(RuntimeError::InvalidInput {
+            field: "prepared".to_string(),
+            message: format!(
+                "bundle '{}' was prepared by another runtime; prepare it with the runtime \
+                 that owns database '{}'",
+                prepared.manifest.bundle_name, self.name
+            ),
+        })
+    }
+
+    /// The bundle with its documents typed by the extensions, and those. Its warnings are the
+    /// parser's and the typing's, which the observer is told of. Touches no database.
+    pub(crate) async fn typed(
+        &self,
+        prepared: PreparedOkfSync,
+    ) -> Result<(OkfBundle, Extensions), RuntimeError> {
+        let PreparedOkfSync {
+            mut manifest,
+            extensions,
+            ..
+        } = prepared;
+        self.report_warnings(&manifest.warnings);
+        let typing = {
+            let extensions = Arc::clone(&extensions);
+            blocking("document typing", move || {
+                documents::type_documents(&mut manifest, &extensions).map(|w| (manifest, w))
+            })
+            .await?
+        };
+        let (mut manifest, typed) = typing?;
+        self.report_warnings(&typed);
+        manifest.warnings.extend(typed);
+        Ok((manifest, extensions))
+    }
+
     /// Tells the observer of each of a bundle's `warnings`.
-    fn report_warnings(&self, warnings: &[String]) {
+    pub(crate) fn report_warnings(&self, warnings: &[String]) {
         for message in warnings {
             self.observer.event(RuntimeEvent::BundleWarning {
                 message: message.clone(),
@@ -490,7 +506,6 @@ impl Database {
     }
 
     /// Refuses a database that the server does not have, with `advice` after the message.
-    #[cfg(feature = "cyber")]
     pub(crate) async fn require_database(&self, advice: &str) -> Result<(), RuntimeError> {
         let failed = |e| self.inner.db_error(e, Some("Failed to list databases"));
         let databases = self.inner.router(&self.name).list_databases().await;

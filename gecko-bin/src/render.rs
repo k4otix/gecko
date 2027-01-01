@@ -1,9 +1,10 @@
 //! Renders the runtime's progress events and outcomes as the text the CLI prints.
 
 use gecko_runtime::{
-    BundleKind, DatabasesOutcome, DownReport, DownStatus, InitOutcome, ModelFetchOutcome,
-    ModelFetchStatus, Observer, QueryStreamItem, RebuildOutcome, RunOutcome, RuntimeError,
-    RuntimeEvent, SchemaInitOutcome, StatusOutcome, SyncResult, UpReport, UpStatus,
+    BundleKind, CheckedConcept, DatabasesOutcome, DownReport, DownStatus, InitOutcome,
+    ModelFetchOutcome, ModelFetchStatus, Observer, QueryStreamItem, RebuildOutcome, RunOutcome,
+    RuntimeError, RuntimeEvent, SchemaInitOutcome, StatusOutcome, SyncCheckOutcome, SyncResult,
+    UpReport, UpStatus,
 };
 #[cfg(feature = "cyber")]
 use gecko_runtime::{
@@ -210,6 +211,30 @@ fn print_sync_result(result: &SyncResult) {
         "  Supersessions attempted: {}",
         result.supersessions_attempted
     );
+}
+
+/// Prints what a sync would do. Its warnings were printed as they were found.
+pub fn sync_check(outcome: &SyncCheckOutcome) {
+    println!(
+        "A sync of bundle '{}' ({} concepts) to database '{}' would leave {} as they are",
+        outcome.bundle_name, outcome.concepts_found, outcome.database, outcome.unchanged
+    );
+    let ids = |concepts: &[CheckedConcept]| concepts.iter().map(|c| c.id.clone()).collect();
+    for (what, ids) in [
+        ("add", ids(&outcome.added)),
+        ("change", ids(&outcome.updated)),
+        ("delete", outcome.deleted.clone()),
+        ("retire", outcome.retired.clone()),
+        ("leave to another bundle", outcome.released.clone()),
+    ] {
+        if !ids.is_empty() {
+            println!("  and {what} {}:", ids.len());
+        }
+        for id in ids {
+            println!("    {id}");
+        }
+    }
+    println!("Nothing was written.");
 }
 
 /// Prints `value` as the one JSON document `--json` promises on stdout. A value

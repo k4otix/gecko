@@ -101,6 +101,7 @@ The `gecko` CLI manages the full lifecycle of the knowledge graph and playbook e
 | `gecko up` / `gecko down` | Start/stop TypeDB (orchestrated pinned child, `compose`, or `external` mode). |
 | `gecko schema-init` | Apply the core schema plus every activated extension's schema. |
 | `gecko sync <bundle>` | Parse an OKF bundle directory and sync its concepts, hierarchy, and code blocks. |
+| `gecko sync <bundle> --check` | Say what that sync would add, change, remove or refuse, and write nothing. The database must exist and have the schema; a few refusals show only in the sync itself. |
 | `gecko run <concept-id> [--args <json>] [--as-human]` | Execute a synced playbook's code block in the sandbox, with an optional JSON object it reads as the frozen `gecko.args`. It writes memory as an agent unless `--as-human` gives it your authority. Exits non-zero when the playbook fails. |
 | `gecko query '<TypeQL>'` | Run an ad-hoc TypeQL read query. |
 | `gecko status` | List the synced bundles (name and path). |

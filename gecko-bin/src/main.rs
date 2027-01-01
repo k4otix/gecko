@@ -116,6 +116,11 @@ enum Commands {
     Sync {
         /// Path to the OKF bundle directory
         bundle_path: PathBuf,
+
+        /// Say what the sync would add, change, remove or refuse, and write nothing. The
+        /// database must exist and have the schema. A few refusals show only in a real sync
+        #[arg(long)]
+        check: bool,
     },
 
     #[cfg(feature = "cyber")]
@@ -500,12 +505,22 @@ async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<ExitCode, Runtim
                 render::schema_init(&outcome);
             }
         }
-        Commands::Sync { bundle_path } => {
+        Commands::Sync { bundle_path, check } => {
             let prepared = rt.prepare_okf_sync(bundle_path).await?;
             let database = resolve_db(&cli.database, Some(prepared.bundle_name()));
-            let outcome = rt.database(database).sync_prepared(prepared).await?;
-            if json {
-                render::json(&outcome)?;
+            let db = rt.database(database);
+            if *check {
+                let outcome = db.check_sync(prepared).await?;
+                if json {
+                    render::json(&outcome)?;
+                } else {
+                    render::sync_check(&outcome);
+                }
+            } else {
+                let outcome = db.sync_prepared(prepared).await?;
+                if json {
+                    render::json(&outcome)?;
+                }
             }
         }
         #[cfg(feature = "cyber")]

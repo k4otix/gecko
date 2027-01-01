@@ -138,7 +138,7 @@ pub(crate) async fn sync_bundle_applied(
         gecko_ledger::TIER_ROOTS,
     )
     .await
-    .map_err(|e| RuntimeError::from_db(e, &address, Some("Failed to sync bundle")))
+    .map_err(|e| RuntimeError::from_db(e, &address, Some(SYNCING)))
 }
 
 /// The sentence a refused schema apply on database `db` gains when the database
@@ -172,6 +172,9 @@ fn schema_failure(e: DbError, address: &str, context: &str, hint: Option<&str>) 
         (other, _) => other,
     }
 }
+
+/// What a failed sync was doing, as its error says.
+pub(crate) const SYNCING: &str = "Failed to sync bundle";
 
 /// Whether `schema` holds the types of the earlier memory, which the ledger's cannot be
 /// applied over: beliefs and no ledger head, or the one entity type only it had.
