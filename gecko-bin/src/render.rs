@@ -1,9 +1,10 @@
 //! Renders the runtime's progress events and outcomes as the text the CLI prints.
 
 use gecko_runtime::{
-    BundleKind, DatabasesOutcome, DownReport, DownStatus, InitOutcome, ModelFetchOutcome,
-    ModelFetchStatus, Observer, QueryStreamItem, RebuildOutcome, RunOutcome, RuntimeError,
-    RuntimeEvent, SchemaInitOutcome, StatusOutcome, SyncResult, UpReport, UpStatus,
+    BundleKind, CheckedConcept, DatabasesOutcome, DownReport, DownStatus, InitOutcome,
+    ModelFetchOutcome, ModelFetchStatus, Observer, QueryStreamItem, RebuildOutcome, RunOutcome,
+    RuntimeError, RuntimeEvent, SchemaInitOutcome, StatusOutcome, SyncCheckOutcome, SyncResult,
+    UpReport, UpStatus,
 };
 #[cfg(feature = "cyber")]
 use gecko_runtime::{
@@ -136,7 +137,7 @@ impl Observer for CliObserver {
                     "Linking {typed} typed relations and {requirements} analytic requirements..."
                 );
             }
-            RuntimeEvent::BundleWarning { message } => println!("  warning: {message}"),
+            RuntimeEvent::BundleWarning { message } => println!("{}", bundle_warning(&message)),
             RuntimeEvent::SyncCompleted { result } => print_sync_result(&result),
             RuntimeEvent::SensorNotice { message } => println!("  notice: {message}"),
             RuntimeEvent::FetchingModel {
@@ -210,6 +211,42 @@ fn print_sync_result(result: &SyncResult) {
         "  Supersessions attempted: {}",
         result.supersessions_attempted
     );
+}
+
+/// Prints what a sync would do. Its warnings were printed as they were found.
+pub fn sync_check(outcome: &SyncCheckOutcome) {
+    for line in sync_check_lines(outcome) {
+        println!("{line}");
+    }
+}
+
+fn sync_check_lines(outcome: &SyncCheckOutcome) -> Vec<String> {
+    let mut lines = vec![format!(
+        "A sync of bundle '{}' ({} concepts) to database '{}' would leave {} as they are",
+        terminal_safe(&outcome.bundle_name),
+        outcome.concepts_found,
+        terminal_safe(&outcome.database),
+        outcome.unchanged
+    )];
+    let ids = |concepts: &[CheckedConcept]| concepts.iter().map(|c| c.id.clone()).collect();
+    for (what, ids) in [
+        ("add", ids(&outcome.added)),
+        ("change", ids(&outcome.updated)),
+        ("delete", outcome.deleted.clone()),
+        ("retire", outcome.retired.clone()),
+        ("leave to another bundle", outcome.released.clone()),
+    ] {
+        if !ids.is_empty() {
+            lines.push(format!("  and {what} {}:", ids.len()));
+        }
+        lines.extend(ids.iter().map(|id| format!("    {}", terminal_safe(id))));
+    }
+    lines.push("Nothing was written.".to_string());
+    lines
+}
+
+fn bundle_warning(message: &str) -> String {
+    format!("  warning: {}", terminal_safe(message))
 }
 
 /// Prints `value` as the one JSON document `--json` promises on stdout. A value
@@ -907,6 +944,34 @@ mod tests {
         let mut open = Vec::new();
         write_run_warning(&mut open, &stale);
         assert_eq!(open, b"warning: playbooks/x is deprecated\n");
+    }
+
+    /// catches: a file's name that forges a line of the check or of a sync's warnings.
+    #[test]
+    fn a_bundles_names_cannot_forge_a_line() {
+        let odd = || "a\nNothing was written.\u{1b}[8m".to_string();
+        let outcome = SyncCheckOutcome {
+            database: odd(),
+            bundle_name: odd(),
+            concepts_found: 1,
+            warnings: vec![],
+            added: vec![CheckedConcept {
+                id: odd(),
+                concept_type: "concept".to_string(),
+                program: None,
+            }],
+            updated: vec![],
+            deleted: vec![odd()],
+            retired: vec![],
+            released: vec![],
+            unchanged: 0,
+        };
+        let mut lines = sync_check_lines(&outcome);
+        assert_eq!(lines.len(), 6, "{lines:?}");
+        lines.push(bundle_warning(&odd()));
+        for line in lines {
+            assert!(!line.contains(['\n', '\u{1b}']), "{line:?}");
+        }
     }
 
     #[test]

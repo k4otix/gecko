@@ -74,16 +74,21 @@ pub(crate) async fn check_documents(
     Ok(all)
 }
 
-/// Refuses the bundle for `refusals`, sorted, when there are any.
-pub(crate) fn refuse(mut refusals: Vec<String>) -> Result<(), RuntimeError> {
+/// Refuses the bundle for `refusals` when there are any.
+pub(crate) fn refuse(refusals: Vec<String>) -> Result<(), RuntimeError> {
     if refusals.is_empty() {
         return Ok(());
     }
+    Err(refusal(refusals))
+}
+
+/// The refusal of a bundle for `refusals`, sorted.
+pub(crate) fn refusal(mut refusals: Vec<String>) -> RuntimeError {
     refusals.sort();
-    Err(RuntimeError::InvalidInput {
+    RuntimeError::InvalidInput {
         field: "bundle_path".to_string(),
         message: refusals.join("; "),
-    })
+    }
 }
 
 /// The document hooks of a sync's extensions, as the one hook a sync runs. Each reads the

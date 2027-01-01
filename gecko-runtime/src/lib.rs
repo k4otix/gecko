@@ -195,6 +195,7 @@ pub use ops::status::{BundleStatus, StatusOutcome};
 pub use ops::sync::{
     PreparedOkfSync, STIX_DEFAULT_BUNDLE_NAME, SyncOkfOutcome, SyncSensorsOutcome, SyncStixOutcome,
 };
+pub use ops::sync_check::{CheckedConcept, SyncCheckOutcome};
 pub use ops::watermark::Watermark;
 pub use owner::decision::{ConnectionInfo, FolderInfo, PermissionReason};
 pub use owner::source::OwnerFiles;
