@@ -573,6 +573,12 @@ class Commands(unittest.TestCase):
                 self.assertIn(message, reason.read_text())
                 self.assertEqual(self.files(), ["hunts/held.md"])
 
+    # catches: "nothing held" on the shortlist for what is in the bundle and not in the database
+    def test_start_says_that_the_bundle_is_not_synced(self):
+        self.assertNotIn("not in the database", self.start()[1])
+        (self.bundle / "hunts" / "late.md").write_text("late")
+        self.assertIn("1 document of your bundle is not in the database", self.start(name="again")[1])
+
     # catches: a bundle that no sync takes, found out after the drafts are paid for
     def test_a_bundle_that_is_refused_already_stops_the_run(self):
         self.answers["refusals"] = [["*", refusal("hunts/held.md: bad")]]

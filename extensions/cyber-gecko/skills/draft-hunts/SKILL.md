@@ -18,7 +18,9 @@ python3 <this folder>/scripts/draft_hunts.py start <name> <https address or file
   --bundle <dir> --database <name> --sensors <file>
 ```
 
-Choose a short `<name>` for the report. Run this outside the bundle, in the background if you can: it takes some minutes. If it stops, pass on what it says. The same command again goes on where it stopped.
+Choose a short `<name>` for the report. Run all three commands in one folder outside the bundle: they work in `./draft-hunts/<name>/`. That folder also has the `gecko.toml`, or name it with `--config`; `gecko` and `claude` are on the PATH, or name the first with `--gecko`. Say before you start that the whole costs some dollars and takes some minutes, as the README of cyber-gecko says. Run it in the background if you can.
+
+Pass on whatever it says. If it stopped, the same command again goes on where it stopped.
 
 A report marked TLP:RED or TLP:AMBER+STRICT is refused, and goes to no model. No program sees a marking that is only in a picture, so ask the person about a report that did not come from a public page.
 
@@ -29,14 +31,14 @@ If the site refuses the download, ask the person to open the post in a browser, 
 Give the person the path of `shortlist.md`, and wait. It proposes at most three hunts and says why everything else was left out. You need from them:
 
 - **which drafts**, by number. Never choose for them, also if there is only one.
-- **the scope**: where to hunt, and over which days.
+- **the scope**: where to hunt, and over which days. There is one for all the drafts.
 - **what they confirmed by eye.** A behaviour marked `CHECK BY EYE` is one whose quote no program could find, or that only a picture shows. Only the person can confirm it, by looking at the report.
 
 ```bash
 python3 <this folder>/scripts/draft_hunts.py pick <name> --draft 1,3 --by-eye 4 --scope "servers, last 30 days"
 ```
 
-Leave `--by-eye` out if nothing was confirmed.
+`--draft` takes the numbers of the drafts, `--by-eye` those of the behaviours. Leave `--by-eye` out if nothing was confirmed.
 
 ## 3. Draft
 

@@ -115,7 +115,10 @@ def _missing(settings: gecko.Settings) -> list[str]:
         wrong.append(str(broken))
     try:
         if Path(settings.bundle).is_dir():
-            _sound(settings, Path(settings.bundle))
+            if late := _sound(settings, Path(settings.bundle)):
+                documents = "1 document of your bundle is" if late == 1 else f"{late} documents of your bundle are"
+                print(f"{documents} not in the database as it stands: the shortlist may say that nothing is held "
+                      "for what they cover. `gecko sync` first to have them counted.")
         reply = gecko.run(settings, "query", gecko.TECHNIQUE)
         if "error" in reply:
             wrong.append(f"`gecko query` fails: {reply['error'].get('message')}")
@@ -126,10 +129,12 @@ def _missing(settings: gecko.Settings) -> list[str]:
     return wrong
 
 
-def _sound(settings: gecko.Settings, bundle: Path) -> None:
-    """Refuses a bundle that no sync takes as it stands."""
-    if error := gecko.check_sync(settings, bundle).get("error"):
+def _sound(settings: gecko.Settings, bundle: Path) -> int:
+    """Refuses a bundle that no sync takes as it stands. Returns how many of its documents a sync would write."""
+    reply = gecko.check_sync(settings, bundle)
+    if error := reply.get("error"):
         raise gecko.Broken(f"`gecko sync --check` refuses your bundle as it is: {error.get('message')}")
+    return len(reply["added"] + reply["updated"])
 
 
 def start(work: Path, settings: gecko.Settings) -> None:
