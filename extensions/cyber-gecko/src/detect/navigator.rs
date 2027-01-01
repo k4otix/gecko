@@ -404,6 +404,7 @@ mod tests {
             },
             platform: None,
             declared_platforms: vec!["Windows".into()],
+            attack_platforms: vec!["Linux".into(), "Windows".into()],
             domains: vec!["enterprise-attack".into()],
             attack_version: Some("20.1".into()),
             tactics: vec![],

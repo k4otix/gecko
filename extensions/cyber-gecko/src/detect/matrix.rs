@@ -140,6 +140,7 @@ pub async fn matrix(
         },
         platform: req.platform.clone(),
         declared_platforms: declared.into_iter().collect(),
+        attack_platforms: skeleton.attack_platforms.into_iter().collect(),
         domains: skeleton.domains,
         attack_version: skeleton.attack_version,
         tactics: skeleton.tactics,
@@ -1301,6 +1302,25 @@ mod tests {
             graph.discard_rest();
         }
         out
+    }
+
+    /// catches: the platforms of the cells shown, or the declared ones, given for all.
+    #[tokio::test]
+    async fn every_attack_platform_is_offered_when_one_is_chosen() {
+        let fx = Fx {
+            techniques: vec![
+                tech("win", Some("T1000"), &["Windows"]),
+                tech("mac", Some("T2000"), &["macOS"]),
+            ],
+            ..Fx::default()
+        };
+        let m = on(fx, vec![platform("Windows")], "Windows")
+            .await
+            .expect("matrix");
+        assert_eq!(m.attack_platforms, ["Windows", "macOS"]);
+        assert_eq!(m.declared_platforms, ["Windows"]);
+        let cells: Vec<&str> = m.techniques.iter().map(|c| c.concept_id.as_str()).collect();
+        assert_eq!(cells, ["win"]);
     }
 
     fn refused(r: Result<Matrix, DetectError>) -> String {

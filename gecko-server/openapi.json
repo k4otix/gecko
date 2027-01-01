@@ -6264,6 +6264,13 @@
               "null"
             ]
           },
+          "attack_platforms": {
+            "description": "Every platform that a live ATT&CK technique runs on, sorted, whatever `platform` narrows\nthe cells to. With `declared_platforms`, what `platform` accepts.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "attack_version": {
             "description": "The stored ATT&CK collection's version, e.g. `20.1`.",
             "type": [
@@ -6355,6 +6362,7 @@
           "basis",
           "platform",
           "declared_platforms",
+          "attack_platforms",
           "domains",
           "attack_version",
           "tactics",
