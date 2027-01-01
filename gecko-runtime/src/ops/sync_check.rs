@@ -57,10 +57,12 @@ pub(crate) enum Stop {
 }
 
 impl Database {
-    /// What [`Database::sync_prepared`] of `prepared` would do now, as far as reads can tell:
-    /// what this refuses, the sync refuses with the same error. Two things a sync makes are
-    /// errors here, a database and a type that its schema lacks. What only the write finds, such
-    /// as a document with the id of a memory item, is not found here.
+    /// What [`Database::sync_prepared`] of `prepared` would do now to the concepts, as far as
+    /// reads can tell: what this refuses, the sync refuses with the same error (for a database of
+    /// an earlier version's memory, with more words). Two things a sync makes are errors here, a
+    /// database and a type that its schema lacks. What only the write finds, such as a document
+    /// with the id of a memory item, is not found here. Nor does this tell that a sync from a
+    /// copy moves the path that the database has for the bundle.
     pub async fn check_sync(
         &self,
         prepared: PreparedOkfSync,

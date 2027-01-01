@@ -5,6 +5,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use common::{Cleanup, LIVE, assert, conn, earlier_memory, person, schema_of, shared, unique};
 use gecko_extension_api::okf::{OkfBundle, OkfConcept};
@@ -13,8 +14,8 @@ use gecko_extension_api::{
 };
 use gecko_runtime::config::ExtSel;
 use gecko_runtime::{
-    CheckedConcept, Database, ErrorCode, ErrorEnvelope, GeckoConfig, GeckoRuntime, RuntimeError,
-    SyncCheckOutcome, SyncOkfOutcome,
+    CheckedConcept, Database, ErrorCode, ErrorEnvelope, GeckoConfig, GeckoRuntime, Observer,
+    RuntimeError, RuntimeEvent, SyncCheckOutcome, SyncOkfOutcome,
 };
 use serde_json::Value;
 
@@ -69,7 +70,20 @@ impl GeckoExtension for Notes {
     }
 }
 
+/// Keeps the warnings that it is told of.
+#[derive(Default)]
+struct Told(Mutex<Vec<String>>);
+
+impl Observer for Told {
+    fn event(&self, event: RuntimeEvent) {
+        if let RuntimeEvent::BundleWarning { message } = event {
+            self.0.lock().unwrap().push(message);
+        }
+    }
+}
+
 struct Rig {
+    told: Arc<Told>,
     tmp: tempfile::TempDir,
     rt: GeckoRuntime,
     db: Database,
@@ -104,10 +118,12 @@ impl Rig {
 
     fn on(name: String, cleanup: Cleanup) -> Rig {
         let rt = runtime(true);
+        let told = Arc::new(Told::default());
         let rig = Rig {
             tmp: tempfile::tempdir().unwrap(),
-            db: rt.database(&name),
+            db: rt.database(&name).with_observer(told.clone()),
             rt,
+            told,
             _cleanup: cleanup,
         };
         rig.write("bundle.json", r#"{"name":"rig"}"#);
@@ -125,6 +141,11 @@ impl Rig {
 
     fn remove(&self, file: &str) {
         std::fs::remove_file(self.at(file)).unwrap();
+    }
+
+    /// The warnings that the observer was told of since it was last asked.
+    fn warned(&self) -> Vec<String> {
+        std::mem::take(&mut *self.told.0.lock().unwrap())
     }
 
     async fn check(&self) -> Result<SyncCheckOutcome, RuntimeError> {
@@ -239,7 +260,9 @@ async fn a_check_tells_what_the_sync_then_does() {
     }
     std::os::unix::fs::symlink("/absent.md", rig.at("link.md")).unwrap();
 
+    rig.warned();
     let told = rig.check().await.expect("the check");
+    assert_eq!(rig.warned(), told.warnings);
     let before = rig.stored().await;
     let synced = rig.sync().await.expect("the sync");
     let after = rig.stored().await;
