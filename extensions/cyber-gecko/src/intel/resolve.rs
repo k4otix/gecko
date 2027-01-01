@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::labels::id_kind;
-use super::{Content, Marking, Record, source_id};
+use super::{Content, Marking, Record, source_id, source_name};
 use crate::detect::{
     DetectError, Replacement, datetime, field, opt_str, read, read_rows, replacements,
 };
@@ -405,7 +405,7 @@ pub async fn sources(graph: &dyn GraphReader) -> Result<Vec<IntelSourceRow>, Det
         let id = field(&row, "id")?;
         let of = |counts: &BTreeMap<String, usize>| counts.get(&id).copied().unwrap_or_default();
         sources.push(IntelSourceRow {
-            name: id.strip_prefix("intel/").unwrap_or(&id).to_string(),
+            name: source_name(&id).to_string(),
             marking: marking_of(&row),
             imported_at: datetime(&row, "imported_at")?,
             records: of(&records),

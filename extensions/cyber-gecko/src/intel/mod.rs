@@ -136,6 +136,11 @@ pub fn source_id(name: &str) -> String {
     format!("intel/{name}")
 }
 
+/// The name in a source's id, or `id` itself when it has no `intel/` before it.
+pub fn source_name(id: &str) -> &str {
+    id.strip_prefix("intel/").unwrap_or(id)
+}
+
 /// The source's bundle, with its one concept. The core writes a concept only when its hash
 /// changes, so the hash covers `now`: every import writes the marking and the time again.
 /// The `bundle_path` is the source's id until the caller sets the file's.

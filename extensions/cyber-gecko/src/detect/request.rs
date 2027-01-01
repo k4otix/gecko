@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::DetectError;
 use super::finding::{own_sentence, quoted};
-use crate::intel::{is_valid_source_name, source_id};
+use crate::intel::{is_valid_source_name, source_id, source_name};
 
 /// The longest rejected token an error message repeats, in chars.
 const MAX_ECHOED_TOKEN: usize = 64;
@@ -956,7 +956,7 @@ impl ReportRequest {
     /// The source with the id or the name `source`: `intel/acme` or `acme`. Refuses what no
     /// source can be called.
     pub fn new(source: String) -> Result<ReportRequest, DetectError> {
-        let name = source.strip_prefix("intel/").unwrap_or(&source);
+        let name = source_name(&source);
         if source.len() > MAX_SEED_ID_LEN || !is_valid_source_name(name) {
             return Err(DetectError::invalid(
                 "source",

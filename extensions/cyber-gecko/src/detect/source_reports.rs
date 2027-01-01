@@ -13,7 +13,7 @@ use super::{
 };
 use crate::intel::convert::OBSERVABLE_KINDS;
 use crate::intel::read::{Access, IndicatorValue, Intel, RecordRow, Thing, ThingKind};
-use crate::intel::source_id;
+use crate::intel::source_name;
 use crate::stix::normalize::normalize_ioc;
 
 /// The most titles of its reports that a source's row shows.
@@ -181,11 +181,7 @@ impl Search {
     /// [`MatchedKind`], then the first by record key.
     fn find<'a>(&'a self, intel: &'a Intel, source: &'a str) -> Option<Found<'a>> {
         let mut found: Vec<Found> = Vec::new();
-        let is_named = source_id(&self.lower) == source.to_lowercase();
-        found.extend(self.matches(MatchedKind::Source, source).map(|f| Found {
-            is_part: f.is_part && !is_named,
-            ..f
-        }));
+        found.extend(self.named(source));
         for record in intel.records_of(source) {
             let titles = record
                 .title
@@ -208,6 +204,17 @@ impl Search {
         found.into_iter().min_by_key(|f| (f.is_part, f.kind))
     }
 
+    /// `source` by its own name, without the prefix that every source's id has.
+    fn named<'a>(&self, source: &'a str) -> Option<Found<'a>> {
+        let wanted = source_name(&self.lower);
+        let name = source_name(source).to_lowercase();
+        (!wanted.is_empty() && name.contains(wanted)).then(|| Found {
+            is_part: name != wanted,
+            kind: MatchedKind::Source,
+            text: source.into(),
+        })
+    }
+
     /// Whether `text` is or contains the search, in any case.
     fn matches<'a>(&self, kind: MatchedKind, text: &'a str) -> Option<Found<'a>> {
         let lower = text.to_lowercase();
@@ -219,14 +226,17 @@ impl Search {
     }
 }
 
-/// The value of `value`, or the literal of its pattern, that `q` is as a whole, defanged or not
-/// and in any case.
+/// The value of `value`, or the literal of its pattern, that `q` is as a whole, either of them
+/// defanged or not and in any case.
 fn value_of<'a>(value: &'a IndicatorValue, q: &str) -> Option<Cow<'a, str>> {
-    // In lower case first, since a defanged scheme is written in either.
-    let q = q.to_ascii_lowercase();
-    let known = value.ioc_type.as_deref().map(|t| normalize_ioc(t, &q));
-    let forms = BTreeSet::from_iter(known.into_iter().chain([normalize_ioc("", &q)]));
-    let is_it = |text: &str| forms.iter().any(|q| q.eq_ignore_ascii_case(text));
+    let forms = |text: &str| {
+        // In lower case first, since a defanged scheme is written in either.
+        let text = text.to_ascii_lowercase();
+        let known = value.ioc_type.as_deref().map(|t| normalize_ioc(t, &text));
+        BTreeSet::from_iter(known.into_iter().chain([normalize_ioc("", &text)]))
+    };
+    let wanted = forms(q);
+    let is_it = |text: &str| !forms(text).is_disjoint(&wanted);
     if let Some(stored) = value.value.as_deref().filter(|v| is_it(v)) {
         return Some(stored.into());
     }
@@ -276,6 +286,28 @@ fn unescaped(literal: &str) -> Cow<'_, str> {
 mod tests {
     use super::*;
 
+    /// catches: the prefix that every source's id has taken for a name.
+    #[test]
+    fn a_source_is_found_by_its_own_name() {
+        for (q, source, is_part) in [
+            ("acme", "intel/acme", Some(false)),
+            ("INTEL/Acme", "intel/acme", Some(false)),
+            ("acme", "intel/Acme", Some(false)),
+            ("intel/ac", "intel/acme", Some(true)),
+            ("cm", "intel/acme", Some(true)),
+            ("intel", "intel/acme", None),
+            ("intel/", "intel/acme", None),
+            ("INTEL/", "intel/acme", None),
+            ("intel", "intel/intel-471", Some(true)),
+        ] {
+            let search = Search::new(q, BTreeMap::new());
+            let found = search.named(source);
+            let part = found.as_ref().map(|f| f.is_part);
+            assert_eq!(part, is_part, "{q} in {source}");
+            assert!(found.is_none_or(|f| f.text == source), "{q}");
+        }
+    }
+
     /// catches: an indicator pasted as people write them, or found only by a stored value, that
     /// is missed; a part of one that finds what has nothing to do with it.
     #[test]
@@ -298,6 +330,8 @@ mod tests {
         let either = of(None, None, Some(either));
         let url = of(Some("url"), Some("http://evil.example/a"), None);
         let in_pattern = of(None, None, Some("[url:value = 'http://evil.example/a']"));
+        let defanged = of(None, None, Some("[url:value = 'hxxp://bad[.]example']"));
+        let shouted = of(None, None, Some("[url:value = 'HXXP://bad[.]example']"));
         let quoted = of(None, None, Some(r"[file:name = 'it\'s C:\\a']"));
         for (value, q, found) in [
             (&md5, hash.to_uppercase().as_str(), Some(hash)),
@@ -317,6 +351,18 @@ mod tests {
             (&quoted, r"it's c:\a", Some(r"it's C:\a")),
             (&either, "evil[.]EXAMPLE", Some("Evil.example")),
             (&either, "sha-256", None),
+            (
+                &defanged,
+                "http://bad.example",
+                Some("hxxp://bad[.]example"),
+            ),
+            (
+                &defanged,
+                "hxxp://bad[.]example",
+                Some("hxxp://bad[.]example"),
+            ),
+            (&shouted, "http://bad.example", Some("HXXP://bad[.]example")),
+            (&defanged, "bad.example", None),
         ] {
             assert_eq!(value_of(value, q).as_deref(), found, "{q} in {value:?}");
         }
