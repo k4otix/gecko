@@ -514,7 +514,7 @@ fn write_run_warning(out: &mut impl std::io::Write, outcome: &RunOutcome) {
     }
 }
 
-/// The `warning:` line naming the scopes a person had turned off, when there are any.
+/// The `warning:` line naming the declared scopes that were off, when there are any.
 /// They come from a bundle, so each is made terminal-safe.
 fn revoked_warning(outcome: &RunOutcome) -> Option<String> {
     let off: Vec<_> = outcome
@@ -524,7 +524,7 @@ fn revoked_warning(outcome: &RunOutcome) -> Option<String> {
         .collect();
     (!off.is_empty()).then(|| {
         format!(
-            "warning: {} ran with {} turned off",
+            "warning: {} ran with {} off",
             terminal_safe(&outcome.concept_id),
             off.join(", ")
         )
