@@ -112,6 +112,76 @@ class Extract(unittest.TestCase):
             extract.extract(str(Path(folder, "scan.pdf")), Path(folder, "work"))
         self.assertIn("no text", str(got.exception))
 
+    # catches: a restricted PDF given to a model because its marking is not in the text of a page
+    @unittest.skipUnless(importlib.util.find_spec("pypdf"), "needs pypdf")
+    def test_stops_at_a_marking_beside_the_pages_of_a_pdf(self):
+        from pypdf import PdfWriter
+        from pypdf.annotations import Text
+        from pypdf.generic import (ArrayObject, ByteStringObject, DecodedStreamObject, DictionaryObject, FloatObject,
+                                   NameObject, TextStringObject)
+
+        def keywords(pdf):
+            pdf.add_metadata({"/Keywords": "malware, TLP:RED"})
+
+        def own_field(pdf):
+            pdf.add_metadata({"/Classification": "TLP:AMBER+STRICT"})
+
+        def named_by_its_property(pdf):
+            pdf.add_metadata({"/TLP": "RED"})
+
+        def xmp(pdf, mark="TLP:RED", encoding="utf-8"):
+            pdf.xmp_metadata = ('<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF '
+                                'xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description '
+                                f'xmlns:pdf="http://ns.adobe.com/pdf/1.3/" pdf:Keywords="{mark}"/></rdf:RDF></x:xmpmeta>'
+                                ).encode(encoding)
+
+        def xmp_escaped(pdf):
+            xmp(pdf, mark="TLP&#58;RED")
+
+        def xmp_utf_16(pdf):
+            xmp(pdf, encoding="utf-16")
+
+        def undecoded_comment(pdf):
+            pdf.add_annotation(1, DictionaryObject({NameObject("/Subtype"): NameObject("/Text"),
+                                                    NameObject("/Contents"): ByteStringObject(b"TLP:RED \x81\x9f")}))
+
+        def field_of_a_parent(pdf):
+            field = pdf._add_object(DictionaryObject({NameObject("/T"): TextStringObject("TLP"),
+                                                      NameObject("/V"): TextStringObject("RED")}))
+            pdf.add_annotation(1, DictionaryObject({NameObject("/Subtype"): NameObject("/Widget"),
+                                                    NameObject("/Parent"): field}))
+
+        def comment(pdf):
+            pdf.add_annotation(1, Text(rect=(0, 0, 9, 9), text="TLP:RED"))
+
+        def stamp(pdf):
+            font = DictionaryObject({NameObject("/Type"): NameObject("/Font"),
+                                     NameObject("/Subtype"): NameObject("/Type1"),
+                                     NameObject("/BaseFont"): NameObject("/Helvetica")})
+            fonts = DictionaryObject({NameObject("/F1"): font})
+            drawn = DecodedStreamObject()
+            drawn.set_data(b"BT /F1 12 Tf 0 0 Td (TLP:RED) Tj ET")
+            drawn.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Form"),
+                          NameObject("/BBox"): ArrayObject(map(FloatObject, (0, 0, 90, 20))),
+                          NameObject("/Resources"): DictionaryObject({NameObject("/Font"): fonts})})
+            looks = DictionaryObject({NameObject("/N"): pdf._add_object(drawn)})
+            pdf.add_annotation(1, DictionaryObject({
+                NameObject("/Type"): NameObject("/Annot"), NameObject("/Subtype"): NameObject("/Stamp"),
+                NameObject("/Rect"): ArrayObject(map(FloatObject, (0, 0, 90, 20))),
+                NameObject("/T"): TextStringObject("an editor"), NameObject("/AP"): looks}))
+
+        for mark in (keywords, own_field, named_by_its_property, xmp, xmp_escaped, xmp_utf_16, comment,
+                     undecoded_comment, field_of_a_parent, stamp):
+            pdf = PdfWriter()
+            for _ in range(2):
+                pdf.add_blank_page(100, 100)
+            mark(pdf)
+            with self.subTest(mark.__name__), tempfile.TemporaryDirectory() as folder:
+                pdf.write(Path(folder, "in.pdf"))
+                with self.assertRaises(extract.Stop) as got:
+                    extract.extract(str(Path(folder, "in.pdf")), Path(folder, "work"))
+                self.assertIn("restricted", str(got.exception))
+
     # catches: a path of this computer written into every draft
     def test_a_file_is_named_without_its_folder(self):
         with tempfile.TemporaryDirectory() as folder:
