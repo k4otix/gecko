@@ -4926,7 +4926,7 @@
             "type": "string"
           },
           "kind": {
-            "description": "`report` or `grouping`.",
+            "description": "`report`, `grouping` or `attack-flow`.",
             "type": "string"
           },
           "published": {
@@ -4943,6 +4943,13 @@
               "null"
             ]
           },
+          "scope": {
+            "description": "What an Attack Flow describes, such as a `campaign` or an `emulation-plan`, as its file\nwrites it; null for anything else.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "title": {
             "type": [
               "string",
@@ -4953,6 +4960,7 @@
         "required": [
           "id",
           "kind",
+          "scope",
           "title",
           "author",
           "published",
@@ -6589,6 +6597,13 @@
             "description": "The record's STIX id, or its key without one.",
             "type": "string"
           },
+          "scope": {
+            "description": "What an Attack Flow describes, such as a `campaign` or an `emulation-plan`, as its file\nwrites it; null for anything else.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "source": {
             "type": "string"
           },
@@ -6602,7 +6617,8 @@
         "required": [
           "source",
           "id",
-          "title"
+          "title",
+          "scope"
         ],
         "type": "object"
       },
@@ -9546,6 +9562,10 @@
             "description": "The concept id of a retired one; else a STIX id or a record's key.",
             "type": "string"
           },
+          "in_flow": {
+            "description": "Whether a step of this source's Attack Flow does it, which says nothing of who uses it.\nAbsent when none does.",
+            "type": "boolean"
+          },
           "name": {
             "type": [
               "string",
@@ -9873,6 +9893,10 @@
           "concept_id": {
             "type": "string"
           },
+          "in_flow": {
+            "description": "Whether a step of this source's Attack Flow does it, which says nothing of who uses it.\nAbsent when none does.",
+            "type": "boolean"
+          },
           "name": {
             "type": [
               "string",
@@ -9932,7 +9956,7 @@
             "type": "array"
           },
           "used_by": {
-            "description": "Who uses it by this source's own statements, by id. Without one it is only named, which\nis no use.",
+            "description": "Who uses it by this source's own statements, by id. Without one, and without `in_flow`,\nit is only named, which is no use.",
             "items": {
               "$ref": "#/components/schemas/Via"
             },
@@ -12521,7 +12545,7 @@
             "type": "integer"
           },
           "reports": {
-            "description": "Reports and groupings.",
+            "description": "Reports, groupings and Attack Flows.",
             "format": "uint",
             "minimum": 0,
             "type": "integer"
@@ -12533,7 +12557,19 @@
             "type": "integer"
           },
           "statements": {
-            "description": "Relationships of any kind.",
+            "description": "Relationships of any kind, without those counted in `step_statements`.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "step_statements": {
+            "description": "The relationships that have a step at an end, which only `flow` shows.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "steps": {
+            "description": "The actions, conditions and operators of its Attack Flow, which only `flow` shows.",
             "format": "uint",
             "minimum": 0,
             "type": "integer"
@@ -12565,7 +12601,9 @@
           "vulnerabilities",
           "indicators",
           "others",
-          "statements"
+          "statements",
+          "steps",
+          "step_statements"
         ],
         "type": "object"
       },
@@ -12605,6 +12643,13 @@
         "properties": {
           "counts": {
             "$ref": "#/components/schemas/SourceCounts"
+          },
+          "flow_scope": {
+            "description": "What its Attack Flow describes, as its file writes it; null without one.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "imported_at": {
             "format": "date-time",
@@ -12652,6 +12697,7 @@
           "marking",
           "imported_at",
           "titles",
+          "flow_scope",
           "counts",
           "matched"
         ],
@@ -14076,8 +14122,19 @@
             "description": "The report's STIX id, or its key without one.",
             "type": "string"
           },
+          "kind": {
+            "description": "`report`, `grouping` or `attack-flow`.",
+            "type": "string"
+          },
           "published": {
             "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "description": "What an Attack Flow describes, such as a `campaign` or an `emulation-plan`, as its file\nwrites it; null for anything else.",
             "type": [
               "string",
               "null"
@@ -14096,6 +14153,8 @@
         "required": [
           "source",
           "id",
+          "kind",
+          "scope",
           "title",
           "author",
           "published"

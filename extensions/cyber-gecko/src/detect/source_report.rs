@@ -10,9 +10,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use gecko_extension_api::{ActorId, BitemporalPoint, GraphReader};
 
 use super::catalog::cut_chars;
+use super::flow::plan_note;
 use super::held::{Held, NOT_THE_ONE_IN_THE_ROW};
 use super::hops::references;
-use super::links::{ATTACK, Linked, MAX_QUOTE_CHARS, attack_source, reply_sources, said};
+use super::links::{ATTACK, Linked, MAX_QUOTE_CHARS, attack_source, reply_sources, said, scope_of};
 use super::related::Family;
 use super::request::MAX_NAME_CHARS;
 use super::source_reports::{MAX_VALUE_CHARS, Part, counts, parts};
@@ -23,7 +24,7 @@ use super::{
     ReportTechnique, ReportThreat, ReportVulnerability, SourceReport, StatusCounts, ThreatBasis,
     ThreatRef, Via,
 };
-use crate::intel::read::{Access, Intel, RecordDetails, RecordRow, StatementDetails};
+use crate::intel::read::{Access, Intel, RecordDetails, RecordRow, StatementDetails, StatementRow};
 
 /// The most indicators and observables that a report lists.
 const MAX_INDICATORS: usize = 200;
@@ -31,8 +32,10 @@ const MAX_INDICATORS: usize = 200;
 /// The most records that a row shows of those that name its thing.
 const MAX_NAMED_BY: usize = 10;
 
-const ONLY_NAMED: &str = "a technique without `used_by` is only named in this source, which is \
-     not a use";
+const ONLY_NAMED: &str = "a technique without `used_by` and `in_flow` is only named in this \
+     source, which is not a use";
+const READ_THE_FLOW: &str = "`flow` with this source has the steps of its Attack Flow in their \
+     order, and what is held here for each";
 const THE_TEAMS_PROCEDURES: &str = "a procedure is listed because it is tied to a technique \
      named here; it is the team's, and this source does not say that anyone used it";
 const WHO_USES_A_RELATED_ONE: &str = "some techniques named here have a parent or \
@@ -92,12 +95,13 @@ pub async fn report(
     let described = reports.values().chain(vulnerabilities.values());
     let described = described.chain(indicators.iter().map(|(_, records)| records));
     let described = described.flatten().map(|r| r.key.as_str()).collect();
-    let stated = intel.statements_of(source).map(|s| s.key.as_str());
+    let stated = stated_in(&intel, source).map(|s| s.key.as_str());
     let rows = Rows {
         intel: &intel,
         source,
         named: intel.named_in(source),
         used: used(&intel, source),
+        done: intel.done_in(source),
         references: references(graph, &intel, &BTreeMap::new(), in_attack.iter()).await?,
         described: intel.described(graph, &described).await?,
         said: intel.said(graph, &stated.collect()).await?,
@@ -126,6 +130,7 @@ pub async fn report(
             held: technique,
             replaced_ids: replaced_ids(&records),
             used_by: rows.used_by(id),
+            in_flow: rows.done.contains(id),
             named: rows.named_by(id),
             also_in: rows.also_in(id),
             related_techniques: related,
@@ -133,7 +138,7 @@ pub async fn report(
     }
     listed.sort_by_cached_key(|t| {
         let id = t.held.attack_id.clone();
-        let is_only_named = t.used_by.is_empty();
+        let is_only_named = t.used_by.is_empty() && !t.in_flow;
         (is_only_named, id.is_none(), id, t.held.concept_id.clone())
     });
     let shown: Vec<&HeldTechnique> = listed.iter().map(|t| &t.held).collect();
@@ -148,9 +153,9 @@ pub async fn report(
         notes.extend(held.notes());
     }
     let other_techniques = rows.other_techniques(&other_techniques)?;
-    let mut users = listed.iter().map(|t| &t.used_by);
-    let mut other_users = other_techniques.iter().map(|t| &t.used_by);
-    if users.any(|by| by.is_empty()) || other_users.any(|by| by.is_empty()) {
+    let done = listed.iter().map(|t| (&t.used_by, t.in_flow));
+    let mut done = done.chain(other_techniques.iter().map(|t| (&t.used_by, t.in_flow)));
+    if done.any(|(used_by, in_flow)| used_by.is_empty() && !in_flow) {
         notes.push(ONLY_NAMED.into());
     }
     if listed.iter().any(|t| !t.related_techniques.is_empty()) {
@@ -165,6 +170,10 @@ pub async fn report(
     }
     if !rows.said.is_empty() {
         notes.push(WHO_ELSE_LINKS.into());
+    }
+    if let Some(flow) = intel.flow_of(source) {
+        notes.push(READ_THE_FLOW.into());
+        notes.extend(plan_note(flow.scope.as_deref()).map(String::from));
     }
     let plural = |n: usize| if n == 1 { ("", "is") } else { ("s", "are") };
     match held_indicators - indicators.len() {
@@ -229,6 +238,8 @@ struct Rows<'a> {
     named: HashMap<&'a str, Vec<&'a str>>,
     /// Who uses each thing by the source's statements, both by id.
     used: HashMap<&'a str, BTreeMap<&'a str, Linked<'a>>>,
+    /// The techniques that a step of the source's flow does, by id.
+    done: BTreeSet<&'a str>,
     /// What ATT&CK has, by concept id.
     references: BTreeMap<String, ThreatRef>,
     /// By record key.
@@ -319,6 +330,7 @@ impl Rows<'_> {
         HeldReport {
             id: id.to_string(),
             kind: kind_of(records).into(),
+            scope: records.iter().find_map(|r| scope_of(r)),
             title: title(records),
             author: self.text(records, |d| d.author.as_ref(), MAX_NAME_CHARS),
             published: details.and_then(|d| d.published),
@@ -356,6 +368,7 @@ impl Rows<'_> {
             .map(|(technique, _)| ReportOtherTechnique {
                 retired: technique.concept_id.is_some(),
                 used_by: self.used_by(&technique.id),
+                in_flow: self.done.contains(technique.id.as_str()),
                 named: self.named_by(&technique.id),
                 also_in: self.also_in(&technique.id),
                 id: technique.id,
@@ -426,7 +439,7 @@ impl Rows<'_> {
             let id = self.intel.id_of(key).map(String::from);
             id.ok_or_else(|| DetectError::Malformed(format!("the record '{key}' has no row")))
         };
-        let stated = self.intel.statements_of(self.source);
+        let stated = stated_in(self.intel, self.source);
         stated
             .map(|statement| {
                 Ok(ReportStatement {
@@ -440,10 +453,16 @@ impl Rows<'_> {
     }
 }
 
+/// What `source` states, but for what it says of the steps of its flow.
+fn stated_in<'a>(intel: &'a Intel, source: &str) -> impl Iterator<Item = &'a StatementRow> {
+    let stated = intel.statements_of(source);
+    stated.filter(|s| !intel.is_of_a_step(s))
+}
+
 /// Who uses each thing by the statements of `source`, both by id.
 fn used<'a>(intel: &'a Intel, source: &str) -> HashMap<&'a str, BTreeMap<&'a str, Linked<'a>>> {
     let mut used: HashMap<&str, BTreeMap<&str, Linked>> = HashMap::new();
-    for statement in intel.statements_of(source).filter(|s| s.verb == "uses") {
+    for statement in stated_in(intel, source).filter(|s| s.verb == "uses") {
         let ends = (
             intel.id_of(&statement.subject),
             intel.id_of(&statement.object),

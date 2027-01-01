@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use common::attack::{Attack, flagged, stix, technique};
 use common::cyber::{documents, on, rule, runtime, seeded, sync, sync_as, sync_attack};
+use common::flows::flow;
 use common::sources::{file, id, load, loaded, removed, repeated, report, theirs, verdict_on};
 use common::{agent, as_actor, store};
 use cyber_gecko::detect::Replacement;
@@ -526,10 +527,12 @@ async fn todays_answers_do_not_change() {
     same("asked again").await;
     loaded(&db, "a", &on_apt29(&attack)).await;
     loaded(&db, "b", &on_malware(&attack)).await;
-    same("with two sources").await;
+    loaded(&db, "c", &flow(&attack)).await;
+    same("with three sources").await;
+    removed(&db, "c").await;
     removed(&db, "a").await;
     removed(&db, "b").await;
-    same("with both removed").await;
+    same("with all removed").await;
 }
 
 /// Declares Windows, and has one sensor.

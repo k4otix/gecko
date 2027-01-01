@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use gecko_extension_api::GraphReader;
 
 use super::catalog::cut_chars;
+use super::links::scope_of;
 use super::request::MAX_NAME_CHARS;
 use super::{
     DetectError, Matched, MatchedKind, ReportsRequest, SourceCounts, SourceReportRow, SourceReports,
@@ -62,6 +63,7 @@ pub async fn reports(
                 .take(MAX_TITLES)
                 .map(|t| cut_chars(t, MAX_NAME_CHARS))
                 .collect(),
+            flow_scope: intel.flow_of(id).and_then(scope_of),
             counts: counts(&intel, id),
             matched: matched.map(|m| Matched {
                 kind: m.kind,
@@ -119,13 +121,13 @@ impl Part {
 }
 
 /// The records of `source` in each list, by the id that the list gives them: several records
-/// of one thing are one entry.
+/// of one thing are one entry. The steps of a flow are in none.
 pub(super) fn parts<'a>(
     intel: &'a Intel,
     source: &str,
 ) -> BTreeMap<Part, BTreeMap<&'a str, Vec<&'a RecordRow>>> {
     let mut parts: BTreeMap<Part, BTreeMap<&str, Vec<&RecordRow>>> = BTreeMap::new();
-    for record in intel.records_of(source) {
+    for record in intel.records_of(source).filter(|r| !r.is_step()) {
         let thing = intel.thing_of(&record.key);
         let id = thing.map_or(record.id(), |t| &t.id);
         let part = parts.entry(Part::of(record, thing)).or_default();
@@ -138,6 +140,8 @@ pub(super) fn parts<'a>(
 pub(super) fn counts(intel: &Intel, source: &str) -> SourceCounts {
     let parts = parts(intel, source);
     let of = |part: Part| parts.get(&part).map_or(0, BTreeMap::len);
+    let stated = intel.statements_of(source);
+    let (of_steps, statements): (Vec<_>, Vec<_>) = stated.partition(|s| intel.is_of_a_step(s));
     SourceCounts {
         reports: of(Part::Report),
         threats: of(Part::Threat),
@@ -147,7 +151,9 @@ pub(super) fn counts(intel: &Intel, source: &str) -> SourceCounts {
         vulnerabilities: of(Part::Vulnerability),
         indicators: of(Part::Indicator),
         others: of(Part::Other),
-        statements: intel.statements_of(source).count(),
+        statements: statements.len(),
+        steps: intel.records_of(source).filter(|r| r.is_step()).count(),
+        step_statements: of_steps.len(),
     }
 }
 
@@ -183,9 +189,11 @@ impl Search {
         let mut found: Vec<Found> = Vec::new();
         found.extend(self.named(source));
         for record in intel.records_of(source) {
+            // An operator's title is `AND` or `OR`, which names nothing.
             let titles = record
                 .title
                 .iter()
+                .filter(|_| record.kind != "attack-operator")
                 .map(|t| (MatchedKind::Title, t.as_str()));
             let names = record.other_names.iter();
             let names = names.map(|n| (MatchedKind::OtherName, n.as_str()));

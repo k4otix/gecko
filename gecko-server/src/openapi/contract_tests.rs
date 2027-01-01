@@ -1681,10 +1681,12 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
         source: "intel/acme".into(),
         id: "report--1".into(),
         title: Some("A report".into()),
+        scope: Some("campaign".into()),
     };
     add("Named", v(in_a_report.clone()));
     let in_an_untitled = Named {
         title: None,
+        scope: None,
         ..in_a_report.clone()
     };
     add("Named", v(in_an_untitled));
@@ -1849,6 +1851,8 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
         indicators: 7,
         others: 8,
         statements: 9,
+        steps: 10,
+        step_statements: 11,
     };
     add("SourceCounts", v(held));
     let found = SourceReportRow {
@@ -1856,6 +1860,7 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
         marking: Some(Marking::Amber),
         imported_at: Some(at),
         titles: strings(&["A report"]),
+        flow_scope: Some("campaign".into()),
         counts: held,
         matched: Some(matched),
     };
@@ -1864,6 +1869,7 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
         marking: None,
         imported_at: None,
         titles: vec![],
+        flow_scope: None,
         matched: None,
         ..found.clone()
     };
@@ -1912,13 +1918,17 @@ fn threat_fixtures(add: &mut impl FnMut(&'static str, Value), finding: Finding) 
     add("ThreatSource", v(acme.clone()));
     let report = ThreatReport {
         source: "intel/acme".into(),
-        id: "report--1".into(),
+        id: "attack-flow--1".into(),
+        kind: "attack-flow".into(),
+        scope: Some("campaign".into()),
         title: Some("A report".into()),
         author: Some("Acme".into()),
         published: Some(at),
     };
     add("ThreatReport", v(report.clone()));
     let bare_report = ThreatReport {
+        kind: "report".into(),
+        scope: None,
         title: None,
         author: None,
         published: None,
@@ -2188,14 +2198,17 @@ fn report_fixtures(
         },
     }];
     let report = HeldReport {
-        id: "report--1".into(),
-        kind: "report".into(),
+        id: "attack-flow--1".into(),
+        kind: "attack-flow".into(),
+        scope: Some("campaign".into()),
         title: Some("A report".into()),
         author: Some("Acme".into()),
         published: at,
         quote: Some("They came in.".into()),
     };
     let bare_report = HeldReport {
+        kind: "report".into(),
+        scope: None,
         title: None,
         author: None,
         published: None,
@@ -2238,11 +2251,13 @@ fn report_fixtures(
         held: technique.held.clone(),
         replaced_ids: strings(&["T1086"]),
         used_by: used_by.clone(),
+        in_flow: true,
         named: named.clone(),
         also_in: also_in.clone(),
         related_techniques: related.clone(),
     };
     let bare_technique = ReportTechnique {
+        in_flow: false,
         related_techniques: vec![],
         ..technique.clone()
     };
@@ -2252,6 +2267,7 @@ fn report_fixtures(
         name: Some("Something New".into()),
         retired: false,
         used_by,
+        in_flow: true,
         named: named.clone(),
         also_in: also_in.clone(),
     };
@@ -2259,6 +2275,7 @@ fn report_fixtures(
         attack_id: None,
         name: None,
         retired: true,
+        in_flow: false,
         ..other_technique.clone()
     };
     let hole = ReportVulnerability {

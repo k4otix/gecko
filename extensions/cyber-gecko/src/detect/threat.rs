@@ -12,7 +12,7 @@ use super::catalog::{cut_chars, object};
 use super::held::{Held, NOT_THE_ONE_IN_THE_ROW};
 use super::hops::{Closest, Hops, Uses, references};
 use super::links::{
-    ATTACK, Linked, MAX_QUOTE_CHARS, attack_source, only_named, reply_sources, sources_of,
+    ATTACK, Linked, MAX_QUOTE_CHARS, attack_source, only_named, reply_sources, scope_of, sources_of,
 };
 use super::matrix::LiveTechnique;
 use super::overlay::{OverlayTarget, id_attribute, resolve_user};
@@ -69,7 +69,7 @@ pub async fn threat(
     let mut hops = Hops::read(graph, &intel, id, subject.kind).await?;
 
     let thing = subject.thing;
-    let not_shown = thing.map_or(0, |thing| not_shown(&intel, &hops, thing));
+    let not_shown = thing.map_or((0, 0), |thing| not_shown(&intel, &hops, thing));
     let mut found = found(&intel, &mut hops, id);
     let family = Family::read(graph).await?;
     let mut techniques: Vec<(&LiveTechnique, Found)> = family
@@ -243,13 +243,24 @@ pub async fn threat(
             ));
         }
     }
-    match not_shown {
+    let (of_steps, other) = not_shown;
+    let s = |n: usize| if n == 1 { "" } else { "s" };
+    match other {
         0 => {}
         n => notes.push(format!(
             "the sources make {n} statement{} about this threat that this reply does not show: \
              it follows only what it uses and what is attributed; the `report` of each \
              source lists them",
-            if n == 1 { "" } else { "s" }
+            s(n)
+        )),
+    }
+    match of_steps {
+        0 => {}
+        n => notes.push(format!(
+            "the sources make {n} statement{} that link{} this threat to a step of an Attack \
+             Flow; the `flow` of each source shows them",
+            s(n),
+            if n == 1 { "s" } else { "" }
         )),
     }
     notes.push(NOT_HOW.into());
@@ -444,15 +455,17 @@ fn count(counts: &mut LinkCounts, closest: Closest, status: CellStatus) {
 }
 
 /// How many statements about `thing` are in none of the links that `hops` follows, such as who
-/// uses a piece of software, or whom a group targets.
-fn not_shown(intel: &Intel, hops: &Hops<'_>, thing: &Thing) -> usize {
+/// uses a piece of software, or whom a group targets: those about a step of a flow, and the
+/// others.
+fn not_shown(intel: &Intel, hops: &Hops<'_>, thing: &Thing) -> (usize, usize) {
     let followed: BTreeSet<&str> = hops.statements().map(|s| s.key.as_str()).collect();
     let is_it = |key: &str| intel.thing_of(key).is_some_and(|t| t.id == thing.id);
     let about = intel.statements.iter();
-    about
+    let (of_steps, other): (Vec<_>, Vec<_>) = about
         .filter(|s| is_it(&s.subject) || is_it(&s.object))
         .filter(|s| !followed.contains(s.key.as_str()))
-        .count()
+        .partition(|s| intel.is_of_a_step(s));
+    (of_steps.len(), other.len())
 }
 
 /// Writes links as a reply shows them.
@@ -565,6 +578,8 @@ async fn theirs(
             ThreatReport {
                 source: report.source.clone(),
                 id: report.id().to_string(),
+                kind: report.kind.clone(),
+                scope: scope_of(report),
                 title: report
                     .title
                     .as_deref()

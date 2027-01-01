@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use super::labels::id_kind;
 use super::resolve::{How, Match, marking_of, resolve};
-use super::{Marking, Record};
+use super::{FLOW, Marking, Record, is_step};
 use crate::detect::{DetectError, datetime, field, opt_str, read, read_rows, strings};
 
 /// Whether a reader may see restricted sources. It has no default: each surface says.
@@ -60,6 +60,8 @@ pub struct RecordRow {
     pub title: Option<String>,
     /// Sorted.
     pub other_names: Vec<String>,
+    /// What an Attack Flow describes, as its file writes it.
+    pub scope: Option<String>,
     /// The ATT&CK object it is; none when ATT&CK has its id only on another kind of object.
     pub matched: Option<Match>,
 }
@@ -70,9 +72,14 @@ impl RecordRow {
         self.stix_id.as_deref().unwrap_or(&self.key)
     }
 
-    /// Whether it is about others, as a report or a grouping of them.
+    /// Whether it is about others, as a report, a grouping or an Attack Flow.
     pub fn is_report(&self) -> bool {
-        matches!(self.kind.as_str(), "report" | "grouping")
+        matches!(self.kind.as_str(), "report" | "grouping" | FLOW)
+    }
+
+    /// Whether it is a step of an Attack Flow, which only a read of the flow shows.
+    pub fn is_step(&self) -> bool {
+        is_step(&self.kind)
     }
 
     /// The ATT&CK id it has, when ATT&CK has replaced the object with that id.
@@ -335,6 +342,7 @@ impl Intel {
                 cve_id: opt_str(row, "cve_id"),
                 title: opt_str(row, "title"),
                 other_names,
+                scope: None,
                 matched: None,
             };
             let of_source = intel.of_source.entry(record.source.clone()).or_default();
@@ -343,6 +351,21 @@ impl Intel {
                 records.push(record);
             } else {
                 intel.others.insert(record.key.clone(), record);
+            }
+        }
+
+        // Asked only of a database that holds a flow: one of an earlier version has no scope.
+        if intel.others.values().any(|r| r.kind == FLOW) {
+            let scopes = intel.of_each_source(
+                graph,
+                "intel-content (source: $source, record: $r); \
+                 $r has record-key $k, has flow-scope $scope;",
+                "\"key\": $k, \"scope\": $scope",
+            );
+            for row in &scopes.await? {
+                if let Some(flow) = intel.others.get_mut(&field(row, "key")?) {
+                    flow.scope = opt_str(row, "scope");
+                }
             }
         }
 
@@ -422,6 +445,26 @@ impl Intel {
         keys.filter_map(|key| self.record(key))
     }
 
+    /// The Attack Flow that `source` holds.
+    pub fn flow_of(&self, source: &str) -> Option<&RecordRow> {
+        self.records_of(source).find(|r| r.kind == FLOW)
+    }
+
+    /// The ids of the techniques that the steps of `source`'s flow do.
+    pub fn done_in(&self, source: &str) -> BTreeSet<&str> {
+        let steps = self.records_of(source).filter(|r| r.is_step());
+        let named = steps.filter_map(|step| self.named.get(&step.key)).flatten();
+        let things = named.filter_map(|key| self.thing_of(key));
+        let techniques = things.filter(|t| t.kind() == ThingKind::Technique);
+        techniques.map(|t| t.id.as_str()).collect()
+    }
+
+    /// Whether `statement` has a step of a flow at an end.
+    pub fn is_of_a_step(&self, statement: &StatementRow) -> bool {
+        let is_step = |key: &str| self.record(key).is_some_and(RecordRow::is_step);
+        is_step(&statement.subject) || is_step(&statement.object)
+    }
+
     /// What `source` states, by STIX id.
     pub fn statements_of(&self, source: &str) -> impl Iterator<Item = &StatementRow> {
         let before = self
@@ -447,10 +490,11 @@ impl Intel {
     }
 
     /// The ids of the records of `source` that name another of its records, by the id of the
-    /// one named: reports and groupings first, then by id. It never names itself.
+    /// one named: reports, groupings and flows first, then by id. It never names itself, and
+    /// the steps of a flow are left out.
     pub fn named_in(&self, source: &str) -> HashMap<&str, Vec<&str>> {
         let mut named_by: HashMap<&str, BTreeSet<(bool, &str)>> = HashMap::new();
-        for record in self.records_of(source) {
+        for record in self.records_of(source).filter(|r| !r.is_step()) {
             let Some(id) = self.id_of(&record.key) else {
                 continue;
             };
@@ -469,7 +513,7 @@ impl Intel {
     }
 
     /// Every other thing that a record names together with the thing `id`, by id, with one such
-    /// record of each source: a report or grouping before any other, then the first by id.
+    /// record of each source: a report, grouping or flow before any other, then the first by id.
     pub fn named_with(&self, id: &str) -> BTreeMap<&str, Vec<&RecordRow>> {
         let mut together: BTreeMap<&str, BTreeMap<&str, &RecordRow>> = BTreeMap::new();
         let rank = |r: &RecordRow| (!r.is_report(), r.id().to_string());
@@ -703,6 +747,7 @@ mod tests {
             cve_id: None,
             title: Some("Axiom".into()),
             other_names: vec![],
+            scope: None,
             matched: None,
         }
     }

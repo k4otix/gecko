@@ -1456,6 +1456,9 @@ pub struct Named {
     /// The record's STIX id, or its key without one.
     pub id: String,
     pub title: Option<String>,
+    /// What an Attack Flow describes, such as a `campaign` or an `emulation-plan`, as its file
+    /// writes it; null for anything else.
+    pub scope: Option<String>,
 }
 
 /// A source that a reply names.
@@ -1678,6 +1681,11 @@ pub struct ThreatReport {
     pub source: String,
     /// The report's STIX id, or its key without one.
     pub id: String,
+    /// `report`, `grouping` or `attack-flow`.
+    pub kind: String,
+    /// What an Attack Flow describes, such as a `campaign` or an `emulation-plan`, as its file
+    /// writes it; null for anything else.
+    pub scope: Option<String>,
     pub title: Option<String>,
     pub author: Option<String>,
     pub published: Option<DateTime>,
@@ -1934,6 +1942,8 @@ pub struct SourceReportRow {
     pub imported_at: Option<DateTime>,
     /// The titles of the reports in it, at most 10.
     pub titles: Vec<String>,
+    /// What its Attack Flow describes, as its file writes it; null without one.
+    pub flow_scope: Option<String>,
     pub counts: SourceCounts,
     /// What the search found it by; null without one.
     pub matched: Option<Matched>,
@@ -1943,7 +1953,7 @@ pub struct SourceReportRow {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SourceCounts {
-    /// Reports and groupings.
+    /// Reports, groupings and Attack Flows.
     pub reports: usize,
     /// Groups, threat actors and campaigns.
     pub threats: usize,
@@ -1958,8 +1968,12 @@ pub struct SourceCounts {
     pub indicators: usize,
     /// Everything else, such as identities, infrastructure and mitigations.
     pub others: usize,
-    /// Relationships of any kind.
+    /// Relationships of any kind, without those counted in `step_statements`.
     pub statements: usize,
+    /// The actions, conditions and operators of its Attack Flow, which only `flow` shows.
+    pub steps: usize,
+    /// The relationships that have a step at an end, which only `flow` shows.
+    pub step_statements: usize,
 }
 
 /// What a search found a source by: the best match of several.
@@ -2042,8 +2056,11 @@ pub struct NamedBy {
 pub struct HeldReport {
     /// Its STIX id, or its key without one.
     pub id: String,
-    /// `report` or `grouping`.
+    /// `report`, `grouping` or `attack-flow`.
     pub kind: String,
+    /// What an Attack Flow describes, such as a `campaign` or an `emulation-plan`, as its file
+    /// writes it; null for anything else.
+    pub scope: Option<String>,
     pub title: Option<String>,
     pub author: Option<String>,
     pub published: Option<DateTime>,
@@ -2078,9 +2095,13 @@ pub struct ReportTechnique {
     pub held: HeldTechnique,
     /// The ATT&CK ids that this source has for it and that ATT&CK has replaced.
     pub replaced_ids: Vec<String>,
-    /// Who uses it by this source's own statements, by id. Without one it is only named, which
-    /// is no use.
+    /// Who uses it by this source's own statements, by id. Without one, and without `in_flow`,
+    /// it is only named, which is no use.
     pub used_by: Vec<Via>,
+    /// Whether a step of this source's Attack Flow does it, which says nothing of who uses it.
+    /// Absent when none does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_flow: bool,
     #[serde(flatten)]
     pub named: NamedBy,
     /// The other sources that hold or name it, `attack` first.
@@ -2120,6 +2141,10 @@ pub struct ReportOtherTechnique {
     pub retired: bool,
     /// Who uses it by this source's own statements, by id.
     pub used_by: Vec<Via>,
+    /// Whether a step of this source's Attack Flow does it, which says nothing of who uses it.
+    /// Absent when none does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_flow: bool,
     #[serde(flatten)]
     pub named: NamedBy,
     /// The other sources that hold or name it, `attack` first.

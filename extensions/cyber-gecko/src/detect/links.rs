@@ -129,8 +129,15 @@ pub(super) fn only_named(together: &[&RecordRow], uses: Option<&Linked<'_>>) -> 
                 .title
                 .as_deref()
                 .map(|t| cut_chars(t, MAX_NAME_CHARS)),
+            scope: scope_of(record),
         })
         .collect()
+}
+
+/// What `record` describes when it is an Attack Flow.
+pub(super) fn scope_of(record: &RecordRow) -> Option<String> {
+    let scope = record.scope.as_deref();
+    scope.map(|scope| cut_chars(scope, MAX_NAME_CHARS))
 }
 
 /// The sources `ids`, `attack` first, each with its marking.
