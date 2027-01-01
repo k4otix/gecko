@@ -49,15 +49,16 @@ pub use cyber_gecko::detect::{
 };
 #[cfg(feature = "cyber")]
 pub use cyber_gecko::detect::{
-    AllCounts, AttributedRef, GivenAs, HeldReport, HeldTechnique, Link, LinkCounts,
-    LoadedCollection, Matched, MatchedKind, Named, NamedBy, OtherCounts, OtherTechnique,
-    PlatformCheck, RelatedProcedure, RelatedTechnique, RelatedThreatRow, RelatedUse, Relation,
-    ReplySource, ReportCounts, ReportIndicator, ReportOther, ReportOtherTechnique,
-    ReportRelatedTechnique, ReportStatement, ReportTechnique, ReportThreat, ReportVulnerability,
-    RowUse, RuleRef, Said, Says, SourceCounts, SourceReport, SourceReportRow, SourceReports,
-    Threat, ThreatBasis, ThreatClaim, ThreatCounts, ThreatObject, ThreatProcedure, ThreatRef,
-    ThreatReport, ThreatRow, ThreatSoftware, ThreatSource, ThreatTechnique, ThreatUse, Threats,
-    ThroughCampaign, UsedBy, Via,
+    AllCounts, AttributedRef, FlowHead, FlowNext, FlowOtherTechnique, FlowReport, FlowStep,
+    FlowTechnique, GivenAs, HeldReport, HeldTechnique, Link, LinkCounts, LoadedCollection, Matched,
+    MatchedKind, Named, NamedBy, OtherCounts, OtherTechnique, PlatformCheck, RelatedProcedure,
+    RelatedTechnique, RelatedThreatRow, RelatedUse, Relation, ReplySource, ReportCounts,
+    ReportIndicator, ReportOther, ReportOtherTechnique, ReportRelatedTechnique, ReportStatement,
+    ReportTechnique, ReportThreat, ReportVulnerability, RowUse, RuleRef, Said, Says, SourceCounts,
+    SourceReport, SourceReportRow, SourceReports, StepKind, StepRelated, Threat, ThreatBasis,
+    ThreatClaim, ThreatCounts, ThreatObject, ThreatProcedure, ThreatRef, ThreatReport, ThreatRow,
+    ThreatSoftware, ThreatSource, ThreatTechnique, ThreatUse, Threats, ThroughCampaign, UsedBy,
+    Via,
 };
 #[cfg(feature = "cyber")]
 pub use cyber_gecko::detect::{
@@ -87,9 +88,9 @@ pub use cyber_gecko::detect::{
     TelemetryMap, WithoutFindings,
 };
 #[cfg(feature = "cyber")]
-pub use cyber_gecko::intel::Marking;
-#[cfg(feature = "cyber")]
 pub use cyber_gecko::intel::resolve::{IntelSourceRow, Listed, OnlyHere, Recognised, RetiredId};
+#[cfg(feature = "cyber")]
+pub use cyber_gecko::intel::{Marking, When};
 pub use editor::{
     ConceptFile, EditableBundle, EditableBundlesOutcome, FileEdit, FilePreview, PermissionForecast,
     SavedFile, SyncForecast, SyncedConcept,
@@ -138,7 +139,7 @@ pub use ops::check::{CheckExit, CheckOutcome, CheckReport};
 pub use ops::cyber::{
     BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DetectionOpts, DetectionOutcome,
     DetectionRow, DetectionsOutcome, DispositionOpts, DispositionOutcome, FindingsOpts,
-    FindingsOutcome, MatrixOpts, MatrixOutcome, NeighborhoodOpts, NeighborhoodOutcome,
+    FindingsOutcome, FlowOutcome, MatrixOpts, MatrixOutcome, NeighborhoodOpts, NeighborhoodOutcome,
     PrecisionOpts, PrecisionOutcome, ProceduresOpts, ProceduresOutcome, PromoteClaimOpts,
     PromoteClaimOutcome, RecordFindingOpts, RecordFindingOutcome, ReportOpts, ReportOutcome,
     ReportsOpts, ReportsOutcome, ReviseDispositionOpts, ReviseDispositionOutcome,

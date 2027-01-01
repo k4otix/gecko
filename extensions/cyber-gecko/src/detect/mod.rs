@@ -96,6 +96,8 @@
 //!   indicator's value, each with its marking and how much it holds.
 //! - `report` reads one of them whole: all it holds and states, who else has each thing, and
 //!   for each technique what `threat` shows.
+//! - `flow` reads the Attack Flow that one of them holds, step by step, with where its activity
+//!   could first be seen here and which ends can be reached unseen.
 //!
 //! [`GeckoExtension::call_import`]: gecko_extension_api::GeckoExtension::call_import
 
@@ -138,6 +140,7 @@ pub use detections::{MAX_DISPOSITIONS, MAX_ENDED_CLAIMS, detection, detections};
 pub use error::DetectError;
 pub use finding::{record_finding, revise_finding};
 pub use findings_read::findings;
+pub use flow::flow;
 pub use matrix::{MatrixRequest, matrix};
 pub use navigator::{
     LAYER_VERSION, NAVIGATOR_VERSION, NavigatorFilters, NavigatorLayer, NavigatorLegendItem,
@@ -186,7 +189,7 @@ use crate::intel::read::Access;
 const CYBER_EXT: &str = "cyber-gecko";
 /// The detect functions a playbook may call through the bridge.
 #[doc(hidden)]
-pub const DETECT_FNS: [&str; 16] = [
+pub const DETECT_FNS: [&str; 17] = [
     "claim",
     "promote_claim",
     "disposition",
@@ -203,6 +206,7 @@ pub const DETECT_FNS: [&str; 16] = [
     "threat",
     "reports",
     "report",
+    "flow",
 ];
 
 /// Wraps `base` so cyber-gecko's detect host imports reach the read-only `graph`,
@@ -279,6 +283,12 @@ enum DetectCall {
     },
     Reports(ReportsRequest),
     Report {
+        req: ReportRequest,
+        as_of: Option<DateTime>,
+        known_at: Option<DateTime>,
+    },
+    /// As for `Report`, whose source it is.
+    Flow {
         req: ReportRequest,
         as_of: Option<DateTime>,
         known_at: Option<DateTime>,
@@ -369,7 +379,7 @@ pub fn detect_arg_names(func: &str) -> Option<&'static [&'static str]> {
             "known_at",
         ],
         "reports" => &["q", "limit"],
-        "report" => &["source", "as_of", "known_at"],
+        "report" | "flow" => &["source", "as_of", "known_at"],
         "coverage_gaps" | "blinded" | "recommend_sources" => &[],
         _ => return None,
     })
@@ -422,6 +432,11 @@ fn decode_detect_call(func: &str, args: &Value) -> Result<DetectCall, String> {
             DetectCall::Reports(req)
         }
         "report" => DetectCall::Report {
+            req: ReportRequest::new(req_id(args, "source")?).map_err(|e| e.to_string())?,
+            as_of: opt_time(args, "as_of")?,
+            known_at: opt_time(args, "known_at")?,
+        },
+        "flow" => DetectCall::Flow {
             req: ReportRequest::new(req_id(args, "source")?).map_err(|e| e.to_string())?,
             as_of: opt_time(args, "as_of")?,
             known_at: opt_time(args, "known_at")?,
@@ -549,6 +564,15 @@ async fn dispatch(
             let point = BitemporalPoint::resolve(as_of, known_at, now);
             let snap = snapshot(graph).await?;
             to_json(report(snap.as_ref(), access, actor, &point, &req).await)
+        }
+        DetectCall::Flow {
+            req,
+            as_of,
+            known_at,
+        } => {
+            let point = BitemporalPoint::resolve(as_of, known_at, now);
+            let snap = snapshot(graph).await?;
+            to_json(flow(snap.as_ref(), access, actor, &point, &req).await)
         }
     }
 }

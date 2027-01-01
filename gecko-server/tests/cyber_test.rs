@@ -1466,6 +1466,35 @@ async fn a_restricted_source_over_http() {
     }
 }
 
+/// catches: a person refused a restricted flow, or a parameter parsed and not passed on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flow_over_http() {
+    let db = seeded().await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let file = tmp.path().join("red.json");
+    std::fs::write(&file, walkthrough::red_flow()).expect("write the file");
+    let source = cyber_runtime().database(db.0.clone());
+    source.sync_intel(&file, "red").await.expect("a red source");
+    for (reader, actor, basis) in [
+        ("", None, "current"),
+        (
+            "&view_as=agent:x&as_of=2026-01-01T00:00:00Z",
+            Some("agent:x"),
+            "as-of",
+        ),
+    ] {
+        let tail = format!("flow?source=red{reader}");
+        let (status, found) = cyber(Method::GET, &db.0, &tail, None).await;
+        assert_eq!(status, 200, "{found}");
+        assert_eq!(found["steps"][0]["name"], "A step", "{found}");
+        assert_eq!(found["sources"][1]["marking"], "red", "{found}");
+        assert_eq!(found["basis"]["claims"], basis, "{found}");
+        assert!(actor.is_none_or(|actor| found["actor"] == actor), "{found}");
+    }
+    let (status, body) = cyber(Method::GET, &db.0, "flow?source=../x", None).await;
+    assert_eq!((status, &body["error"]["field"]), (400, &json!("source")));
+}
+
 /// catches: a parameter parsed and not passed on, or a refused bundle whose job ends well.
 #[tokio::test(flavor = "multi_thread")]
 async fn procedures_over_http() {

@@ -44,8 +44,7 @@ const WHO_ELSE_LINKS: &str = "`used_by` and `statements` are this source's word 
      `threat` of a user shows who else says so";
 
 /// The source that `req` names, when `access` allows it, with the claims and findings holding
-/// at `point` that `actor` may see. One that is withheld is not found, in the same words as one
-/// that was never loaded.
+/// at `point` that `actor` may see.
 pub async fn report(
     graph: &dyn GraphReader,
     access: Access,
@@ -55,16 +54,7 @@ pub async fn report(
 ) -> Result<SourceReport, DetectError> {
     let intel = Intel::read(graph, access).await?;
     let source = req.source.as_str();
-    if !intel.sources.contains_key(source) {
-        return Err(DetectError::NotFound {
-            resource: "intel source".into(),
-            message: format!(
-                "no intelligence source that you may read has the id '{source}'; cyber_reports \
-                 lists those"
-            ),
-            id: source.into(),
-        });
-    }
+    check_readable(&intel, source)?;
     let mut parts = parts(&intel, source);
     let mut part = |part: Part| parts.remove(&part).unwrap_or_default();
     let (reports, threats, software) =
@@ -227,6 +217,22 @@ pub async fn report(
     Ok(report)
 }
 
+/// Refuses a source that is not among those of `intel`. One that is withheld is not found, in
+/// the same words as one that was never loaded.
+pub(super) fn check_readable(intel: &Intel, source: &str) -> Result<(), DetectError> {
+    if intel.sources.contains_key(source) {
+        return Ok(());
+    }
+    Err(DetectError::NotFound {
+        resource: "intel source".into(),
+        message: format!(
+            "no intelligence source that you may read has the id '{source}'; cyber_reports lists \
+             those"
+        ),
+        id: source.into(),
+    })
+}
+
 /// The id of a row, and the source's records of it: at least one.
 type Entry<'a> = (&'a str, Vec<&'a RecordRow>);
 
@@ -296,22 +302,6 @@ impl Rows<'_> {
         details.filter_map(of).next().map(|t| cut_chars(t, max))
     }
 
-    /// The thing of `records` in ATT&CK's words, or else in this source's.
-    fn reference(&self, (id, records): (&str, &[&RecordRow])) -> Result<ThreatRef, DetectError> {
-        let thing = self.intel.things.get(id);
-        if thing.is_some_and(|t| t.concept_id.is_some()) {
-            let ours = self.references.get(id).cloned();
-            return ours
-                .ok_or_else(|| DetectError::Malformed(format!("the object '{id}' has no row")));
-        }
-        Ok(ThreatRef {
-            id: id.into(),
-            concept_id: None,
-            attack_id: records.iter().find_map(|r| r.attack_id.clone()),
-            title: title(records),
-        })
-    }
-
     /// Each of `entries` with its reference, by ATT&CK id and then by id.
     fn referred<'e, 'r>(
         &self,
@@ -319,7 +309,10 @@ impl Rows<'_> {
     ) -> Result<Vec<(ThreatRef, &'e [&'r RecordRow])>, DetectError> {
         let mut all = entries
             .iter()
-            .map(|(id, records)| Ok((self.reference((id, records))?, records.as_slice())))
+            .map(|(id, records)| {
+                let reference = reference(self.intel, &self.references, (id, records))?;
+                Ok((reference, records.as_slice()))
+            })
             .collect::<Result<Vec<_>, DetectError>>()?;
         all.sort_by(|a, b| by_id(&a.0, &b.0));
         Ok(all)
@@ -486,8 +479,28 @@ fn title(records: &[&RecordRow]) -> Option<String> {
     title.map(|t| cut_chars(t, MAX_NAME_CHARS))
 }
 
+/// The thing of `records` in ATT&CK's words, which `references` has, or else in those of the
+/// source of `records`.
+pub(super) fn reference(
+    intel: &Intel,
+    references: &BTreeMap<String, ThreatRef>,
+    (id, records): (&str, &[&RecordRow]),
+) -> Result<ThreatRef, DetectError> {
+    let thing = intel.things.get(id);
+    if thing.is_some_and(|t| t.concept_id.is_some()) {
+        let ours = references.get(id).cloned();
+        return ours.ok_or_else(|| DetectError::Malformed(format!("the object '{id}' has no row")));
+    }
+    Ok(ThreatRef {
+        id: id.into(),
+        concept_id: None,
+        attack_id: records.iter().find_map(|r| r.attack_id.clone()),
+        title: title(records),
+    })
+}
+
 /// The ATT&CK ids of `records` that ATT&CK has replaced, sorted.
-fn replaced_ids(records: &[&RecordRow]) -> Vec<String> {
+pub(super) fn replaced_ids(records: &[&RecordRow]) -> Vec<String> {
     let ids: BTreeSet<&str> = records.iter().filter_map(|r| r.replaced_id()).collect();
     ids.into_iter().map(String::from).collect()
 }

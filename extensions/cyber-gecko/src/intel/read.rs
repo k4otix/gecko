@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use super::labels::id_kind;
 use super::resolve::{How, Match, marking_of, resolve};
-use super::{FLOW, Marking, Record, is_step};
+use super::{FLOW, Marking, Record, When, is_step};
 use crate::detect::{DetectError, datetime, field, opt_str, read, read_rows, strings};
 
 /// Whether a reader may see restricted sources. It has no default: each surface says.
@@ -251,6 +251,25 @@ impl IndicatorValue {
     }
 }
 
+/// One arrow of an Attack Flow, between two records by their keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArrowRow {
+    /// The step that comes first, or the flow.
+    pub before: String,
+    pub after: String,
+    pub when: When,
+}
+
+/// What a source writes about a step of its Attack Flow.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StepDetails {
+    pub description: Option<String>,
+    pub tactic: Option<String>,
+    pub confidence: Option<i64>,
+    pub began: Option<DateTime<Utc>>,
+    pub ended: Option<DateTime<Utc>>,
+}
+
 /// What every source that a reader may see says.
 #[derive(Debug, Default)]
 pub struct Intel {
@@ -457,6 +476,72 @@ impl Intel {
         let things = named.filter_map(|key| self.thing_of(key));
         let techniques = things.filter(|t| t.kind() == ThingKind::Technique);
         techniques.map(|t| t.id.as_str()).collect()
+    }
+
+    /// The keys of the records that `key` names, sorted.
+    pub fn named_by(&self, key: &str) -> impl Iterator<Item = &str> {
+        let named = self.named.get(key).into_iter().flatten();
+        named.map(String::as_str)
+    }
+
+    /// The arrows of `source`'s flow. Only a source that has one is asked for them: the schema
+    /// of an earlier version has none.
+    pub async fn arrows(
+        &self,
+        graph: &dyn GraphReader,
+        source: &str,
+    ) -> Result<Vec<ArrowRow>, DetectError> {
+        let Some(flow) = self.flow_of(source) else {
+            return Ok(vec![]);
+        };
+        let query = "given $s: string; \
+                     match $source isa intel-source, has concept-id $id; $id == $s; \
+                           intel-content (source: $source, record: $x); $x has record-key $b; \
+                           $n isa intel-next, links (before: $x, after: $y), has next-when $w; \
+                           $y has record-key $a; \
+                     fetch { \"before\": $b, \"after\": $a, \"when\": $w };";
+        let rows = read_rows(graph, query, &["s"], &[vec![flow.source.as_str()]]).await?;
+        rows.iter()
+            .map(|row| {
+                let when = field(row, "when")?;
+                Ok(ArrowRow {
+                    before: field(row, "before")?,
+                    after: field(row, "after")?,
+                    when: When::of(&when).ok_or_else(|| {
+                        DetectError::Malformed(format!("an arrow of a flow has the time '{when}'"))
+                    })?,
+                })
+            })
+            .collect()
+    }
+
+    /// What `source` writes about each step of its flow, by the record's key.
+    pub async fn steps(
+        &self,
+        graph: &dyn GraphReader,
+        source: &str,
+    ) -> Result<BTreeMap<String, StepDetails>, DetectError> {
+        let steps = self.records_of(source).filter(|r| r.is_step());
+        let rows: Vec<Vec<&str>> = steps.map(|r| vec![&*r.source, &*r.key]).collect();
+        let query = "given $s: string, $k: string; \
+                     match $source isa intel-source, has concept-id $id; $id == $s; \
+                           intel-content (source: $source, record: $r); $r has record-key $rk; \
+                           $rk == $k; \
+                     fetch { \"key\": $rk, \"description\": $r.description, \
+                             \"tactic\": $r.step-tactic, \"confidence\": $r.step-confidence, \
+                             \"began\": $r.step-began, \"ended\": $r.step-ended };";
+        let mut steps = BTreeMap::new();
+        for row in self.details(graph, query, &rows).await? {
+            let details = StepDetails {
+                description: opt_str(&row, "description"),
+                tactic: opt_str(&row, "tactic"),
+                confidence: row["confidence"].as_i64(),
+                began: datetime(&row, "began")?,
+                ended: datetime(&row, "ended")?,
+            };
+            steps.insert(field(&row, "key")?, details);
+        }
+        Ok(steps)
     }
 
     /// Whether `statement` has a step of a flow at an end.

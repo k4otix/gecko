@@ -12,7 +12,7 @@ use gecko_runtime::policy::validate_intel_source_name;
 use gecko_runtime::{
     Audience, BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DetectionOpts,
     DetectionOutcome, DetectionVerdict, DetectionsOutcome, DispositionOpts, DispositionOutcome,
-    FindingFields, FindingOutcome, FindingsOpts, FindingsOutcome, IntelSourcesOutcome,
+    FindingFields, FindingOutcome, FindingsOpts, FindingsOutcome, FlowOutcome, IntelSourcesOutcome,
     KebabAudience, KebabMethod, MatrixOpts, MatrixOutcome, Method, NavigatorLayer,
     NeighborhoodOpts, NeighborhoodOutcome, PrecisionOpts, PrecisionOutcome, PrecisionWindow,
     ProceduresOpts, ProceduresOutcome, PromoteClaimOpts, PromoteClaimOutcome, ProvenanceSource,
@@ -319,7 +319,7 @@ impl From<ReportsQuery> for ReportsOpts {
     }
 }
 
-/// The intelligence source read, and the point its claims and findings are read at.
+/// The intelligence source read, whole or its flow, and the point its claims and findings are read at.
 #[derive(Deserialize, JsonSchema)]
 pub struct ReportQuery {
     /// The `source` of a row of `cyberReports`, such as `intel/acme`, or its name alone.
@@ -799,6 +799,16 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         report,
     )
     .get(
+        "/api/v1/db/{db}/cyber/flow",
+        Op {
+            id: "cyberFlow",
+            summary: "The Attack Flow of one intelligence source, step by step: what each step is, what follows it, where its technique could be seen here, which visible steps come first and which ends can be reached unseen",
+            tag: TAG,
+            errors: &JUDGED_READ_ERRORS,
+        },
+        flow,
+    )
+    .get(
         "/api/v1/db/{db}/cyber/stix",
         Op {
             id: "cyberStix",
@@ -1064,6 +1074,14 @@ async fn report(
     ApiQuery(q): ApiQuery<ReportQuery>,
 ) -> ApiResult<ReportOutcome> {
     Ok(ApiJson(db.cyber_report(Surface::Http, q.into()).await?))
+}
+
+async fn flow(
+    _: CyberEnabled,
+    ReadDb { db, .. }: ReadDb,
+    ApiQuery(q): ApiQuery<ReportQuery>,
+) -> ApiResult<FlowOutcome> {
+    Ok(ApiJson(db.cyber_flow(Surface::Http, q.into()).await?))
 }
 
 async fn stix(

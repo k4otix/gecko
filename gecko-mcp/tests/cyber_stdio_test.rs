@@ -532,6 +532,43 @@ async fn an_agent_is_kept_from_a_restricted_source() {
     }
 }
 
+/// catches: a flow read on a person's side, or a time or the source's own argument lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_reads_a_flow() {
+    let db = TestDb::new("mcp_cyber_flow");
+    let rig = |tables: &str| {
+        Rig::with(Settings {
+            extensions: r#"["cyber"]"#.to_string(),
+            tables: tables.to_string(),
+            ..Settings::default()
+        })
+    };
+    let kept = rig("");
+    seed_attack(&kept, &db, &walkthrough::bundle()).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let file = tmp.path().join("red.json");
+    std::fs::write(&file, walkthrough::red_flow()).expect("write the file");
+    let source = kept.runtime().database(db.name.clone());
+    source.sync_intel(&file, "red").await.expect("a red source");
+
+    let client = spawn_mcp(&kept, &db.name, &[]).await;
+    let withheld = call(&client, "cyber_flow", json!({ "id": "red" })).await;
+    assert_eq!(common::error_code(&withheld), "NOT_FOUND");
+    let refused = call(&client, "cyber_flow", json!({ "id": "../x" })).await;
+    let refused = common::error_body(&refused);
+    assert_eq!(refused["error"]["field"], "id", "{refused}");
+    client.cancel().await.expect("client closes");
+
+    let allowed = rig("\n[intel]\nagents_read_restricted = true\n");
+    let client = spawn_mcp(&allowed, &db.name, &[]).await;
+    let args = json!({ "id": "red", "as_of": "2026-01-01T00:00:00Z" });
+    let found = success(&call(&client, "cyber_flow", args).await);
+    assert_eq!(found["steps"][0]["name"], "A step", "{found}");
+    assert_eq!(found["sources"][1]["marking"], "red", "{found}");
+    assert_eq!(found["basis"]["claims"], "as-of", "{found}");
+    client.cancel().await.expect("client closes");
+}
+
 /// catches: a filter parsed and not passed on, or a list that reads as every way there is.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_lists_procedures() {

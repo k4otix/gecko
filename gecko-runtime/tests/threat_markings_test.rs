@@ -6,6 +6,7 @@ mod common;
 
 use common::attack::Attack;
 use common::cyber::{seeded, sync};
+use common::flows::flow;
 use common::sources::{
     id, loaded, marked, named, object, removed, repeated, report, states, theirs, verdict_on,
 };
@@ -407,4 +408,49 @@ async fn a_person_sees_a_related_users_marking() {
     assert!(!format!("{:?}", found.threats).contains("intel/red"));
     let red = found.sources.iter().find(|s| s.id == "intel/red");
     assert_eq!(red.expect("red").marking, Some(Marking::Red));
+}
+
+/// catches: a new surface that tells an agent what a restricted source says, or that there is
+/// one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restricted_flow_is_kept_from_agents() {
+    let attack = Attack::new();
+    let (db, _cleanup) = seeded("gecko_markings_flow", &attack.bundle()).await;
+    let mut objects = flow(&attack);
+    objects[0] = marked(objects[0].clone(), "tlp:red");
+    loaded(&db, "red", &objects).await;
+    let read = async |db: &Database, surface, source: &str| {
+        let opts = ReportOpts {
+            source: source.into(),
+            ..ReportOpts::default()
+        };
+        db.cyber_flow(surface, opts)
+            .await
+            .map_err(|e| e.to_envelope())
+    };
+    let withheld = read(&db, Surface::Mcp, "red").await.expect_err("withheld");
+    let unknown = read(&db, Surface::Mcp, "rod").await.expect_err("unknown");
+    assert_eq!(withheld.code, ErrorCode::NotFound);
+    assert_eq!(withheld.message.replace("red", "rod"), unknown.message);
+    let allowed = allowing(&db);
+    for (db, surface) in [(&db, Surface::Http), (&allowed, Surface::Mcp)] {
+        let found = read(db, surface, "red").await.expect("a flow").flow;
+        let source = found.sources.last().expect("the source");
+        assert_eq!(source.marking, Some(Marking::Red));
+        assert_eq!(found.steps.len(), 8);
+    }
+
+    let playbook = "---\ntype: playbook\ntitle: Read\nengine: quickjs\n\
+                    scopes: [cyber-gecko:flow]\n---\n```javascript\n\
+                    const ask = () => { try { \
+                    return gecko.callExtension(\"cyber-gecko\", \"flow\", { source: \"red\" })\
+                    .steps.length; } catch (e) { return 0; } };\n\
+                    ask()\n```\n";
+    let files = [("read.md", playbook.to_string())];
+    sync(&db, &files).await.expect("a playbook");
+    for (opts, steps) in [(RunOpts::mcp(), 0), (RunOpts::http(true), 8)] {
+        let run = db.run_playbook("read", opts).await.expect("run");
+        let execution = run.execution;
+        assert_eq!(execution.output, json!(steps), "{execution:?}");
+    }
 }

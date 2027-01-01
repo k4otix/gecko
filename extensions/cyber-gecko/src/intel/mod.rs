@@ -124,6 +124,12 @@ impl When {
             When::False => "false",
         }
     }
+
+    /// The one that a stored `text` names.
+    pub(crate) fn of(text: &str) -> Option<When> {
+        let all = [When::Start, When::Then, When::True, When::False];
+        all.into_iter().find(|when| when.as_str() == text)
+    }
 }
 
 /// One relationship, between two records by their keys.
