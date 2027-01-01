@@ -114,6 +114,7 @@ mod matrix;
 mod navigator;
 mod neighborhood;
 mod overlay;
+mod paths;
 mod point;
 mod procedures_read;
 mod recommend;
