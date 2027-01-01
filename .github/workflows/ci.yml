@@ -149,12 +149,12 @@ jobs:
           targets: wasm32-wasip1
 
       - name: Install nextest, cargo-audit, cargo-deny
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
         with:
           tool: nextest,cargo-audit,cargo-deny
 
       - name: Rust Cache
-        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
+        uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -283,12 +283,12 @@ jobs:
           targets: wasm32-wasip1
 
       - name: Install nextest
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
         with:
           tool: nextest
 
       - name: Rust Cache
-        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
+        uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
 
@@ -349,7 +349,7 @@ jobs:
           toolchain: stable
 
       - name: Rust Cache
-        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
+        uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
         with:
           key: real-embedder
           save-if: ${{ github.ref == 'refs/heads/main' }}
