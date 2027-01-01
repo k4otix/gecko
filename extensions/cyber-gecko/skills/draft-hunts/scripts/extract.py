@@ -1,4 +1,5 @@
 """Saves a post as it came and writes its text. No model is involved."""
+import html
 import io
 import json
 import os
@@ -132,18 +133,34 @@ def _html(content: bytes):
     return _tidy("".join(page.text)), marked, " ".join(page.title.split()), page.pictures
 
 
+def _held(annotation) -> dict[str, str]:
+    """The texts of an annotation by their keys, with what a form field has from its parents."""
+    held, seen = {}, []
+    while hasattr(annotation, "keys") and annotation not in seen:
+        seen.append(annotation)
+        for key in annotation:
+            # Text that pypdf could not decode is bytes.
+            if key not in held and isinstance(value := annotation[key], (str, bytes)):
+                held[key] = value if isinstance(value, str) else value.decode("latin-1")
+        annotation = annotation["/Parent"] if "/Parent" in annotation else None
+    return held
+
+
 def _beside_the_pages(pdf) -> list[str]:
     """What a PDF says outside the text of its pages: its properties, and its comments, stamps and form fields."""
     from pypdf.generic import DictionaryObject, StreamObject
-    beside = [str(value) for value in (pdf.metadata or {}).values()]
+    # A property or a field may itself be named TLP.
+    beside = [f"{key[1:]}: {value}" for key, value in (pdf.metadata or {}).items()]
     if "/Metadata" in pdf.root_object and isinstance(xmp := pdf.root_object["/Metadata"], StreamObject):
-        beside.append(xmp.get_data().decode("utf-8", errors="replace"))
+        data = xmp.get_data()
+        beside.append(html.unescape(data.decode(json.detect_encoding(data), errors="replace")))
     for page in pdf.pages:
         for annotation in page.annotations or []:
             annotation = annotation.get_object()
             if not isinstance(annotation, DictionaryObject):
                 continue
-            beside += [value for key in annotation if isinstance(value := annotation[key], str)]
+            held = _held(annotation)
+            beside += [*held.values(), f"{held.get('/T', '')}: {held.get('/V', '')}"]
             # A stamp's words may be only in how it is drawn.
             looks = annotation["/AP"] if "/AP" in annotation else None
             drawn = looks["/N"] if isinstance(looks, DictionaryObject) and "/N" in looks else None

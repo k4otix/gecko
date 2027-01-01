@@ -117,8 +117,8 @@ class Extract(unittest.TestCase):
     def test_stops_at_a_marking_beside_the_pages_of_a_pdf(self):
         from pypdf import PdfWriter
         from pypdf.annotations import Text
-        from pypdf.generic import (ArrayObject, DecodedStreamObject, DictionaryObject, FloatObject, NameObject,
-                                   TextStringObject)
+        from pypdf.generic import (ArrayObject, ByteStringObject, DecodedStreamObject, DictionaryObject, FloatObject,
+                                   NameObject, TextStringObject)
 
         def keywords(pdf):
             pdf.add_metadata({"/Keywords": "malware, TLP:RED"})
@@ -126,10 +126,30 @@ class Extract(unittest.TestCase):
         def own_field(pdf):
             pdf.add_metadata({"/Classification": "TLP:AMBER+STRICT"})
 
-        def xmp(pdf):
-            pdf.xmp_metadata = (b'<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF '
-                                b'xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description '
-                                b'xmlns:pdf="http://ns.adobe.com/pdf/1.3/" pdf:Keywords="TLP:RED"/></rdf:RDF></x:xmpmeta>')
+        def named_by_its_property(pdf):
+            pdf.add_metadata({"/TLP": "RED"})
+
+        def xmp(pdf, mark="TLP:RED", encoding="utf-8"):
+            pdf.xmp_metadata = ('<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF '
+                                'xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description '
+                                f'xmlns:pdf="http://ns.adobe.com/pdf/1.3/" pdf:Keywords="{mark}"/></rdf:RDF></x:xmpmeta>'
+                                ).encode(encoding)
+
+        def xmp_escaped(pdf):
+            xmp(pdf, mark="TLP&#58;RED")
+
+        def xmp_utf_16(pdf):
+            xmp(pdf, encoding="utf-16")
+
+        def undecoded_comment(pdf):
+            pdf.add_annotation(1, DictionaryObject({NameObject("/Subtype"): NameObject("/Text"),
+                                                    NameObject("/Contents"): ByteStringObject(b"TLP:RED \x81\x9f")}))
+
+        def field_of_a_parent(pdf):
+            field = pdf._add_object(DictionaryObject({NameObject("/T"): TextStringObject("TLP"),
+                                                      NameObject("/V"): TextStringObject("RED")}))
+            pdf.add_annotation(1, DictionaryObject({NameObject("/Subtype"): NameObject("/Widget"),
+                                                    NameObject("/Parent"): field}))
 
         def comment(pdf):
             pdf.add_annotation(1, Text(rect=(0, 0, 9, 9), text="TLP:RED"))
@@ -150,7 +170,8 @@ class Extract(unittest.TestCase):
                 NameObject("/Rect"): ArrayObject(map(FloatObject, (0, 0, 90, 20))),
                 NameObject("/T"): TextStringObject("an editor"), NameObject("/AP"): looks}))
 
-        for mark in (keywords, own_field, xmp, comment, stamp):
+        for mark in (keywords, own_field, named_by_its_property, xmp, xmp_escaped, xmp_utf_16, comment,
+                     undecoded_comment, field_of_a_parent, stamp):
             pdf = PdfWriter()
             for _ in range(2):
                 pdf.add_blank_page(100, 100)
