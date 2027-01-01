@@ -494,12 +494,14 @@ impl Intel {
         let Some(flow) = self.flow_of(source) else {
             return Ok(vec![]);
         };
+        // The planner goes by statistics that do not have a load of a moment ago, and would then
+        // join all keys with all arrows: the second stage and the late reads leave it no choice.
         let query = "given $s: string; \
                      match $source isa intel-source, has concept-id $id; $id == $s; \
                            intel-content (source: $source, record: $x); $x has record-key $b; \
-                           $n isa intel-next, links (before: $x, after: $y), has next-when $w; \
-                           $y has record-key $a; \
-                     fetch { \"before\": $b, \"after\": $a, \"when\": $w };";
+                     match $n isa intel-next, links (before: $x, after: $y); \
+                     fetch { \"before\": $b, \"after\": $y.record-key, \
+                             \"when\": $n.next-when };";
         let rows = read_rows(graph, query, &["s"], &[vec![flow.source.as_str()]]).await?;
         rows.iter()
             .map(|row| {
@@ -521,17 +523,23 @@ impl Intel {
         graph: &dyn GraphReader,
         source: &str,
     ) -> Result<BTreeMap<String, StepDetails>, DetectError> {
-        let steps = self.records_of(source).filter(|r| r.is_step());
-        let rows: Vec<Vec<&str>> = steps.map(|r| vec![&*r.source, &*r.key]).collect();
-        let query = "given $s: string, $k: string; \
+        let Some(flow) = self.flow_of(source) else {
+            return Ok(BTreeMap::new());
+        };
+        // Every record is read and the rest is dropped here: a row for each step is slow just
+        // after a load, when the planner does not know of it yet.
+        let query = "given $s: string; \
                      match $source isa intel-source, has concept-id $id; $id == $s; \
-                           intel-content (source: $source, record: $r); $r has record-key $rk; \
-                           $rk == $k; \
-                     fetch { \"key\": $rk, \"description\": $r.description, \
+                           intel-content (source: $source, record: $r); \
+                     fetch { \"key\": $r.record-key, \"description\": $r.description, \
                              \"tactic\": $r.step-tactic, \"confidence\": $r.step-confidence, \
                              \"began\": $r.step-began, \"ended\": $r.step-ended };";
         let mut steps = BTreeMap::new();
-        for row in self.details(graph, query, &rows).await? {
+        for row in read_rows(graph, query, &["s"], &[vec![flow.source.as_str()]]).await? {
+            let key = field(&row, "key")?;
+            if !self.record(&key).is_some_and(RecordRow::is_step) {
+                continue;
+            }
             let details = StepDetails {
                 description: opt_str(&row, "description"),
                 tactic: opt_str(&row, "tactic"),
@@ -539,7 +547,7 @@ impl Intel {
                 began: datetime(&row, "began")?,
                 ended: datetime(&row, "ended")?,
             };
-            steps.insert(field(&row, "key")?, details);
+            steps.insert(key, details);
         }
         Ok(steps)
     }

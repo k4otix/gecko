@@ -768,7 +768,7 @@ impl GeckoMcp {
         })
     }
 
-    /// Reads the Attack Flow of one intelligence source step by step: who did what, in which
+    /// Reads the Attack Flow of one intelligence source step by step: what was done, in which
     /// order, and where the team could first see it. Only some sources have one; `cyber_report`
     /// says so. `n` is a step's number in this reply, and `next` says which steps follow, and for
     /// a condition `when`. `visible_on` lists the platforms on which a rule claims the step's

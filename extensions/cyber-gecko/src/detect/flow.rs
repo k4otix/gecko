@@ -409,7 +409,7 @@ impl<'a> Graphed<'a> {
                 id: id.to_string(),
                 kind: record.kind.clone(),
                 title: name(record.title.as_deref()),
-                how: how.to_string(),
+                how: cut_chars(how, MAX_NAME_CHARS),
             });
         };
         for (step, record) in self.records.iter().enumerate() {

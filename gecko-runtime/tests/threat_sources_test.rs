@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::attack::{Attack, concept, flagged, stix, technique as technique_of};
 use common::cyber::{before_section, claim, claimed, rule, seeded, sync, sync_attack};
+use common::flows::chain;
 use common::sources::{
     id, loaded, marked, named, object, removed, repeated, report, states, theirs, verdict_on,
 };
@@ -520,24 +521,6 @@ impl GraphReader for Counting<'_> {
         self.queries.fetch_add(1, Ordering::Relaxed);
         self.graph.read_rows(query, vars, rows).await
     }
-}
-
-/// A flow of `length` actions, one after the other, each with an asset.
-fn chain(length: usize) -> Vec<Value> {
-    let step = |n| id("attack-action", n);
-    let mut whole = object("attack-flow", 1, "A chain");
-    whole["start_refs"] = json!([step(1)]);
-    let mut objects = vec![whole];
-    for n in 1..=length {
-        let mut action = object("attack-action", n, "A step");
-        action["technique_id"] = json!("T1021");
-        action["asset_refs"] = json!([id("attack-asset", n)]);
-        if n < length {
-            action["effect_refs"] = json!([step(n + 1)]);
-        }
-        objects.extend([action, object("attack-asset", n, "A host")]);
-    }
-    objects
 }
 
 /// catches: a query for each source, user, campaign, statement or step.

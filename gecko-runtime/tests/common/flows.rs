@@ -124,3 +124,21 @@ pub async fn before_flows(
     synced.await.expect("sync a source");
     (db, cleanup)
 }
+
+/// A flow of `length` actions, one after the other, each with an asset.
+pub fn chain(length: usize) -> Vec<Value> {
+    let step = |n| id("attack-action", n);
+    let mut whole = object("attack-flow", 1, "A chain");
+    whole["start_refs"] = json!([step(1)]);
+    let mut objects = vec![whole];
+    for n in 1..=length {
+        let mut action = object("attack-action", n, "A step");
+        action["technique_id"] = json!("T1021");
+        action["asset_refs"] = json!([id("attack-asset", n)]);
+        if n < length {
+            action["effect_refs"] = json!([step(n + 1)]);
+        }
+        objects.extend([action, object("attack-asset", n, "A host")]);
+    }
+    objects
+}

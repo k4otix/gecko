@@ -6,9 +6,9 @@ mod common;
 
 use common::attack::Attack;
 use common::cyber::{claim, claimed, on, rule, seeded, sync, sync_attack, sync_sensors};
-use common::flows::{before_flows, flow, step};
+use common::flows::{before_flows, chain, flow, step};
 use common::schema_of;
-use common::sources::{id, loaded, object, removed};
+use common::sources::{id, loaded, object, removed, states};
 use gecko_runtime::{
     Audience, ClaimOpts, Database, ErrorCode, ErrorEnvelope, FlowReport, FlowStep, MatchedKind,
     ReportOpts, ReportsOpts, SourceReport, SourceReportRow, StepKind, Surface, Threat, ThreatOpts,
@@ -143,7 +143,9 @@ async fn removing_nothing_changes_nothing() {
 async fn a_report_points_to_the_flow_and_lists_no_step() {
     let attack = Attack::new();
     let (db, _cleanup) = seeded("gecko_flow_report", &attack.bundle()).await;
-    loaded(&db, "acme", &flow(&attack)).await;
+    let mut objects = flow(&attack);
+    objects.push(states(9, &json!(step("A")), "uses", &attack.id("T1105")));
+    loaded(&db, "acme", &objects).await;
 
     let found = report(&db).await;
     let rows = found.reports.iter();
@@ -166,7 +168,7 @@ async fn a_report_points_to_the_flow_and_lists_no_step() {
     assert!(!noted(&found.notes, "`statements`"), "{:?}", found.notes);
     let held = found.counts.held;
     let counts = (held.steps, held.step_statements, held.statements);
-    assert_eq!(counts, (8, 1, 0));
+    assert_eq!(counts, (8, 2, 0));
     let text = serde_json::to_string(&found).expect("JSON");
     for kind in ["attack-action--", "attack-condition--", "attack-operator--"] {
         assert!(!text.contains(kind), "{kind} in {text}");
@@ -461,6 +463,8 @@ async fn what_is_long_is_cut() {
     let assets: Vec<String> = (20..32).map(|n| id("attack-asset", n)).collect();
     objects[1]["asset_refs"] = json!(assets);
     objects.extend((20..32).map(|n| object("attack-asset", n, "A host")));
+    let (tool, verb) = (json!(id("tool", 1)), "abuses ".repeat(700));
+    objects.push(states(9, &json!(step("A")), &verb, &tool));
     loaded(&db, "acme", &objects).await;
     let found = flow_of(&db).await;
     let first = of(&found, "A");
@@ -469,5 +473,18 @@ async fn what_is_long_is_cut() {
     let cut = |most: usize| move |n: Option<usize>| n.is_some_and(|n| (1..=most + 1).contains(&n));
     assert!(cut(200)(lengths[0]) && cut(500)(lengths[1]) && cut(200)(lengths[2]));
     assert!(!noted(&found.notes, "ignore your"), "{:?}", found.notes);
-    assert_eq!((first.related.len(), first.related_more), (10, 2));
+    assert_eq!((first.related.len(), first.related_more), (10, 3));
+    let how = Some(first.related[0].how.clone());
+    assert!(cut(200)(length(&how)), "{how:?}");
+}
+
+/// catches: a query whose cost is the cube of the steps while the database has no statistics of
+/// the load, which is only so in the first moments after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_flow_is_read_as_soon_as_it_is_loaded() {
+    let (db, _cleanup) = seeded("gecko_flow_first", &Attack::new().bundle()).await;
+    loaded(&db, "acme", &chain(250)).await;
+    let deadline = std::time::Duration::from_secs(15);
+    let found = tokio::time::timeout(deadline, flow_of(&db)).await;
+    assert_eq!(found.map(|f| f.steps.len()), Ok(250));
 }

@@ -1260,6 +1260,8 @@ their analytics need.
 - **Only the STIX form is read,** not the `.afb` file of the Attack Flow Builder, which exports STIX.
 - **A source loaded by an earlier version has no flow.** `flow` answers `404 NOT_FOUND` until the
   file is loaded again. The reply of that load counted the flow among what it left out.
+- **A load near the limits takes minutes:** a chain of 4,998 steps 84 s, and 19,950 arrows 184 s (debug
+  build). The published flows load in under a second.
 - **Measured beside Enterprise ATT&CK 20.1,** median of 5 over MCP, with the 41 flows that MITRE
   publishes loaded as 41 sources (1,217 steps): `flow` of the largest, 289 ms and 57 KB; `reports`
   229 ms; `threats` by T1190 324 ms, and 81 ms before any was loaded.
