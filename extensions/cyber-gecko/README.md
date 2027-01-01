@@ -320,6 +320,47 @@ With an `engine` and a code block, a hunt is also a playbook: `gecko run hunts/s
 runs it. The sample records a finding of the hunt from its arguments, as step 10 of the worked
 example shows.
 
+## Drafting from a report
+
+The skill [`skills/draft-hunts`](skills/draft-hunts/SKILL.md) makes drafts of hunts and procedures
+from a threat report: a blog post or a PDF. You pick from a shortlist, and judge the drafts with a
+sheet that puts each statement beside the quote it rests on. The drafts arrive in your bundle as new
+files with `status: draft`.
+
+**No person has judged its drafts yet.** Two models did, on posts about Windows, Linux and cloud
+intrusions and for a made-up company. Treat a draft as a colleague's first version.
+
+Copy the folder `skills/draft-hunts` to where your agent looks for skills, such as
+`~/.claude/skills/`, and ask for hunts from a report. Or run its three commands (`start`, `pick`,
+`draft`) in a terminal, which needs no agent. Only Claude Code was tried. You need:
+
+- `claude`, signed in, and Python 3.11. A PDF also needs `pypdf`; the command says how to install it.
+- `gecko` and `gecko-mcp` with the `cyber` extension on, and a `gecko.toml` in the folder you work in.
+- a database that holds ATT&CK and your bundle, in sync with its files, and the sensor file.
+
+**What it costs**, measured on 2027-01-01 with Claude Opus 5.6 at list prices: a blog post of about
+7,000 words took $2.28 and 4 minutes to the shortlist, and $2.16 and 5 minutes more for three hunts
+with nine procedures. With 200 documents in the bundle instead of 3 the shortlist took $2.96, and a
+PDF of 23 pages $2.24. A draft that is refused goes back once, which adds about a dollar. `--no-doubts`
+saves the look for technical errors.
+
+**What leaves your machine.** The report's text, your sensor file, and the bundle's `bundle.json` and
+`*.md` files go to the model provider. So does what the models look up in GECKO: the findings, claims,
+procedures and playbooks of every bundle in that database. No other file of the bundle does. A report marked TLP:RED or
+TLP:AMBER+STRICT stops before any model sees it, if the marking is in its text.
+
+**What a report can do.** It is text from outside, and it can be written to mislead a model. So the
+models that read it get no shell, no network, no tool that writes, and of GECKO six reads. A program
+writes the files and the code block of each hunt, and refuses a draft with a link or a picture. What
+a planted sentence can still do is make a draft false: the quotes, the judge and you are there for
+that. The agent that runs the commands does have a shell. The commands print none of the report's
+words, and the skill tells it not to open the files that hold them. To have Claude Code refuse its
+file tools those files, add to your settings:
+
+```json
+{ "permissions": { "deny": ["Read(**/draft-hunts/*/post.*)", "Read(**/draft-hunts/*/report.txt)"] } }
+```
+
 ## Findings
 
 A finding is a belief about one procedure, on one platform, in one stated scope: what a search

@@ -408,6 +408,27 @@ async fn cyber_turned_on_and_off_retypes_procedures() {
     }
 }
 
+/// catches: a check of a bundle that refuses the retyping without the sync's remedy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_names_the_extension_that_is_off_as_the_sync_does() {
+    let (db, _cleanup) = seeded("gecko_procedures_checked", &walkthrough::bundle()).await;
+    let text = on("[T1053.005]");
+    sync(&db, &[("p.md", text.clone())]).await.expect("sync");
+    claim(&db, "p").await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("bundle.json"), r#"{"name":"ways"}"#).expect("write");
+    std::fs::write(dir.path().join("p.md"), text).expect("write");
+    let rt = runtime(&[]);
+    let plain = rt.database(db.name());
+    let prepared = rt.prepare_okf_sync(dir.path()).await.expect("parse");
+    let told = plain.check_sync(prepared).await.expect_err("the check");
+    let told = told.to_envelope();
+    let synced = plain.sync_okf(dir.path()).await.expect_err("the sync");
+    assert_eq!(told, synced.to_envelope());
+    assert!(told.message.contains("add \"cyber\""), "{}", told.message);
+}
+
 /// The listed procedures of `technique`, as the JSON a client reads.
 async fn listed(db: &Database, technique: Option<&str>) -> Value {
     listed_at(db, technique, None, None).await

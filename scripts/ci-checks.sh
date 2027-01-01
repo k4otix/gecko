@@ -10,7 +10,8 @@
 #   static       fmt, every clippy configuration, and the structural guards
 #   serviceless  static, plus the tests that need no TypeDB
 #   typedb       the tests that need a TypeDB on localhost:1729
-#   network      cargo audit and cargo deny (fetch the advisory database / index)
+#   network      cargo audit and cargo deny (fetch the advisory database / index), and the
+#                skills' tests that need a package from PyPI
 #   candle       the real-embedder compile check (CI's separate job)
 set -euo pipefail
 
@@ -71,6 +72,16 @@ test-serviceless() {
   cargo nextest run --workspace --exclude js-sandbox --no-default-features --features cyber --lib --bins --locked
 }
 
+# The scripts of the skills, against stand-ins for `claude` and `gecko`. Needs Python 3.11.
+SKILL=extensions/cyber-gecko/skills/draft-hunts
+test-skills() { python3 "$SKILL/tests/test_draft_hunts.py"; }
+# The same with `pypdf`, which the network gives, for the tests of PDFs.
+test-skills-pdf() {
+  python3 -m venv target/skills-venv &&
+    target/skills-venv/bin/pip install --quiet --disable-pip-version-check -r "$SKILL/requirements-pdf.txt" &&
+    target/skills-venv/bin/python "$SKILL/tests/test_draft_hunts.py" Extract
+}
+
 # The gecko-mcp subprocess test needs the `stdio` binary and TypeDB.
 test-mcp-stdio() { cargo nextest run -p gecko-mcp --no-default-features --features stdio,cyber --locked; }
 # Tier 1 + Tier 2: the whole candle-free, cyber-on suite against TypeDB, or the part of it
@@ -89,9 +100,10 @@ deny() { cargo deny check licenses bans sources; }
 STATIC=(fmt clippy-workspace clippy-workspace-cyber clippy-guest clippy-runtime-no-orchestrate
   clippy-server-alone clippy-bin-alone clippy-mcp-stdio clippy-mcp-lib model-pin-decls guest-stamp test-guest-stamp
   extension-deps no-candle)
-SERVICELESS=("${STATIC[@]}" test-runtime-no-orchestrate test-openapi-contract test-serviceless)
+SERVICELESS=("${STATIC[@]}" test-runtime-no-orchestrate test-openapi-contract test-serviceless
+  test-skills)
 TYPEDB=(test-mcp-stdio test-workspace)
-NETWORK=(audit deny)
+NETWORK=(audit deny test-skills-pdf)
 CANDLE=(check-real-embedder)
 
 expand() {

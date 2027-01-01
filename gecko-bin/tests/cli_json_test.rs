@@ -11,7 +11,7 @@ use std::process::{Command, Output};
 use gecko_engine::sandbox::engine::FailureKind;
 use gecko_runtime::{
     DatabasesOutcome, DropOutcome, ErrorCode, ErrorEnvelope, InitOutcome, QueryOutcome,
-    QueryPayload, RunOutcome, SchemaInitOutcome, StatusOutcome, SyncOkfOutcome,
+    QueryPayload, RunOutcome, SchemaInitOutcome, StatusOutcome, SyncCheckOutcome, SyncOkfOutcome,
 };
 use serde_json::Value;
 
@@ -386,6 +386,43 @@ fn human_rows(out: &Output) -> usize {
         .lines()
         .filter(|l| *l == "---")
         .count()
+}
+
+/// catches: `--check` parsed and then ignored, which syncs; a warning printed twice; a refusal
+/// that exits as a success.
+#[test]
+fn cli_sync_check_tells_and_writes_nothing() {
+    let db = TestDb::new("gecko_test_cli_sync_check");
+    let rig = Rig::new("[]");
+    let name = db.name.as_str();
+    let bundle = rig.tmp.path().join("checked");
+    std::fs::create_dir_all(&bundle).unwrap();
+    let write = |file: &str, text: &str| std::fs::write(bundle.join(file), text).unwrap();
+    write("bundle.json", "{\"name\": \"checked\"}");
+    write(
+        "a.md",
+        "---\ntype: Note\ntitle: A\nstale_after: soon\n---\n\nA note.\n",
+    );
+    let path = bundle.to_str().unwrap();
+    let _: SchemaInitOutcome = rig.ok(name, &["schema-init"]);
+
+    for _ in 0..2 {
+        let told: SyncCheckOutcome = rig.ok(name, &["sync", path, "--check"]);
+        assert_eq!(told.added.len(), 1, "{told:?}");
+        assert_eq!(told.added[0].id, "a");
+    }
+    let args = ["--database", name, "sync", path, "--check"];
+    let out = rig.gecko(&rig.config, &args);
+    assert!(out.status.success(), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(said.matches("'stale_after'").count(), 1, "{said}");
+    assert!(said.contains("  and add 1:\n    a\n"), "{said}");
+    assert!(said.ends_with("Nothing was written.\n"), "{said}");
+
+    let _: SyncOkfOutcome = rig.ok(name, &["sync", path]);
+    write("bundle.json", "{\"name\": \"another\"}");
+    let refused = error_envelope(&rig.json(name, &["sync", path, "--check"]));
+    assert_eq!(refused.code, ErrorCode::ConceptIdCollision);
 }
 
 /// A run of a deprecated, superseded, stale playbook carries `lifecycle` in its
