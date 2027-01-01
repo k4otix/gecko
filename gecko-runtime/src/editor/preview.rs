@@ -9,15 +9,16 @@ use gecko_engine::db::required::defines_type;
 use gecko_engine::db::router::DbError;
 use gecko_engine::okf::parser::parse_bundle_with;
 use gecko_engine::okf::types::{OkfBundle, OkfConcept};
-use gecko_engine::syncer::bundle::{PlannedSync, plan_sync_of};
-use gecko_extension_api::{DocumentCheck, EpistemicError, GraphReader};
+use gecko_engine::syncer::bundle::PlannedSync;
+use gecko_extension_api::{DocumentCheck, GraphReader};
 
 use super::{
     Admitted, EditError, FileEdit, FilePreview, PermissionForecast, SyncForecast, SyncedConcept,
     edit_error,
 };
 use crate::error::RuntimeError;
-use crate::ops::{blocking, documents, holds_earlier_memory};
+use crate::ops::sync_check::Stop;
+use crate::ops::{blocking, documents};
 use crate::policy::EditableRoots;
 use crate::{Database, Extensions};
 
@@ -251,53 +252,28 @@ impl Database {
         extensions: &Extensions,
         warnings: &mut Vec<String>,
     ) -> Result<SyncForecast, RuntimeError> {
-        if holds_earlier_memory(schema) {
-            return Ok(SyncForecast::Refused {
+        let foreseen = self.foresee(bundle, schema, reader, extensions, warnings);
+        let stop = match foreseen.await? {
+            Ok(plan) => return self.others(id, bundle, plan, reader).await,
+            Err(stop) => stop,
+        };
+        Ok(match stop {
+            Stop::EarlierMemory => SyncForecast::Refused {
                 message: crate::earlier_memory_kept(&self.name).to_string(),
                 this_file: None,
-            });
-        }
-        let unknown = |lacks: &str| SyncForecast::Unknown {
-            message: format!(
-                "database `{}` lacks `{lacks}`, which a sync adds before it decides what to write",
-                self.name
-            ),
-        };
-        let hints = bundle
-            .concepts
-            .iter()
-            .filter_map(|c| c.type_hint.as_deref());
-        let mut needed = gecko_ledger::TIER_ROOTS
-            .iter()
-            .copied()
-            .chain(["retired-at"])
-            .chain(hints.collect::<BTreeSet<_>>());
-        if let Some(lacks) = needed.find(|label| !defines_type(schema, label)) {
-            return Ok(unknown(lacks));
-        }
-
-        let check = match documents::check_documents(bundle, extensions, reader).await {
-            Err(EpistemicError::SchemaMismatch { label, .. }) => {
-                return Ok(unknown(
-                    label.as_deref().unwrap_or("a type of an extension"),
-                ));
-            }
-            check => check.map_err(|e| self.read_error(e, "checking the bundle's documents"))?,
-        };
-        warnings.extend(check.warnings);
-        if !check.refusals.is_empty() {
-            let mut refusals = check.refusals;
-            refusals.sort();
-            return Ok(SyncForecast::Refused {
+            },
+            Stop::Lacks(lacks) => SyncForecast::Unknown {
+                message: format!(
+                    "database `{}` lacks `{lacks}`, which a sync adds before it decides what to \
+                     write",
+                    self.name
+                ),
+            },
+            Stop::Documents(refusals) => SyncForecast::Refused {
                 this_file: blames(&refusals, &format!("{id}.md"), bundle),
                 message: refusals.join("; "),
-            });
-        }
-
-        let mut router = self.inner.router(&self.name);
-        match plan_sync_of(&mut router, bundle, gecko_ledger::TIER_ROOTS).await {
-            Ok(plan) => self.others(id, bundle, plan, reader).await,
-            Err(e) => {
+            },
+            Stop::Plan(e) => {
                 let Some(ids) = refused_ids(&e) else {
                     return Err(self.inner.db_error(e, Some("reading what is synced")));
                 };
@@ -305,12 +281,12 @@ impl Database {
                 let refusal = self.inner.db_error(e, None);
                 #[cfg(feature = "cyber")]
                 let refusal = crate::ops::sync::name_disabled_cyber(refusal, extensions);
-                Ok(SyncForecast::Refused {
+                SyncForecast::Refused {
                     message: refusal.to_string(),
                     this_file,
-                })
+                }
             }
-        }
+        })
     }
 
     /// The concepts that `plan` changes beside `id`.

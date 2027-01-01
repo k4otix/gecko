@@ -43,6 +43,7 @@ pub mod runs;
 pub mod session;
 pub mod status;
 pub mod sync;
+pub(crate) mod sync_check;
 pub mod watermark;
 
 /// Refuses a blank `value` in `field`.
