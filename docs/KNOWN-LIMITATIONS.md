@@ -736,7 +736,7 @@ run's actor, MCP as the configured actor, and the server as the configured actor
 When `[extensions] enabled` lists `"cyber"` (and the build has the `cyber` feature),
 `gecko-mcp` lists `cyber_coverage_gaps`, `cyber_blinded`, `cyber_recommend_sources`,
 `cyber_precision`, `cyber_procedures`, `cyber_findings`, `cyber_threats`, `cyber_threat`,
-`cyber_reports` and `cyber_report`, and
+`cyber_reports`, `cyber_report` and `cyber_flow`, and
 with `[mcp] allow_writes` also
 `cyber_claim`, `cyber_promote_claim`, `cyber_disposition`, `cyber_revise_disposition`,
 `cyber_record_finding` and `cyber_revise_finding`. They run cyber-gecko's detect operations directly, on the server's
@@ -768,7 +768,8 @@ when its evidence cites a successful observation and `llm` otherwise.
   is too long without the lists. `cyber_report` is cut the same way. Both leave
   `related_techniques` out of every technique before they cut a list, with
   `related_techniques_truncated` and a note. `cyber_threats` cuts `threats_by_related_technique`
-  before `threats`. Enterprise ATT&CK fits well under the limit.
+  before `threats`, and `cyber_flow` cuts `steps` last, so after a cut a number or a `technique`
+  can point to a row that is not shown. Enterprise ATT&CK fits well under the limit.
 - **The sample playbooks run over MCP are an agent's.** They name no `method`; a playbook
   that does fails in an agent's run. An agent cannot withdraw a claim or verdict above
   `tool-derived`.
@@ -780,7 +781,7 @@ when its evidence cites a successful observation and `llm` otherwise.
   so a nonexistent id answers `404 NOT_FOUND`; and `cyber_neighborhood` on a plain concept
   with `edges` that leave out `technique-detection` (e.g. `?edges=uses`) reads no cyber type
   and answers `200` with the seed alone, since a plain concept plays no STIX edge.
-  `cyber_reports` lists no source and `cyber_report` answers `404 NOT_FOUND`, as on any database
+  `cyber_reports` lists no source, and `cyber_report` and `cyber_flow` answer `404 NOT_FOUND`, as on any database
   without the types for sources
   (`every_cyber_op_without_the_cyber_schema_answers_by_the_table`). A failed check is not
   remembered: after `schema-init` the same call succeeds
@@ -1022,7 +1023,7 @@ settings parses `gecko.toml`, or its own file, itself.
 ## cyber-gecko intelligence sources
 
 - **What withholding a restricted source does not cover.** A source marked red, amber+strict or
-  with a marking that cannot be read is kept from `threats`, `threat`, `reports` and `report` for agents, unless
+  with a marking that cannot be read is kept from `threats`, `threat`, `reports`, `report` and `flow` for agents, unless
   `[intel] agents_read_restricted` is true. But:
   - MCP's `query`, off by default, reads the whole graph.
   - A person can hand text on: a playbook run with a person's authority can save what it read in
@@ -1035,7 +1036,7 @@ settings parses `gecko.toml`, or its own file, itself.
   One that an earlier version loaded counts as ATT&CK's own, without its marking, until
   the database is built again without it.
 - **A source's name is not secret.** MCP's `status` shows it to agents, as it does every
-  bundle's. An agent that asks for that source's `report` learns from `NOT_FOUND` that it is
+  bundle's. An agent that asks for that source's `report` or `flow` learns from `NOT_FOUND` that it is
   withheld or removed, but not which, nor what it says. HTTP shows the name and the path of
   the file. Choose a name that does not give away what is restricted.
 - **One marking for a file.** A file that mixes a red report with others is red as a whole.
@@ -1243,6 +1244,25 @@ their analytics need.
 - **Measured beside Enterprise ATT&CK 20.1** (as for threats above, on a busy machine), with 35
   sources, 5 of them MISP events: `reports` 253 ms; a search by a hash 321 ms; `report` of the
   largest event, with 83 techniques and 86 indicators, 256 ms and 93 KB.
+
+## cyber-gecko Attack Flow
+
+`GET /cyber/flow?source=` (`Database::cyber_flow`).
+
+- **A flow does not say on which platform a step was done.** `visible_on` is where the technique
+  could be seen here, which may be a platform that the step never touched.
+- **`AND` is read as any other step.** It needs every branch that leads to it, so an end in
+  `unseen_ends` may follow a step that is visible in another branch. A note says so.
+- **A step without a technique cannot be judged,** and is never visible.
+- **An ATLAS technique (`AML.T…`) matches nothing.** It is in `other_techniques`, and no claim can
+  name it.
+- **One flow in a file.** A file with two is refused.
+- **Only the STIX form is read,** not the `.afb` file of the Attack Flow Builder, which exports STIX.
+- **A source loaded by an earlier version has no flow.** `flow` answers `404 NOT_FOUND` until the
+  file is loaded again. The reply of that load counted the flow among what it left out.
+- **Measured beside Enterprise ATT&CK 20.1,** median of 5 over MCP, with the 41 flows that MITRE
+  publishes loaded as 41 sources (1,217 steps): `flow` of the largest, 289 ms and 57 KB; `reports`
+  229 ms; `threats` by T1190 324 ms, and 81 ms before any was loaded.
 
 ## cyber-gecko STIX catalog and neighborhood
 
