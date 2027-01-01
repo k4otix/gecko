@@ -23,7 +23,7 @@ from the arguments you pass to `gecko run`.
 
 
 # What a viewer of Markdown makes a picture, a link or a tag of: it can send what the drafter read to an address.
-LIVE = re.compile(r"\]\(|\]:|<[A-Za-z/!?]|https?://", re.IGNORECASE)
+LIVE = re.compile(r"\]\(|\]:|<[A-Za-z/!?]|(?:https?|ftp)://|\bwww\.", re.IGNORECASE)
 
 
 class Refused(Exception):
@@ -31,10 +31,17 @@ class Refused(Exception):
 
 
 def _live(text: str) -> bool:
-    """Whether a viewer could make more of the text than text. Inline code is not looked at, where its bounds are
-    sure: each line has them in pairs of one backtick, and no `|` in it can end a table's cell."""
-    unsure = re.search(r"``|\\`", text) or any(line.count("`") % 2 for line in text.splitlines())
-    return LIVE.search(text if unsure else re.sub(r"`[^`|\n]*`", " ", text)) is not None
+    """Whether a viewer could make more of the text than text. Inline code is left out where its bounds are sure."""
+    lines = text.splitlines()
+    unsure = re.search(r"``|\\`", text) or any(line.count("`") % 2 for line in lines)
+    for line in lines:
+        code = re.findall(r"`[^`]*`", line)
+        # A `|` ends a table's cell, also in inline code, and the backticks after it pair otherwise.
+        if not unsure and not any("|" in span for span in code):
+            line = re.sub(r"`[^`]*`", " ", line)
+        if LIVE.search(line):
+            return True
+    return False
 
 
 def _document(draft: dict, source: dict) -> str:
@@ -164,7 +171,8 @@ def _checked(behaviour: dict, by_eye: list[int]) -> str:
 
 def one_line(text: str) -> str:
     """The text on one line, in which no viewer of Markdown finds a picture, a link or a tag."""
-    return re.sub(r"(\\*)([<\[\]])", r"\1\1\\\2", " ".join(text.split()))
+    line = re.sub(r"(\\*)([<\[\]])", r"\1\1\\\2", " ".join(text.split()))
+    return re.sub(r"(?i)(://)|(?<=\bwww)(\.)", r"\\\g<0>", line)
 
 
 def _behaviour(behaviour: dict, by_eye: list[int]) -> list[str]:

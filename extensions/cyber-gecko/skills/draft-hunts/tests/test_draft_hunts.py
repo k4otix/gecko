@@ -247,7 +247,8 @@ class Finish(unittest.TestCase):
         for body in ("![x](https://a.example/?q=held)", "[x](https://a.example)", "![x]\n\n[x]: https://a.example",
                      '<img src="//a.example">', "see https://a.example/held",
                      # Inline code whose bounds are not where they seem.
-                     "a ` b\n` ![x](u) `", "``a` ![x](u) `b``", "\\` ![x](u) `", "| ` | ![x](u) | ` |"):
+                     "a ` b\n` ![x](u) `", "``a` ![x](u) `b``", "\\` ![x](u) `", "| ` | ![x](u) | ` |",
+                     "`a | b` ![x](u) `c`", "| ` | ` b ` ![x](u) ` c ` |", "see www.a.example/held"):
             with self.subTest(body), self.assertRaisesRegex(finish.Refused, "hunts/a.md"):
                 self.write(body=body)
         for field in ("title", "description", "hypothesis"):
@@ -257,12 +258,13 @@ class Finish(unittest.TestCase):
             self.write(tags=["![x](https://a.example)"])
         source = {"resource": "https://example.com/post", "title": "![x](https://a.example)", "pictures": 0}
         steps.save(self.work / "source.json", source)
-        self.write(body="Run `net user <name> /add` or `[x](y)`, more than 5 < 6 [times].")
+        self.write(body="Run `net user <name> /add` or `[x](y)`, more than 5 < 6 [times].\n`a | b`")
         self.assertNotIn("![x]", (self.work / "bundle" / "hunts" / "a.md").read_text())
 
     # catches: the post's words made into a picture or a heading of the sheet
     def test_a_line_of_a_sheet_is_text(self):
         self.assertEqual(finish.one_line("a\n# b ![x](u) <img> \\[y]"), "a # b !\\[x\\](u) \\<img> \\\\\\[y\\]")
+        self.assertEqual(finish.one_line("http://a.example www.b.example"), "http\\://a.example www\\.b.example")
 
     # catches: a draft that a sync takes as accepted, or whose program is not the template's
     def test_a_written_hunt_is_a_draft_with_the_fixed_program(self):
