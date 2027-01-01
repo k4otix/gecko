@@ -203,6 +203,7 @@ def draft(work: Path, settings: gecko.Settings, doubts: bool) -> None:
         steps.doubts(work, command)
     finish.sheet(work)
     print(f"The sheet to judge the drafts by: {work / 'review.md'}")
+    print(f"Its statements: {finish.counts(work)}.")
     if steps.load(work / "check.json")["refused"]:
         raise Stopped(f"a draft is still refused, so none is in your bundle. They are in {copy}")
     written = steps.load(work / "written.json")

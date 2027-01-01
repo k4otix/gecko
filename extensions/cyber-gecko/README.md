@@ -338,7 +338,11 @@ Copy the folder `skills/draft-hunts` to where your agent looks for skills, such 
 - `gecko` and `gecko-mcp` with the `cyber` extension on, and a `gecko.toml` in the folder you work in.
 - a database that holds ATT&CK and your bundle, in sync with its files, and the sensor file.
 
-COSTS
+**What it costs**, measured on 2027-01-01 with Claude Opus 5.6 at list prices: a blog post of about
+5,000 words took $2.28 and 4 minutes to the shortlist, and $2.16 and 5 minutes more for three hunts
+with nine procedures. With 200 documents in the bundle instead of 3 the shortlist took $2.96, and a
+PDF of 23 pages $2.24. A draft that is refused goes back once, which adds about a dollar. `--no-doubts`
+saves the look for technical errors.
 
 **What leaves your machine.** The report's text, your sensor file, and the bundle's `bundle.json` and
 `*.md` files go to the model provider. No other file of the bundle does. A report marked TLP:RED or

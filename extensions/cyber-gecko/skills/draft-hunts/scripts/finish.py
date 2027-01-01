@@ -9,7 +9,7 @@ from typing import NamedTuple
 import gecko
 import steps
 
-DRAFT_PATH = re.compile(r"\A(hunts|procedures)/[a-z0-9_]+\.md\Z")
+DRAFT_PATH = re.compile(r"\A(hunts|procedures)/[a-z0-9_]{1,60}\.md\Z")
 TYPES = {"hunts": ("threat-hunt", steps.HUNT), "procedures": ("attack-procedure", steps.PROCEDURE)}
 PROGRAM = 'gecko.callExtension("cyber-gecko", "record_finding", {{ ...gecko.args, hunt_id: "{id}" }});'
 CLOSING = """
@@ -72,7 +72,8 @@ def write(work: Path, bundle: Path, drafts: dict) -> list[str]:
     for draft in drafts["files"]:
         path = draft.get("path")
         if not isinstance(path, str) or not DRAFT_PATH.match(path):
-            raise Refused(f"path: {path!r} is not hunts/<name>.md or procedures/<name>.md")
+            raise Refused(f"path: {path!r} is not hunts/<name>.md or procedures/<name>.md, with a name of at most 60 "
+                          "lower case letters, digits and `_`")
         if path in documents or (bundle / path).exists():
             raise Refused(f"{path} exists already")
         if wrong := steps.misfit(draft, TYPES[path.split("/")[0]][1], path):
@@ -202,6 +203,15 @@ def _draft(draft: dict, statements: list[dict], errors: list[dict], behaviours: 
     lines += [f"- in the report, but under no behaviour: {one_line(s['text'])}"
               for s in told if s["behaviour"] is None]
     return [*lines, "", "**ADDED BY THE AGENT**", "", *(f"- {one_line(s['text'])}" for s in added), ""]
+
+
+def counts(work: Path) -> str:
+    """How many statements the sheet has of each kind, in none of their words."""
+    kinds = [s["kind"] for s in steps.load(work / "verdicts.json")["statements"]]
+    told, false, added = (kinds.count(k) for k in ("from the report", "contradicts the report", "added"))
+    line = f"{told} from the report, {false} that contradict it, {added} added by the agent"
+    doubts = work / "doubts.json"
+    return line + (f", {len(steps.load(doubts)['errors'])} doubted" if doubts.exists() else "")
 
 
 def sheet(work: Path) -> None:

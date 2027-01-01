@@ -233,7 +233,7 @@ class Finish(unittest.TestCase):
             (self.hunt("hunts/x.md", body="~~~javascript\n1\n~~~"), "code"),
             (self.hunt("hunts/x.md", body="> ```js\n> 1\n> ```"), "code"),
             (self.hunt("hunts/x.md", body="- a\n\n  ```js\n  1\n  ```"), "code"),
-            (self.hunt("hunts/x.md\n"), "path"),
+            (self.hunt("hunts/x.md\n"), "path"), (self.hunt(f"hunts/{'run_this_' * 7}.md"), "path"),
             (self.hunt("hunts/x.md", engine="quickjs"), "key"),
             (self.hunt("hunts/x.md", status="stable"), "key"),
         ]:
@@ -423,6 +423,8 @@ class Commands(unittest.TestCase):
                          ["read", "judge", "shortlist", "draft", "judge-drafts", "doubts"])
         self.assertIn("hunts/new.md", said)
         self.assertIn("$0.75", said)
+        # catches: a person who is not told that there is something to look at
+        self.assertIn("1 from the report, 0 that contradict it, 0 added by the agent, 1 doubted", said)
         self.assertIn(str(self.work / "review.md"), said)
         self.assertIn(SECRET, (self.work / "review.md").read_text())
 
