@@ -75,12 +75,14 @@ test-serviceless() {
 # The scripts of the skills, against stand-ins for `claude` and `gecko`. Needs Python 3.11.
 SKILL=extensions/cyber-gecko/skills/draft-hunts
 test-skills() { python3 "$SKILL/tests/test_draft_hunts.py"; }
-# The same with `pypdf`, which the network gives, for the tests of PDFs.
-test-skills-pdf() {
-  python3 -m venv target/skills-venv &&
-    target/skills-venv/bin/pip install --quiet --disable-pip-version-check -r "$SKILL/requirements-pdf.txt" &&
-    target/skills-venv/bin/python "$SKILL/tests/test_draft_hunts.py" Extract
-}
+# The same with `pypdf`, which the network gives, for the tests of PDFs. The environment is not in `target/`: CI
+# caches that folder and restores parts of it, and `venv` does not mend an environment that lacks files.
+test-skills-pdf() (
+  env=$(mktemp -d) && trap 'rm -rf "$env"' EXIT &&
+    python3 -m venv "$env" &&
+    "$env/bin/pip" install --quiet --disable-pip-version-check -r "$SKILL/requirements-pdf.txt" &&
+    "$env/bin/python" "$SKILL/tests/test_draft_hunts.py" Extract
+)
 
 # The gecko-mcp subprocess test needs the `stdio` binary and TypeDB.
 test-mcp-stdio() { cargo nextest run -p gecko-mcp --no-default-features --features stdio,cyber --locked; }
