@@ -5,12 +5,11 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use gecko_mcp::{CYBER_WRITE_TOOLS, WRITE_TOOLS};
 use serde_json::json;
 
 #[allow(dead_code)]
 mod common;
-use common::{Rig, Settings, TestDb};
+use common::{Rig, Settings, TestDb, spawn_mcp};
 
 const READS: [&str; 6] = [
     "cyber_procedures",
@@ -65,9 +64,16 @@ async fn a_model_is_denied_all_that_the_server_lists_but_six_reads() {
             .collect()
     };
     assert_eq!(after("--allowedTools"), READS);
-    let denied = after("--disallowedTools");
-    for tool in WRITE_TOOLS.iter().chain(&CYBER_WRITE_TOOLS).chain(&["run"]) {
-        assert!(denied.contains(tool), "{tool} is not denied: {denied:?}");
-    }
-    assert!(READS.iter().all(|read| !denied.contains(read)));
+    let client = spawn_mcp(&rig, &db.name, &[]).await;
+    let listed = client.list_all_tools().await.expect("tools/list");
+    let mut others: Vec<&str> = listed.iter().map(|tool| tool.name.as_ref()).collect();
+    others.retain(|name| !READS.contains(name));
+    others.sort_unstable();
+    assert!(
+        others.contains(&"assert"),
+        "the config allows writes: {others:?}"
+    );
+    let mut denied = after("--disallowedTools");
+    denied.sort_unstable();
+    assert_eq!(denied, others);
 }

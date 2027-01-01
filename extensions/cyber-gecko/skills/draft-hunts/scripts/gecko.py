@@ -65,6 +65,16 @@ def write_bundle(held: dict[str, bytes], folder: Path) -> None:
         (folder / path).write_bytes(content)
 
 
+def folder_itself(bundle: str) -> str:
+    """The bundle's folder under its own name, which is the one GECKO takes: no link, and the letter case it has."""
+    path = Path(bundle).resolve()
+    if path.is_dir():
+        for name in os.listdir(path.parent):
+            if name.casefold() == path.name.casefold() and (path.parent / name).samefile(path):
+                return str(path.parent / name)
+    return str(path)
+
+
 def copy_of(settings: Settings, work: Path) -> Path:
     """Where a copy of the bundle goes: GECKO takes a bundle's name from its folder when `bundle.json` gives none."""
     return work / "copy" / Path(settings.bundle).name

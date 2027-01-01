@@ -306,7 +306,7 @@ class Pick(unittest.TestCase):
 
     def propose(self, work, draft, left_out):
         steps.save(work / "shortlist.json", {
-            "draft": [{"behaviours": ns, "why": "w", "procedures": []} for ns in draft],
+            "behaviours": [], "draft": [{"behaviours": ns, "why": "w", "procedures": []} for ns in draft],
             "left_out": [{"behaviours": ns, "kind": kind, "why": "w"} for ns, kind in left_out]})
 
     # catches: a behaviour that drops out of sight, or is drafted though the judge refused it
@@ -315,6 +315,12 @@ class Pick(unittest.TestCase):
         self.propose(work, draft=[[1]], left_out=[([2], "unsupported")])
         with self.assertRaisesRegex(steps.Failed, "3"):
             commands.pick(work, draft=[1], by_eye=[], scope="servers, 30 days")
+        # catches: a saved shortlist that no later command can show
+        unknown = steps.load(work / "shortlist.json") | {
+            "behaviours": [{"n": 7, "technique": None, "held": "h"}],
+            "left_out": [{"behaviours": [2, 3], "kind": "thin", "why": "w"}]}
+        with self.assertRaisesRegex(steps.Failed, "7"):
+            steps.check_proposal(steps.load(work / "behaviours.json")["behaviours"], unknown)
         self.propose(work, draft=[[1], [2]], left_out=[([3], "thin")])
         with self.assertRaisesRegex(steps.Failed, "2"):
             commands.pick(work, draft=[1, 2], by_eye=[], scope="servers, 30 days")
@@ -516,7 +522,7 @@ class Commands(unittest.TestCase):
 
     # catches: a paid run that goes on after the person stopped it
     def test_a_stop_ends_the_model(self):
-        for sent in (signal.SIGINT, signal.SIGTERM):
+        for sent in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             with self.subTest(sent):
                 (self.bin / "calls.jsonl").unlink(missing_ok=True)
                 self.answers["read"] = ["hang"]
@@ -614,6 +620,36 @@ class Commands(unittest.TestCase):
         sheet = (self.work / "review.md").read_text()
         for part in ("DOUBTED", "event 4625", "it is 4624", "from memory"):
             self.assertIn(part, sheet)
+
+    # catches: drafts that are written, judged and checked, lost to the step that changes nothing
+    def test_a_failed_look_for_doubts_keeps_the_drafts(self):
+        self.answers["doubts"] = ["fail"]
+        code, said = self.drafted()
+        self.assertEqual((code, self.files()), (0, ["hunts/held.md", "hunts/new.md"]), said)
+        self.assertIn("Nobody looked for technical errors", (self.work / "review.md").read_text())
+        self.assertIn(SECRET, (self.work / "failed.txt").read_text())
+
+    # catches: a copy that GECKO takes for another bundle, whose every document the database then holds already
+    def test_the_copy_has_the_name_of_the_folder_itself(self):
+        (self.home / "link").symlink_to(self.bundle)
+        for given in ("link", "OURS"):
+            if not (self.home / given).exists():
+                continue  # a file system that tells letter cases apart
+            with self.subTest(given):
+                shutil.rmtree(self.home / "draft-hunts", ignore_errors=True)
+                self.assertEqual(self.start(bundle=given)[0], 0)
+                self.run_it("pick", "post", "--draft", "1", "--scope", "servers")
+                self.assertEqual(self.run_it("draft", "post")[0], 0)
+                checked = [json.loads(line)["gecko"] for line in self.lines() if "gecko" in json.loads(line)]
+                self.assertEqual({Path(c[1]).name for c in checked if c[0] == "sync"}, {"ours"})
+                (self.bundle / "hunts" / "new.md").unlink()
+
+    # catches: a file that no step can read, found out after the reader is paid
+    def test_a_sensor_file_that_is_no_text_stops_the_start(self):
+        (self.home / "sensors.yaml").write_bytes(b"\xff\xfe\x00")
+        code, said = self.start(sensors="sensors.yaml")
+        self.assertEqual((code, self.calls()), (1, []))
+        self.assertIn("sensors.yaml is not text", said)
 
     # catches: the doubts of an earlier run shown on the sheet of one that looked for none
     def test_a_run_without_doubts_says_so(self):

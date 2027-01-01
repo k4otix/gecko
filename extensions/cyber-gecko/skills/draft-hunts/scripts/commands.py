@@ -99,6 +99,11 @@ def _missing(settings: gecko.Settings) -> list[str]:
         wrong.append(extract.NO_PYPDF)
     if settings.sensors and not Path(settings.sensors).is_file():
         wrong.append(f"there is no sensor file {settings.sensors}")
+    if settings.sensors and Path(settings.sensors).is_file():
+        try:
+            Path(settings.sensors).read_text()
+        except UnicodeDecodeError:
+            wrong.append(f"{settings.sensors} is not text")
     if not Path(settings.bundle).is_dir():
         wrong.append(f"there is no bundle {settings.bundle}")
     if not Path(settings.config).is_file():
@@ -200,7 +205,11 @@ def draft(work: Path, settings: gecko.Settings, doubts: bool) -> None:
         steps.draft(work, ours, problems, command=drafting)
         _round(work, settings, held, copy, command)
     if doubts and steps.load(work / "drafts.json")["files"]:
-        steps.doubts(work, command)
+        try:
+            steps.doubts(work, command)
+        except ask.Failed as failed:
+            (work / "failed.txt").write_text(str(failed))
+            print(f"Nobody looked for technical errors: the step failed. What it said: {work / 'failed.txt'}")
     finish.sheet(work)
     print(f"The sheet to judge the drafts by: {work / 'review.md'}")
     print(f"Its statements: {finish.counts(work)}.")
@@ -245,7 +254,7 @@ def _settings(given: argparse.Namespace) -> gecko.Settings:
     remote = "://" in given.source
     command = os.path.abspath(found) if (found := shutil.which(given.gecko)) else ""
     return gecko.Settings(
-        source=given.source if remote else os.path.abspath(given.source), bundle=os.path.abspath(given.bundle),
+        source=given.source if remote else os.path.abspath(given.source), bundle=gecko.folder_itself(given.bundle),
         database=given.database, sensors=os.path.abspath(given.sensors) if given.sensors else "", gecko=command,
         server=gecko.find_server(command), config=os.path.abspath(given.config), model=given.model)
 
@@ -264,13 +273,16 @@ def _run(given: argparse.Namespace, work: Path) -> None:
         draft(work, gecko.Settings(**steps.load(work / "settings.json")), not given.no_doubts)
 
 
-def _stop(*_) -> None:
-    raise SystemExit(128 + signal.SIGTERM)
+def _stop(sent, _) -> None:
+    raise SystemExit(128 + sent)
 
 
 def main(usage: str) -> None:
     given = _arguments(usage)
-    signal.signal(signal.SIGTERM, _stop)
+    for sent in (signal.SIGTERM, signal.SIGHUP):
+        # Under `nohup` a terminal that closes is to be ignored.
+        if signal.getsignal(sent) != signal.SIG_IGN:
+            signal.signal(sent, _stop)
     if not NAME.match(given.name):
         sys.exit("a name has letters, digits, `.`, `_` and `-`, and begins with a letter or digit")
     work = Path.cwd() / FOLDER / given.name

@@ -43,6 +43,8 @@ cargo test -p gecko-bin --test mem_recall_e2e_test a_belief_that_cites_a_recall 
 
 **No live-TypeDB test lives in `src/`:** `just test` runs `--lib --bins` and must stay serviceless. When an integration test under `tests/` needs to observe crate-private state, expose a `#[doc(hidden)] pub` accessor.
 
+**The tests of the skill `draft-hunts` need Python 3.11 or newer as `python3`**, in `just pre-review` and in two live tests (`draft_hunts_skill_test.rs`).
+
 **Integration tests need a live TypeDB on `localhost:1729`** (admin/password). They create uniquely-named throwaway databases and self-delete. **Never touch the database named `gecko`**, and don't disrupt a TypeDB you didn't start. `cargo nextest run` runs them in parallel, each test in its own process (`just pre-review-it` uses 6 threads; `NEXTEST_TEST_THREADS` overrides it); with plain `cargo test`, pass `--test-threads=1`. Don't switch `CARGO_INCREMENTAL` per command: each setting keeps its own artifacts.
 
 `git commit`/`git push` run `cargo fmt --all -- --check` via `core.hooksPath=.githooks` (see `scripts/setup-hooks.sh`).

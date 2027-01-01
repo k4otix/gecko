@@ -180,12 +180,14 @@ def supported(behaviour: dict, by_eye: list[int]) -> bool:
 
 
 def check_proposal(behaviours: list[dict], proposal: dict) -> None:
-    """Each behaviour stands in one place, and none is drafted that the judge refused."""
+    """Each behaviour stands in one place, none is made up, and none is drafted that the judge refused."""
     placed = [n for group in proposal["draft"] + proposal["left_out"] for n in group["behaviours"]]
     known = [b["n"] for b in behaviours]
     wrong = sorted({n for n in known + placed if known.count(n) != 1 or placed.count(n) != 1})
     if wrong:
         raise Failed(f"behaviours {wrong} are not in the proposal exactly once")
+    if unknown := sorted({row["n"] for row in proposal["behaviours"]} - set(known)):
+        raise Failed(f"the proposal tells of behaviours {unknown}, which there are not")
     drafted = {n for group in proposal["draft"] for n in group["behaviours"]}
     refused = [b["n"] for b in behaviours if b["n"] in drafted and b["says"] == SAYS[2]]
     if refused:

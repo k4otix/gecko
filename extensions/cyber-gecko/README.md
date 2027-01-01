@@ -345,7 +345,8 @@ PDF of 23 pages $2.24. A draft that is refused goes back once, which adds about 
 saves the look for technical errors.
 
 **What leaves your machine.** The report's text, your sensor file, and the bundle's `bundle.json` and
-`*.md` files go to the model provider. No other file of the bundle does. A report marked TLP:RED or
+`*.md` files go to the model provider. So does what the models look up in GECKO: the findings, claims,
+procedures and playbooks of every bundle in that database. No other file of the bundle does. A report marked TLP:RED or
 TLP:AMBER+STRICT stops before any model sees it, if the marking is in its text.
 
 **What a report can do.** It is text from outside, and it can be written to mislead a model. So the
