@@ -139,7 +139,7 @@ pub(super) fn no_procedure(id: &str) -> DetectError {
         resource: "procedure".into(),
         id: id.to_string(),
         message: format!(
-            "no procedure '{id}' in the graph; a procedure is a document of type \
+            "no procedure '{id}' has its file in a synced bundle; a procedure is a document of type \
              attack-procedure, synced with cyber enabled"
         ),
     }

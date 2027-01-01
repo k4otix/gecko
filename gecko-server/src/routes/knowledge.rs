@@ -26,6 +26,9 @@ pub struct ConceptListQuery {
     /// Only the concepts with this OKF `type`, exactly; must not be blank.
     #[serde(rename = "type")]
     pub concept_type: Option<String>,
+    /// Only the concepts of exactly this schema type, which a row gives as its `entity_type`:
+    /// `concept` finds no `threat-hunt`. Must not be blank.
+    pub entity_type: Option<String>,
     /// Only the concepts with this tag, exactly; must not be blank.
     pub tag: Option<String>,
     /// Only the concepts whose concept id, title or description contains this,
@@ -107,6 +110,7 @@ async fn concepts(
     let opts = ConceptListOpts {
         bundle: q.bundle,
         concept_type: q.concept_type,
+        entity_type: q.entity_type,
         tag: q.tag,
         q: q.q,
         trust_tier: q.trust_tier,

@@ -484,10 +484,10 @@ Two sub-techniques of one parent are not related.
 ask `threats` for it.
 
 **`reports` finds a source.** Without `q` it lists every one, the latest import first. `q` matches
-a part of a source's name, or of a title or another name of anything it holds, a part of an ATT&CK
-id or a CVE id, or the whole of a value: a hash, a domain, an address or a URL, defanged
-(`hxxp://bad[.]example`) or not. `matched` says what was found. Each row has the source's marking
-and how much of each kind it holds. It searches each source's own words, so search for a group
+a part of a source's name (without `intel/`), or of a title or another name of anything it holds, a
+part of an ATT&CK id or a CVE id, or the whole of a value: a hash, a domain, an address or a URL,
+defanged (`hxxp://bad[.]example`) or not, in the search and in the file. `matched` says what was
+found. Each row has the source's marking and how much of each kind it holds. It searches each source's own words, so search for a group
 that ATT&CK knows by another name by its ATT&CK id.
 
 **`report` reads one source whole,** by its id or its name alone:

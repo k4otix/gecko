@@ -669,6 +669,9 @@ pub struct Matrix {
     pub platform: Option<String>,
     /// The platforms the monitored environment declares, sorted.
     pub declared_platforms: Vec<String>,
+    /// Every platform that a live ATT&CK technique runs on, sorted, whatever `platform` narrows
+    /// the cells to. With `declared_platforms`, what `platform` accepts.
+    pub attack_platforms: Vec<String>,
     /// The stored matrices' external ids, e.g. `enterprise-attack`.
     pub domains: Vec<String>,
     /// The stored ATT&CK collection's version, e.g. `20.1`.

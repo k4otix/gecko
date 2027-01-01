@@ -56,6 +56,9 @@ pub struct ConceptListOpts {
     pub bundle: Option<String>,
     /// Only the concepts with this OKF `concept-type`, exactly.
     pub concept_type: Option<String>,
+    /// Only the concepts of exactly this schema type, which a row gives as its `entity_type`:
+    /// `concept` finds no `threat-hunt`.
+    pub entity_type: Option<String>,
     /// Only the concepts with this tag, exactly.
     pub tag: Option<String>,
     /// Only the concepts whose concept id, title or description contains this, ignoring case.
@@ -130,7 +133,8 @@ struct ListFilter {
     bindings: Vec<(&'static str, Value)>,
 }
 
-/// The guards of `opts` over `$c`/`$cid`; `now` is the instant `stale` compares with.
+/// The guards of `opts` over `$c`, `$cid` and the exact type label `$et`; `now` is the
+/// instant `stale` compares with.
 fn list_filter(opts: ConceptListOpts, now: DateTime<Utc>) -> ListFilter {
     let (mut guards, mut bindings) = (String::new(), Vec::new());
     let mut bind = |var: &'static str, value: String| {
@@ -147,6 +151,10 @@ fn list_filter(opts: ConceptListOpts, now: DateTime<Utc>) -> ListFilter {
     if let Some(concept_type) = opts.concept_type {
         bind("ctype", concept_type);
         guards.push_str("not { not { $c has concept-type $ct; $ct == $ctype; }; };\n");
+    }
+    if let Some(entity_type) = opts.entity_type {
+        bind("etype", entity_type);
+        guards.push_str("$et == $etype;\n");
     }
     if let Some(tag) = opts.tag {
         bind("tag", tag);
@@ -305,6 +313,7 @@ impl Database {
             ("cursor", &opts.cursor),
             ("bundle", &opts.bundle),
             ("type", &opts.concept_type),
+            ("entity_type", &opts.entity_type),
             ("tag", &opts.tag),
             ("q", &opts.q),
             ("okf_status", &opts.okf_status),
@@ -326,8 +335,8 @@ impl Database {
         // `limit` is a validated integer; TypeQL takes it inline. One row past the
         // page says whether more follow.
         let tql = format!(
-            "{preamble}match $c isa concept, has concept-id $cid;\n{}\
-             $c isa! $t; let $et = label($t);\n\
+            "{preamble}match $c isa concept, has concept-id $cid;\n\
+             $c isa! $t; let $et = label($t);\n{}\
              sort $cid asc; limit {};\n{}",
             filter.guards,
             limit + 1,
@@ -381,6 +390,7 @@ mod tests {
         let f = filter(ConceptListOpts {
             bundle: Some("b".into()),
             concept_type: Some("t".into()),
+            entity_type: Some("e".into()),
             tag: Some("g".into()),
             q: Some("needle".into()),
             okf_status: Some("draft".into()),
@@ -393,12 +403,13 @@ mod tests {
         assert_eq!(
             vars,
             [
-                "cursor", "bundle", "ctype", "tag", "q", "tier", "status", "now"
+                "cursor", "bundle", "ctype", "etype", "tag", "q", "tier", "status", "now"
             ]
         );
         for value in [
             "\"b\"",
             "\"t\"",
+            "\"e\"",
             "\"g\"",
             "needle",
             "\"draft\"",
@@ -525,6 +536,13 @@ mod tests {
                     ..ConceptListOpts::default()
                 },
                 "type",
+            ),
+            (
+                ConceptListOpts {
+                    entity_type: blank(),
+                    ..ConceptListOpts::default()
+                },
+                "entity_type",
             ),
             (
                 ConceptListOpts {

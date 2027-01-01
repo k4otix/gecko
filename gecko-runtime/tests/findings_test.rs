@@ -8,10 +8,10 @@ use chrono::{Days, Utc};
 use common::cyber::{documents, hunt, on, refused, rule, seeded, sync, sync_as, walkthrough};
 use common::cyber::{procedure, repo, sync_attack, text_of};
 use gecko_runtime::{
-    Audience, ClaimOpts, Database, DetectionOpts, ErrorCode, FindingFields, FindingOutcome,
-    FindingsOpts, MatrixOpts, MemSession, Method, NeighborhoodOpts, PlaybookListOpts,
-    ProceduresOpts, PromoteClaimOpts, RecordFindingOpts, RecordFindingReply, ReviseFindingOpts,
-    RunOpts, SensorCheck, TelemetryMapOpts,
+    Audience, ClaimOpts, ConceptListOpts, Database, DetectionOpts, ErrorCode, FindingFields,
+    FindingOutcome, FindingsOpts, MatrixOpts, MemSession, Method, NeighborhoodOpts,
+    PlaybookListOpts, ProceduresOpts, PromoteClaimOpts, RecordFindingOpts, RecordFindingReply,
+    ReviseFindingOpts, RunOpts, SensorCheck, TelemetryMapOpts,
 };
 use serde_json::{Value, json};
 
@@ -252,6 +252,39 @@ async fn a_hunt_syncs_with_its_procedures() {
     assert_eq!(hunted(&db).await, pairs(&[("h", "p"), ("h", "q")]));
     sync(&db, &files("[q]")).await.expect("sync without p");
     assert_eq!(hunted(&db).await, pairs(&[("h", "q")]));
+}
+
+/// catches: a filter on the type as the file spells it, one that takes subtypes in, or one
+/// that drops another filter.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hunt_is_listed_however_its_file_spells_the_type() {
+    let (db, _cleanup) = seeded("gecko_hunts_listed", &walkthrough::bundle()).await;
+    let cased = hunt("[p]").replace("type: threat-hunt", "type: Threat-Hunt");
+    assert!(cased.contains("Threat-Hunt"), "{cased}");
+    let files = [
+        ("cased.md", cased),
+        ("d.md", rule()),
+        ("p.md", on("[T1053.005]")),
+        ("plain.md", hunt("[p]")),
+    ];
+    sync(&db, &files).await.expect("sync");
+    let typed = |entity_type: &str, q: Option<&str>| ConceptListOpts {
+        entity_type: Some(entity_type.into()),
+        q: q.map(String::from),
+        ..ConceptListOpts::default()
+    };
+    for (opts, expected) in [
+        (typed("threat-hunt", None), &["cased", "plain"][..]),
+        (typed("threat-hunt", Some("CASED")), &["cased"]),
+        (typed("Threat-Hunt", None), &[]),
+        (typed("no-such-type", None), &[]),
+        (typed("concept", None), &["d"]),
+    ] {
+        let said = format!("{opts:?}");
+        let out = db.concept_list(opts).await.expect("a list");
+        let ids: Vec<&str> = out.concepts.iter().map(|c| c.concept_id.as_str()).collect();
+        assert_eq!(ids, expected, "{said}");
+    }
 }
 
 /// catches: a hunt accepted that lists a procedure whose file is gone, or another document;
@@ -1211,6 +1244,8 @@ async fn a_hidden_finding_is_not_told() {
         let absent = read_refusal(&bob, absent).await;
         assert_eq!(told.code, ErrorCode::NotFound, "{told:?}");
         assert_eq!(told.message.replace(id, "'absent'"), absent.message);
+        let words = "has its file in a synced bundle";
+        assert!(absent.message.contains(words), "{absent:?}");
     }
     let out = read(&ann, by_hunt("h")).await;
     let gone = json!({ "concept_id": "h", "title": null, "hypothesis": null, "retired": true });

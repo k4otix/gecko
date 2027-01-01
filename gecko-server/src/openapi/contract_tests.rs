@@ -2851,6 +2851,7 @@ fn matrix_fixtures(add: &mut impl FnMut(&'static str, Value)) {
         basis,
         platform: Some("Windows".into()),
         declared_platforms: strings(&["Windows"]),
+        attack_platforms: strings(&["Linux", "Windows"]),
         domains: strings(&["enterprise-attack"]),
         attack_version: Some("20.1".into()),
         tactics: vec![tactic],

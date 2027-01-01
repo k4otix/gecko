@@ -120,11 +120,19 @@ async fn concepts_filter_and_page() {
     assert_eq!(status, 200, "{body}");
     assert!(concept_ids(&body).is_empty(), "{body}");
 
+    let (status, body) = get(&name, "concepts?entity_type=concept").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(concept_ids(&body).len(), 6, "{body}");
+    let (status, body) = get(&name, "concepts?entity_type=threat-hunt").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(concept_ids(&body).is_empty(), "{body}");
+
     for (tail, field) in [
         ("concepts?trust_tier=bogus", "trust_tier"),
         ("concepts?limit=0", "limit"),
         ("concepts?cursor=", "cursor"),
         ("concepts?type=%20", "type"),
+        ("concepts?entity_type=%20", "entity_type"),
         ("concepts?q=%20", "q"),
     ] {
         let (status, body) = get(&name, tail).await;

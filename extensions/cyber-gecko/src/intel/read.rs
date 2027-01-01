@@ -356,6 +356,7 @@ impl Intel {
                 object: field(row, "object")?,
             });
         }
+        // `statements_of` finds a source's own by this order.
         let order = |s: &StatementRow| (s.source.clone(), s.stix_id.clone());
         intel.statements.sort_by_cached_key(order);
 
@@ -423,7 +424,12 @@ impl Intel {
 
     /// What `source` states, by STIX id.
     pub fn statements_of(&self, source: &str) -> impl Iterator<Item = &StatementRow> {
-        self.statements.iter().filter(move |s| s.source == source)
+        let before = self
+            .statements
+            .partition_point(|s| s.source.as_str() < source);
+        let from_source = &self.statements[before..];
+        let count = from_source.partition_point(|s| s.source == source);
+        from_source[..count].iter()
     }
 
     /// The records that name the thing `id`, by key.

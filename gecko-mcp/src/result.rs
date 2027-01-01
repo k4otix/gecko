@@ -589,7 +589,8 @@ fn fit_ordered(mut value: Value, lists: &[&str]) -> Result<Value, RuntimeError> 
 /// what is held for related techniques goes before any list, and after the first of `lists` the
 /// largest goes first, so that the small ones stay whole. Every
 /// source keeps its id and marking: when the reply is too long without the lists, only what the
-/// sources call the threat is shortened, with a note.
+/// sources call the threat is shortened, with a note. A report's sources have no such words, so a
+/// report that is still too long is an error.
 #[cfg(feature = "cyber")]
 pub(crate) fn threat_result(value: Value, lists: &[&str]) -> CallToolResult {
     match fit_threat(value, lists) {

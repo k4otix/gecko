@@ -342,8 +342,8 @@ pub(super) fn no_hunt(id: &str) -> DetectError {
         resource: "hunt".into(),
         id: id.to_string(),
         message: format!(
-            "no hunt '{id}' in the graph; a hunt is a document of type threat-hunt, synced with \
-             cyber enabled. Sync its bundle first"
+            "no hunt '{id}' has its file in a synced bundle; a hunt is a document of type \
+             threat-hunt, synced with cyber enabled. Sync its bundle first"
         ),
     }
 }

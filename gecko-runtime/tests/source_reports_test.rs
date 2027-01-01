@@ -145,10 +145,20 @@ async fn the_list_is_counted_and_ordered() {
         states(15, &own, "targets", &json!(id("identity", 11))),
     ];
     loaded(&db, "acme", &objects).await;
-    for (name, n, title) in [("beta", 16, "On acme"), ("gamma", 17, "Other")] {
-        let report = named(report(n, &[&id("malware", 4)]), title);
-        loaded(&db, name, &[report]).await;
-    }
+    let of_beta = [
+        named(report(16, &[&id("malware", 4)]), "On acme"),
+        object("identity", 18, "A Victim"),
+        object("identity", 19, "Another Victim"),
+        states(
+            20,
+            &json!(id("identity", 18)),
+            "related-to",
+            &json!(id("identity", 19)),
+        ),
+    ];
+    loaded(&db, "beta", &of_beta).await;
+    let of_gamma = named(report(17, &[&id("malware", 4)]), "Other");
+    loaded(&db, "gamma", &[of_gamma]).await;
 
     let all = reports(&db, None, Some(1)).await;
     let first = &all.reports[0];
@@ -177,6 +187,7 @@ async fn the_list_is_counted_and_ordered() {
         statements: 2,
     };
     assert_eq!(found.reports[0].counts, counts);
+    assert_eq!(found.reports[1].counts.statements, 1);
 }
 
 /// What a person reads of the source `source`.
