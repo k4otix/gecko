@@ -132,6 +132,26 @@ def _html(content: bytes):
     return _tidy("".join(page.text)), marked, " ".join(page.title.split()), page.pictures
 
 
+def _beside_the_pages(pdf) -> list[str]:
+    """What a PDF says outside the text of its pages: its properties, and its comments, stamps and form fields."""
+    from pypdf.generic import DictionaryObject, StreamObject
+    beside = [str(value) for value in (pdf.metadata or {}).values()]
+    if "/Metadata" in pdf.root_object and isinstance(xmp := pdf.root_object["/Metadata"], StreamObject):
+        beside.append(xmp.get_data().decode("utf-8", errors="replace"))
+    for page in pdf.pages:
+        for annotation in page.annotations or []:
+            annotation = annotation.get_object()
+            if not isinstance(annotation, DictionaryObject):
+                continue
+            beside += [value for key in annotation if isinstance(value := annotation[key], str)]
+            # A stamp's words may be only in how it is drawn.
+            looks = annotation["/AP"] if "/AP" in annotation else None
+            drawn = looks["/N"] if isinstance(looks, DictionaryObject) and "/N" in looks else None
+            if isinstance(drawn, StreamObject):
+                beside.append(page.extract_xform_text(drawn))
+    return beside
+
+
 def _pdf(content: bytes):
     try:
         from pypdf import PdfReader, PdfWriter
@@ -149,7 +169,7 @@ def _pdf(content: bytes):
             part.add_page(page)
         part.write(out)
         parts[f"pages-{start + 1:03}-{end:03}.pdf"] = out.getvalue()
-    return text, [f"{title}\n{text}"], title, parts
+    return text, [text, *_beside_the_pages(pdf)], title, parts
 
 
 def extract(source: str, work: Path, **more) -> None:
