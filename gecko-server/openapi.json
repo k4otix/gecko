@@ -16675,6 +16675,15 @@
             }
           },
           {
+            "description": "Only the concepts of exactly this schema type, which a row gives as its `entity_type`:\n`concept` finds no `threat-hunt`. Must not be blank.",
+            "in": "query",
+            "name": "entity_type",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "description": "Whether the concept has a code block that is not all whitespace.",
             "in": "query",
             "name": "has_program",
