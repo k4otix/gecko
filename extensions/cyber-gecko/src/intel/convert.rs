@@ -683,7 +683,6 @@ mod tests {
             "misp-object",
             "language-content",
             "x-mitre-tactic",
-            "attack-flow",
             "sighting",
             "marking-definition",
             "extension-definition",
