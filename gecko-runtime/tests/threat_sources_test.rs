@@ -522,7 +522,25 @@ impl GraphReader for Counting<'_> {
     }
 }
 
-/// catches: a query for each source, user, campaign or statement.
+/// A flow of `length` actions, one after the other, each with an asset.
+fn chain(length: usize) -> Vec<Value> {
+    let step = |n| id("attack-action", n);
+    let mut whole = object("attack-flow", 1, "A chain");
+    whole["start_refs"] = json!([step(1)]);
+    let mut objects = vec![whole];
+    for n in 1..=length {
+        let mut action = object("attack-action", n, "A step");
+        action["technique_id"] = json!("T1021");
+        action["asset_refs"] = json!([id("attack-asset", n)]);
+        if n < length {
+            action["effect_refs"] = json!([step(n + 1)]);
+        }
+        objects.extend([action, object("attack-asset", n, "A host")]);
+    }
+    objects
+}
+
+/// catches: a query for each source, user, campaign, statement or step.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_queries_do_not_grow() {
     let attack = Attack::new();
@@ -548,6 +566,7 @@ async fn the_queries_do_not_grow() {
             objects.push(states(301, &campaign, "uses", &attack.id("T1059.001")));
         }
         objects.push(report(source, &[group.as_str().expect("an id")]));
+        objects.extend(chain(5 * source));
         loaded(&db, &format!("s{source}"), &objects).await;
         let store = store(db.name()).await;
         let graph = Counting {
@@ -571,7 +590,8 @@ async fn the_queries_do_not_grow() {
         let found = detect::threat(&graph, Access::All, &ann, &point, &req).await;
         let found = found.expect("a threat");
         assert_eq!(found.software.len(), 1 + 4 * source);
-        assert_eq!(found.reports.len(), source);
+        // The flow of each names all that its file holds, as its report does.
+        assert_eq!(found.reports.len(), 2 * source);
         let mut queries = vec![one, graph.queries.swap(0, Ordering::Relaxed)];
 
         for q in [None, Some("an actor")] {
@@ -584,6 +604,11 @@ async fn the_queries_do_not_grow() {
         let req = ReportRequest::new("s1".into()).expect("a request");
         let found = detect::report(&graph, Access::All, &ann, &point, &req).await;
         assert_eq!(found.expect("a report").sources.len(), 1 + source);
+        queries.push(graph.queries.swap(0, Ordering::Relaxed));
+
+        let req = ReportRequest::new(format!("s{source}")).expect("a request");
+        let found = detect::flow(&graph, Access::All, &ann, &point, &req).await;
+        assert_eq!(found.expect("a flow").steps.len(), 5 * source);
         queries.push(graph.queries.swap(0, Ordering::Relaxed));
         counts.push(queries);
     }
