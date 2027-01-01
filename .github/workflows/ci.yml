@@ -230,6 +230,14 @@ jobs:
       - name: Test (gecko-mcp, stdio)
         run: scripts/ci-checks.sh test-mcp-stdio
 
+      # The drafting skill's scripts, against stand-ins for `claude` and `gecko`: no model
+      # is called.
+      - name: Test (skills)
+        run: scripts/ci-checks.sh test-skills
+
+      - name: Test (skills, PDFs)
+        run: scripts/ci-checks.sh test-skills-pdf
+
       # Structural guard: this job must NEVER compile candle. `--no-default-
       # features` drops `real-embedder` (default-on since P4), so candle should
       # not appear anywhere in this dependency graph. Fail loudly if it does —
