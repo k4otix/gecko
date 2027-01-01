@@ -204,11 +204,18 @@ impl Search {
         found.into_iter().min_by_key(|f| (f.is_part, f.kind))
     }
 
-    /// `source` by its own name, without the prefix that every source's id has.
+    /// `source` by its own name, without the prefix that every source's id has. A search that has
+    /// the prefix is the beginning of a name.
     fn named<'a>(&self, source: &'a str) -> Option<Found<'a>> {
         let wanted = source_name(&self.lower);
         let name = source_name(source).to_lowercase();
-        (!wanted.is_empty() && name.contains(wanted)).then(|| Found {
+        let has_prefix = wanted.len() < self.lower.len();
+        let is_in_name = if has_prefix {
+            name.starts_with(wanted)
+        } else {
+            name.contains(wanted)
+        };
+        (!wanted.is_empty() && is_in_name).then(|| Found {
             is_part: name != wanted,
             kind: MatchedKind::Source,
             text: source.into(),
@@ -286,7 +293,8 @@ fn unescaped(literal: &str) -> Cow<'_, str> {
 mod tests {
     use super::*;
 
-    /// catches: the prefix that every source's id has taken for a name.
+    /// catches: the prefix that every source's id has taken for a name, or a search that begins
+    /// with it and finds the middle of one.
     #[test]
     fn a_source_is_found_by_its_own_name() {
         for (q, source, is_part) in [
@@ -295,13 +303,15 @@ mod tests {
             ("acme", "intel/Acme", Some(false)),
             ("intel/ac", "intel/acme", Some(true)),
             ("cm", "intel/acme", Some(true)),
+            ("intel/cm", "intel/acme", None),
             ("intel", "intel/acme", None),
             ("intel/", "intel/acme", None),
             ("INTEL/", "intel/acme", None),
             ("intel", "intel/intel-471", Some(true)),
         ] {
             let search = Search::new(q, BTreeMap::new());
-            let found = search.named(source);
+            let intel = Intel::default();
+            let found = search.find(&intel, source);
             let part = found.as_ref().map(|f| f.is_part);
             assert_eq!(part, is_part, "{q} in {source}");
             assert!(found.is_none_or(|f| f.text == source), "{q}");
