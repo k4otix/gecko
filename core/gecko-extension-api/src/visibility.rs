@@ -23,17 +23,18 @@ mod tests {
     #[test]
     fn binds_the_named_actor_parameter() {
         let clause = visible_to_actor("$b", "x", "actor");
-        assert!(clause.contains("== $actor;"), "{clause}");
+        assert!(clause.contains("!= $actor;"), "{clause}");
         assert!(!clause.contains("$aid"), "{clause}");
+        assert!(!clause.contains(" or "), "{clause}");
     }
 
     #[test]
     fn never_binds_an_agent_outside_the_negation() {
         let clause = visible_to_actor("$b", "x", "actor");
-        assert!(clause.starts_with("not { not {"), "{clause}");
+        assert!(clause.starts_with("not {"), "{clause}");
         let agent = clause.find("isa agent").expect("an agent match");
-        let inner = clause[1..].find("not {").expect("an inner not") + 1;
-        assert!(agent > inner, "{clause}");
+        let neg = clause.find("not {").expect("a negation");
+        assert!(agent > neg, "{clause}");
         assert_eq!(clause.matches("isa agent").count(), 1, "{clause}");
     }
 }

@@ -3502,7 +3502,10 @@ mod tests {
             }
         );
         let (query, bound) = &graph.calls()[0];
-        assert!(query.contains("== $actor"), "{query}");
+        assert!(
+            query.contains(&visible_to_actor("$b", "c", "actor")),
+            "{query}"
+        );
         assert_eq!(
             bound,
             &vec![GraphValue::from("mem/belief/old"), GraphValue::from("a"),]
@@ -3899,7 +3902,10 @@ mod tests {
             }
         );
         let (query, bound) = &graph.calls()[0];
-        assert!(query.contains("== $actor"), "{query}");
+        assert!(
+            query.contains(&visible_to_actor("$b", "c", "actor")),
+            "{query}"
+        );
         assert_eq!(
             bound,
             &vec![
