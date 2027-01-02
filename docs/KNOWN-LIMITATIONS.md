@@ -100,7 +100,7 @@ Short, load-bearing caveats, so that nothing is taken as doing more than it does
   (`gecko_ledger::TIER_ROOTS`), and every relation one of whose roles only they play.
 - **One writer.** A sync holds the database's single-writer gate for its whole
   transaction, so an in-process belief write on that database waits for it: up to
-  about 155 s while an initial Enterprise ATT&CK 20.1 STIX sync runs (about 2.5 s for
+  about 7 s while an initial Enterprise ATT&CK 20.1 STIX sync runs (about 2.2 s for
   a re-sync). In `gecko-server`, `DbLocks` already refuses such a write with `409`
   while a sync job runs.
 - **Another process's belief write can fail a sync with `[STC2]`.** The gate is
@@ -581,7 +581,7 @@ table leaves them off. The switch does not affect `run` (gated per playbook by i
   candidate, with its messages, when only the answer to its write was lost; with `candle` the
   belief itself is then found to be `similar`.
 - **A large `ingest` takes seconds.** Each candidate is compared with every embedded belief: 20
-  candidates of 5 messages took 10 s in a memory of 10,000 beliefs, without the model's own
+  candidates of 5 messages took 6 s in a memory of 10,000 beliefs, without the model's own
   time.
 - **The schema's note on `episode` says that it is always private.** That is so of one written
   by `observe`; one written by `ingest` can be shared. TypeDB refuses to change the note of a
