@@ -387,6 +387,33 @@ async fn a_report_says_who_else_has_a_thing() {
     assert_eq!(sources.collect::<Vec<_>>(), all);
 }
 
+/// catches: a reply that grows with every source that has the same things.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_names_ten_of_those_that_have_a_thing() {
+    let attack = Attack::new();
+    let (db, _cleanup) = seeded("gecko_report_also_cap", &attack.bundle()).await;
+    let objects = [
+        repeated(&attack, "G0016"),
+        object("threat-actor", 1, "An Actor"),
+    ];
+    for n in 0..12 {
+        loaded(&db, &format!("s{n:02}"), &objects).await;
+    }
+
+    let found = report_of(&db, "s00").await;
+    let [group, actor] = &found.threats[..] else {
+        panic!("two threats: {found:?}");
+    };
+    let others: Vec<String> = (1..12).map(|n| format!("intel/s{n:02}")).collect();
+    assert_eq!(group.also_in[0], "attack");
+    assert_eq!(group.also_in[1..], others[..9]);
+    assert_eq!(group.also_in_more, 2);
+    assert_eq!(actor.also_in, others[..10]);
+    assert_eq!(actor.also_in_more, 1);
+    let sources: Vec<&str> = found.sources.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(sources.len(), 12, "only those named: {sources:?}");
+}
+
 /// catches: another source quoted in this one's report.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_link_is_this_sources_word() {

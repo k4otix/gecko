@@ -549,8 +549,8 @@ has the `claims`, `status`, `telemetry` and `procedures` that `threat` shows for
 - `used_by` says who uses a technique by this source's own statements, and `named_by` which of
   its reports or indicators name it. A technique with `named_by` alone is only named, which is
   not a use. `in_flow` is true when a step of its Attack Flow does it.
-- `also_in` says who else has the thing: `attack`, or other sources. It does not say that they
-  link it to the same threat. `threat` shows that, in `said`. It is also empty for a thing that
+- `also_in` says who else has the thing: `attack`, or other sources, at most 10, and
+  `also_in_more` counts the rest. It does not say that they link it to the same threat. `threat` shows that, in `said`. It is also empty for a thing that
   the source has by name alone, such as an actor from a `threat-actor` galaxy: `threats` finds
   others with that name, and whether they are the same is yours to judge.
 - What ATT&CK has is in ATT&CK's words, and `replaced_ids` gives the older ids in the file. For

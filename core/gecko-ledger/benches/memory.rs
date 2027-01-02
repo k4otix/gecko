@@ -1,7 +1,8 @@
 //! Times the ledger's operations over a memory of made-up beliefs, the same on every run.
 //!
-//! `memory <database> <beliefs> <iterations>` fills the database, which has its schemas and no
-//! beliefs, and prints one JSON object: the milliseconds of each run, by operation.
+//! `memory <database> <beliefs> <iterations> [mostly-hidden]` fills the database, which has its schemas and no
+//! beliefs, and prints one JSON object: the milliseconds of each run, by operation. With
+//! `mostly-hidden`, nineteen in twenty beliefs are another's private ones, and it times a recall.
 //! `scripts/bench-live.py` makes the database, runs this and deletes it.
 
 use std::collections::BTreeMap;
@@ -12,7 +13,7 @@ use std::time::Instant;
 use gecko_extension_api::ledger::{
     Audience, CallOutcome, Candidate, CandidateOutcome, IngestRequest, Message, RecallRequest,
 };
-use gecko_extension_api::{ActorId, GraphSnapshots};
+use gecko_extension_api::{ActorId, GraphSnapshots, MemId};
 use gecko_ledger::Ledger;
 use gecko_ledger::reads::{
     BeliefQuery, Cited, DiffQuery, ReadScope, belief_card, belief_diff, belief_list,
@@ -74,9 +75,9 @@ fn text(n: usize) -> String {
     )
 }
 
-/// Writes `n` beliefs. Of them a fifth are another's private ones, a quarter cite one
+/// Writes `n` beliefs. Those that `hidden` names are another's private ones. A quarter cite one
 /// observation, a quarter were ended, and an eighth cite one of 50 messages.
-async fn fill(db: &Db, n: usize) {
+async fn fill(db: &Db, n: usize, hidden: fn(usize) -> bool) {
     let messages: Vec<String> = (0..50).map(|i| format!("mem/ep/m{i:02}")).collect();
     let mut rows = vec![Row::Observation {
         id: "mem/obs/o",
@@ -107,9 +108,10 @@ async fn fill(db: &Db, n: usize) {
             .collect();
         let mut rows = Vec::new();
         for (&i, (id, _, text, _)) in batch.iter().zip(&beliefs) {
-            let (owner, visibility) = match i % 5 {
-                4 => ("other", Audience::Private),
-                _ => (READER, Audience::Team),
+            let (owner, visibility) = if hidden(i) {
+                ("other", Audience::Private)
+            } else {
+                (READER, Audience::Team)
             };
             rows.push(Row::Belief(Belief {
                 id,
@@ -219,6 +221,17 @@ async fn writes(ledger: &Ledger, times: &mut Times, run: usize) {
     let asserted = times.run("assert", ledger.assert(&ctx, draft)).await;
     asserted.expect("assert");
 
+    // Neither hidden nor ended.
+    let cited: Vec<MemId> = (0..100)
+        .map(|i| mem(&format!("mem/bel/b{:06}", 20 * i)))
+        .collect();
+    let text = format!("Assertion {run} from many");
+    let draft = common::draft(&ctx, &text, &cited.iter().collect::<Vec<_>>());
+    let asserted = times
+        .run("assert_100_sources", ledger.assert(&ctx, draft))
+        .await;
+    asserted.expect("assert");
+
     let messages = (0..100).map(|i| Message {
         text: format!("Message {run}-{i}"),
         ..Message::default()
@@ -246,22 +259,51 @@ async fn main() {
         .skip(1)
         .filter(|a| a != "--bench")
         .collect();
-    let [name, beliefs, iterations] = &args[..] else {
-        eprintln!("usage: memory <database> <beliefs> <iterations> (see scripts/bench-live.py)");
-        std::process::exit(2);
+    let (name, beliefs, iterations, mostly_hidden) = match &args[..] {
+        [name, beliefs, iterations] => (name, beliefs, iterations, false),
+        [name, beliefs, iterations, how] if how == "mostly-hidden" => {
+            (name, beliefs, iterations, true)
+        }
+        _ => {
+            eprintln!(
+                "usage: memory <database> <beliefs> <iterations> [mostly-hidden] \
+                 (see scripts/bench-live.py)"
+            );
+            std::process::exit(2);
+        }
     };
     assert!(
         name.starts_with("gecko_bench_"),
         "`{name}` is not a database of the benchmark"
     );
     let beliefs = beliefs.parse().expect("a number of beliefs");
-    let iterations = iterations.parse().expect("a number of iterations");
+    let iterations: usize = iterations.parse().expect("a number of iterations");
 
     let db = existing(name);
     let stored = db.read("match $b isa belief; limit 1; fetch { \"c\": $b.concept-id };");
     assert!(stored.await.is_empty(), "`{name}` holds beliefs");
-    fill(&db, beliefs).await;
     let ledger = Ledger::new(db.store.clone(), Some(Arc::new(Scattered)));
+    if mostly_hidden {
+        fill(&db, beliefs, |i| i % 20 != 0).await;
+        let mut times = Times::default();
+        for _ in 0..=iterations {
+            let request = RecallRequest {
+                text: text(20),
+                max_chunks: 20,
+                ..RecallRequest::default()
+            };
+            let ctx = agent(READER);
+            let recall = ledger.recall(&ctx, request);
+            let chunks = times.run("recall_mostly_hidden", recall).await;
+            assert!(!chunks.expect("recall").is_empty());
+        }
+        for runs in times.0.values_mut() {
+            runs.remove(0);
+        }
+        println!("{}", serde_json::to_string(&times.0).expect("JSON"));
+        return;
+    }
+    fill(&db, beliefs, |i| i % 5 == 4).await;
     // Not timed: the first run of a query takes longer.
     reads(&db, &ledger, &mut Times::default()).await;
     let mut times = Times::default();

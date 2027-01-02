@@ -32,6 +32,9 @@ const MAX_INDICATORS: usize = 200;
 /// The most records that a row shows of those that name its thing.
 const MAX_NAMED_BY: usize = 10;
 
+/// The most sources that a row shows of those that have its thing.
+const MAX_ALSO_IN: usize = 10;
+
 const ONLY_NAMED: &str = "a technique without `used_by` and `in_flow` is only named in this \
      source, which is not a use";
 const READ_THE_FLOW: &str = "`flow` with this source has the steps of its Attack Flow in their \
@@ -132,19 +135,25 @@ pub async fn report_with(
         by_status.add(technique.status);
         let related = held.related(id)?.into_iter();
         let related = related
-            .map(|related| ReportRelatedTechnique {
-                also_in: rows.also_in_sources(&related.concept_id),
-                related,
+            .map(|related| {
+                let also_in = rows.also_in_sources(&related.concept_id);
+                ReportRelatedTechnique {
+                    also_in: also_in.shown,
+                    also_in_more: also_in.more,
+                    related,
+                }
             })
             .filter(|r| r.related.is_held() || !r.also_in.is_empty())
             .collect();
+        let also_in = rows.also_in(id);
         listed.push(ReportTechnique {
             held: technique,
             replaced_ids: replaced_ids(&records),
             used_by: rows.used_by(id),
             in_flow: rows.done.contains(id),
             named: rows.named_by(id),
-            also_in: rows.also_in(id),
+            also_in: also_in.shown,
+            also_in_more: also_in.more,
             related_techniques: related,
         });
     }
@@ -284,6 +293,13 @@ struct Rows<'a> {
     said: BTreeMap<String, StatementDetails>,
 }
 
+/// The other sources that have a thing.
+struct AlsoIn {
+    /// The first [`MAX_ALSO_IN`].
+    shown: Vec<String>,
+    more: usize,
+}
+
 impl Rows<'_> {
     fn named_by(&self, id: &str) -> NamedBy {
         let by = self.named.get(id).map_or(&[][..], Vec::as_slice);
@@ -295,26 +311,27 @@ impl Rows<'_> {
     }
 
     /// The other sources that hold or name the thing `id`, `attack` first.
-    fn also_in(&self, id: &str) -> Vec<String> {
-        let Some(thing) = self.intel.things.get(id) else {
-            return vec![];
-        };
-        let attack = thing.concept_id.is_some().then_some(ATTACK);
-        let others = thing.sources().into_iter().filter(|s| *s != self.source);
-        attack.into_iter().chain(others).map(String::from).collect()
+    fn also_in(&self, id: &str) -> AlsoIn {
+        let thing = self.intel.things.get(id);
+        let in_attack = thing.is_some_and(|thing| thing.concept_id.is_some());
+        self.also_in_with(in_attack.then_some(ATTACK), id)
     }
 
     /// The other intelligence sources that hold or name the thing `id`.
-    fn also_in_sources(&self, id: &str) -> Vec<String> {
-        let Some(thing) = self.intel.things.get(id) else {
-            return vec![];
-        };
-        thing
-            .sources()
-            .into_iter()
-            .filter(|s| *s != self.source)
-            .map(String::from)
-            .collect()
+    fn also_in_sources(&self, id: &str) -> AlsoIn {
+        self.also_in_with(None, id)
+    }
+
+    /// `first`, then the other intelligence sources that hold or name the thing `id`.
+    fn also_in_with(&self, first: Option<&str>, id: &str) -> AlsoIn {
+        let sources = self.intel.things.get(id).map(|thing| thing.sources());
+        let others = sources.into_iter().flatten().filter(|s| *s != self.source);
+        let mut all = first.into_iter().chain(others);
+        let shown = all.by_ref().take(MAX_ALSO_IN).map(String::from).collect();
+        AlsoIn {
+            shown,
+            more: all.count(),
+        }
     }
 
     fn used_by(&self, id: &str) -> Vec<Via> {
@@ -373,17 +390,21 @@ impl Rows<'_> {
     ) -> Result<Vec<ReportThreat>, DetectError> {
         let all = self.referred(entries)?.into_iter();
         Ok(all
-            .map(|(threat, records)| ReportThreat {
-                kind: kind_of(records).into(),
-                live: self
-                    .intel
-                    .things
-                    .get(&threat.id)
-                    .is_none_or(|t| t.is_live()),
-                replaced_ids: replaced_ids(records),
-                named: self.named_by(&threat.id),
-                also_in: self.also_in(&threat.id),
-                threat,
+            .map(|(threat, records)| {
+                let also_in = self.also_in(&threat.id);
+                ReportThreat {
+                    kind: kind_of(records).into(),
+                    live: self
+                        .intel
+                        .things
+                        .get(&threat.id)
+                        .is_none_or(|t| t.is_live()),
+                    replaced_ids: replaced_ids(records),
+                    named: self.named_by(&threat.id),
+                    also_in: also_in.shown,
+                    also_in_more: also_in.more,
+                    threat,
+                }
             })
             .collect())
     }
@@ -394,15 +415,19 @@ impl Rows<'_> {
     ) -> Result<Vec<ReportOtherTechnique>, DetectError> {
         let all = self.referred(entries)?.into_iter();
         Ok(all
-            .map(|(technique, _)| ReportOtherTechnique {
-                retired: technique.concept_id.is_some(),
-                used_by: self.used_by(&technique.id),
-                in_flow: self.done.contains(technique.id.as_str()),
-                named: self.named_by(&technique.id),
-                also_in: self.also_in(&technique.id),
-                id: technique.id,
-                attack_id: technique.attack_id,
-                name: technique.title,
+            .map(|(technique, _)| {
+                let also_in = self.also_in(&technique.id);
+                ReportOtherTechnique {
+                    retired: technique.concept_id.is_some(),
+                    used_by: self.used_by(&technique.id),
+                    in_flow: self.done.contains(technique.id.as_str()),
+                    named: self.named_by(&technique.id),
+                    also_in: also_in.shown,
+                    also_in_more: also_in.more,
+                    id: technique.id,
+                    attack_id: technique.attack_id,
+                    name: technique.title,
+                }
             })
             .collect())
     }
@@ -413,13 +438,17 @@ impl Rows<'_> {
     ) -> Vec<ReportVulnerability> {
         let mut all: Vec<ReportVulnerability> = entries
             .iter()
-            .map(|(id, records)| ReportVulnerability {
-                id: id.to_string(),
-                cve_id: records.iter().find_map(|r| r.cve_id.clone()),
-                title: title(records),
-                quote: self.text(records, |d| d.description.as_ref(), MAX_QUOTE_CHARS),
-                named: self.named_by(id),
-                also_in: self.also_in(id),
+            .map(|(id, records)| {
+                let also_in = self.also_in(id);
+                ReportVulnerability {
+                    id: id.to_string(),
+                    cve_id: records.iter().find_map(|r| r.cve_id.clone()),
+                    title: title(records),
+                    quote: self.text(records, |d| d.description.as_ref(), MAX_QUOTE_CHARS),
+                    named: self.named_by(id),
+                    also_in: also_in.shown,
+                    also_in_more: also_in.more,
+                }
             })
             .collect();
         all.sort_by(|a, b| {

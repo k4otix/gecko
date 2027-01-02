@@ -32,8 +32,8 @@ just gc                 # delete stale dev artifacts (keeps dependencies, target
 # Test counts per test binary, for docs and ledger rows that quote them:
 just test-counts -p gecko-server
 
-# Before and after a change to a query, a sync or the ledger: times them at two sizes (about 2 min once built;
-# builds in target/bench). Fails on a cost that outgrows its data, or on a case slower than an earlier report.
+# Before and after a change to a query, a sync or the ledger: times them at two sizes (a few minutes once built,
+# less with `--only memory` or another part; builds in target/bench). Fails on a cost that outgrows its data, or on a case slower than an earlier report.
 just bench --out after.json --compare before.json
 
 # Opt-in verification, never in per-push CI (dispatch workflow: .github/workflows/verification.yml):

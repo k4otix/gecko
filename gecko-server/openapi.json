@@ -9978,11 +9978,17 @@
         "description": "A technique of a source that ATT&CK does not have, or has retired and not replaced.",
         "properties": {
           "also_in": {
-            "description": "The other sources that hold or name it, `attack` first.",
+            "description": "The other sources that hold or name it, `attack` first; at most 10.",
             "items": {
               "type": "string"
             },
             "type": "array"
+          },
+          "also_in_more": {
+            "description": "How many were left out of `also_in`.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
           },
           "attack_id": {
             "type": [
@@ -10037,7 +10043,8 @@
           "used_by",
           "named_by",
           "named_by_more",
-          "also_in"
+          "also_in",
+          "also_in_more"
         ],
         "type": "object"
       },
@@ -10203,11 +10210,17 @@
         "description": "The parent or a sub-technique of a technique that a source names.",
         "properties": {
           "also_in": {
-            "description": "The other intelligence sources that hold or name it. ATT&CK has it too.",
+            "description": "The other intelligence sources that hold or name it; at most 10. ATT&CK has it too.",
             "items": {
               "type": "string"
             },
             "type": "array"
+          },
+          "also_in_more": {
+            "description": "How many were left out of `also_in`.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
           },
           "attack_id": {
             "type": [
@@ -10268,7 +10281,8 @@
           "rules_more",
           "procedures",
           "procedures_more",
-          "also_in"
+          "also_in",
+          "also_in_more"
         ],
         "type": "object"
       },
@@ -10303,11 +10317,17 @@
         "description": "A live technique that a source holds or names.",
         "properties": {
           "also_in": {
-            "description": "The other sources that hold or name it, `attack` first.",
+            "description": "The other sources that hold or name it, `attack` first; at most 10.",
             "items": {
               "type": "string"
             },
             "type": "array"
+          },
+          "also_in_more": {
+            "description": "How many were left out of `also_in`.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
           },
           "attack_id": {
             "type": [
@@ -10408,7 +10428,8 @@
           "used_by",
           "named_by",
           "named_by_more",
-          "also_in"
+          "also_in",
+          "also_in_more"
         ],
         "type": "object"
       },
@@ -10416,11 +10437,17 @@
         "description": "A group, threat actor, campaign or piece of software that a source holds.",
         "properties": {
           "also_in": {
-            "description": "The other sources that hold or name it, `attack` first.",
+            "description": "The other sources that hold or name it, `attack` first; at most 10.",
             "items": {
               "type": "string"
             },
             "type": "array"
+          },
+          "also_in_more": {
+            "description": "How many were left out of `also_in`.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
           },
           "attack_id": {
             "type": [
@@ -10484,7 +10511,8 @@
           "replaced_ids",
           "named_by",
           "named_by_more",
-          "also_in"
+          "also_in",
+          "also_in_more"
         ],
         "type": "object"
       },
@@ -10492,11 +10520,17 @@
         "description": "A vulnerability that a source holds.",
         "properties": {
           "also_in": {
-            "description": "The other sources that hold or name it.",
+            "description": "The other sources that hold or name it; at most 10.",
             "items": {
               "type": "string"
             },
             "type": "array"
+          },
+          "also_in_more": {
+            "description": "How many were left out of `also_in`.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
           },
           "cve_id": {
             "description": "Null when this source gives it none.",
@@ -10542,7 +10576,8 @@
           "quote",
           "named_by",
           "named_by_more",
-          "also_in"
+          "also_in",
+          "also_in_more"
         ],
         "type": "object"
       },
