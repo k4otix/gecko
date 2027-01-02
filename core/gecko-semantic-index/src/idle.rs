@@ -1,5 +1,6 @@
 //! A value that is loaded on first use and dropped once it has not been used for a while.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,7 @@ type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 pub(crate) struct IdleCell<T> {
     idle: Duration,
     clock: Clock,
+    loaded: Arc<AtomicBool>,
     state: Arc<Mutex<State<T>>>,
 }
 
@@ -22,6 +24,8 @@ struct State<T> {
     last_used: Instant,
     /// Whether a watcher runs.
     watched: bool,
+    /// Mirrors `value.is_some()` so [`IdleCell::is_loaded`] is lock-free.
+    loaded: Arc<AtomicBool>,
 }
 
 /// What a watcher does next.
@@ -42,7 +46,11 @@ impl<T> State<T> {
             return Some(Check::Wait(left));
         }
         self.watched = false;
-        self.value.take().map(Check::Expired)
+        let expired = self.value.take().map(Check::Expired);
+        if expired.is_some() {
+            self.loaded.store(false, Ordering::Release);
+        }
+        expired
     }
 }
 
@@ -52,20 +60,23 @@ impl<T: Send + Sync + 'static> IdleCell<T> {
     }
 
     fn with_clock(idle: Duration, clock: Clock) -> Self {
+        let loaded = Arc::new(AtomicBool::new(false));
         let state = State {
             value: None,
             last_used: clock(),
             watched: false,
+            loaded: Arc::clone(&loaded),
         };
         IdleCell {
             idle,
             clock,
+            loaded,
             state: Arc::new(Mutex::new(state)),
         }
     }
 
     pub(crate) fn is_loaded(&self) -> Result<bool, EpistemicError> {
-        Ok(self.lock()?.value.is_some())
+        Ok(self.loaded.load(Ordering::Acquire))
     }
 
     /// The value, loaded if there is none. The lock is held while it loads, so concurrent
@@ -77,7 +88,11 @@ impl<T: Send + Sync + 'static> IdleCell<T> {
         let mut state = self.lock()?;
         let value = match &state.value {
             Some(value) => Arc::clone(value),
-            None => Arc::clone(state.value.insert(Arc::new(load()?))),
+            None => {
+                let value = Arc::clone(state.value.insert(Arc::new(load()?)));
+                state.loaded.store(true, Ordering::Release);
+                value
+            }
         };
         // Read after the load, which may be a long download.
         state.last_used = (self.clock)();
@@ -273,5 +288,32 @@ mod tests {
         let value = Arc::downgrade(&cell.get_or_load(|| Ok("model")).unwrap());
         drop(cell);
         assert!(is_freed(&value));
+    }
+
+    #[test]
+    fn is_loaded_does_not_block_during_a_cold_load() {
+        let cell = Arc::new(IdleCell::new(IDLE));
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+
+        let (c, e, r) = (
+            Arc::clone(&cell),
+            Arc::clone(&entered),
+            Arc::clone(&release),
+        );
+        let loader = std::thread::spawn(move || {
+            c.get_or_load(|| {
+                e.wait();
+                r.wait();
+                Ok("model")
+            })
+            .unwrap()
+        });
+
+        entered.wait();
+        assert!(!cell.is_loaded().unwrap());
+        release.wait();
+        loader.join().unwrap();
+        assert!(cell.is_loaded().unwrap());
     }
 }
