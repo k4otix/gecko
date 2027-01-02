@@ -32,3 +32,8 @@ gecko-semantic-index = { path = "../gecko-semantic-index" }
 proptest.workspace = true
 sha2 = { workspace = true }
 uuid = { workspace = true }
+
+# Run by scripts/bench-live.py, which makes the database it fills.
+[[bench]]
+name = "memory"
+harness = false

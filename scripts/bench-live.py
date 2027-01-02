@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""Repeatable live-TypeDB performance benchmark harness.
+"""Times GECKO's syncs and memory operations against the TypeDB on localhost:1729.
 
-Measures cold (fresh database / stale planner statistics) and warm (filled database)
-latencies across paired scales, writes a versioned JSON report, and optionally compares
-against a saved baseline JSON to flag regressions or superlinear scaling.
+It builds and measures the checkout it is in, in a release build of its own under
+target/bench, so target/release stays as it is. Each benchmark runs at several sizes, on a
+new and on a filled database, over made-up data that is the same on every run. The report is
+JSON. The exit code is 1 when a cost grows much faster than its data, or when a case is slower
+than in the report given with --compare, which should come from the same computer.
 
-Never touches the reserved `gecko` database; creates uniquely named throwaway databases
-and cleans up both databases and temporary fixture files on exit.
+To measure another commit, run this in a worktree of it.
+
+It creates databases named gecko_bench_*, and deletes them and its files when it ends.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import json
 import os
@@ -21,8 +25,15 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+
+
+# A case is reported as superlinear when its time grew by more than this times its data, and
+# takes long enough for that to be no noise.
+GROWTH_SLACK = 1.4
+GROWTH_FLOOR_MS = 100.0
 
 
 def repo_root() -> Path:
@@ -42,6 +53,50 @@ def git_info(root: Path) -> tuple[str, bool]:
         return sha, dirty
     except Exception:
         return "unknown", False
+
+
+def build(root: Path) -> tuple[Path, Path]:
+    """Builds the gecko binary and the ledger's benchmark, and returns their paths."""
+    common = ["--release", "--no-default-features", "--locked"]
+    common += ["--target-dir", str(root / "target" / "bench"), "--message-format", "json"]
+    found: dict[str, Path] = {}
+    for command in (
+        ["build", "-p", "gecko-bin", "--features", "cyber", "--bin", "gecko", *common],
+        [
+            *["bench", "-p", "gecko-ledger", "--bench", "memory", "--no-run"],
+            *[arg for arg in common if arg != "--release"],
+        ],
+    ):
+        out = subprocess.run(
+            ["cargo", *command], cwd=root, check=True, stdout=subprocess.PIPE, text=True
+        ).stdout
+        for line in out.splitlines():
+            message = json.loads(line) if line.startswith("{") else {}
+            if message.get("executable"):
+                found[message["target"]["name"]] = Path(message["executable"])
+    return found["gecko"], found["memory"]
+
+
+def write_config(tmp: Path) -> Path:
+    path = tmp / "gecko.toml"
+    path.write_text('[extensions]\nenabled = ["cyber"]\n', encoding="utf-8")
+    return path
+
+
+@contextlib.contextmanager
+def bench_db(binary: Path, config: Path) -> Iterator[str]:
+    """The name of a new database, which is deleted at the end."""
+    db = f"gecko_bench_{uuid.uuid4().hex[:10]}"
+    try:
+        yield db
+    finally:
+        dropped = subprocess.run(
+            [str(binary), "--config", str(config), "drop", db],
+            capture_output=True,
+            text=True,
+        )
+        if dropped.returncode != 0:
+            print(f"warning: {db} was not deleted: {dropped.stderr[-300:]}", file=sys.stderr)
 
 
 def run_gecko(
@@ -138,121 +193,139 @@ def summarize(samples_ms: list[float]) -> dict[str, float]:
     }
 
 
-def bench_sync_intel(
-    binary: Path,
-    config: Path,
-    tmp: Path,
-    sizes: list[int],
-    iterations: int,
-    timeout: float,
-) -> list[dict[str, Any]]:
-    attack = build_mini_attack(tmp)
-    results: list[dict[str, Any]] = []
-    for n in sizes:
-        rep_a = build_intel_report(tmp, n, 1)
-        rep_b = build_intel_report(tmp, n, 100_000)
-        cold_samples: list[float] = []
-        warm_second_samples: list[float] = []
-        warm_resync_samples: list[float] = []
-        for _ in range(iterations):
-            db = f"gecko_bench_{uuid.uuid4().hex[:10]}"
-            try:
-                run_gecko(binary, config, db, ["sync-stix", str(attack)], timeout)
-                cold_samples.append(
-                    run_gecko(
-                        binary,
-                        config,
-                        db,
-                        ["sync-intel", str(rep_a), "--source", "a"],
-                        timeout,
-                    )
-                )
-                warm_second_samples.append(
-                    run_gecko(
-                        binary,
-                        config,
-                        db,
-                        ["sync-intel", str(rep_b), "--source", "b"],
-                        timeout,
-                    )
-                )
-                warm_resync_samples.append(
-                    run_gecko(
-                        binary,
-                        config,
-                        db,
-                        ["sync-intel", str(rep_a), "--source", "a"],
-                        timeout,
-                    )
-                )
-            finally:
-                subprocess.run(
-                    [str(binary), "--config", str(config), "drop", db],
-                    capture_output=True,
-                )
-        for label, db_state, samples in [
-            ("sync_intel_first_load", "cold", cold_samples),
-            ("sync_intel_second_source", "warm", warm_second_samples),
-            ("sync_intel_resync", "warm", warm_resync_samples),
-        ]:
-            results.append(
-                {
-                    "name": label,
-                    "scale": n,
-                    "db_state": db_state,
-                    "iterations": len(samples),
-                    **summarize(samples),
-                }
-            )
-    return results
+def case(name: str, scale: int, db_state: str, samples_ms: list[float]) -> dict[str, Any]:
+    return {
+        "name": name,
+        "scale": scale,
+        "db_state": db_state,
+        "iterations": len(samples_ms),
+        **summarize(samples_ms),
+    }
 
 
 def build_okf_bundle(tmp: Path, n: int) -> Path:
     root = tmp / f"bundle_{n}"
     root.mkdir()
     for k in range(n):
-        (root / f"doc-{k:05}.md").write_text(
-            f"---\ntype: note\ntitle: Document {k}\ndescription: About {k}\n"
-            f"tags: [bench, t{k % 20}]\n---\nText of {k}.\n",
-            encoding="utf-8",
-        )
+        write_document(root, k, f"Text of {k}.")
     return root
 
 
-def bench_sync(
-    binary: Path, config: Path, tmp: Path, sizes: list[int], iterations: int, timeout: float
-) -> list[dict[str, Any]]:
-    results: list[dict[str, Any]] = []
-    for n in sizes:
-        bundle = build_okf_bundle(tmp, n)
-        first: list[float] = []
-        again: list[float] = []
-        for _ in range(iterations):
-            db = f"gecko_bench_{uuid.uuid4().hex[:10]}"
-            try:
-                for samples in (first, again):
-                    samples.append(
-                        run_gecko(binary, config, db, ["sync", str(bundle)], timeout)
-                    )
-            finally:
-                subprocess.run(
-                    [str(binary), "--config", str(config), "drop", db],
+def write_document(bundle: Path, k: int, text: str) -> None:
+    (bundle / f"doc-{k:05}.md").write_text(
+        f"---\ntype: note\ntitle: Document {k}\ndescription: About {k}\n"
+        f"tags: [bench, t{k % 20}]\n---\n{text}\n",
+        encoding="utf-8",
+    )
+
+
+class Bench:
+    def __init__(self, binary: Path, memory: Path, tmp: Path, iterations: int, timeout: float):
+        self.binary = binary
+        self.memory_bench = memory
+        self.config = write_config(tmp)
+        self.tmp = tmp
+        self.iterations = iterations
+        self.timeout = timeout
+
+    def db(self) -> contextlib.AbstractContextManager[str]:
+        return bench_db(self.binary, self.config)
+
+    def gecko(self, db: str, *args: str) -> float:
+        return run_gecko(self.binary, self.config, db, list(args), self.timeout)
+
+    def syncs(
+        self, scale: int, steps: list[tuple[str, str, list[str]]], *before: str
+    ) -> list[dict[str, Any]]:
+        """Times `steps`, each a name, a state and a command, in order on one new database."""
+        samples: list[list[float]] = [[] for _ in steps]
+        for _ in range(self.iterations):
+            with self.db() as db:
+                if before:
+                    self.gecko(db, *before)
+                for times, (_, _, command) in zip(samples, steps):
+                    times.append(self.gecko(db, *command))
+        return [
+            case(name, scale, state, times) for times, (name, state, _) in zip(samples, steps)
+        ]
+
+    def intel(self, sizes: list[int]) -> list[dict[str, Any]]:
+        attack = build_mini_attack(self.tmp)
+        cases = []
+        for n in sizes:
+            a = ["sync-intel", str(build_intel_report(self.tmp, n, 1)), "--source", "a"]
+            b = ["sync-intel", str(build_intel_report(self.tmp, n, 100_000)), "--source", "b"]
+            steps = [
+                ("sync_intel_first_load", "cold", a),
+                ("sync_intel_second_source", "warm", b),
+                ("sync_intel_resync", "warm", a),
+            ]
+            cases += self.syncs(n, steps, "sync-stix", str(attack))
+        return cases
+
+    def documents(self, sizes: list[int]) -> list[dict[str, Any]]:
+        cases = []
+        for n in sizes:
+            sync = ["sync", str(build_okf_bundle(self.tmp, n))]
+            steps = [("sync_okf_first_load", "cold", sync), ("sync_okf_resync", "warm", sync)]
+            cases += self.syncs(n, steps)
+        return cases
+
+    def attack(self, bundle: Path) -> list[dict[str, Any]]:
+        n = len(json.loads(bundle.read_text(encoding="utf-8"))["objects"])
+        sync = ["sync-stix", str(bundle)]
+        return self.syncs(
+            n, [("sync_attack_first_load", "cold", sync), ("sync_attack_resync", "warm", sync)]
+        )
+
+    def memory(self, sizes: list[int]) -> list[dict[str, Any]]:
+        """The ledger's operations, then a sync that changes one document beside the beliefs."""
+        bundle = build_okf_bundle(self.tmp, 10)
+        cases = []
+        for n in sizes:
+            with self.db() as db:
+                self.gecko(db, "sync", str(bundle))
+                done = subprocess.run(
+                    [str(self.memory_bench), db, str(n), str(self.iterations)],
                     capture_output=True,
+                    text=True,
+                    timeout=self.timeout * 5,
                 )
-        for label, db_state, samples in [
-            ("sync_okf_first_load", "cold", first),
-            ("sync_okf_resync", "warm", again),
-        ]:
-            results.append(
-                {
-                    "name": label,
-                    "scale": n,
-                    "db_state": db_state,
-                    "iterations": len(samples),
-                    **summarize(samples),
-                }
-            )
-    return results
+                if done.returncode != 0:
+                    raise RuntimeError(f"the memory benchmark failed: {done.stderr[-2000:]}")
+                for name, samples in json.loads(done.stdout).items():
+                    cases.append(case(name, n, "warm", samples))
+                changed = []
+                for _ in range(self.iterations):
+                    write_document(bundle, 0, f"Changed: {uuid.uuid4()}.")
+                    changed.append(self.gecko(db, "sync", str(bundle)))
+                cases.append(case("sync_okf_one_change_beside_beliefs", n, "warm", changed))
+        return cases
+
+
+def report_growth(cases: list[dict[str, Any]]) -> int:
+    """Prints how each case's time grows with its data, and counts those that grow too fast."""
+    by_name: dict[str, list[dict[str, Any]]] = {}
+    for c in cases:
+        by_name.setdefault(c["name"], []).append(c)
+    too_fast = 0
+    print("| Case | Scale | p50 (ms) | Data grew | Time grew |")
+    print("|---|---:|---:|---:|---:|")
+    for name, scales in by_name.items():
+        scales.sort(key=lambda c: c["scale"])
+        for smaller, c in zip([None, *scales], scales):
+            row = f"| {name} | {c['scale']} | {c['p50_ms']:.1f} |"
+            if smaller is None:
+                print(f"{row} | |")
+                continue
+            data = c["scale"] / smaller["scale"]
+            time_grew = c["p50_ms"] / smaller["p50_ms"]
+            flag = ""
+            if time_grew > GROWTH_SLACK * data and c["p50_ms"] > GROWTH_FLOOR_MS:
+                flag = " SUPERLINEAR"
+                too_fast += 1
+            print(f"{row} {data:.1f}x | {time_grew:.1f}x{flag} |")
+    return too_fast
 
 
 def compare_reports(
@@ -285,81 +358,82 @@ def compare_reports(
 
 
 def main() -> int:
-    root = repo_root()
-    parser = argparse.ArgumentParser(description="Repeatable live-TypeDB GECKO benchmarks")
-    parser.add_argument(
-        "--binary",
-        type=Path,
-        default=root / "target" / "release" / "gecko",
-        help="Path to compiled gecko binary (default: target/release/gecko)",
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument(
-        "--config",
-        type=Path,
-        default=root / "gecko.toml",
-        help="Path to gecko.toml",
+        "--only",
+        choices=["intel", "documents", "attack", "memory"],
+        nargs="+",
+        help="Run these benchmarks alone",
     )
     parser.add_argument(
         "--sizes",
         type=int,
         nargs="+",
-        default=[500, 1000, 2000],
-        help="Object and document counts of the scaling benchmarks",
+        default=[1000, 4000],
+        help="Objects and documents of the sync benchmarks",
+    )
+    parser.add_argument(
+        "--beliefs",
+        type=int,
+        nargs="+",
+        default=[2500, 10_000],
+        help="Beliefs of the memory benchmark",
+    )
+    parser.add_argument(
+        "--attack",
+        type=Path,
+        default=os.environ.get("GECKO_ATTACK_BUNDLE"),
+        help="An ATT&CK release to sync too (default: $GECKO_ATTACK_BUNDLE)",
     )
     parser.add_argument("--iterations", type=int, default=3, help="Runs per case")
     parser.add_argument("--timeout", type=float, default=120.0, help="Per-command timeout (s)")
-    parser.add_argument("--out", type=Path, help="Write JSON report to this path")
-    parser.add_argument("--compare", type=Path, help="Compare against a baseline JSON report")
+    parser.add_argument("--out", type=Path, help="Write the JSON report to this path")
+    parser.add_argument("--compare", type=Path, help="Compare with this earlier report")
     parser.add_argument(
         "--threshold-pct",
         type=float,
         default=20.0,
-        help="Regression failure threshold in percent (default: 20)",
+        help="How much slower than the earlier report fails, in percent (default: 20)",
     )
     args = parser.parse_args()
+    if args.only and "attack" in args.only and not args.attack:
+        parser.error("the attack benchmark needs --attack or GECKO_ATTACK_BUNDLE")
+    baseline = json.loads(args.compare.read_text(encoding="utf-8")) if args.compare else None
 
-    if not args.binary.exists():
-        print(
-            f"error: gecko binary not found at {args.binary}; build with "
-            "`cargo build --release --no-default-features --features cyber --bin gecko`",
-            file=sys.stderr,
-        )
-        return 2
-
+    root = repo_root()
     sha, dirty = git_info(root)
+    binary, memory = build(root)
+    wanted = args.only or ["intel", "documents", "attack", "memory"]
+    cases: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="gecko-bench-") as tmp_dir:
-        cases = [
-            case
-            for bench in (bench_sync_intel, bench_sync)
-            for case in bench(
-                args.binary,
-                args.config,
-                Path(tmp_dir),
-                args.sizes,
-                args.iterations,
-                args.timeout,
-            )
-        ]
+        bench = Bench(binary, memory, Path(tmp_dir), args.iterations, args.timeout)
+        if "intel" in wanted:
+            cases += bench.intel(args.sizes)
+        if "documents" in wanted:
+            cases += bench.documents(args.sizes)
+        if "attack" in wanted and args.attack:
+            cases += bench.attack(args.attack)
+        if "memory" in wanted:
+            cases += bench.memory(args.beliefs)
 
     report = {
         "schema_version": 1,
         "git_sha": sha,
         "dirty": dirty,
-        "binary": str(args.binary),
         "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
         "cases": cases,
     }
-
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    else:
-        print(json.dumps(report, indent=2))
 
-    if args.compare:
-        baseline = json.loads(args.compare.read_text(encoding="utf-8"))
-        return compare_reports(report, baseline, args.threshold_pct)
-    return 0
+    failed = report_growth(cases) > 0
+    if baseline:
+        print(f"\nCompared with {baseline['git_sha']}:\n")
+        failed |= compare_reports(report, baseline, args.threshold_pct) > 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

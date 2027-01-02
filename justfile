@@ -122,6 +122,10 @@ pre-review-extra:
 test-counts *args:
     cargo nextest list --no-default-features --features cyber --message-format oneline {{args}} | awk '{n[$1]++; t++} END {for (b in n) printf "%6d  %s\n", n[b], b; printf "%6d  total\n", t}' | sort -k2
 
+# time the syncs and memory operations at two sizes, in a release build under target/bench; needs a TypeDB on localhost:1729 (e.g. `just bench --out after.json --compare before.json`)
+bench *args:
+    python3 scripts/bench-live.py {{args}}
+
 # ---------- disk ----------
 
 # delete this checkout's stale dev artifacts (dependencies and target/release stay); list merged worktrees and scratch targets

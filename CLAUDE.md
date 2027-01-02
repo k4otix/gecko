@@ -32,6 +32,10 @@ just gc                 # delete stale dev artifacts (keeps dependencies, target
 # Test counts per test binary, for docs and ledger rows that quote them:
 just test-counts -p gecko-server
 
+# Before and after a change to a query, a sync or the ledger: times them at two sizes (about 2 min once built;
+# builds in target/bench). Fails on a cost that outgrows its data, or on a case slower than an earlier report.
+just bench --out after.json --compare before.json
+
 # Opt-in verification, never in per-push CI (dispatch workflow: .github/workflows/verification.yml):
 just verify-models      # Quint models in verification/quint/ (Node; Java for `quint verify`) and the memory model in verification/ledger/ (Python 3)
 just openapi-ts         # local only, not in verification.yml: the TypeScript types gecko-studio generates from openapi.json, openapi-typescript + tsc --strict (Node)
