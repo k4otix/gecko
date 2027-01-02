@@ -40,3 +40,52 @@ pub(crate) async fn embed(embedder: Option<&Arc<dyn Embedder>>, text: &str) -> O
         .inspect_err(|e| warn!(error = %e, "a belief is written without its embedding"))
         .ok()
 }
+
+/// Embeds `texts` in one blocking task, returning one `Option<Embedding>` per text in order.
+/// Any text the embedder cannot embed logs a warning and yields `None`.
+pub(crate) async fn embed_many(
+    embedder: Option<&Arc<dyn Embedder>>,
+    texts: Vec<String>,
+) -> Vec<Option<Embedding>> {
+    let count = texts.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let Some(embedder) = embedder else {
+        return vec![None; count];
+    };
+    let embedder = Arc::clone(embedder);
+    let embedded = tokio::task::spawn_blocking(move || {
+        if !embedder.is_ready() {
+            warn!(
+                error = "the model is not ready",
+                count, "beliefs are written without embeddings"
+            );
+            return vec![None; count];
+        }
+        let model = embedder.model_id().to_owned();
+        texts
+            .into_iter()
+            .map(|text| {
+                let result = embedder.embed_document(&text).and_then(|vector| {
+                    validate_vector(&vector, DIM)?;
+                    Ok(Embedding {
+                        vector,
+                        model: model.clone(),
+                    })
+                });
+                result
+                    .inspect_err(|e| warn!(error = %e, "a belief is written without its embedding"))
+                    .ok()
+            })
+            .collect()
+    })
+    .await;
+    match embedded {
+        Ok(results) => results,
+        Err(panic) => {
+            warn!(error = %panic, count, "beliefs are written without embeddings");
+            vec![None; count]
+        }
+    }
+}

@@ -122,20 +122,35 @@ pub async fn belief_diff(scope: &ReadScope<'_>, query: &DiffQuery) -> Result<Bel
             "to: a diff runs forwards, so `to` must not be before `from`".into(),
         ));
     }
-    let held = async |at| -> Result<BTreeSet<MemId>> {
+    let held = |at: &DiffPoint| {
         let read = tql::reads::diff::held_read(scope.actor, &before, &after, at);
-        Ok(ids(scope.snapshot, read).await?.into_iter().collect())
+        async move {
+            Ok::<BTreeSet<MemId>, EpistemicError>(
+                ids(scope.snapshot, read).await?.into_iter().collect(),
+            )
+        }
     };
-    let (held_before, held_after) = (held(&before).await?, held(&after).await?);
+    let (held_before, held_after) = tokio::try_join!(held(&before), held(&after))?;
     let (added_ids, added_total) = newest(held_after.difference(&held_before));
     let (removed_ids, removed_total) = newest(held_before.difference(&held_after));
 
+    let mut both_ids = Vec::with_capacity(added_ids.len() + removed_ids.len());
+    both_ids.extend(added_ids.iter().cloned());
+    both_ids.extend(removed_ids.iter().cloned());
+
     // Whether it would have come to hold by its window alone, had nothing been recorded.
-    let read = tql::reads::diff::held_among_read(&added_ids, after.world, query.from);
-    let due: HashSet<MemId> = ids(scope.snapshot, read).await?.into_iter().collect();
-    let added = rows(scope, &added_ids, query.to)
-        .await?
-        .into_iter()
+    let due_read = tql::reads::diff::held_among_read(&added_ids, after.world, query.from);
+    let ended_read = tql::reads::diff::ended_read(&removed_ids, query.to);
+    let (due_ids, endings, both_rows) = tokio::try_join!(
+        ids(scope.snapshot, due_read),
+        ended_read.run(scope.snapshot),
+        rows(scope, &both_ids, query.to),
+    )?;
+    let due: HashSet<MemId> = due_ids.into_iter().collect();
+    let mut all_rows = both_rows.into_iter();
+    let added = all_rows
+        .by_ref()
+        .take(added_ids.len())
         .map(|row| AddedBelief {
             cause: if row
                 .recorded_from
@@ -152,18 +167,13 @@ pub async fn belief_diff(scope: &ReadScope<'_>, query: &DiffQuery) -> Result<Bel
         .collect();
 
     let mut replaced = HashMap::new();
-    let endings = tql::reads::diff::ended_read(&removed_ids, query.to)
-        .run(scope.snapshot)
-        .await?;
     for doc in &endings {
         replaced.insert(
             row::string(doc, "id")?,
             !row::list(doc, "replaced")?.is_empty(),
         );
     }
-    let removed = rows(scope, &removed_ids, query.to)
-        .await?
-        .into_iter()
+    let removed = all_rows
         .map(|row| RemovedBelief {
             cause: match replaced.get(row.id.as_str()) {
                 Some(true) => RemovedCause::Superseded,

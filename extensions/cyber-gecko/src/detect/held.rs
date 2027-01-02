@@ -4,7 +4,7 @@
 //! It is joined from the parts of the other reads: the procedures with their claims and
 //! findings ([`StoredProcedures`]), the telemetry evaluation and the matrix's [`roll_up`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use gecko_extension_api::{ActorId, BitemporalPoint, GraphReader};
 
@@ -36,6 +36,8 @@ pub(super) const NOT_THE_ONE_IN_THE_ROW: &str = "a technique in `related_techniq
 pub(super) struct Held<'a> {
     family: &'a Family,
     stored: StoredProcedures,
+    /// Indices into `stored.rows()` tied to each technique, by technique concept id, sorted.
+    procedures_by_technique: HashMap<String, Vec<usize>>,
     /// By the technique's concept id, strongest first.
     claims: BTreeMap<String, Vec<ThreatClaim>>,
     judged: BTreeMap<Pair, PairTelemetry>,
@@ -56,9 +58,12 @@ impl<'a> Held<'a> {
         family: &'a Family,
         techniques: &BTreeSet<String>,
     ) -> Result<Held<'a>, DetectError> {
-        let declared = declared_platforms(graph).await?;
-        let has_strategies = has_detection_strategies(graph).await?;
-        let stored = StoredProcedures::read(graph, actor, point).await?;
+        let (declared, has_strategies, stored) = tokio::try_join!(
+            declared_platforms(graph),
+            has_detection_strategies(graph),
+            StoredProcedures::read(graph, actor, point),
+        )?;
+        let procedures_by_technique = index_procedures(&stored, family);
         let claims = claims_by_technique(&stored);
         // A related technique without a claim is undetected, whatever the sensors show.
         let related = techniques.iter().flat_map(|t| family.related(t));
@@ -72,16 +77,27 @@ impl<'a> Held<'a> {
             .collect();
         let claimed = judged.iter().filter_map(|t| claims.get(*t)).flatten();
         let rules: BTreeSet<&String> = claimed.map(|c| &c.claim.logic_id).collect();
-        let judged = telemetry(graph, &pairs, &declared).await?;
+        let (judged, rules) = tokio::try_join!(
+            telemetry(graph, &pairs, &declared),
+            titles(graph, rules.into_iter()),
+        )?;
         Ok(Held {
             family,
-            rules: titles(graph, rules.into_iter()).await?,
+            rules,
             claims,
             stored,
+            procedures_by_technique,
             judged,
             declared,
             has_strategies,
         })
+    }
+
+    /// Indices into `self.stored.rows()` tied to technique `concept_id`, sorted.
+    fn tied_indices(&self, concept_id: &str) -> &[usize] {
+        self.procedures_by_technique
+            .get(concept_id)
+            .map_or(&[], Vec::as_slice)
     }
 
     /// `technique` with what is held for it.
@@ -89,9 +105,14 @@ impl<'a> Held<'a> {
         let claims = self.claims.get(&technique.concept_id).cloned();
         let claims = claims.unwrap_or_default();
         let on = self.statuses(&technique.concept_id);
+        let rows = self.stored.rows();
         HeldTechnique {
             status: status(&claims, &on),
-            procedures: tied(&self.stored, technique),
+            procedures: self
+                .tied_indices(&technique.concept_id)
+                .iter()
+                .map(|&i| rows[i].concept_id.clone())
+                .collect(),
             telemetry: on
                 .into_iter()
                 .filter(|(p, s)| {
@@ -113,6 +134,7 @@ impl<'a> Held<'a> {
     /// The parent and the sub-techniques of the technique `id`, each with what is held for it,
     /// also when that is nothing.
     pub fn related(&self, id: &str) -> Result<Vec<RelatedTechnique>, DetectError> {
+        let rows = self.stored.rows();
         let all = self.family.related(id).into_iter();
         all.map(|(relation, technique)| {
             let claims = self.claims.get(&technique.concept_id);
@@ -121,8 +143,7 @@ impl<'a> Held<'a> {
             let mut rules: Vec<&str> = claims.iter().map(|c| c.claim.logic_id.as_str()).collect();
             rules.retain(|rule| seen.insert(*rule));
             let shown = rules.iter().take(MAX_RELATED_HELD);
-            let tied = tied(&self.stored, technique);
-            let procedures = self.stored.rows().iter();
+            let tied = self.tied_indices(&technique.concept_id);
             Ok(RelatedTechnique {
                 concept_id: technique.concept_id.clone(),
                 attack_id: technique.attack_id.clone(),
@@ -131,14 +152,17 @@ impl<'a> Held<'a> {
                 status: status(claims, &self.statuses(&technique.concept_id)),
                 rules: shown.map(|id| self.rule(id)).collect::<Result<_, _>>()?,
                 rules_more: rules.len().saturating_sub(MAX_RELATED_HELD),
-                procedures: procedures
-                    .filter(|p| tied.contains(&p.concept_id))
+                procedures: tied
+                    .iter()
                     .take(MAX_RELATED_HELD)
-                    .map(|p| RelatedProcedure {
-                        concept_id: p.concept_id.clone(),
-                        title: p.title.as_deref().map(|t| cut_chars(t, MAX_NAME_CHARS)),
-                        status: p.status.clone(),
-                        retired: p.retired,
+                    .map(|&i| {
+                        let p = &rows[i];
+                        RelatedProcedure {
+                            concept_id: p.concept_id.clone(),
+                            title: p.title.as_deref().map(|t| cut_chars(t, MAX_NAME_CHARS)),
+                            status: p.status.clone(),
+                            retired: p.retired,
+                        }
                     })
                     .collect(),
                 procedures_more: tied.len().saturating_sub(MAX_RELATED_HELD),
@@ -249,12 +273,54 @@ fn claims_by_technique(stored: &StoredProcedures) -> BTreeMap<String, Vec<Threat
     claims
 }
 
-/// The procedures tied to `technique`, by concept id.
-fn tied(stored: &StoredProcedures, technique: &LiveTechnique) -> Vec<String> {
-    let concept_ids = BTreeSet::from([technique.concept_id.clone()]);
-    let attack_id = technique.attack_id.as_deref().unwrap_or_default();
-    let rows = stored.rows().iter();
-    rows.filter(|p| stored.ties(p, &concept_ids, attack_id))
-        .map(|p| p.concept_id.clone())
-        .collect()
+/// Indices into `stored.rows()` tied to each technique, by technique concept id, sorted and
+/// deduplicated (preserving `stored.rows()` concept-id order).
+fn index_procedures(stored: &StoredProcedures, family: &Family) -> HashMap<String, Vec<usize>> {
+    let mut by_technique: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut row_idx: HashMap<&str, usize> = HashMap::with_capacity(stored.rows().len());
+    for (idx, row) in stored.rows().iter().enumerate() {
+        row_idx.insert(row.concept_id.as_str(), idx);
+        for t in &row.techniques {
+            by_technique
+                .entry(t.concept_id.clone())
+                .or_default()
+                .push(idx);
+        }
+        for c in &row.claims {
+            by_technique
+                .entry(c.technique.concept_id.clone())
+                .or_default()
+                .push(idx);
+        }
+    }
+    if !stored.found_on().is_empty() {
+        let mut by_attack_id: HashMap<&str, Vec<&str>> = HashMap::new();
+        for t in family.techniques() {
+            let attack_id = t.attack_id.as_deref().unwrap_or_default();
+            by_attack_id
+                .entry(attack_id)
+                .or_default()
+                .push(t.concept_id.as_str());
+        }
+        for (attack_id, proc_ids) in stored.found_on() {
+            let Some(concept_ids) = by_attack_id.get(attack_id.as_str()) else {
+                continue;
+            };
+            for proc_id in proc_ids {
+                if let Some(&idx) = row_idx.get(proc_id.as_str()) {
+                    for &concept_id in concept_ids {
+                        by_technique
+                            .entry(concept_id.to_string())
+                            .or_default()
+                            .push(idx);
+                    }
+                }
+            }
+        }
+    }
+    for indices in by_technique.values_mut() {
+        indices.sort_unstable();
+        indices.dedup();
+    }
+    by_technique
 }

@@ -23,13 +23,14 @@
 //!   so downstream cosine is a plain dot product.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use candle_core::{Device, IndexOp, Tensor};
 use candle_nn::VarBuilder;
 use candle_transformers::models::bert::{BertModel, Config as BertConfig, DTYPE};
 use gecko_extension_api::{Embedder, EpistemicError};
 use tokenizers::Tokenizer;
+use tracing::{debug, info};
 
 use crate::idle::IdleCell;
 use crate::{QUERY_PREFIX, fetch, l2_normalize};
@@ -94,6 +95,7 @@ impl CandleEmbedder {
     /// Resolves + verifies the model dir (fetching if allowed), then loads the
     /// weights, tokenizer, and config. Called under the cell's lock.
     fn load(&self) -> Result<Loaded, EpistemicError> {
+        let started = Instant::now();
         let weights = self.model_dir.join("model.safetensors");
         if !fetch::is_cached(&self.model_dir) {
             if self.auto_fetch {
@@ -146,6 +148,9 @@ impl CandleEmbedder {
         let model = BertModel::load(vb, &config)
             .map_err(|e| EpistemicError::Embedding(format!("cannot build BERT model: {e}")))?;
 
+        let load_ms = started.elapsed().as_millis() as u64;
+        info!(model_id = %self.model_id, load_ms, "embedding.model_loaded");
+
         Ok(Loaded {
             model,
             tokenizer,
@@ -157,6 +162,7 @@ impl CandleEmbedder {
     /// Loads the model when it is not in memory.
     fn embed_pooled(&self, text: &str) -> Result<Vec<f32>, EpistemicError> {
         let loaded = self.loaded.get_or_load(|| self.load())?;
+        let started = Instant::now();
 
         let encoding = loaded
             .tokenizer
@@ -165,6 +171,7 @@ impl CandleEmbedder {
 
         let ids = encoding.get_ids();
         let mask = encoding.get_attention_mask();
+        let tokens = ids.len();
 
         let to_err = |e: candle_core::Error| EpistemicError::Embedding(format!("tensor op: {e}"));
 
@@ -185,6 +192,8 @@ impl CandleEmbedder {
         // CLS pooling: token 0 of the single batch row → [hidden].
         let cls = sequence.i((0, 0)).map_err(to_err)?;
         let vec: Vec<f32> = cls.to_vec1().map_err(to_err)?;
+        let embed_ms = started.elapsed().as_millis() as u64;
+        debug!(embed_ms, tokens, "embedding.computed");
         Ok(l2_normalize(vec))
     }
 }

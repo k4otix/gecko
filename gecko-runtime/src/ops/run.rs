@@ -10,7 +10,7 @@ use gecko_engine::pipeline::{self, PlaybookRun};
 use gecko_engine::sandbox::engine::{ExecutionResult, FailureKind, HostImports};
 use gecko_engine::sandbox::wasm_executor::{MAX_RUN_ARGS_LEN, MAX_TIMEOUT_MS, RefusedScope};
 use gecko_extension_api::ledger::ActorClass;
-use gecko_extension_api::{ActorId, ConceptId, ProvenanceSource, RunContext};
+use gecko_extension_api::{ActorId, ConceptId, GraphSnapshots, ProvenanceSource, RunContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 use tracing::warn;
@@ -660,15 +660,19 @@ impl Database {
             .await
             .map_err(|e| self.inner.db_error(e, None))?;
         let store = Arc::new(RouterGraphStore::from_handle(handle));
-        // The calls a run makes are recorded beside the ledger's head, which a database
-        // without a ledger lacks.
-        gecko_ledger::require_head(&*store)
+        // Read the ledger head, playbook revocations, and schema support from one snapshot so
+        // pre-flight checks share a single read transaction without caching revocations.
+        let preflight = store
+            .snapshot()
             .await
             .map_err(|e| self.read_error(e, "running a playbook"))?;
+        let (head_res, off_res) = tokio::join!(
+            gecko_ledger::require_head(&*preflight),
+            revoked_scopes(&*preflight, concept_id),
+        );
+        head_res.map_err(|e| self.read_error(e, "running a playbook"))?;
         // Read once: a run keeps the permissions it started with.
-        let off = revoked_scopes(&*store, concept_id)
-            .await
-            .map_err(|e| self.read_error(e, "reading a playbook's permissions"))?;
+        let off = off_res.map_err(|e| self.read_error(e, "reading a playbook's permissions"))?;
         let owned = self.inner.owned(&playbook.scopes).await?;
         let server = server_name(&self.inner.address);
         let program = self.program(&server, concept_id, &playbook.code_block, &playbook.scopes);
@@ -705,7 +709,7 @@ impl Database {
         // not recorded as having scopes off there, rather than lose what it writes.
         let run_ctx = if revoked.is_empty() {
             run_ctx
-        } else if gecko_ledger::keeps_revoked_scopes(&*store)
+        } else if gecko_ledger::keeps_revoked_scopes(&*preflight)
             .await
             .map_err(|e| self.read_error(e, "reading what a run records"))?
         {
@@ -718,6 +722,7 @@ impl Database {
             );
             run_ctx
         };
+        drop(preflight);
         let ext_cb = build_host_bridge(
             &run_ctx,
             &self.inner,

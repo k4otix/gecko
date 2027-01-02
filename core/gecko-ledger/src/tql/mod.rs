@@ -146,3 +146,221 @@ impl Read {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::num::NonZeroUsize;
+
+    use gecko_extension_api::ledger::{Audience, Method};
+    use gecko_extension_api::{ActorId, BitemporalPoint, MemId};
+
+    use super::*;
+    use crate::embed::{DIM, Embedding};
+    use crate::reads::{AnomalyQuery, BeliefQuery, DiffPoint};
+    use crate::tql::recall::Filter;
+
+    fn dt(s: &str) -> DateTime {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn by_method_uses_negation_for_two_of_three_methods() {
+        let (_, all) = reads::by_method(Params::default(), &Method::ALL);
+        assert!(all.is_empty(), "{all}");
+
+        let (params, two) = reads::by_method(
+            Params::default(),
+            &[Method::HumanAssertion, Method::ExternalTool],
+        );
+        assert_eq!(two, "not { $b has method == $method0; };\n  ");
+        assert_eq!(
+            params.row,
+            vec![GraphValue::String(Method::LlmSynthesis.as_str().into())]
+        );
+
+        let (params, one) = reads::by_method(Params::default(), &[Method::HumanAssertion]);
+        assert_eq!(one, "$b has method == $method0;\n  ");
+        assert_eq!(
+            params.row,
+            vec![GraphValue::String(Method::HumanAssertion.as_str().into())]
+        );
+    }
+
+    #[test]
+    fn derivation_ops_batches_extra_sources_into_second_op() {
+        let id = MemId::new("mem/bel/1");
+        assert!(items::derivation_ops(&id, &[]).is_empty());
+
+        let one = items::derivation_ops(&id, &[MemId::new("mem/ep/1")]);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].rows.len(), 1);
+        assert!(
+            one[0]
+                .query
+                .contains("insert derivation (derived: $x, source: $s);")
+        );
+
+        let many = items::derivation_ops(
+            &id,
+            &[
+                MemId::new("mem/ep/1"),
+                MemId::new("mem/ep/2"),
+                MemId::new("mem/ep/3"),
+            ],
+        );
+        assert_eq!(many.len(), 2);
+        assert_eq!(many[0].rows.len(), 1);
+        assert_eq!(many[1].rows.len(), 2);
+        assert!(many[1].query.contains("insert $d links (source: $s);"));
+    }
+
+    #[test]
+    fn diff_held_read_deduplicates_stage_one_preserving_given_params() {
+        let actor = ActorId::new("a");
+        let before = DiffPoint {
+            world: dt("2026-03-01T00:00:00Z"),
+            recorded: Some(dt("2026-03-01T00:00:00Z")),
+        };
+        let after = DiffPoint {
+            world: dt("2026-03-02T00:00:00Z"),
+            recorded: None,
+        };
+        let dated = reads::diff::held_read(&actor, &before, &after, &before);
+        assert!(
+            dated.query.contains("select $b, $aid, $t, $c;\ndistinct;"),
+            "{}",
+            dated.query
+        );
+        let present = reads::diff::held_read(&actor, &before, &after, &after);
+        assert!(
+            present.query.contains("select $b, $aid, $t;\ndistinct;"),
+            "{}",
+            present.query
+        );
+    }
+
+    #[test]
+    fn page_read_omits_redundant_visibility_clause() {
+        let actor = ActorId::new("alice");
+        let now = dt("2026-03-01T00:00:00Z");
+        let visibility_clause = visible_to_actor("$b", "b");
+
+        let team = reads::list::page_read(
+            &actor,
+            now,
+            &BeliefQuery {
+                visibility: Some(Audience::Team),
+                ..BeliefQuery::default()
+            },
+            &Method::ALL,
+            10,
+        );
+        assert!(!team.query.contains(&visibility_clause), "{}", team.query);
+        assert!(!team.vars.iter().any(|v| v == "aid"), "{:?}", team.vars);
+
+        let own = reads::list::page_read(
+            &actor,
+            now,
+            &BeliefQuery {
+                owner: Some(actor.clone()),
+                ..BeliefQuery::default()
+            },
+            &Method::ALL,
+            10,
+        );
+        assert!(!own.query.contains(&visibility_clause), "{}", own.query);
+        assert!(!own.vars.iter().any(|v| v == "aid"), "{:?}", own.vars);
+
+        let private_other = reads::list::page_read(
+            &actor,
+            now,
+            &BeliefQuery {
+                visibility: Some(Audience::Private),
+                ..BeliefQuery::default()
+            },
+            &Method::ALL,
+            10,
+        );
+        assert!(private_other.vars.iter().any(|v| v == "aid"));
+        assert!(
+            private_other.query.contains(&visibility_clause),
+            "{}",
+            private_other.query
+        );
+    }
+
+    #[test]
+    fn out_of_scope_filters_use_concrete_relation_negations() {
+        let actor = ActorId::new("alice");
+        let now = dt("2026-03-01T00:00:00Z");
+        let outside = BTreeSet::from(["ext-edge".to_owned(), "other-edge".to_owned()]);
+        let filter = Filter {
+            actor: &actor,
+            at: BitemporalPoint::AsOf { valid_at: now },
+            methods: &Method::ALL,
+            edge_kind: None,
+            outside: &outside,
+            uncontested: false,
+        };
+        let ids = [MemId::new("mem/bel/1")];
+        let passing = recall::passing_read(&filter, &ids);
+        assert!(
+            passing
+                .query
+                .contains("not { $o0 isa! ext-edge, links ($b); };")
+        );
+        assert!(
+            passing
+                .query
+                .contains("not { $o1 isa! other-edge, links ($b); };")
+        );
+        assert!(!passing.query.contains("label($ot)"));
+
+        let anomalies = reads::anomalies::page_read(
+            &actor,
+            now,
+            &AnomalyQuery {
+                status: None,
+                known_at: None,
+                limit: NonZeroUsize::new(10).unwrap(),
+                cursor: None,
+            },
+            &outside,
+            10,
+        );
+        assert!(anomalies.query.contains("$oe0 isa! ext-edge, links ($o0);"));
+        assert!(
+            anomalies
+                .query
+                .contains("$oe1 isa! other-edge, links ($o1);")
+        );
+        assert!(!anomalies.query.contains("label($ot)"));
+    }
+
+    #[test]
+    fn index_ops_batch_rows_into_one_write() {
+        let now = dt("2026-03-01T00:00:00Z");
+        let batch = vec![
+            (
+                MemId::new("mem/bel/1"),
+                Embedding {
+                    vector: vec![0.0; DIM],
+                    model: "m".into(),
+                },
+            ),
+            (
+                MemId::new("mem/bel/2"),
+                Embedding {
+                    vector: vec![1.0; DIM],
+                    model: "m".into(),
+                },
+            ),
+        ];
+        let embed = index::embed_op(batch, now);
+        assert_eq!(embed.rows.len(), 2);
+
+        let prune = index::prune_op(&[MemId::new("mem/bel/1"), MemId::new("mem/bel/2")], now);
+        assert_eq!(prune.rows.len(), 2);
+    }
+}

@@ -3,18 +3,20 @@
 //! Core TypeDB router and connection manager for dual Core/Cloud
 //! targeting via `TlsMode`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tracing::info;
+use tracing::{debug, info};
 
+use super::required;
 use super::schema_apply;
-use super::surface::BeliefTierChange;
+use super::surface::{self, BeliefTierChange, BeliefTierSurface};
 use super::write_stamp::{SystemClock, WriteClock, WriteStamper};
 use typedb_driver::{
     Addresses, Credentials, DriverOptions, DriverTlsConfig, Transaction, TransactionType,
@@ -489,6 +491,107 @@ struct WriteLane {
     stamper: Arc<WriteStamper>,
 }
 
+/// Maximum number of `(database, schema_sha256)` entries cached per table on a
+/// [`SharedConnection`].
+const SCHEMA_CACHE_CAPACITY: usize = 16;
+
+type SchemaHash = [u8; 32];
+pub(crate) type RequiredAttrs = HashMap<String, BTreeSet<String>>;
+type RequiredCacheKey = (String, SchemaHash);
+type SurfaceCacheKey = (String, SchemaHash, Vec<String>);
+
+fn schema_sha256(schema: &str) -> SchemaHash {
+    Sha256::digest(schema.as_bytes()).into()
+}
+
+/// Bounded LRU cache of pure schema-derived metadata on a [`SharedConnection`],
+/// keyed by `(database, schema_sha256)` (and roots for belief-tier surfaces).
+#[derive(Default)]
+struct SchemaCache {
+    tick: u64,
+    required: HashMap<RequiredCacheKey, (u64, Arc<RequiredAttrs>)>,
+    surfaces: HashMap<SurfaceCacheKey, (u64, Arc<BeliefTierSurface>)>,
+}
+
+impl SchemaCache {
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn get_required(&mut self, database: &str, hash: SchemaHash) -> Option<Arc<RequiredAttrs>> {
+        let tick = self.next_tick();
+        let entry = self.required.get_mut(&(database.to_string(), hash))?;
+        entry.0 = tick;
+        Some(Arc::clone(&entry.1))
+    }
+
+    fn insert_required(&mut self, database: String, hash: SchemaHash, attrs: Arc<RequiredAttrs>) {
+        let key = (database, hash);
+        if !self.required.contains_key(&key)
+            && self.required.len() >= SCHEMA_CACHE_CAPACITY
+            && let Some(oldest) = self
+                .required
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| k.clone())
+        {
+            self.required.remove(&oldest);
+        }
+        let tick = self.next_tick();
+        self.required.insert(key, (tick, attrs));
+    }
+
+    fn get_surface(
+        &mut self,
+        database: &str,
+        hash: SchemaHash,
+        roots: &[&str],
+    ) -> Option<Arc<BeliefTierSurface>> {
+        let tick = self.next_tick();
+        let key = (
+            database.to_string(),
+            hash,
+            roots.iter().map(|r| (*r).to_string()).collect(),
+        );
+        let entry = self.surfaces.get_mut(&key)?;
+        entry.0 = tick;
+        Some(Arc::clone(&entry.1))
+    }
+
+    fn insert_surface(
+        &mut self,
+        database: String,
+        hash: SchemaHash,
+        roots: Vec<String>,
+        surface: Arc<BeliefTierSurface>,
+    ) {
+        let key = (database, hash, roots);
+        if !self.surfaces.contains_key(&key)
+            && self.surfaces.len() >= SCHEMA_CACHE_CAPACITY
+            && let Some(oldest) = self
+                .surfaces
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| k.clone())
+        {
+            self.surfaces.remove(&oldest);
+        }
+        let tick = self.next_tick();
+        self.surfaces.insert(key, (tick, surface));
+    }
+
+    fn invalidate_database(&mut self, database: &str) {
+        self.required.retain(|(db, _), _| db != database);
+        self.surfaces.retain(|(db, _, _), _| db != database);
+    }
+
+    fn clear(&mut self) {
+        self.required.clear();
+        self.surfaces.clear();
+    }
+}
+
 /// One TypeDB server connection that many [`TypeDbRouter`]s share, with one
 /// write gate and stamper per database.
 ///
@@ -515,6 +618,8 @@ pub struct SharedConnection {
     /// The write gate and stamper of each database a router was taken onto and no
     /// router has deleted since.
     lanes: Mutex<HashMap<String, WriteLane>>,
+    /// Pure schema-derived metadata keyed by `(database, schema_sha256)`.
+    schema_cache: Mutex<SchemaCache>,
     /// The clock each database's stamper reads.
     clock: Arc<dyn WriteClock>,
 }
@@ -528,6 +633,7 @@ impl SharedConnection {
             slot: Mutex::new(DriverSlot::default()),
             connecting: tokio::sync::Mutex::new(()),
             lanes: Mutex::new(HashMap::new()),
+            schema_cache: Mutex::new(SchemaCache::default()),
             clock: Arc::new(SystemClock),
         }
     }
@@ -576,6 +682,7 @@ impl SharedConnection {
             slot.epoch += 1;
             slot.driver.take()
         };
+        self.clear_schema_cache();
         // Releasing the last hold on a driver closes it and joins its background
         // thread, so that happens with the slot unlocked.
         drop(discarded);
@@ -655,6 +762,58 @@ impl SharedConnection {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(database);
+        self.invalidate_schema_cache(database);
+    }
+
+    pub(crate) fn cached_required_attributes(
+        &self,
+        database: &str,
+        schema: &str,
+    ) -> Result<Arc<RequiredAttrs>, DbError> {
+        let hash = schema_sha256(schema);
+        if let Some(hit) = self.lock_schema_cache().get_required(database, hash) {
+            return Ok(hit);
+        }
+        let parsed = Arc::new(required::required_attributes(schema)?);
+        self.lock_schema_cache()
+            .insert_required(database.to_string(), hash, Arc::clone(&parsed));
+        Ok(parsed)
+    }
+
+    fn cached_surface(
+        &self,
+        database: &str,
+        hash: SchemaHash,
+        roots: &[&str],
+    ) -> Option<Arc<BeliefTierSurface>> {
+        self.lock_schema_cache().get_surface(database, hash, roots)
+    }
+
+    fn cache_surface(
+        &self,
+        database: &str,
+        hash: SchemaHash,
+        roots: &[&str],
+        surface: Arc<BeliefTierSurface>,
+    ) {
+        self.lock_schema_cache().insert_surface(
+            database.to_string(),
+            hash,
+            roots.iter().map(|r| (*r).to_string()).collect(),
+            surface,
+        );
+    }
+
+    fn invalidate_schema_cache(&self, database: &str) {
+        self.lock_schema_cache().invalidate_database(database);
+    }
+
+    fn clear_schema_cache(&self) {
+        self.lock_schema_cache().clear();
+    }
+
+    fn lock_schema_cache(&self) -> std::sync::MutexGuard<'_, SchemaCache> {
+        self.schema_cache.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn lock_slot(&self) -> std::sync::MutexGuard<'_, DriverSlot> {
@@ -897,11 +1056,18 @@ impl TypeDbRouter {
         schema_content: &str,
         current: &str,
     ) -> Result<(), DbError> {
-        let db_name = self.config.database.clone();
-        let driver = self.driver().await?;
-
         let stored = schema_apply::stored_functions(current).map_err(DbError::Schema)?;
         let plan = schema_apply::plan_queries(schema_content, &stored).map_err(DbError::Schema)?;
+        if plan.queries.is_empty() {
+            debug!(
+                database = %self.config.database,
+                "Schema fragment already matches stored database; skipping schema transaction"
+            );
+            return Ok(());
+        }
+
+        let db_name = self.config.database.clone();
+        let driver = self.driver().await?;
 
         let tx = driver
             .transaction(&db_name, TransactionType::Schema)
@@ -917,8 +1083,56 @@ impl TypeDbRouter {
             .map_err(driver.failed(DbError::SchemaRefused))
             .map_err(|e| with_caller_note(e, &plan.unrewritten_callers))?;
 
+        if let Some(shared) = &self.shared {
+            shared.invalidate_schema_cache(&db_name);
+        }
         info!(database = %db_name, "Schema applied");
         Ok(())
+    }
+
+    /// Reads the belief-tier surface for `roots`, reusing the [`SharedConnection`]
+    /// cache keyed by `(database, schema_sha256)` when this router is shared. Also
+    /// returns the schema text fetched to key the cache, if any, so callers that
+    /// also need [`required_attributes`](Self::required_attributes) avoid a second
+    /// schema RPC.
+    pub(crate) async fn belief_tier_surface(
+        &mut self,
+        tx: &Transaction,
+        roots: &[&str],
+    ) -> Result<(Arc<BeliefTierSurface>, Option<String>), DbError> {
+        let Some(shared) = self.shared.clone() else {
+            let surface = Arc::new(surface::belief_tier_surface(tx, roots).await?);
+            return Ok((surface, None));
+        };
+        let schema = self.database_schema().await?;
+        let hash = schema_sha256(&schema);
+        if let Some(hit) = shared.cached_surface(&self.config.database, hash, roots) {
+            return Ok((hit, Some(schema)));
+        }
+        let computed = Arc::new(surface::belief_tier_surface(tx, roots).await?);
+        shared.cache_surface(&self.config.database, hash, roots, Arc::clone(&computed));
+        Ok((computed, Some(schema)))
+    }
+
+    /// Parses each entity type's required attributes from `prefetched_schema` (or
+    /// the database's live schema when `None`), reusing the [`SharedConnection`]
+    /// cache keyed by `(database, schema_sha256)` when this router is shared.
+    pub(crate) async fn required_attributes(
+        &mut self,
+        prefetched_schema: Option<&str>,
+    ) -> Result<Arc<RequiredAttrs>, DbError> {
+        let owned;
+        let schema = match prefetched_schema {
+            Some(s) => s,
+            None => {
+                owned = self.database_schema().await?;
+                &owned
+            }
+        };
+        match &self.shared {
+            Some(shared) => shared.cached_required_attributes(&self.config.database, schema),
+            None => Ok(Arc::new(required::required_attributes(schema)?)),
+        }
     }
 
     /// Begins a write transaction through this database's single-writer gate (see
@@ -1486,5 +1700,61 @@ mod tests {
     fn collision_message_names_an_uncontained_holder() {
         let msg = collision_message("beta", &[("x".to_string(), None)]);
         assert!(msg.contains("no bundle"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn apply_schema_over_skips_transaction_when_plan_is_empty() {
+        let mut router = TypeDbRouter::new(unreachable_config());
+        let fun = "define\nfun one() -> { thing }:\n  match $t isa thing;\n  return { $t };\n";
+        let current = "define\nentity thing;\nfun one() -> { thing }:\n  match $t isa thing;\n  return { $t };\n";
+        router.apply_schema_over(fun, current).await.unwrap();
+        assert!(!router.has_connected());
+    }
+
+    #[test]
+    fn shared_schema_cache_is_bounded_and_invalidated() {
+        let conn = Arc::new(SharedConnection::new(unreachable_config()));
+        let schema_a = "define\nentity a, owns k @key;\n";
+        let first = conn.cached_required_attributes("db1", schema_a).unwrap();
+        let second = conn.cached_required_attributes("db1", schema_a).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Different schema text hashes differently and does not return stale data.
+        let schema_b = "define\nentity a, owns k @key, owns x @card(1..1);\n";
+        let third = conn.cached_required_attributes("db1", schema_b).unwrap();
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert!(third["a"].contains("x"));
+
+        // Surface cache hits on matching (db, hash, roots) and invalidates on forget_lane.
+        let hash = schema_sha256(schema_a);
+        let surface = Arc::new(BeliefTierSurface {
+            entities: BTreeSet::from(["memory-item".to_string()]),
+            relations: BTreeSet::new(),
+            attribute_owners: BTreeSet::new(),
+        });
+        conn.cache_surface("db1", hash, &["memory-item"], Arc::clone(&surface));
+        assert!(Arc::ptr_eq(
+            &conn
+                .cached_surface("db1", hash, &["memory-item"])
+                .expect("cached surface"),
+            &surface
+        ));
+        conn.forget_lane("db1");
+        assert!(conn.cached_surface("db1", hash, &["memory-item"]).is_none());
+
+        // Bounded at SCHEMA_CACHE_CAPACITY entries.
+        for i in 0..(SCHEMA_CACHE_CAPACITY + 5) {
+            let s = format!("define\nentity e{i}, owns k @key;\n");
+            conn.cached_required_attributes("db2", &s).unwrap();
+        }
+        assert_eq!(
+            conn.lock_schema_cache().required.len(),
+            SCHEMA_CACHE_CAPACITY
+        );
+
+        // disconnect clears all cached schema entries.
+        conn.disconnect();
+        assert!(conn.lock_schema_cache().required.is_empty());
+        assert!(conn.lock_schema_cache().surfaces.is_empty());
     }
 }

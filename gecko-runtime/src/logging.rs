@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use chrono::{SecondsFormat, Utc};
+use serde::ser::{SerializeMap, Serializer as _};
 use serde_json::{Map, Number, Value};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
@@ -181,43 +182,45 @@ where
         event.record(&mut visitor);
         let message = visitor.fields.remove("message");
 
-        let mut span_fields = Map::new();
-        if let Some(scope) = ctx.event_scope(event) {
-            for span in scope.from_root() {
-                if let Some(stored) = span.extensions().get::<SpanFields>() {
-                    for (k, v) in &stored.0 {
-                        span_fields.insert(k.clone(), v.clone());
+        let mut buf = Vec::with_capacity(256);
+        let serialize_ok = {
+            let mut ser = serde_json::Serializer::new(&mut buf);
+            (|| -> serde_json::Result<()> {
+                let mut map = ser.serialize_map(None)?;
+                let ts = Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true);
+                map.serialize_entry("timestamp", &ts)?;
+                map.serialize_entry("level", event.metadata().level().as_str())?;
+                map.serialize_entry("target", event.metadata().target())?;
+                if let Some(msg) = &message {
+                    map.serialize_entry("message", msg)?;
+                }
+                if let Some(scope) = ctx.event_scope(event) {
+                    // Collect span fields only when at least one active span has fields.
+                    let mut span_fields: Option<Map<String, Value>> = None;
+                    for span in scope.from_root() {
+                        if let Some(stored) = span.extensions().get::<SpanFields>()
+                            && !stored.0.is_empty()
+                        {
+                            let target = span_fields.get_or_insert_with(Map::new);
+                            for (k, v) in &stored.0 {
+                                target.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                    if let Some(fields) = &span_fields {
+                        map.serialize_entry("span", fields)?;
                     }
                 }
-            }
-        }
-
-        let mut record = Map::new();
-        record.insert(
-            "timestamp".to_string(),
-            Value::String(Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true)),
-        );
-        record.insert(
-            "level".to_string(),
-            Value::String(event.metadata().level().as_str().to_string()),
-        );
-        record.insert(
-            "target".to_string(),
-            Value::String(event.metadata().target().to_string()),
-        );
-        if let Some(msg) = message {
-            record.insert("message".to_string(), msg);
-        }
-        if !span_fields.is_empty() {
-            record.insert("span".to_string(), Value::Object(span_fields));
-        }
-        if !visitor.fields.is_empty() {
-            record.insert("fields".to_string(), Value::Object(visitor.fields));
-        }
-
-        let Ok(mut buf) = serde_json::to_vec(&Value::Object(record)) else {
-            return;
+                if !visitor.fields.is_empty() {
+                    map.serialize_entry("fields", &visitor.fields)?;
+                }
+                map.end()
+            })()
+            .is_ok()
         };
+        if !serialize_ok {
+            return;
+        }
         buf.push(b'\n');
         let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let _ = guard.write_all(&buf);

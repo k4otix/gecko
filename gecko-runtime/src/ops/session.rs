@@ -182,8 +182,8 @@ impl MemSession {
         let started = Instant::now();
         let result = call.await;
         let outcome = match &result {
-            Ok(_) => "ok".to_string(),
-            Err(e) => e.to_envelope().code.to_string(),
+            Ok(_) => "ok",
+            Err(e) => e.code().as_str(),
         };
         info!(
             op,

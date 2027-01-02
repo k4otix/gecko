@@ -61,6 +61,38 @@ impl std::fmt::Display for ErrorCode {
 }
 
 impl ErrorCode {
+    /// The SCREAMING_SNAKE_CASE wire name of this error class.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ErrorCode::InvalidInput => "INVALID_INPUT",
+            ErrorCode::ConfigError => "CONFIG_ERROR",
+            ErrorCode::NotFound => "NOT_FOUND",
+            ErrorCode::DatabaseNotFound => "DATABASE_NOT_FOUND",
+            ErrorCode::ReservedDatabase => "RESERVED_DATABASE",
+            ErrorCode::ConceptRetired => "CONCEPT_RETIRED",
+            ErrorCode::NotExecutable => "NOT_EXECUTABLE",
+            ErrorCode::ConceptIdCollision => "CONCEPT_ID_COLLISION",
+            ErrorCode::BeliefTierWrite => "BELIEF_TIER_WRITE",
+            ErrorCode::EntrenchmentViolation => "ENTRENCHMENT_VIOLATION",
+            ErrorCode::LedgerContended => "LEDGER_CONTENDED",
+            ErrorCode::PermissionStale => "PERMISSION_STALE",
+            ErrorCode::FileChanged => "FILE_CHANGED",
+            ErrorCode::TypeChangeReferenced => "TYPE_CHANGE_REFERENCED",
+            ErrorCode::TypeChangeShared => "TYPE_CHANGE_SHARED",
+            ErrorCode::InvalidTimeout => "INVALID_TIMEOUT",
+            ErrorCode::SchemaError => "SCHEMA_ERROR",
+            ErrorCode::SchemaMissing => "SCHEMA_MISSING",
+            ErrorCode::TypedbUnreachable => "TYPEDB_UNREACHABLE",
+            ErrorCode::TypedbAuthFailed => "TYPEDB_AUTH_FAILED",
+            ErrorCode::TypedbConnectionConfig => "TYPEDB_CONNECTION_CONFIG",
+            ErrorCode::OrchestratorError => "ORCHESTRATOR_ERROR",
+            ErrorCode::QueryError => "QUERY_ERROR",
+            ErrorCode::StorageError => "STORAGE_ERROR",
+            ErrorCode::IoError => "IO_ERROR",
+            ErrorCode::Internal => "INTERNAL",
+        }
+    }
+
     /// The HTTP status a server answers with for this error class.
     pub fn http_status(self) -> u16 {
         match self {
@@ -751,6 +783,42 @@ impl RuntimeError {
                 source,
             },
             other => other,
+        }
+    }
+
+    /// The stable machine-readable code of this error, without allocating an envelope.
+    pub fn code(&self) -> ErrorCode {
+        match self {
+            RuntimeError::InvalidInput { .. } | RuntimeError::InputRefused { .. } => {
+                ErrorCode::InvalidInput
+            }
+            RuntimeError::Config { .. } => ErrorCode::ConfigError,
+            RuntimeError::InputNotFound { .. } | RuntimeError::NotFound { .. } => {
+                ErrorCode::NotFound
+            }
+            RuntimeError::DatabaseNotFound { .. } => ErrorCode::DatabaseNotFound,
+            RuntimeError::ReservedDatabase { .. } => ErrorCode::ReservedDatabase,
+            RuntimeError::ConceptRetired { .. } => ErrorCode::ConceptRetired,
+            RuntimeError::NotExecutable { .. } => ErrorCode::NotExecutable,
+            RuntimeError::ConceptIdCollision { .. } => ErrorCode::ConceptIdCollision,
+            RuntimeError::BeliefTierWrite { .. } => ErrorCode::BeliefTierWrite,
+            RuntimeError::TypeChangeReferenced { .. } => ErrorCode::TypeChangeReferenced,
+            RuntimeError::TypeChangeShared { .. } => ErrorCode::TypeChangeShared,
+            RuntimeError::InvalidTimeout { .. } => ErrorCode::InvalidTimeout,
+            RuntimeError::Schema { .. } => ErrorCode::SchemaError,
+            RuntimeError::SchemaMissing { .. } => ErrorCode::SchemaMissing,
+            RuntimeError::TypeDbUnreachable { .. } => ErrorCode::TypedbUnreachable,
+            RuntimeError::TypeDbAuthFailed { .. } => ErrorCode::TypedbAuthFailed,
+            RuntimeError::TypeDbConnectionConfig { .. } => ErrorCode::TypedbConnectionConfig,
+            RuntimeError::Orchestrator { .. } => ErrorCode::OrchestratorError,
+            RuntimeError::Query { .. } => ErrorCode::QueryError,
+            RuntimeError::EntrenchmentViolation { .. } => ErrorCode::EntrenchmentViolation,
+            RuntimeError::LedgerContended { .. } => ErrorCode::LedgerContended,
+            RuntimeError::PermissionStale { .. } => ErrorCode::PermissionStale,
+            RuntimeError::FileChanged { .. } => ErrorCode::FileChanged,
+            RuntimeError::Storage { .. } => ErrorCode::StorageError,
+            RuntimeError::Io { .. } => ErrorCode::IoError,
+            RuntimeError::Internal { .. } => ErrorCode::Internal,
         }
     }
 

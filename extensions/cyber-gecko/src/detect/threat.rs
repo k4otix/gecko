@@ -53,25 +53,38 @@ pub async fn threat(
     point: &BitemporalPoint,
     req: &ThreatRequest,
 ) -> Result<Threat, DetectError> {
+    let intel = Intel::read(graph, access).await?;
+    threat_with(graph, actor, point, req, &intel).await
+}
+
+/// [`threat`] over an already-loaded [`Intel`] snapshot.
+pub async fn threat_with(
+    graph: &dyn GraphReader,
+    actor: &ActorId,
+    point: &BitemporalPoint,
+    req: &ThreatRequest,
+    intel: &Intel,
+) -> Result<Threat, DetectError> {
     let in_attack = match target(graph, &req.id).await {
         Err(missing @ DetectError::NotFound { .. }) => Err(missing),
         other => Ok(other?),
     };
-    let intel = Intel::read(graph, access).await?;
     let subject = match in_attack {
-        Ok(target) => Subject::in_attack(graph, &intel, &target).await?,
+        Ok(target) => Subject::in_attack(graph, intel, &target).await?,
         Err(missing) => {
-            let thing = in_a_source(&intel, &req.id).ok_or(missing)?;
-            Subject::in_sources(graph, &intel, thing).await?
+            let thing = in_a_source(intel, &req.id).ok_or(missing)?;
+            Subject::in_sources(graph, intel, thing).await?
         }
     };
     let id = &subject.shown.id;
-    let mut hops = Hops::read(graph, &intel, id, subject.kind).await?;
+    let (mut hops, family) = tokio::try_join!(
+        Hops::read(graph, intel, id, subject.kind),
+        Family::read(graph),
+    )?;
 
     let thing = subject.thing;
-    let not_shown = thing.map_or((0, 0), |thing| not_shown(&intel, &hops, thing));
-    let mut found = found(&intel, &mut hops, id);
-    let family = Family::read(graph).await?;
+    let not_shown = thing.map_or((0, 0), |thing| not_shown(intel, &hops, thing));
+    let mut found = found(intel, &mut hops, id);
     let mut techniques: Vec<(&LiveTechnique, Found)> = family
         .techniques()
         .filter_map(|t| {
@@ -79,51 +92,73 @@ pub async fn threat(
             Some((t, found))
         })
         .collect();
-    let order = |(t, found): &(&LiveTechnique, Found)| {
-        let id = t.attack_id.clone();
-        (found.closest, id.is_none(), id, t.concept_id.clone())
-    };
-    techniques.sort_by_cached_key(order);
+    techniques.sort_by(|(ta, fa), (tb, fb)| {
+        (
+            fa.closest,
+            ta.attack_id.is_none(),
+            ta.attack_id.as_deref(),
+            ta.concept_id.as_str(),
+        )
+            .cmp(&(
+                fb.closest,
+                tb.attack_id.is_none(),
+                tb.attack_id.as_deref(),
+                tb.concept_id.as_str(),
+            ))
+    });
     let is_apart = |id: &String| {
         let thing = intel.things.get(id);
         thing.is_some_and(|t| t.concept_id.is_none() || !t.is_live())
     };
     found.retain(|id, _| is_apart(id));
 
-    let linked = hops.campaigns.keys().chain(hops.attributed_to.keys());
-    let linked = linked.chain(hops.attributed_from.keys());
-    let linked = linked.chain(hops.software.keys()).chain(found.keys());
-    let references = references(graph, &intel, &hops.known, linked).await?;
-    let mut apart: Vec<(&ThreatRef, Found)> = found
-        .into_iter()
-        .map(|(id, found)| Ok((reference(&references, &id)?, found)))
-        .collect::<Result<_, DetectError>>()?;
-    apart.sort_by(|a, b| (a.1.closest.cmp(&b.1.closest)).then_with(|| by_id(a.0, b.0)));
-
     let is_listed = |found: &Found| match found.closest {
         Closest::Direct | Closest::Campaign => true,
         Closest::Software => req.include_software_techniques,
         Closest::NamedTogether => req.include_named_together,
     };
-    let shown = techniques.iter().map(|(_, f)| f);
-    let shown: Vec<&Found> = shown
-        .chain(apart.iter().map(|(_, f)| f))
+    let shown: Vec<&Found> = techniques
+        .iter()
+        .map(|(_, f)| f)
+        .chain(found.values())
         .filter(|f| is_listed(f))
         .collect();
     let two_sources = shown.iter().filter(|f| f.needs_two_sources).count();
     let named_together = shown.iter().any(|f| !f.named_together.is_empty());
     let attributions = hops.campaigns.values().chain(hops.attributed_to.values());
     let uses = shown.iter().map(|f| &f.used).chain(hops.software.values());
-    let keys = attributions.flat_map(Linked::keys);
-    let keys: BTreeSet<&str> = keys.chain(uses.flat_map(Uses::keys)).collect();
+    let keys: BTreeSet<&str> = attributions
+        .flat_map(Linked::keys)
+        .chain(uses.flat_map(Uses::keys))
+        .collect();
+    let linked = hops
+        .campaigns
+        .keys()
+        .chain(hops.attributed_to.keys())
+        .chain(hops.attributed_from.keys())
+        .chain(hops.software.keys())
+        .chain(found.keys());
+    let concept_ids: BTreeSet<String> = techniques
+        .iter()
+        .map(|(t, _)| t.concept_id.clone())
+        .collect();
+    let (references, said, held, attack, (mut says, reports)) = tokio::try_join!(
+        references(graph, intel, &hops.known, linked),
+        intel.said(graph, &keys),
+        Held::read(graph, actor, point, &family, &concept_ids),
+        attack_source(graph),
+        theirs(graph, intel, subject.thing),
+    )?;
+    let mut apart: Vec<(&ThreatRef, Found)> = found
+        .into_iter()
+        .map(|(id, found)| Ok((reference(&references, &id)?, found)))
+        .collect::<Result<_, DetectError>>()?;
+    apart.sort_by(|a, b| (a.1.closest.cmp(&b.1.closest)).then_with(|| by_id(a.0, b.0)));
     let write = Write {
-        intel: &intel,
-        said: intel.said(graph, &keys).await?,
+        intel,
+        said,
         references: &references,
     };
-
-    let concept_ids = techniques.iter().map(|(t, _)| t.concept_id.clone());
-    let held = Held::read(graph, actor, point, &family, &concept_ids.collect()).await?;
 
     let mut by_attack = LinkCounts::default();
     let mut all = AllCounts::default();
@@ -174,8 +209,6 @@ pub async fn threat(
     let shown: Vec<&HeldTechnique> = listed.iter().map(|t| &t.held).collect();
     let rules = held.rules(&shown)?;
     let procedures = held.procedures(&shown);
-    let attack = attack_source(graph).await?;
-    let (mut says, reports) = theirs(graph, &intel, subject.thing).await?;
 
     let mut notes = held.notes();
     let OtherCounts {
@@ -291,7 +324,7 @@ pub async fn threat(
         },
         notes,
     };
-    threat.sources = reply_sources(&sources_in(&threat), &intel, attack)
+    threat.sources = reply_sources(&sources_in(&threat), intel, attack)
         .into_iter()
         .map(|source| ThreatSource {
             says: says.remove(&source.id),
@@ -460,12 +493,18 @@ fn count(counts: &mut LinkCounts, closest: Closest, status: CellStatus) {
 fn not_shown(intel: &Intel, hops: &Hops<'_>, thing: &Thing) -> (usize, usize) {
     let followed: BTreeSet<&str> = hops.statements().map(|s| s.key.as_str()).collect();
     let is_it = |key: &str| intel.thing_of(key).is_some_and(|t| t.id == thing.id);
-    let about = intel.statements.iter();
-    let (of_steps, other): (Vec<_>, Vec<_>) = about
-        .filter(|s| is_it(&s.subject) || is_it(&s.object))
-        .filter(|s| !followed.contains(s.key.as_str()))
-        .partition(|s| intel.is_of_a_step(s));
-    (of_steps.len(), other.len())
+    let mut of_steps = 0usize;
+    let mut other = 0usize;
+    for s in &intel.statements {
+        if (is_it(&s.subject) || is_it(&s.object)) && !followed.contains(s.key.as_str()) {
+            if intel.is_of_a_step(s) {
+                of_steps += 1;
+            } else {
+                other += 1;
+            }
+        }
+    }
+    (of_steps, other)
 }
 
 /// Writes links as a reply shows them.
@@ -630,22 +669,28 @@ fn labels<'a>(
 ) -> String {
     let mut all: Vec<&ThreatRef> = ids.filter_map(|id| references.get(id)).collect();
     all.sort_by(|a, b| by_id(a, b));
-    let (ours, theirs): (Vec<&ThreatRef>, Vec<&ThreatRef>) =
-        all.into_iter().partition(|r| r.concept_id.is_some());
-    let mut labels: Vec<String> = ours
-        .iter()
-        .map(|r| r.attack_id.as_ref().unwrap_or(&r.id).clone())
-        .collect();
-    if !theirs.is_empty() {
-        labels.push(format!("{} that ATT&CK does not have", theirs.len()));
+    let mut labels: Vec<String> = Vec::new();
+    let mut theirs = 0usize;
+    for r in all {
+        if r.concept_id.is_some() {
+            labels.push(r.attack_id.as_ref().unwrap_or(&r.id).clone());
+        } else {
+            theirs += 1;
+        }
+    }
+    if theirs > 0 {
+        labels.push(format!("{theirs} that ATT&CK does not have"));
     }
     labels.join(", ")
 }
 
 /// By ATT&CK id, then those without one by id.
 pub(super) fn by_id(a: &ThreatRef, b: &ThreatRef) -> std::cmp::Ordering {
-    let key = |r: &ThreatRef| (r.attack_id.is_none(), r.attack_id.clone(), r.id.clone());
-    key(a).cmp(&key(b))
+    (a.attack_id.is_none(), a.attack_id.as_deref(), a.id.as_str()).cmp(&(
+        b.attack_id.is_none(),
+        b.attack_id.as_deref(),
+        b.id.as_str(),
+    ))
 }
 
 #[cfg(test)]
@@ -662,12 +707,12 @@ mod tests {
         let used = |n| json!({ "user": id, "concept_id": of(n), "attack_id": null, "title": null });
         let stored = |n| json!({ "concept_id": of(n), "attack_id": format!("T{n}"), "name": "N", "platforms": [] });
         vec![
+            vec![], // sources
             vec![
                 json!({ "concept_id": id, "type": "intrusion-set", "attack_id": "G1",
                          "name": title, "stix_id": null, "revoked": null, "deprecated": null,
                          "retired_at": null, "replaced_by": [] }),
             ],
-            vec![], // sources
             vec![json!({ "concept_id": id, "title": title, "attack_id": "G1" })],
             vec![
                 json!({ "concept_id": id, "description": description, "tactics": [],
@@ -683,7 +728,6 @@ mod tests {
             vec![], // detection strategies
             vec![], // findings
             vec![], // procedures
-            vec![], // claims that name one
             vec![], // claims
             vec![], // analytics
             vec![], // collections

@@ -39,9 +39,13 @@ pub(crate) struct Players<'a> {
     pub(crate) memory_item: bool,
 }
 
-/// Reads the `players` around belief `id` that `actor` can see. Each field comes as a list,
-/// since a type may own several values of it.
-pub(crate) fn players_read(actor: &ActorId, id: &MemId, players: &Players<'_>) -> Read {
+/// Reads the `players` around each of the beliefs `ids` that `actor` can see. Each field
+/// comes as a list, since a type may own several values of it.
+pub(crate) fn players_read<'a>(
+    actor: &ActorId,
+    ids: impl IntoIterator<Item = &'a MemId>,
+    players: &Players<'_>,
+) -> Read {
     let Players {
         relation,
         belief_role,
@@ -59,16 +63,22 @@ pub(crate) fn players_read(actor: &ActorId, id: &MemId, players: &Players<'_>) -
         .iter()
         .map(|field| format!(", \"{field}\": [ $p.{field} ]"))
         .collect();
-    Params::default()
-        .string("aid", actor.as_str())
-        .string("id", id.as_str())
-        .read(&format!(
+    let params = if *memory_item {
+        Params::default().string("aid", actor.as_str())
+    } else {
+        Params::default()
+    };
+    params.read_each(
+        "id",
+        ids.into_iter().map(|id| id.0.clone()),
+        &format!(
             "match
-  $b isa belief, has concept-id == $id;
+  $b isa belief, has concept-id $bc; $bc == $id;
   $rel isa! {relation}, links ({belief_role}: $b);
   $rel links ({role}: $p); $p isa! {ty};
-  {visible}fetch {{ \"rel\": iid($rel), \"belief\": iid($b), \"player\": iid($p){fields} }};"
-        ))
+  {visible}fetch {{ \"id\": $bc, \"rel\": iid($rel), \"belief\": iid($b), \"player\": iid($p){fields} }};"
+        ),
+    )
 }
 
 /// Reads every type with each attribute it owns. Asking what one type owns is a type error

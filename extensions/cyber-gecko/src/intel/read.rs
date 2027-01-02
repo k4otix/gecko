@@ -20,7 +20,7 @@ use super::{FLOW, Marking, Record, When, is_step};
 use crate::detect::{DetectError, datetime, field, opt_str, read, read_rows, strings};
 
 /// Whether a reader may see restricted sources. It has no default: each surface says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Access {
     All,
     Unrestricted,
@@ -270,6 +270,28 @@ pub struct StepDetails {
     pub ended: Option<DateTime<Utc>>,
 }
 
+/// When each bundle was last synced, by name: what an [`Intel`] was read from is unchanged while
+/// this is. Each sync stamps its own bundle, and a source is a bundle.
+///
+/// The latest stamp alone would not do. A sync is stamped when it begins, so of two that overlap
+/// the last to commit can have the earlier stamp.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IntelEpoch(BTreeMap<String, Option<String>>);
+
+/// Reads the [`IntelEpoch`]. A database without a schema has no bundles.
+pub async fn intel_epoch(graph: &dyn GraphReader) -> Result<IntelEpoch, DetectError> {
+    let query = "match $b isa bundle, has bundle-name $n; \
+                 fetch { \"name\": $n, \"synced_at\": $b.synced-at };";
+    let rows = match read(graph, query, &[], &[]).await {
+        Err(DetectError::Epistemic(EpistemicError::SchemaMismatch { .. })) => Vec::new(),
+        rows => rows?,
+    };
+    let stamps = rows
+        .iter()
+        .map(|row| Ok((field(row, "name")?, opt_str(row, "synced_at"))));
+    Ok(IntelEpoch(stamps.collect::<Result<_, DetectError>>()?))
+}
+
 /// What every source that a reader may see says.
 #[derive(Debug, Default)]
 pub struct Intel {
@@ -289,12 +311,17 @@ pub struct Intel {
     thing_of: HashMap<String, (String, usize)>,
     /// What each record names, by key.
     named: BTreeMap<String, BTreeSet<String>>,
+    /// The keys of the records that name each thing, by the thing's id, in ascending key order.
+    named_by_thing: HashMap<String, Vec<String>>,
+    /// The index of each statement in `statements`, by its key.
+    statement_idx: HashMap<String, usize>,
 }
 
 impl Intel {
     /// What the sources that `access` allows say. A database whose schema has no sources has
     /// none.
     pub async fn read(graph: &dyn GraphReader, access: Access) -> Result<Intel, DetectError> {
+        let started = std::time::Instant::now();
         let mut intel = Intel::default();
         let query = "match $s isa intel-source, has concept-id $c; \
                            not { $s has retired-at $gone; }; \
@@ -321,29 +348,27 @@ impl Intel {
         }
 
         // Every kind is read and the rest is dropped here: a pattern that names the kinds
-        // costs several times what the whole read does.
+        // costs several times what the whole read does. Each stage matches only its relation
+        // and projects `record-key` in `fetch` so stale statistics cannot produce a key join.
         let records = intel.of_each_source(
             graph,
-            "intel-content (source: $source, record: $r); $r has record-key $k;",
-            "\"key\": $k, \"kind\": $r.stix-kind, \"stix_id\": $r.stix-id, \
+            "match intel-content (source: $source, record: $r);",
+            "\"key\": $r.record-key, \"kind\": $r.stix-kind, \"stix_id\": $r.stix-id, \
              \"attack_id\": $r.attack-id, \"cve_id\": $r.cve-id, \"title\": $r.title, \
              \"names\": [ $r.other-name ]",
         );
         let statements = intel.of_each_source(
             graph,
-            "$x isa intel-statement, \
-                 links (stated-by: $source, subject: $a, object: $b), \
-                 has record-key $k; \
-             $a has record-key $ak; $b has record-key $bk;",
-            "\"key\": $k, \"stix_id\": $x.stix-id, \"verb\": $x.stix-verb, \
-             \"subject\": $ak, \"object\": $bk",
+            "match $x isa intel-statement, \
+                   links (stated-by: $source, subject: $a, object: $b);",
+            "\"key\": $x.record-key, \"stix_id\": $x.stix-id, \"verb\": $x.stix-verb, \
+             \"subject\": $a.record-key, \"object\": $b.record-key",
         );
         let mentions = intel.of_each_source(
             graph,
-            "intel-content (source: $source, record: $a); \
-             intel-mention (naming: $a, named: $b); \
-             $a has record-key $ak; $b has record-key $bk;",
-            "\"naming\": $ak, \"named\": $bk",
+            "match intel-content (source: $source, record: $a); \
+             match intel-mention (naming: $a, named: $b);",
+            "\"naming\": $a.record-key, \"named\": $b.record-key",
         );
         // These are most of what a question costs, and none waits for another.
         let (record_rows, statements, mentions) = tokio::try_join!(records, statements, mentions)?;
@@ -377,9 +402,9 @@ impl Intel {
         if intel.others.values().any(|r| r.kind == FLOW) {
             let scopes = intel.of_each_source(
                 graph,
-                "intel-content (source: $source, record: $r); \
-                 $r has record-key $k, has flow-scope $scope;",
-                "\"key\": $k, \"scope\": $scope",
+                "match intel-content (source: $source, record: $r); \
+                 match $r has flow-scope $scope;",
+                "\"key\": $r.record-key, \"scope\": $scope",
             );
             for row in &scopes.await? {
                 if let Some(flow) = intel.others.get_mut(&field(row, "key")?) {
@@ -399,8 +424,15 @@ impl Intel {
             });
         }
         // `statements_of` finds a source's own by this order.
-        let order = |s: &StatementRow| (s.source.clone(), s.stix_id.clone());
-        intel.statements.sort_by_cached_key(order);
+        intel
+            .statements
+            .sort_by(|a, b| (&a.source, &a.stix_id).cmp(&(&b.source, &b.stix_id)));
+        intel.statement_idx = intel
+            .statements
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.key.clone(), i))
+            .collect();
 
         for row in &mentions {
             let named = intel.named.entry(field(row, "naming")?).or_default();
@@ -435,6 +467,24 @@ impl Intel {
                 intel.thing_of.insert(record.key.clone(), place);
             }
         }
+        for (naming_key, named_keys) in &intel.named {
+            for named_key in named_keys {
+                if let Some((thing_id, _)) = intel.thing_of.get(named_key) {
+                    let list = intel.named_by_thing.entry(thing_id.clone()).or_default();
+                    if list.last().map(String::as_str) != Some(naming_key.as_str()) {
+                        list.push(naming_key.clone());
+                    }
+                }
+            }
+        }
+        tracing::debug!(
+            sources = intel.sources.len(),
+            records = record_rows.len(),
+            statements = intel.statements.len(),
+            mentions = mentions.len(),
+            duration_ms = started.elapsed().as_millis() as u64,
+            "cyber.intel_read"
+        );
         Ok(intel)
     }
 
@@ -570,15 +620,11 @@ impl Intel {
 
     /// The records that name the thing `id`, by key.
     pub fn naming(&self, id: &str) -> Vec<&RecordRow> {
-        let names = |named: &BTreeSet<String>| {
-            named
-                .iter()
-                .any(|key| self.thing_of.get(key).is_some_and(|(thing, _)| thing == id))
-        };
-        self.named
-            .iter()
-            .filter(|(_, named)| names(named))
-            .filter_map(|(key, _)| self.record(key))
+        self.named_by_thing
+            .get(id)
+            .into_iter()
+            .flatten()
+            .filter_map(|key| self.record(key))
             .collect()
     }
 
@@ -609,7 +655,6 @@ impl Intel {
     /// record of each source: a report, grouping or flow before any other, then the first by id.
     pub fn named_with(&self, id: &str) -> BTreeMap<&str, Vec<&RecordRow>> {
         let mut together: BTreeMap<&str, BTreeMap<&str, &RecordRow>> = BTreeMap::new();
-        let rank = |r: &RecordRow| (!r.is_report(), r.id().to_string());
         for record in self.naming(id) {
             for key in &self.named[&record.key] {
                 let Some((thing, _)) = self.thing_of.get(key).filter(|(t, _)| t != id) else {
@@ -617,7 +662,7 @@ impl Intel {
                 };
                 let by_source = together.entry(thing).or_default();
                 let best = by_source.entry(&record.source).or_insert(record);
-                if rank(record) < rank(best) {
+                if (!record.is_report(), record.id()) < (!best.is_report(), best.id()) {
                     *best = record;
                 }
             }
@@ -634,15 +679,16 @@ impl Intel {
         graph: &dyn GraphReader,
         keys: &BTreeSet<&str>,
     ) -> Result<BTreeMap<String, StatementDetails>, DetectError> {
-        let stated = self
-            .statements
+        let rows: Vec<Vec<&str>> = keys
             .iter()
-            .filter(|s| keys.contains(s.key.as_str()));
-        let rows: Vec<Vec<&str>> = stated.map(|s| vec![&*s.source, &*s.key]).collect();
+            .filter_map(|key| self.statement_idx.get(*key).map(|&i| &self.statements[i]))
+            .map(|s| vec![&*s.source, &*s.key])
+            .collect();
         let query = "given $s: string, $k: string; \
-                     match $source isa intel-source, has concept-id $id; $id == $s; \
-                           $x isa intel-statement, links (stated-by: $source), has record-key $xk; \
-                           $xk == $k; \
+                     match $id isa concept-id; $id == $s; \
+                           $xk isa record-key; $xk == $k; \
+                     match $source isa intel-source, has $id; \
+                           $x isa intel-statement, links (stated-by: $source), has $xk; \
                      fetch { \"key\": $xk, \"text\": $x.statement-text, \
                              \"confidence\": $x.stix-confidence, \"from\": $x.stated-from, \
                              \"until\": $x.stated-until };";
@@ -668,9 +714,11 @@ impl Intel {
         let records = keys.iter().filter_map(|key| self.record(key));
         let rows: Vec<Vec<&str>> = records.map(|r| vec![&*r.source, &*r.key]).collect();
         let query = "given $s: string, $k: string; \
-                     match $source isa intel-source, has concept-id $id; $id == $s; \
-                           intel-content (source: $source, record: $r); $r has record-key $rk; \
-                           $rk == $k; \
+                     match $id isa concept-id; $id == $s; \
+                           $rk isa record-key; $rk == $k; \
+                     match $source isa intel-source, has $id; \
+                           $r isa intel-record, has $rk; \
+                           intel-content (source: $source, record: $r); \
                      fetch { \"key\": $rk, \"description\": $r.description, \
                              \"author\": $r.report-author, \"published\": $r.published, \
                              \"type\": $r.ioc-type, \"value\": $r.ioc-value, \
@@ -697,8 +745,8 @@ impl Intel {
         // Asking only for the records that have one costs more than reading them all.
         let rows = self.of_each_source(
             graph,
-            "intel-content (source: $source, record: $r); $r has record-key $k;",
-            "\"key\": $k, \"type\": $r.ioc-type, \"value\": $r.ioc-value, \
+            "match intel-content (source: $source, record: $r);",
+            "\"key\": $r.record-key, \"type\": $r.ioc-type, \"value\": $r.ioc-value, \
              \"pattern\": $r.stix-pattern",
         );
         let mut values = BTreeMap::new();
@@ -736,7 +784,8 @@ impl Intel {
         let rows: Vec<Vec<&str>> = self.sources.keys().map(|id| vec![id.as_str()]).collect();
         let query = format!(
             "given $s: string; \
-             match $source isa intel-source, has concept-id $id; $id == $s; {pattern} \
+             match $source isa intel-source, has concept-id $id; $id == $s; \
+             {pattern} \
              fetch {{ \"source\": $id, {fields} }};"
         );
         read_rows(graph, &query, &["s"], &rows).await
@@ -748,12 +797,18 @@ impl Intel {
 /// are joined where they share a STIX id, an ATT&CK id and kind, or a CVE id, and never by
 /// name.
 fn group(records: Vec<RecordRow>) -> BTreeMap<String, Thing> {
-    /// The root of `n`'s tree.
-    fn root(parents: &[usize], mut n: usize) -> usize {
-        while parents[n] != n {
-            n = parents[n];
+    /// The root of `n`'s tree, compressing the path as it goes.
+    fn root(parents: &mut [usize], mut n: usize) -> usize {
+        let mut r = n;
+        while parents[r] != r {
+            r = parents[r];
         }
-        n
+        while parents[n] != r {
+            let next = parents[n];
+            parents[n] = r;
+            n = next;
+        }
+        r
     }
     #[derive(PartialEq, Eq, Hash)]
     enum Id<'a> {
@@ -764,6 +819,7 @@ fn group(records: Vec<RecordRow>) -> BTreeMap<String, Thing> {
     }
 
     let mut parents: Vec<usize> = (0..records.len()).collect();
+    let mut sizes: Vec<usize> = vec![1; records.len()];
     let mut first: HashMap<Id, usize> = HashMap::new();
     for (n, record) in records.iter().enumerate() {
         let ids = match record.concept_id() {
@@ -779,13 +835,19 @@ fn group(records: Vec<RecordRow>) -> BTreeMap<String, Thing> {
         };
         for id in ids.into_iter().flatten() {
             let other = *first.entry(id).or_insert(n);
-            let (a, b) = (root(&parents, n), root(&parents, other));
-            parents[a] = b;
+            let (mut a, mut b) = (root(&mut parents, n), root(&mut parents, other));
+            if a != b {
+                if sizes[a] < sizes[b] {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                parents[b] = a;
+                sizes[a] += sizes[b];
+            }
         }
     }
 
     let mut groups: BTreeMap<usize, Vec<RecordRow>> = BTreeMap::new();
-    let roots: Vec<usize> = (0..records.len()).map(|n| root(&parents, n)).collect();
+    let roots: Vec<usize> = (0..records.len()).map(|n| root(&mut parents, n)).collect();
     for (root, record) in roots.into_iter().zip(records) {
         groups.entry(root).or_default().push(record);
     }

@@ -150,7 +150,7 @@ fn list_filter(opts: ConceptListOpts, now: DateTime<Utc>) -> ListFilter {
     }
     if let Some(concept_type) = opts.concept_type {
         bind("ctype", concept_type);
-        guards.push_str("not { not { $c has concept-type $ct; $ct == $ctype; }; };\n");
+        guards.push_str("$c has concept-type == $ctype;\n");
     }
     if let Some(entity_type) = opts.entity_type {
         bind("etype", entity_type);
@@ -169,7 +169,7 @@ fn list_filter(opts: ConceptListOpts, now: DateTime<Utc>) -> ListFilter {
         guards.push_str(if tier == TrustTierFilter::Unverified {
             "not { $c has trust-tier $tt; $tt != $tier; };\n"
         } else {
-            "not { not { $c has trust-tier $tt; $tt == $tier; }; };\n"
+            "$c has trust-tier == $tier;\n"
         });
     }
     if let Some(status) = opts.okf_status {
@@ -187,7 +187,7 @@ fn list_filter(opts: ConceptListOpts, now: DateTime<Utc>) -> ListFilter {
     }
     if let Some(retired) = opts.retired {
         guards.push_str(if retired {
-            "not { not { $c has retired-at $r; }; };\n"
+            "$c has retired-at $r;\n"
         } else {
             "not { $c has retired-at $r; };\n"
         });
@@ -417,7 +417,17 @@ mod tests {
         ] {
             assert!(!f.guards.contains(value), "inlined {value}: {}", f.guards);
         }
-        assert_eq!(f.guards.matches("not { not {").count(), 7, "{}", f.guards);
+        // Multi-valued and disjunction filters (bundle, tag, q) keep existence guards;
+        // single-valued @card(0..1) filters match directly so TypeDB can use attribute indexes.
+        assert_eq!(f.guards.matches("not { not {").count(), 3, "{}", f.guards);
+        for direct in [
+            "$c has concept-type == $ctype;",
+            "$c has trust-tier == $tier;",
+            "$c has okf-status == $status;",
+            "$c has stale-after $sa; $sa <= $now;",
+        ] {
+            assert!(f.guards.contains(direct), "missing {direct}: {}", f.guards);
+        }
     }
 
     #[test]

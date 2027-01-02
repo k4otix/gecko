@@ -1,20 +1,18 @@
 //! The TypeQL clause that limits a read to the memory items an actor may see.
 
 /// A match clause requiring memory item `var` to be visible to the actor whose id is
-/// the `actor_param` query parameter: an `ownership` of it has visibility `team` or
-/// `shared`, or the actor owns it. It never binds the actor's `agent` first, so an
-/// actor with no `agent` node still sees team and shared items, and the double
-/// negation yields one row per item however many branches hold. `tag` suffixes the
-/// clause's variables, so the clause can appear once per item in one query;
-/// `actor_param` names the string parameter (without `$`) holding the actor's id.
+/// the `actor_param` query parameter: not privately owned by another actor. Every
+/// memory item has one `ownership` with one `agent` owner carrying an `agent-id`, so
+/// excluding only `private` items whose owner differs from `actor_param` accepts
+/// `team`, `shared`, and the actor's own `private` items while yielding one row per
+/// item. It never binds `agent` outside the negation, so an actor with no `agent`
+/// node still sees team and shared items. `tag` suffixes the clause's variables, so
+/// the clause can appear once per item in one query; `actor_param` names the string
+/// parameter (without `$`) holding the actor's id.
 pub fn visible_to_actor(var: &str, tag: &str, actor_param: &'static str) -> String {
     format!(
-        "not {{ not {{
-             {{ $vo{tag} isa ownership, links (owned: {var}), has visibility $vv{tag};
-               {{ $vv{tag} == \"team\"; }} or {{ $vv{tag} == \"shared\"; }}; }}
-             or {{ $vp{tag} isa ownership, links (owned: {var}, owner: $va{tag});
-               $va{tag} isa agent, has agent-id $vi{tag}; $vi{tag} == ${actor_param}; }};
-           }}; }};\n"
+        "not {{ $vo{tag} isa ownership, links (owned: {var}, owner: $va{tag}), has visibility \"private\";
+  $va{tag} isa agent, has agent-id $vi{tag}; $vi{tag} != ${actor_param}; }};\n"
     )
 }
 
@@ -25,17 +23,18 @@ mod tests {
     #[test]
     fn binds_the_named_actor_parameter() {
         let clause = visible_to_actor("$b", "x", "actor");
-        assert!(clause.contains("== $actor;"), "{clause}");
+        assert!(clause.contains("!= $actor;"), "{clause}");
         assert!(!clause.contains("$aid"), "{clause}");
+        assert!(!clause.contains(" or "), "{clause}");
     }
 
     #[test]
     fn never_binds_an_agent_outside_the_negation() {
         let clause = visible_to_actor("$b", "x", "actor");
-        assert!(clause.starts_with("not { not {"), "{clause}");
+        assert!(clause.starts_with("not {"), "{clause}");
         let agent = clause.find("isa agent").expect("an agent match");
-        let inner = clause[1..].find("not {").expect("an inner not") + 1;
-        assert!(agent > inner, "{clause}");
+        let neg = clause.find("not {").expect("a negation");
+        assert!(agent > neg, "{clause}");
         assert_eq!(clause.matches("isa agent").count(), 1, "{clause}");
     }
 }

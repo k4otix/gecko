@@ -140,7 +140,7 @@ pub use detections::{MAX_DISPOSITIONS, MAX_ENDED_CLAIMS, detection, detections};
 pub use error::DetectError;
 pub use finding::{record_finding, revise_finding};
 pub use findings_read::findings;
-pub use flow::flow;
+pub use flow::{flow, flow_with};
 pub use matrix::{MatrixRequest, matrix};
 pub use navigator::{
     LAYER_VERSION, NAVIGATOR_VERSION, NavigatorFilters, NavigatorLayer, NavigatorLegendItem,
@@ -160,15 +160,15 @@ pub use request::{
     ReviseFindingRequest, StixKind, TelemetryMapRequest, ThreatRequest, ThreatsRequest,
 };
 pub use sensors_read::sensors;
-pub use source_report::report;
-pub use source_reports::reports;
+pub use source_report::{report, report_with};
+pub use source_reports::{reports, reports_with};
 pub(crate) use telemetry::strings;
 use telemetry::{
     AnalyticCheck, PairTelemetry, PlatformStatus, RequirementCheck, RequirementStatus,
 };
 pub use telemetry_map::telemetry_map;
-pub use threat::threat;
-pub use threats::threats;
+pub use threat::{threat, threat_with};
+pub use threats::{threats, threats_with};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -1346,6 +1346,46 @@ pub(crate) async fn read(
     let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
     let values: Vec<GraphValue> = values.iter().map(|v| GraphValue::from(*v)).collect();
     Ok(graph.read(query, &names, &values).await?)
+}
+
+/// Runs `futures` concurrently, preserving their order in the output and failing on the first
+/// error. Polls in index order so synchronous readers observe deterministic order.
+pub(crate) async fn try_join_all<F, T, E>(futures: Vec<F>) -> Result<Vec<T>, E>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    enum State<F, T> {
+        Pending(std::pin::Pin<Box<F>>),
+        Done(T),
+        Taken,
+    }
+    let mut states: Vec<State<F, T>> = futures
+        .into_iter()
+        .map(|f| State::Pending(Box::pin(f)))
+        .collect();
+    std::future::poll_fn(|cx| {
+        let mut all_done = true;
+        for state in &mut states {
+            if let State::Pending(fut) = state {
+                match fut.as_mut().poll(cx) {
+                    std::task::Poll::Ready(Ok(val)) => *state = State::Done(val),
+                    std::task::Poll::Ready(Err(err)) => return std::task::Poll::Ready(Err(err)),
+                    std::task::Poll::Pending => all_done = false,
+                }
+            }
+        }
+        if !all_done {
+            return std::task::Poll::Pending;
+        }
+        let mut out = Vec::with_capacity(states.len());
+        for state in &mut states {
+            if let State::Done(val) = std::mem::replace(state, State::Taken) {
+                out.push(val);
+            }
+        }
+        std::task::Poll::Ready(Ok(out))
+    })
+    .await
 }
 
 /// Runs `query` once over every row of `rows`, binding the string parameters
@@ -3502,7 +3542,10 @@ mod tests {
             }
         );
         let (query, bound) = &graph.calls()[0];
-        assert!(query.contains("== $actor"), "{query}");
+        assert!(
+            query.contains(&visible_to_actor("$b", "c", "actor")),
+            "{query}"
+        );
         assert_eq!(
             bound,
             &vec![GraphValue::from("mem/belief/old"), GraphValue::from("a"),]
@@ -3899,7 +3942,10 @@ mod tests {
             }
         );
         let (query, bound) = &graph.calls()[0];
-        assert!(query.contains("== $actor"), "{query}");
+        assert!(
+            query.contains(&visible_to_actor("$b", "c", "actor")),
+            "{query}"
+        );
         assert_eq!(
             bound,
             &vec![

@@ -15,7 +15,7 @@ use super::telemetry::strings;
 use super::{
     ClaimCell, DetectError, Finding, OtherWays, ProcedureClaim, ProcedureRow, Procedures,
     ProceduresBasis, ProceduresRequest, ReferenceBasis, TechniqueBrief, field, live_replacements,
-    opt_str, read,
+    opt_str, read, read_rows,
 };
 use crate::procedures::resolve_techniques;
 
@@ -36,11 +36,13 @@ const PROCEDURES: &str = "match $p isa attack-procedure, has concept-id $id; \
        ] \
      };";
 
-/// Every claim that names a procedure, whoever may see it and whether or not it holds. Only
-/// what joins a claim of [`point_claims`] may reach a reply.
-const NAMED: &str = "match $c isa claim-procedure, \
+/// The procedure named by each requested holding visible claim belief id.
+const NAMED: &str = "given $bid: string; \
+     match $bc isa concept-id; $bc == $bid; \
+     match $b isa belief, has $bc; \
+           $c isa claim-procedure, \
            links (procedure-claim: $b, claimed-procedure: $p), has procedure-hash $h; \
-     fetch { \"belief_id\": $b.concept-id, \"procedure\": $p.concept-id, \
+     fetch { \"belief_id\": $bc, \"procedure\": $p.concept-id, \
              \"claimed_hash\": $h, \"definition_hash\": $p.definition-hash };";
 
 /// The claims holding at a point.
@@ -58,16 +60,22 @@ impl Claims {
         actor: &ActorId,
         point: &BitemporalPoint,
     ) -> Result<Claims, DetectError> {
-        let mut named = BTreeMap::new();
-        for row in read(graph, NAMED, &[], &[]).await? {
-            let changed = field(&row, "claimed_hash")? != field(&row, "definition_hash")?;
-            named.insert(
-                field(&row, "belief_id")?,
-                (field(&row, "procedure")?, changed),
-            );
-        }
         let mut claims = point_claims(graph, actor, point).await?;
         claims.sort_by(|a, b| claim_order(&a.cell, &b.cell));
+
+        let mut named = BTreeMap::new();
+        if !claims.is_empty() {
+            let unique_ids: BTreeSet<&str> =
+                claims.iter().map(|c| c.cell.belief_id.as_str()).collect();
+            let ids: Vec<Vec<&str>> = unique_ids.into_iter().map(|id| vec![id]).collect();
+            for row in read_rows(graph, NAMED, &["bid"], &ids).await? {
+                let changed = field(&row, "claimed_hash")? != field(&row, "definition_hash")?;
+                named.insert(
+                    field(&row, "belief_id")?,
+                    (field(&row, "procedure")?, changed),
+                );
+            }
+        }
 
         let mut out = Claims {
             on: BTreeMap::new(),
@@ -153,17 +161,23 @@ impl StoredProcedures {
         actor: &ActorId,
         point: &BitemporalPoint,
     ) -> Result<StoredProcedures, DetectError> {
-        let mut found = Findings::read(graph, actor, point).await?;
+        let (
+            mut found,
+            proc_rows,
+            Claims {
+                mut on,
+                unspecified,
+            },
+        ) = tokio::try_join!(
+            Findings::read(graph, actor, point),
+            read(graph, PROCEDURES, &[], &[]),
+            Claims::read(graph, actor, point),
+        )?;
         let found_on = found.by_technique();
-        let mut rows = read(graph, PROCEDURES, &[], &[])
-            .await?
+        let mut rows = proc_rows
             .iter()
             .map(procedure_row)
             .collect::<Result<Vec<_>, _>>()?;
-        let Claims {
-            mut on,
-            unspecified,
-        } = Claims::read(graph, actor, point).await?;
         for p in &mut rows {
             p.claims = on.remove(&p.concept_id).unwrap_or_default();
             p.latest_findings = found.latest_on(&p.concept_id);
@@ -179,6 +193,10 @@ impl StoredProcedures {
 
     pub(super) fn rows(&self) -> &[ProcedureRow] {
         &self.rows
+    }
+
+    pub(super) fn found_on(&self) -> &BTreeMap<String, BTreeSet<String>> {
+        &self.found_on
     }
 
     /// Whether `row`'s file, a claim on it or a finding made on it ties it to a technique with

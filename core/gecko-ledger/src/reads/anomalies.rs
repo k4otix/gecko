@@ -123,15 +123,18 @@ async fn anomalies(
     }
     let claims: BTreeSet<&MemId> = found.values().flat_map(|(_, claims)| claims).collect();
     let claims: Vec<MemId> = claims.into_iter().cloned().collect();
-    let rows: HashMap<String, BeliefRow> = rows(scope, &claims, known_at)
-        .await?
+    let (claim_rows, radii) = tokio::try_join!(rows(scope, &claims, known_at), async {
+        match known_at {
+            None => Ok(Some(
+                blast_radii(scope.snapshot, scope.actor, &claims, scope.now).await?,
+            )),
+            Some(_) => Ok(None),
+        }
+    })?;
+    let rows: HashMap<String, BeliefRow> = claim_rows
         .into_iter()
         .map(|row| (row.id.clone(), row))
         .collect();
-    let radii = match known_at {
-        None => Some(blast_radii(scope.snapshot, scope.actor, &claims, scope.now).await?),
-        Some(_) => None,
-    };
 
     ids.iter()
         .map(|id| {

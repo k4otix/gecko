@@ -116,18 +116,18 @@ pub async fn belief_card(scope: &ReadScope<'_>, id: &MemId) -> Result<BeliefCard
     let seen = items::visible(scope.snapshot, scope.actor, Kind::BELIEF, ids).await?;
     items::require("id", Kind::BELIEF, ids, |id| seen.contains(id))?;
     let absent = |what| EpistemicError::Storage(format!("belief `{id}` has no {what}"));
+    let card_read = tql::reads::card::card_read(scope.actor, id);
+    let (mut list, docs, domain_edges) = tokio::try_join!(
+        list_rows(scope, ids, None),
+        card_read.run(scope.snapshot),
+        domain_edges(scope, id),
+    )?;
     let BeliefListRow {
         row,
         supported,
         undermined,
         ..
-    } = list_rows(scope, ids, None)
-        .await?
-        .pop()
-        .ok_or_else(|| absent("row"))?;
-    let docs = tql::reads::card::card_read(scope.actor, id)
-        .run(scope.snapshot)
-        .await?;
+    } = list.pop().ok_or_else(|| absent("row"))?;
     let doc = docs.first().ok_or_else(|| absent("card"))?;
 
     let mut endings = row::list(doc, "endings")?
@@ -152,7 +152,7 @@ pub async fn belief_card(scope: &ReadScope<'_>, id: &MemId) -> Result<BeliefCard
         rests_on: rests_on(doc)?,
         contradictions: contradictions(doc)?,
         retrieval_provenance: retrieval_provenance(doc)?,
-        domain_edges: domain_edges(scope, id).await?,
+        domain_edges,
     })
 }
 

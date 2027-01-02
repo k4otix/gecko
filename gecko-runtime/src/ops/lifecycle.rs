@@ -407,6 +407,7 @@ impl GeckoRuntime {
             .map_err(|e| {
                 inner.db_error(e, Some(&format!("Failed to delete database '{database}'")))
             })?;
+        inner.invalidate_database_caches(database);
         self.observer.event(RuntimeEvent::DatabaseDropped {
             database: database.to_string(),
         });
@@ -507,6 +508,7 @@ impl Database {
         apply_all_schemas(&mut db, &extensions, custom_schema)
             .await
             .map_err(|e| self.inner.with_mode(e))?;
+        self.inner.invalidate_database_caches(&self.name);
         Ok(SchemaInitOutcome {
             database: self.name.clone(),
             extensions: extensions.iter().map(|e| e.name().to_string()).collect(),

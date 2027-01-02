@@ -15,7 +15,7 @@ use super::request::{MAX_NAME_CHARS, MAX_OTHER_NAMES};
 use super::telemetry::strings;
 use super::{
     CatalogFilter, CatalogKey, CatalogPage, CatalogRequest, DetectError, StixKind, StixRow, field,
-    opt_str, read, read_rows,
+    opt_str, read, read_rows, try_join_all,
 };
 
 /// The longest `attack_key`, in bytes.
@@ -51,10 +51,18 @@ pub(super) async fn scan(
     graph: &dyn GraphReader,
     kinds: &BTreeSet<StixKind>,
 ) -> Result<Vec<(StixRow, Vec<String>)>, DetectError> {
+    let futures: Vec<_> = kinds
+        .iter()
+        .copied()
+        .map(|kind| async move {
+            let rows = read(graph, &scan_query(kind, false), &[], &[]).await?;
+            Ok::<_, DetectError>((kind, rows))
+        })
+        .collect();
+    let per_kind = try_join_all(futures).await?;
     let mut scanned = Vec::new();
     let mut badly_named = Vec::new();
-    for kind in kinds.iter().copied() {
-        let rows = read(graph, &scan_query(kind, false), &[], &[]).await?;
+    for (kind, rows) in per_kind {
         for row in &rows {
             let (row, names) = scan_row(kind, row)?;
             if names.skipped {
@@ -78,14 +86,14 @@ async fn matching(
     graph: &dyn GraphReader,
     filter: &CatalogFilter,
 ) -> Result<Vec<(CatalogKey, StixRow)>, DetectError> {
-    let scanned = scan(graph, &filter.kinds).await?;
-
-    let technique_tactics = match &filter.tactic {
-        Some(_) if filter.kinds.contains(&StixKind::AttackPattern) => {
-            Some(technique_tactics(graph).await?)
+    let need_tactics = filter.tactic.is_some() && filter.kinds.contains(&StixKind::AttackPattern);
+    let (scanned, technique_tactics) = tokio::try_join!(scan(graph, &filter.kinds), async {
+        if need_tactics {
+            technique_tactics(graph).await.map(Some)
+        } else {
+            Ok(None)
         }
-        _ => None,
-    };
+    },)?;
 
     let q = filter.q.as_deref();
     let mut matches: Vec<(CatalogKey, StixRow)> = scanned

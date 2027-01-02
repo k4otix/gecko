@@ -31,19 +31,36 @@ pub async fn threats(
     req: &ThreatsRequest,
 ) -> Result<Threats, DetectError> {
     let intel = Intel::read(graph, access).await?;
-    let asked = match &req.technique {
-        None => None,
-        Some(id) => Some(Asked::read(graph, &intel, id).await?),
-    };
+    threats_with(graph, req, &intel).await
+}
+
+/// [`threats`] over an already-loaded [`Intel`] snapshot.
+pub async fn threats_with(
+    graph: &dyn GraphReader,
+    req: &ThreatsRequest,
+    intel: &Intel,
+) -> Result<Threats, DetectError> {
+    let (asked, all_candidates) = tokio::try_join!(
+        async {
+            match &req.technique {
+                None => Ok(None),
+                Some(id) => Asked::read(graph, intel, id).await.map(Some),
+            }
+        },
+        candidates(graph, intel, req),
+    )?;
     let (mut only_named, mut related_only_named) = (0, 0);
     let mut found: Vec<Found> = Vec::new();
-    for candidate in candidates(graph, &intel, req).await? {
-        let Some(found_as) = candidate.found(req) else {
-            continue;
-        };
+    for candidate in all_candidates {
         let (exact, related) = match &asked {
             None => (Tie::Uses, Tie::None),
             Some(asked) => asked.ties(&candidate.row.concept_id),
+        };
+        if exact == Tie::None && related == Tie::None {
+            continue;
+        }
+        let Some(found_as) = candidate.found(req) else {
+            continue;
         };
         if exact == Tie::Named {
             only_named += 1;
@@ -78,11 +95,14 @@ pub async fn threats(
     };
     let uses = threats.iter().filter_map(|f| asked_uses(f));
     let uses: Vec<&Use> = uses.chain(related.iter().flat_map(related_uses)).collect();
-    let write = Write::read(graph, &intel, &uses).await?;
 
     let shown = threats.iter().chain(&related);
     let mut rows: Vec<StixRow> = shown.map(|f| f.candidate.row.clone()).collect();
-    enrich(graph, &mut rows).await?;
+    let (write, (), attack) = tokio::try_join!(
+        Write::read(graph, intel, &uses),
+        enrich(graph, &mut rows),
+        attack_source(graph),
+    )?;
     let related_rows = rows.split_off(threats.len());
     let threats: Vec<ThreatRow> = threats
         .into_iter()
@@ -120,12 +140,11 @@ pub async fn threats(
         })
         .collect();
 
-    let attack = attack_source(graph).await?;
     let named = sources_in(&threats, &related);
     Ok(Threats {
         total,
         withheld_sources: intel.withheld,
-        sources: reply_sources(&named, &intel, attack),
+        sources: reply_sources(&named, intel, attack),
         named_together_only: asked.is_some().then_some(only_named),
         threats,
         threats_by_related_technique: related,
@@ -142,10 +161,19 @@ fn first<'f, 'a>(
     limit: usize,
 ) -> (u64, Vec<&'f Found<'a>>) {
     let mut found: Vec<&Found> = found.collect();
-    found.sort_by_cached_key(|f| {
-        let key = &f.found_as.key;
-        let last = tie(f) != Tie::Uses;
-        (last, key.rank, !f.candidate.in_attack, key.clone())
+    found.sort_by(|a, b| {
+        (
+            tie(a) != Tie::Uses,
+            a.found_as.key.rank,
+            !a.candidate.in_attack,
+            &a.found_as.key,
+        )
+            .cmp(&(
+                tie(b) != Tie::Uses,
+                b.found_as.key.rank,
+                !b.candidate.in_attack,
+                &b.found_as.key,
+            ))
     });
     let total = found.len() as u64;
     found.truncate(limit);
@@ -192,10 +220,15 @@ impl<'a> Write<'a> {
     ) -> Result<Write<'a>, DetectError> {
         let keys: BTreeSet<&str> = uses.iter().flat_map(|u| u.keys()).collect();
         let campaigns: BTreeSet<&String> = uses.iter().flat_map(|u| u.campaigns.keys()).collect();
+        let empty_known = BTreeMap::new();
+        let (said, campaigns) = tokio::try_join!(
+            intel.said(graph, &keys),
+            references(graph, intel, &empty_known, campaigns.into_iter()),
+        )?;
         Ok(Write {
             intel,
-            said: intel.said(graph, &keys).await?,
-            campaigns: references(graph, intel, &BTreeMap::new(), campaigns.into_iter()).await?,
+            said,
+            campaigns,
         })
     }
 
@@ -295,8 +328,7 @@ impl<'a> Asked<'a> {
         intel: &'a Intel,
         id: &str,
     ) -> Result<Asked<'a>, DetectError> {
-        let technique = live_technique(graph, id).await?;
-        let family = Family::read(graph).await?;
+        let (technique, family) = tokio::try_join!(live_technique(graph, id), Family::read(graph))?;
         let related = family.related(&technique);
         let ids = related.iter().map(|(_, t)| t.concept_id.as_str());
         let ids: Vec<&str> = [technique.as_str()].into_iter().chain(ids).collect();

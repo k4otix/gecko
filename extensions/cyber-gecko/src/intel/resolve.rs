@@ -225,8 +225,10 @@ pub async fn recognised(
     name: &str,
     content: &Content,
 ) -> Result<Recognised, DetectError> {
-    let matches = resolve(graph, &content.records).await?;
-    let elsewhere = in_other_sources(graph, name, &content.records).await?;
+    let (matches, elsewhere) = tokio::try_join!(
+        resolve(graph, &content.records),
+        in_other_sources(graph, name, &content.records),
+    )?;
 
     let (mut unknown, mut other_kind) = (BTreeSet::new(), BTreeSet::new());
     let (mut retired, mut unmatched) = (BTreeSet::new(), BTreeSet::new());
@@ -281,32 +283,18 @@ async fn in_other_sources(
     records: &BTreeMap<String, Record>,
 ) -> Result<BTreeSet<String>, DetectError> {
     let own = source_id(name);
-    let mut held: [BTreeSet<(String, Option<&str>)>; 2] = Default::default();
-    type Id = fn(&Record) -> Option<&str>;
-    let ids: [(&str, Id); 2] = [
-        ("stix-id", |r| r.stix_id.as_deref()),
-        ("attack-id", |r| r.attack_id.as_deref()),
-    ];
-    for ((attr, id), held) in ids.iter().zip(&mut held) {
-        let wanted: BTreeSet<&str> = records.values().filter_map(id).collect();
-        let rows: Vec<Vec<&str>> = wanted.into_iter().map(|id| vec![id]).collect();
-        let query = format!(
-            "given $i: string; \
-             match $r isa intel-record, has {attr} $a, has stix-kind $k; $a == $i; \
-                   intel-content (source: $s, record: $r); $s has concept-id $c; \
-             fetch {{ \"id\": $a, \"kind\": $k, \"source\": $c }};"
-        );
-        for row in read_rows(graph, &query, &["i"], &rows).await? {
-            if field(&row, "source")? != own {
-                // A STIX id is one object's; an ATT&CK id is one object's of each kind.
-                let kind = (*attr == "attack-id")
-                    .then(|| field(&row, "kind"))
-                    .transpose()?;
-                held.insert((field(&row, "id")?, kind.as_deref().and_then(id_kind)));
-            }
-        }
-    }
-    let [by_stix, by_attack] = held;
+    let stix_wanted: BTreeSet<&str> = records
+        .values()
+        .filter_map(|r| r.stix_id.as_deref())
+        .collect();
+    let attack_wanted: BTreeSet<&str> = records
+        .values()
+        .filter_map(|r| r.attack_id.as_deref())
+        .collect();
+    let (by_stix, by_attack) = tokio::try_join!(
+        read_other_source_ids(graph, &own, "stix-id", stix_wanted),
+        read_other_source_ids(graph, &own, "attack-id", attack_wanted),
+    )?;
     Ok(records
         .iter()
         .filter(|(_, r)| {
@@ -317,6 +305,33 @@ async fn in_other_sources(
         })
         .map(|(key, _)| key.clone())
         .collect())
+}
+
+async fn read_other_source_ids(
+    graph: &dyn GraphReader,
+    own: &str,
+    attr: &'static str,
+    wanted: BTreeSet<&str>,
+) -> Result<BTreeSet<(String, Option<&'static str>)>, DetectError> {
+    let rows: Vec<Vec<&str>> = wanted.into_iter().map(|id| vec![id]).collect();
+    let query = format!(
+        "given $i: string; \
+         match $a isa {attr}; $a == $i; \
+         match $r isa intel-record, has $a; \
+               intel-content (source: $s, record: $r); \
+         fetch {{ \"id\": $a, \"kind\": $r.stix-kind, \"source\": $s.concept-id }};"
+    );
+    let mut held: BTreeSet<(String, Option<&'static str>)> = BTreeSet::new();
+    for row in read_rows(graph, &query, &["i"], &rows).await? {
+        if field(&row, "source")? != own {
+            // A STIX id is one object's; an ATT&CK id is one object's of each kind.
+            let kind = (attr == "attack-id")
+                .then(|| field(&row, "kind"))
+                .transpose()?;
+            held.insert((field(&row, "id")?, kind.as_deref().and_then(id_kind)));
+        }
+    }
+    Ok(held)
 }
 
 /// Refuses a database without ATT&CK's techniques, against which nothing could be matched. A
@@ -392,16 +407,17 @@ pub async fn sources(graph: &dyn GraphReader) -> Result<Vec<IntelSourceRow>, Det
         }
         Ok(counts)
     };
-    let (records, statements, mentions) = (
-        count(&records).await?,
-        count(&statements).await?,
-        count(&mentions).await?,
-    );
     let query = "match $s isa intel-source, has concept-id $c; \
                  fetch { \"id\": $c, \"marking\": $s.tlp, \"imported_at\": $s.timestamp, \
                          \"retired_at\": $s.retired-at };";
+    let (records, statements, mentions, source_rows) = tokio::try_join!(
+        count(&records),
+        count(&statements),
+        count(&mentions),
+        read(graph, query, &[], &[]),
+    )?;
     let mut sources = Vec::new();
-    for row in read(graph, query, &[], &[]).await? {
+    for row in source_rows {
         let id = field(&row, "id")?;
         let of = |counts: &BTreeMap<String, usize>| counts.get(&id).copied().unwrap_or_default();
         sources.push(IntelSourceRow {

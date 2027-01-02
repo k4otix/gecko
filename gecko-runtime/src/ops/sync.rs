@@ -257,6 +257,7 @@ impl Database {
         #[cfg(feature = "cyber")]
         let result = result.map_err(|e| name_disabled_cyber(e, &extensions));
         let result = result?;
+        self.inner.invalidate_database_caches(&self.name);
         self.observer.event(RuntimeEvent::SyncCompleted {
             result: result.clone(),
         });
@@ -378,6 +379,7 @@ impl Database {
         )
         .await
         .map_err(|e| stix_collision_guidance(self.inner.with_mode(e)))?;
+        self.inner.invalidate_database_caches(&self.name);
         self.observer.event(RuntimeEvent::SyncCompleted {
             result: result.clone(),
         });
@@ -484,6 +486,7 @@ impl Database {
         let result = sync_bundle_applied(&mut db, &manifest, &[], None)
             .await
             .map_err(|e| inner.with_mode(e))?;
+        self.inner.invalidate_database_caches(&self.name);
         self.observer.event(RuntimeEvent::SyncCompleted {
             result: result.clone(),
         });

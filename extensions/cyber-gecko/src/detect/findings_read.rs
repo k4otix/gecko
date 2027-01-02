@@ -20,20 +20,28 @@ use super::telemetry::strings;
 use super::{
     DetectError, Finding, FindingHunt, FindingOutcome, Findings, FindingsBasis, FindingsBy,
     HuntShown, ReferenceBasis, SensorCheck, WithoutFindings, field, method, opt_str, read,
+    read_rows,
 };
 
-/// Every procedure whose file is in its bundle, with its techniques and the hunts that list
-/// it.
-const PROCEDURES: &str = "match $p isa attack-procedure, has concept-id $id; \
+/// Live procedures linked to the requested technique concept id.
+const PROCEDURES_OF_TECHNIQUE: &str = "given $tid: string; \
+     match $tc isa concept-id; $tc == $tid; \
+     match $t isa attack-pattern, has $tc; \
+           procedure-of (procedure: $p, technique: $t); \
+           $p isa attack-procedure; \
            not { $p has retired-at $gone; }; \
-     fetch { \"concept_id\": $id, \"title\": $p.title, \"status\": $p.okf-status, \
-             \"platforms\": [ $p.platform ], \
-             \"techniques\": [ \
-               match $l isa procedure-of, links (procedure: $p, technique: $t); \
-               fetch { \"id\": $t.concept-id }; ], \
-             \"hunts\": [ \
-               match $l isa hunt-procedure, links (hunted-procedure: $p, hunt: $h); \
-               fetch { \"id\": $h.concept-id }; ] };";
+     fetch { \"concept_id\": $p.concept-id, \"title\": $p.title, \"status\": $p.okf-status, \
+             \"platforms\": [ $p.platform ] };";
+
+/// Live procedures linked to the requested hunt concept id.
+const PROCEDURES_OF_HUNT: &str = "given $hid: string; \
+     match $hc isa concept-id; $hc == $hid; \
+     match $h isa threat-hunt, has $hc; \
+           hunt-procedure (hunted-procedure: $p, hunt: $h); \
+           $p isa attack-procedure; \
+           not { $p has retired-at $gone; }; \
+     fetch { \"concept_id\": $p.concept-id, \"title\": $p.title, \"status\": $p.okf-status, \
+             \"platforms\": [ $p.platform ] };";
 
 /// The findings that `by` selects, or every one without it, that hold at `point` and that
 /// `actor` may see: by procedure, and the latest period first in each.
@@ -170,19 +178,20 @@ fn finding(row: &Value, at: DateTime) -> Result<Finding, DetectError> {
     })
 }
 
-/// The procedures that `linked` selects by their row and that have a platform without one of
-/// `findings`, each with those platforms, by concept id.
-async fn without(
-    graph: &dyn GraphReader,
+/// The procedures from `rows` that are not skipped by `skip` and that have a platform without
+/// one of `findings`, each with those platforms, by concept id.
+fn without_from_rows(
+    rows: Vec<Value>,
     findings: &[Finding],
-    linked: impl Fn(&Value) -> Result<bool, DetectError>,
+    skip: impl Fn(&str) -> bool,
 ) -> Result<Vec<WithoutFindings>, DetectError> {
+    let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-    for row in read(graph, PROCEDURES, &[], &[]).await? {
-        if !linked(&row)? {
+    for row in rows {
+        let concept_id = field(&row, "concept_id")?;
+        if skip(&concept_id) || !seen.insert(concept_id.clone()) {
             continue;
         }
-        let concept_id = field(&row, "concept_id")?;
         let on = findings
             .iter()
             .filter(|f| f.procedure.concept_id == concept_id);
@@ -201,13 +210,6 @@ async fn without(
     }
     out.sort_by(|a, b| a.concept_id.cmp(&b.concept_id));
     Ok(out)
-}
-
-/// Whether the list `name` of `row` holds an id that `wanted` accepts.
-fn has_id(row: &Value, name: &str, wanted: impl Fn(&str) -> bool) -> Result<bool, DetectError> {
-    let ids = list(row, name)?.iter().map(|i| field(i, "id"));
-    let ids = ids.collect::<Result<Vec<_>, _>>()?;
-    Ok(ids.iter().any(|id| wanted(id)))
 }
 
 /// Whether the procedure `id` is stored and its file is in its bundle.
@@ -261,17 +263,20 @@ pub async fn findings(
     point: &BitemporalPoint,
     by: FindingsBy,
 ) -> Result<Findings, DetectError> {
-    let findings = read_findings(graph, actor, point, Some(&by)).await?;
     let mut shown = None;
-    let without_findings = match &by {
+    let (findings, without_findings) = match &by {
         FindingsBy::Procedure(id) => {
+            let findings = read_findings(graph, actor, point, Some(&by)).await?;
             if findings.is_empty() && !is_present(graph, id).await? {
                 return Err(no_procedure(id));
             }
-            None
+            (findings, None)
         }
         FindingsBy::Technique(id) => {
-            let techniques = techniques_of(graph, id).await?;
+            let (findings, techniques) = tokio::try_join!(
+                read_findings(graph, actor, point, Some(&by)),
+                techniques_of(graph, id),
+            )?;
             if findings.is_empty() && techniques.is_none() {
                 return Err(no_technique(id));
             }
@@ -281,19 +286,28 @@ pub async fn findings(
                 .iter()
                 .map(|f| f.procedure.concept_id.as_str())
                 .collect();
-            let lacking = without(graph, &[], |row| {
-                Ok(!found.contains(field(row, "concept_id")?.as_str())
-                    && has_id(row, "techniques", |t| techniques.contains(t))?)
-            });
-            Some(lacking.await?)
+            let lacking = if techniques.is_empty() {
+                Vec::new()
+            } else {
+                let ids: Vec<Vec<&str>> = techniques.iter().map(|t| vec![t.as_str()]).collect();
+                let rows = read_rows(graph, PROCEDURES_OF_TECHNIQUE, &["tid"], &ids).await?;
+                without_from_rows(rows, &[], |cid| found.contains(cid))?
+            };
+            (findings, Some(lacking))
         }
         FindingsBy::Hunt(id) => {
-            shown = hunt(graph, id).await?;
+            let hunt_ids = [id.as_str()];
+            let (findings, hunt_row, proc_rows) = tokio::try_join!(
+                read_findings(graph, actor, point, Some(&by)),
+                hunt(graph, id),
+                read(graph, PROCEDURES_OF_HUNT, &["hid"], &hunt_ids),
+            )?;
+            shown = hunt_row;
             if shown.as_ref().is_none_or(|h| h.retired) && findings.is_empty() {
                 return Err(no_hunt(id));
             }
-            let lacking = without(graph, &findings, |row| has_id(row, "hunts", |h| h == id));
-            Some(lacking.await?)
+            let lacking = without_from_rows(proc_rows, &findings, |_| false)?;
+            (findings, Some(lacking))
         }
     };
     Ok(Findings {

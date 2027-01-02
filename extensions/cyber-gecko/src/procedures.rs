@@ -339,8 +339,10 @@ impl SyncHook for TechniqueLinks {
             },
             GraphWrite {
                 query: "given $pid: string, $tid: string; \
-                        match $p isa attack-procedure, has concept-id $pc; $pc == $pid; \
-                              $t isa attack-pattern, has concept-id $tc; $tc == $tid; \
+                        match $pc isa concept-id; $pc == $pid; \
+                              $tc isa concept-id; $tc == $tid; \
+                        match $p isa attack-procedure, has $pc; \
+                              $t isa attack-pattern, has $tc; \
                         insert $r isa procedure-of, links (procedure: $p, technique: $t);"
                     .into(),
                 vars: vec!["pid".into(), "tid".into()],

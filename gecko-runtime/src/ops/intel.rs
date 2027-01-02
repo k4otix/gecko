@@ -131,6 +131,7 @@ impl Database {
         let result = sync_bundle_applied(&mut db, &manifest, &writes, None)
             .await
             .map_err(|e| self.inner.with_mode(e))?;
+        self.inner.invalidate_database_caches(&self.name);
         self.observer.event(RuntimeEvent::SyncCompleted {
             result: result.clone(),
         });
@@ -184,6 +185,7 @@ impl Database {
         let result = sync_bundle_applied(&mut db, &empty_okf(source), &writes, None)
             .await
             .map_err(|e| self.inner.with_mode(e))?;
+        self.inner.invalidate_database_caches(&self.name);
         Ok(RemoveIntelOutcome {
             database: self.name.clone(),
             source: source.to_string(),

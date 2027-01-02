@@ -15,8 +15,8 @@ pub fn in_force(var: &str) -> String {
 pub fn in_force_at(var: &str, tag: &str, recorded: &str) -> String {
     format!(
         "{var} has created-at $fe{tag}; $fe{tag} <= ${recorded};
-    not {{ $fw{tag} isa withdrawal, links (withdrawn: {var}), has created-at $fd{tag};
-          $fd{tag} <= ${recorded}; }};"
+    not {{ $fw{tag} links (withdrawn: {var});
+          not {{ $fw{tag} has created-at $fd{tag}; $fd{tag} > ${recorded}; }}; }};"
     )
 }
 
@@ -27,7 +27,7 @@ pub fn in_force_at(var: &str, tag: &str, recorded: &str) -> String {
 /// the stamps of its writes, which it must still see.
 pub fn holds(var: &str, tag: &str, valid: &str) -> String {
     format!(
-        "{var} has valid-from $hf{tag}; $hf{tag} <= ${valid};
+        "not {{ {var} has valid-from $hf{tag}; $hf{tag} > ${valid}; }};
   {}",
         not_over(var, tag, valid)
     )
@@ -38,8 +38,8 @@ pub fn holds(var: &str, tag: &str, valid: &str) -> String {
 pub fn not_over(var: &str, tag: &str, valid: &str) -> String {
     format!(
         "not {{ {var} has valid-to $ht{tag}; $ht{tag} <= ${valid}; }};
-  not {{ $he{tag} isa ending, links (ended: {var});
-        not {{ withdrawal (withdrawn: $he{tag}); }};
+  not {{ $he{tag} links (ended: {var});
+        not {{ $hw{tag} links (withdrawn: $he{tag}); }};
         not {{ $he{tag} has effective-at $hx{tag}; ${valid} < $hx{tag}; }}; }};
   "
     )

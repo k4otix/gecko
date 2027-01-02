@@ -38,7 +38,9 @@ pub async fn read_each(
     assert!(batchable(query), "a query that cannot be batched:\n{query}");
     let query = query
         .replacen(given, &format!("given ${ROW}: integer, "), 1)
-        .replacen(fetch, &format!("fetch {{ \"{ROW}\": ${ROW}, "), 1);
+        .replacen(fetch, &format!("fetch {{ \"{ROW}\": ${ROW}, "), 1)
+        // A `select` drops each variable that it does not name.
+        .replacen("\nselect $b, ", &format!("\nselect ${ROW}, $b, "), 1);
     let vars: Vec<String> = std::iter::once(ROW.to_string())
         .chain(vars.iter().cloned())
         .collect();

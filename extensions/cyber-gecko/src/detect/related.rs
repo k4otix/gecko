@@ -1,7 +1,7 @@
 //! Which live techniques are related: a technique's parent and its sub-techniques, by ATT&CK's
 //! own links. Two sub-techniques of one parent are not, since use of one says little of the other.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use gecko_extension_api::GraphReader;
 
@@ -16,20 +16,32 @@ pub(super) struct Family {
     techniques: BTreeMap<String, LiveTechnique>,
     /// By the sub-technique's concept id.
     parents: BTreeMap<String, String>,
+    /// The sub-techniques of each parent, by the parent's concept id.
+    children: HashMap<String, Vec<String>>,
 }
 
 impl Family {
     pub async fn read(graph: &dyn GraphReader) -> Result<Family, DetectError> {
-        let pairs = live_sub_techniques(graph).await?;
-        Ok(Family::new(live_techniques(graph).await?, pairs))
+        let (pairs, techniques) =
+            tokio::try_join!(live_sub_techniques(graph), live_techniques(graph))?;
+        Ok(Family::new(techniques, pairs))
     }
 
     /// Of `techniques` and the pairs of a sub-technique and its parent, both among them.
     fn new(techniques: Vec<LiveTechnique>, pairs: Vec<(String, String)>) -> Family {
         let techniques = techniques.into_iter().map(|t| (t.concept_id.clone(), t));
+        let parents: BTreeMap<String, String> = pairs.into_iter().collect();
+        let mut children: HashMap<String, Vec<String>> = HashMap::new();
+        for (sub, parent) in &parents {
+            children
+                .entry(parent.clone())
+                .or_default()
+                .push(sub.clone());
+        }
         Family {
             techniques: techniques.collect(),
-            parents: pairs.into_iter().collect(),
+            parents,
+            children,
         }
     }
 
@@ -51,8 +63,12 @@ impl Family {
     /// ATT&CK id.
     pub fn related(&self, id: &str) -> Vec<(Relation, &LiveTechnique)> {
         let parent = self.parent(id).map(|parent| (Relation::Parent, parent));
-        let subs = self.parents.iter().filter(|(_, parent)| *parent == id);
-        let subs = subs.map(|(sub, _)| (Relation::SubTechnique, sub.as_str()));
+        let subs = self
+            .children
+            .get(id)
+            .into_iter()
+            .flatten()
+            .map(|sub| (Relation::SubTechnique, sub.as_str()));
         let mut related: Vec<(Relation, &LiveTechnique)> = parent
             .into_iter()
             .chain(subs)

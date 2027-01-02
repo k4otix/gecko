@@ -7,7 +7,7 @@ pub(crate) fn okf_status_guard(status: &str) -> &'static str {
     if status == "stable" {
         "not { $c has okf-status $st; $st != $status; };\n"
     } else {
-        "not { not { $c has okf-status $st; $st == $status; }; };\n"
+        "$c has okf-status == $status;\n"
     }
 }
 
@@ -16,7 +16,7 @@ pub(crate) fn okf_status_guard(status: &str) -> &'static str {
 pub(crate) fn stale_guard(stale: bool) -> String {
     let past = "$c has stale-after $sa; $sa <= $now;";
     if stale {
-        format!("not {{ not {{ {past} }}; }};\n")
+        format!("{past}\n")
     } else {
         format!("not {{ {past} }};\n")
     }

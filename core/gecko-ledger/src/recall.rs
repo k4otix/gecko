@@ -21,7 +21,7 @@ use tracing::info;
 
 use crate::draft::{invalid, require_writer};
 use crate::embed::{DIM, Embedding};
-use crate::lexical::{Matched, Terms};
+use crate::lexical::{MatchedMask, Terms};
 use crate::reads::list::check_edge_kind;
 use crate::reads::scope_labels;
 use crate::tql::recall::Filter;
@@ -145,9 +145,11 @@ impl Ledger {
                 req.max_chunks
             ));
         }
+        let mut snapshot = None;
         if req.edge_kind.is_some() {
-            let snapshot = self.store.snapshot().await?;
-            check_edge_kind(&*snapshot, req.edge_kind.as_deref()).await?;
+            let snap = self.store.snapshot().await?;
+            check_edge_kind(&*snap, req.edge_kind.as_deref()).await?;
+            snapshot = Some(snap);
         }
         if req.max_chunks == 0 {
             return Ok(Answer::default());
@@ -157,12 +159,18 @@ impl Ledger {
         let past = (req.as_of.is_some() || req.known_at.is_some())
             .then(|| BitemporalPoint::resolve(req.as_of, req.known_at, ctx.occurred_at));
         let query = match (&self.embedder, past) {
-            (Some(embedder), None) => Some(embed_query(embedder, &req.text).await?),
+            (Some(embedder), None) => {
+                drop(snapshot.take());
+                Some(embed_query(embedder, &req.text).await?)
+            }
             _ => None,
         };
         let embed_ms = started.elapsed().as_millis() as u64;
 
-        let snapshot = self.store.snapshot().await?;
+        let snapshot = match snapshot {
+            Some(snap) => snap,
+            None => self.store.snapshot().await?,
+        };
         let mut outside = scope_labels::out_of_scope(&*snapshot, |scope| scope.recall).await?;
         if let Some(named) = &req.edge_kind {
             outside.remove(named);
@@ -181,18 +189,25 @@ impl Ledger {
             outside: &outside,
             uncontested: req.exclude_contested,
         };
-        let order = match past {
+        let (order, terms) = match past {
             Some(_) => {
                 let docs = tql::recall::every_read().run(&*snapshot).await?;
-                by_start(Candidate::from_docs(&docs)?)
+                (by_start(Candidate::from_docs(&docs)?), None)
             }
             None => {
                 let similar_to = query.as_ref().map(|query| (query, self.thresholds.recall));
-                present(&*snapshot, &req.text, similar_to, ctx.occurred_at).await?
+                let (candidates, terms) = present(
+                    &*snapshot,
+                    &ctx.actor,
+                    &req.text,
+                    similar_to,
+                    ctx.occurred_at,
+                )
+                .await?;
+                (candidates, Some(terms))
             }
         };
-        let ids: Vec<MemId> = order.iter().map(|candidate| candidate.id.clone()).collect();
-        let found = first_passing(&*snapshot, &ids, &filter, req.max_chunks).await?;
+        let found = first_passing(&*snapshot, &order, |c| &c.id, &filter, req.max_chunks).await?;
         let similarities: Vec<Option<f64>> = found
             .iter()
             .map(|(place, _)| order[*place].similarity)
@@ -201,32 +216,38 @@ impl Ledger {
             .into_iter()
             .map(|(place, text)| {
                 let candidate = &order[place];
+                let matched_identifiers = terms
+                    .as_ref()
+                    .map(|terms| terms.expand_identifiers(candidate.matched.id_mask))
+                    .unwrap_or_default();
                 Chunk {
                     id: candidate.id.clone(),
                     text,
                     score: candidate.similarity.unwrap_or(0.0) as f32,
-                    matched_identifiers: candidate.matched.identifiers.clone(),
+                    matched_identifiers,
                 }
             })
             .collect();
-        let (logged, truncated) = first_chars(&req.text, MAX_LOGGED);
-        info!(
-            run_id = %ctx.run_id,
-            actor = %ctx.actor,
-            ranking = match (past, &query) {
-                (Some(_), _) => "time",
-                (None, Some(_)) => "similarity",
-                (None, None) => "salience",
-            },
-            k = req.max_chunks as u64,
-            hits = chunks.len() as u64,
-            zero_hit = chunks.is_empty(),
-            embed_ms,
-            total_ms = started.elapsed().as_millis() as u64,
-            query_text = logged,
-            query_truncated = truncated,
-            "mem.recall"
-        );
+        if tracing::enabled!(tracing::Level::INFO) {
+            let (logged, truncated) = first_chars(&req.text, MAX_LOGGED);
+            info!(
+                run_id = %ctx.run_id,
+                actor = %ctx.actor,
+                ranking = match (past, &query) {
+                    (Some(_), _) => "time",
+                    (None, Some(_)) => "similarity",
+                    (None, None) => "salience",
+                },
+                k = req.max_chunks as u64,
+                hits = chunks.len() as u64,
+                zero_hit = chunks.is_empty(),
+                embed_ms,
+                total_ms = started.elapsed().as_millis() as u64,
+                query_text = logged,
+                query_truncated = truncated,
+                "mem.recall"
+            );
+        }
         Ok(Answer {
             chunks,
             similarities,
@@ -274,7 +295,13 @@ impl Ledger {
         if !self.compares() {
             return Ok(None);
         }
-        let similar = closest(snapshot, embedding, self.thresholds.near_duplicate).await?;
+        let similar = closest(
+            snapshot,
+            &ctx.actor,
+            embedding,
+            self.thresholds.near_duplicate,
+        )
+        .await?;
         duplicates_among(snapshot, ctx, &similar).await
     }
 
@@ -294,7 +321,7 @@ impl Ledger {
         if !self.compares() {
             return Ok(None);
         }
-        let closest = closest(snapshot, embedding, NO_FLOOR).await?;
+        let closest = closest(snapshot, &ctx.actor, embedding, NO_FLOOR).await?;
         let near = closest.partition_point(|(_, s)| *s >= self.thresholds.near_duplicate);
         if let Some(near) = duplicates_among(snapshot, ctx, &closest[..near]).await? {
             return Ok(Some(Comparison::Near(near)));
@@ -321,10 +348,11 @@ pub(crate) enum Comparison {
 /// [`similar`], the most similar first, then by id.
 async fn closest(
     snapshot: &dyn GraphReader,
+    actor: &ActorId,
     query: &Embedding,
     threshold: f64,
 ) -> Result<Vec<(MemId, f64)>> {
-    let mut closest = similar(snapshot, query, threshold).await?;
+    let mut closest = similar(snapshot, actor, query, threshold).await?;
     closest.sort_by(|(a, a_similarity), (b, b_similarity)| {
         b_similarity.total_cmp(a_similarity).then_with(|| a.cmp(b))
     });
@@ -339,7 +367,6 @@ async fn first_holding(
     closest: &[(MemId, f64)],
     wanted: usize,
 ) -> Result<Vec<(MemId, String, f64)>> {
-    let ids: Vec<MemId> = closest.iter().map(|(id, _)| id.clone()).collect();
     let filter = Filter {
         actor: &ctx.actor,
         at: BitemporalPoint::AsOf {
@@ -350,7 +377,7 @@ async fn first_holding(
         outside: &BTreeSet::new(),
         uncontested: false,
     };
-    let holding = first_passing(snapshot, &ids, &filter, wanted).await?;
+    let holding = first_passing(snapshot, closest, |(id, _)| id, &filter, wanted).await?;
     let described = holding.into_iter().map(|(place, text)| {
         let (id, similarity) = &closest[place];
         (id.clone(), text, *similarity)
@@ -418,7 +445,7 @@ async fn embed_query(embedder: &Arc<dyn Embedder>, text: &str) -> Result<Embeddi
     })
 }
 
-/// A belief before anything is known of who may see it.
+/// A candidate belief ready to rank.
 #[derive(Debug, Clone)]
 struct Candidate {
     id: MemId,
@@ -426,7 +453,7 @@ struct Candidate {
     confidence: Option<f64>,
     from: DateTime,
     similarity: Option<f64>,
-    matched: Matched,
+    matched: MatchedMask,
 }
 
 impl Candidate {
@@ -438,7 +465,7 @@ impl Candidate {
             confidence: row::optional(doc, "confidence", row::double)?,
             from: row::datetime(doc, "from")?,
             similarity: None,
-            matched: Matched::default(),
+            matched: MatchedMask::default(),
         })
     }
 
@@ -458,40 +485,43 @@ fn similarities(docs: &[Value]) -> Result<Vec<(MemId, f64)>> {
         .collect()
 }
 
-/// The beliefs of the model of `query` that are at least as similar to it as `threshold`, each
-/// with its similarity, in no order.
+/// The beliefs visible to `actor` of the model of `query` that are at least as similar to it
+/// as `threshold`, each with its similarity, in no order.
 async fn similar(
     snapshot: &dyn GraphReader,
+    actor: &ActorId,
     query: &Embedding,
     threshold: f64,
 ) -> Result<Vec<(MemId, f64)>> {
-    let read = tql::recall::similar_read(query, threshold);
+    let read = tql::recall::similar_read(actor, query, threshold);
     let mut found = similarities(&read.run(snapshot).await?)?;
     found.retain(|(_, similarity)| *similarity >= threshold);
     Ok(found)
 }
 
-/// The beliefs that hold at `now` and could answer a recall of `text`, the best first.
+/// The beliefs visible to `actor` that hold at `now` and could answer a recall of `text`, the
+/// best first, together with the parsed recall terms.
 ///
 /// With `similar_to`, the embedded text and the least similarity that answers, they are those as
 /// similar as that and those that contain an identifier of `text`; without it, all of them.
 async fn present(
     snapshot: &dyn GraphReader,
+    actor: &ActorId,
     text: &str,
     similar_to: Option<(&Embedding, f64)>,
     now: DateTime,
-) -> Result<Vec<Candidate>> {
-    let holding = tql::recall::holding_read(now);
+) -> Result<(Vec<Candidate>, Terms)> {
+    let holding = tql::recall::holding_read(actor, now);
     let Some((query, floor)) = similar_to else {
-        let candidates = matched(text, holding.run(snapshot).await?).await?;
-        return Ok(by_rank(candidates, 0.0, now));
+        let (candidates, terms) = matched(text, holding.run(snapshot).await?).await?;
+        return Ok((by_rank(candidates, 0.0, now), terms));
     };
-    let (mut candidates, similar) = tokio::try_join!(
+    let ((mut candidates, terms), similar) = tokio::try_join!(
         async { matched(text, holding.run(snapshot).await?).await },
-        similar(snapshot, query, floor),
+        similar(snapshot, actor, query, floor),
     )?;
     let mut similarity: HashMap<MemId, f64> = similar.into_iter().collect();
-    candidates.retain(|c| similarity.contains_key(&c.id) || !c.matched.identifiers.is_empty());
+    candidates.retain(|c| similarity.contains_key(&c.id) || c.matched.id_mask != 0);
 
     let unknown: Vec<&MemId> = candidates
         .iter()
@@ -505,23 +535,25 @@ async fn present(
     for candidate in &mut candidates {
         candidate.similarity = similarity.get(&candidate.id).copied();
     }
-    Ok(by_rank(candidates, floor.max(0.0), now))
+    Ok((by_rank(candidates, floor.max(0.0), now), terms))
 }
 
 /// The candidates of `docs`, rows with a text, each matched with the terms of the recall's
 /// `text`, on the blocking pool.
-async fn matched(text: &str, docs: Vec<Value>) -> Result<Vec<Candidate>> {
+async fn matched(text: &str, docs: Vec<Value>) -> Result<(Vec<Candidate>, Terms)> {
     let text = text.to_owned();
     tokio::task::spawn_blocking(move || {
         let terms = Terms::of(&text);
-        docs.iter()
+        let candidates = docs
+            .iter()
             .map(|doc| {
                 Ok(Candidate {
-                    matched: terms.matched(row::string(doc, "text")?),
+                    matched: terms.matched_mask(row::string(doc, "text")?),
                     ..Candidate::from_doc(doc)?
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        Ok((candidates, terms))
     })
     .await
     .unwrap_or_else(|panic| {
@@ -576,9 +608,10 @@ fn by_start(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
 
 /// The first `wanted` of `order` that `filter` lets through, in that order: the place of each in
 /// `order`, and its text.
-async fn first_passing(
+async fn first_passing<T>(
     snapshot: &dyn GraphReader,
-    order: &[MemId],
+    order: &[T],
+    id_of: impl Fn(&T) -> &MemId,
     filter: &Filter<'_>,
     wanted: usize,
 ) -> Result<Vec<(usize, String)>> {
@@ -588,15 +621,15 @@ async fn first_passing(
     while looked_at < order.len() && found.len() < wanted {
         let end = order.len().min(looked_at + step);
         let next = &order[looked_at..end];
-        let docs = tql::recall::passing_read(filter, next)
+        let docs = tql::recall::passing_read(filter, next.iter().map(&id_of))
             .run(snapshot)
             .await?;
-        let mut texts: HashMap<&str, &str> = HashMap::new();
+        let mut texts: HashMap<&str, &str> = HashMap::with_capacity(docs.len());
         for doc in &docs {
             texts.insert(row::string(doc, "id")?, row::string(doc, "text")?);
         }
-        let passing = next.iter().enumerate().filter_map(|(i, id)| {
-            let text = texts.get(id.as_str())?;
+        let passing = next.iter().enumerate().filter_map(|(i, item)| {
+            let text = texts.get(id_of(item).as_str())?;
             Some((looked_at + i, (*text).to_owned()))
         });
         found.extend(passing.take(wanted - found.len()));
@@ -668,7 +701,7 @@ mod tests {
             confidence,
             from: at(created),
             similarity: Some(similarity),
-            matched: Matched::default(),
+            matched: MatchedMask::default(),
         }
     }
 

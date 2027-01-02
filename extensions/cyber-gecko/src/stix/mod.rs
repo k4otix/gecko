@@ -950,8 +950,10 @@ pub fn cyber_post_sync(rels: &StixRelations) -> Vec<GraphWrite> {
                 } = shape;
                 let query = format!(
                     "given $src: string, $tgt: string; \
-                     match $s isa {source_type}, has concept-id $sid; $sid == $src; \
-                           $t isa {target_type}, has concept-id $tid; $tid == $tgt; \
+                     match $sid isa concept-id; $sid == $src; \
+                           $tid isa concept-id; $tid == $tgt; \
+                     match $s isa {source_type}, has $sid; \
+                           $t isa {target_type}, has $tid; \
                            not {{ $r isa {rel_name}, links ({source_role}: $s, {target_role}: $t); }}; \
                      insert $nr isa {rel_name}, links ({source_role}: $s, {target_role}: $t);"
                 );
@@ -991,8 +993,7 @@ pub const RESYNC_RELATIONS: [&str; 4] = ["attributed-to", "indicates", "mitigate
 fn stored_links_query(shape: &RelShape) -> String {
     format!(
         "match $r isa {rel}, links ({src}: $u, {tgt}: $t); \
-           $u has concept-id $uid; $t has concept-id $tid; \
-     fetch {{ \"src\": $uid, \"tgt\": $tid }};",
+     fetch {{ \"src\": $u.concept-id, \"tgt\": $t.concept-id }};",
         rel = shape.relation,
         src = shape.source_role,
         tgt = shape.target_role,
@@ -1003,8 +1004,9 @@ fn stored_links_query(shape: &RelShape) -> String {
 fn delete_link_query(shape: &RelShape) -> String {
     format!(
         "given $src: string, $tgt: string; \
-     match $s has concept-id $sid; $sid == $src; \
-           $t has concept-id $tid; $tid == $tgt; \
+     match $sid isa concept-id; $sid == $src; \
+           $tid isa concept-id; $tid == $tgt; \
+     match $s has $sid; $t has $tid; \
            $r isa {rel}, links ({src}: $s, {tgt}: $t); \
      delete $r;",
         rel = shape.relation,
@@ -1166,9 +1168,11 @@ fn structure_replacement_writes(rels: &StixRelations) -> Vec<GraphWrite> {
             GraphWrite {
                 query: format!(
                     "given $s: string, $t: string; \
-                         match $a isa {source_type}, has concept-id $aid; $aid == $s; \
-                               $b isa {target_type}, has concept-id $bid; $bid == $t; \
-                         insert $r isa {relation}, links ({source_role}: $a, {target_role}: $b);"
+                     match $aid isa concept-id; $aid == $s; \
+                           $bid isa concept-id; $bid == $t; \
+                     match $a isa {source_type}, has $aid; \
+                           $b isa {target_type}, has $bid; \
+                     insert $r isa {relation}, links ({source_role}: $a, {target_role}: $b);"
                 ),
                 vars: vec!["s".to_string(), "t".to_string()],
                 rows: pairs
@@ -1203,14 +1207,8 @@ fn detection_replacement_writes(rels: &StixRelations) -> Vec<GraphWrite> {
         .map(|r| (r.source.as_str(), r.target.as_str()))
         .collect();
 
-    // Every strategy and analytic in the bundle, so that one which lost all its
-    // references also loses its old relations.
-    let scope: BTreeSet<&str> = rels
-        .strategies
-        .iter()
-        .chain(&rels.analytics)
-        .map(String::as_str)
-        .collect();
+    let strategy_rows = id_rows(rels.strategies.iter().map(String::as_str));
+    let analytic_rows = id_rows(rels.analytics.iter().map(String::as_str));
 
     // A requirement is inserted with its first channel; only the further channels
     // (rare) are attached afterwards, since matching a requirement back by its
@@ -1230,21 +1228,54 @@ fn detection_replacement_writes(rels: &StixRelations) -> Vec<GraphWrite> {
     vec![
         GraphWrite {
             query: "given $id: string; \
-                    match $x isa cyber-object, has concept-id $xid; $xid == $id; \
-                          { $r isa strategy-detects, links (strategy: $x); } or \
-                          { $r isa strategy-analytic, links (strategy: $x); } or \
-                          { $r isa strategy-analytic, links (analytic: $x); } or \
-                          { $r isa analytic-requirement, links (analytic: $x); }; \
+                    match $xid isa concept-id; $xid == $id; \
+                    match $x isa detection-strategy, has $xid; \
+                          $r isa strategy-detects, links (strategy: $x); \
                     delete $r;"
                 .to_string(),
             vars: vec!["id".to_string()],
-            rows: id_rows(scope.iter().copied()),
+            rows: strategy_rows.clone(),
+            expect_rows: None,
+        },
+        GraphWrite {
+            query: "given $id: string; \
+                    match $xid isa concept-id; $xid == $id; \
+                    match $x isa detection-strategy, has $xid; \
+                          $r isa strategy-analytic, links (strategy: $x); \
+                    delete $r;"
+                .to_string(),
+            vars: vec!["id".to_string()],
+            rows: strategy_rows,
+            expect_rows: None,
+        },
+        GraphWrite {
+            query: "given $id: string; \
+                    match $xid isa concept-id; $xid == $id; \
+                    match $x isa analytic, has $xid; \
+                          $r isa strategy-analytic, links (analytic: $x); \
+                    delete $r;"
+                .to_string(),
+            vars: vec!["id".to_string()],
+            rows: analytic_rows.clone(),
+            expect_rows: None,
+        },
+        GraphWrite {
+            query: "given $id: string; \
+                    match $xid isa concept-id; $xid == $id; \
+                    match $x isa analytic, has $xid; \
+                          $r isa analytic-requirement, links (analytic: $x); \
+                    delete $r;"
+                .to_string(),
+            vars: vec!["id".to_string()],
+            rows: analytic_rows,
             expect_rows: None,
         },
         GraphWrite {
             query: "given $s: string, $t: string; \
-                    match $st isa detection-strategy, has concept-id $sid; $sid == $s; \
-                          $te isa attack-pattern, has concept-id $tid; $tid == $t; \
+                    match $sid isa concept-id; $sid == $s; \
+                          $tid isa concept-id; $tid == $t; \
+                    match $st isa detection-strategy, has $sid; \
+                          $te isa attack-pattern, has $tid; \
                     insert $r isa strategy-detects, links (strategy: $st, technique: $te);"
                 .to_string(),
             vars: vec!["s".to_string(), "t".to_string()],
@@ -1261,8 +1292,10 @@ fn detection_replacement_writes(rels: &StixRelations) -> Vec<GraphWrite> {
         },
         GraphWrite {
             query: "given $s: string, $a: string; \
-                    match $st isa detection-strategy, has concept-id $sid; $sid == $s; \
-                          $an isa analytic, has concept-id $aid; $aid == $a; \
+                    match $sid isa concept-id; $sid == $s; \
+                          $aid isa concept-id; $aid == $a; \
+                    match $st isa detection-strategy, has $sid; \
+                          $an isa analytic, has $aid; \
                     insert $r isa strategy-analytic, links (strategy: $st, analytic: $an);"
                 .to_string(),
             vars: vec!["s".to_string(), "a".to_string()],
@@ -1279,8 +1312,10 @@ fn detection_replacement_writes(rels: &StixRelations) -> Vec<GraphWrite> {
         },
         GraphWrite {
             query: "given $a: string, $c: string, $name: string, $key: string; \
-                    match $an isa analytic, has concept-id $aid; $aid == $a; \
-                          $co isa data-component, has concept-id $cid; $cid == $c; \
+                    match $aid isa concept-id; $aid == $a; \
+                          $cid isa concept-id; $cid == $c; \
+                    match $an isa analytic, has $aid; \
+                          $co isa data-component, has $cid; \
                     insert $r isa analytic-requirement, links (analytic: $an, component: $co), \
                            has log-source-name == $name, has log-source-key == $key;"
                 .to_string(),
@@ -1302,8 +1337,10 @@ fn detection_replacement_writes(rels: &StixRelations) -> Vec<GraphWrite> {
         },
         GraphWrite {
             query: "given $a: string, $c: string, $name: string, $key: string, $ch: string; \
-                    match $an isa analytic, has concept-id $aid; $aid == $a; \
-                          $co isa data-component, has concept-id $cid; $cid == $c; \
+                    match $aid isa concept-id; $aid == $a; \
+                          $cid isa concept-id; $cid == $c; \
+                    match $an isa analytic, has $aid; \
+                          $co isa data-component, has $cid; \
                     insert $r isa analytic-requirement, links (analytic: $an, component: $co), \
                            has log-source-name == $name, has log-source-key == $key, has log-source-channel == $ch;"
                 .to_string(),
@@ -1326,8 +1363,10 @@ fn detection_replacement_writes(rels: &StixRelations) -> Vec<GraphWrite> {
         },
         GraphWrite {
             query: "given $a: string, $c: string, $name: string, $ch: string; \
-                    match $an isa analytic, has concept-id $aid; $aid == $a; \
-                          $co isa data-component, has concept-id $cid; $cid == $c; \
+                    match $aid isa concept-id; $aid == $a; \
+                          $cid isa concept-id; $cid == $c; \
+                    match $an isa analytic, has $aid; \
+                          $co isa data-component, has $cid; \
                           $r isa analytic-requirement, links (analytic: $an, component: $co), \
                              has log-source-name $n; $n == $name; \
                     insert $r has log-source-channel == $ch;"
@@ -1724,11 +1763,27 @@ mod tests {
         analytics.sort();
         assert_eq!(rels.analytics, analytics);
         assert_eq!(rels.strategies, vec![derive_id(STRATEGY)]);
-        let scoped = cyber_post_sync(&rels)
-            .into_iter()
-            .find(|w| w.query.contains("delete $r") && !w.vars.is_empty())
-            .expect("the scoped delete");
-        assert_eq!(scoped.rows.len(), 3);
+        let writes = cyber_post_sync(&rels);
+        let strategy_deletes: Vec<_> = writes
+            .iter()
+            .filter(|w| {
+                w.query.contains("isa detection-strategy")
+                    && w.query.contains("delete $r")
+                    && !w.vars.is_empty()
+            })
+            .collect();
+        let analytic_deletes: Vec<_> = writes
+            .iter()
+            .filter(|w| {
+                w.query.contains("isa analytic,")
+                    && w.query.contains("delete $r")
+                    && !w.vars.is_empty()
+            })
+            .collect();
+        assert_eq!(strategy_deletes.len(), 2);
+        assert_eq!(analytic_deletes.len(), 2);
+        assert!(strategy_deletes.iter().all(|w| w.rows.len() == 1));
+        assert!(analytic_deletes.iter().all(|w| w.rows.len() == 2));
     }
 
     #[test]

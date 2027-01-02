@@ -1,6 +1,6 @@
 //! The page of the belief list.
 
-use gecko_extension_api::ledger::Method;
+use gecko_extension_api::ledger::{Audience, Method};
 use gecko_extension_api::{ActorId, BeliefState, BitemporalPoint, DateTime};
 
 use super::rows::contested;
@@ -18,7 +18,22 @@ pub(crate) fn page_read(
     methods: &[Method],
     limit: usize,
 ) -> Read {
-    let mut params = Params::default().string("aid", actor.as_str());
+    let tautologically_visible =
+        query.visibility == Some(Audience::Team) || query.owner.as_ref() == Some(actor);
+    let visible = if tautologically_visible {
+        String::new()
+    } else {
+        visible_to_actor("$b", "b")
+    };
+    let needs_aid = !tautologically_visible
+        || query.contested.is_some()
+        || query.edge_kind.is_some()
+        || query.cites.is_some();
+    let mut params = if needs_aid {
+        Params::default().string("aid", actor.as_str())
+    } else {
+        Params::default()
+    };
     let mut clauses = String::new();
     if query.as_of.is_some() || query.known_at.is_some() {
         let point = BitemporalPoint::resolve(query.as_of, query.known_at, now);
@@ -70,9 +85,8 @@ pub(crate) fn page_read(
     params.read(&format!(
         "match
   $b isa belief, has concept-id $bc;
-  {clauses}{}sort $bc desc; limit {limit};
-fetch {{ \"id\": $bc }};",
-        visible_to_actor("$b", "b")
+  {clauses}{visible}sort $bc desc; limit {limit};
+fetch {{ \"id\": $bc }};"
     ))
 }
 
