@@ -17,13 +17,13 @@ serde_json.workspace = true
 thiserror = { workspace = true }
 chrono = { workspace = true }
 async-trait = "0.1"
+futures-util = "0.3"
 ulid = "3"
 tokio = { workspace = true }
 tracing = { workspace = true }
 schemars = { workspace = true, optional = true, features = ["chrono04"] }
 
 [dev-dependencies]
-futures-util = "0.3"
 # The live tests run against TypeDB through the engine's store. No production dependency
 # may be the engine or the driver: this crate reaches the graph through the
 # extension API's traits alone.
@@ -32,3 +32,8 @@ gecko-semantic-index = { path = "../gecko-semantic-index" }
 proptest.workspace = true
 sha2 = { workspace = true }
 uuid = { workspace = true }
+
+# Run by scripts/bench-live.py, which makes the database it fills.
+[[bench]]
+name = "memory"
+harness = false

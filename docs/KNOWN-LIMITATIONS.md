@@ -110,7 +110,8 @@ Short, load-bearing caveats, so that nothing is taken as doing more than it does
   the new state (`verification/quint/sync_vs_beliefs.qnt`).
 - **Cost.** Every sync reads the surface (one closure read per root, then its role players
   and attribute owners) and takes two fingerprints. The cost grows with the belief tier,
-  because each fingerprint reads its instances.
+  because each fingerprint reads its instances: with 10,000 beliefs a sync that changes one
+  document takes 0.34 s.
 
 ## Schema constraints and rebuilds
 
@@ -580,9 +581,9 @@ table leaves them off. The switch does not affect `run` (gated per playbook by i
   written candidate cites too is stored again with the candidates sent anew. So is a `failed`
   candidate, with its messages, when only the answer to its write was lost; with `candle` the
   belief itself is then found to be `similar`.
-- **A large `ingest` takes seconds.** Each candidate is compared with every embedded belief: 20
-  candidates of 5 messages took 6 s in a memory of 10,000 beliefs, without the model's own
-  time.
+- **A large `ingest` takes seconds.** Each candidate is compared with every embedded belief, five
+  candidates at a time: 20 candidates of 5 messages took 2 s in a memory of 10,000 beliefs,
+  without the model's own time.
 - **The schema's note on `episode` says that it is always private.** That is so of one written
   by `observe`; one written by `ingest` can be shared. TypeDB refuses to change the note of a
   type that exists.
