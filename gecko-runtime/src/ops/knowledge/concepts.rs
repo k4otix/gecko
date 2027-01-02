@@ -150,7 +150,7 @@ fn list_filter(opts: ConceptListOpts, now: DateTime<Utc>) -> ListFilter {
     }
     if let Some(concept_type) = opts.concept_type {
         bind("ctype", concept_type);
-        guards.push_str("not { not { $c has concept-type $ct; $ct == $ctype; }; };\n");
+        guards.push_str("$c has concept-type == $ctype;\n");
     }
     if let Some(entity_type) = opts.entity_type {
         bind("etype", entity_type);
@@ -169,7 +169,7 @@ fn list_filter(opts: ConceptListOpts, now: DateTime<Utc>) -> ListFilter {
         guards.push_str(if tier == TrustTierFilter::Unverified {
             "not { $c has trust-tier $tt; $tt != $tier; };\n"
         } else {
-            "not { not { $c has trust-tier $tt; $tt == $tier; }; };\n"
+            "$c has trust-tier == $tier;\n"
         });
     }
     if let Some(status) = opts.okf_status {
@@ -187,7 +187,7 @@ fn list_filter(opts: ConceptListOpts, now: DateTime<Utc>) -> ListFilter {
     }
     if let Some(retired) = opts.retired {
         guards.push_str(if retired {
-            "not { not { $c has retired-at $r; }; };\n"
+            "$c has retired-at $r;\n"
         } else {
             "not { $c has retired-at $r; };\n"
         });
