@@ -707,12 +707,12 @@ mod tests {
         let used = |n| json!({ "user": id, "concept_id": of(n), "attack_id": null, "title": null });
         let stored = |n| json!({ "concept_id": of(n), "attack_id": format!("T{n}"), "name": "N", "platforms": [] });
         vec![
+            vec![], // sources
             vec![
                 json!({ "concept_id": id, "type": "intrusion-set", "attack_id": "G1",
                          "name": title, "stix_id": null, "revoked": null, "deprecated": null,
                          "retired_at": null, "replaced_by": [] }),
             ],
-            vec![], // sources
             vec![json!({ "concept_id": id, "title": title, "attack_id": "G1" })],
             vec![
                 json!({ "concept_id": id, "description": description, "tactics": [],
@@ -728,7 +728,6 @@ mod tests {
             vec![], // detection strategies
             vec![], // findings
             vec![], // procedures
-            vec![], // claims that name one
             vec![], // claims
             vec![], // analytics
             vec![], // collections

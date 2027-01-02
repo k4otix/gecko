@@ -1289,7 +1289,7 @@ mod tests {
             probe(),
             vec![json!({ "platform": "windows" })],
             vec![json!({
-                "technique": "techniques/t", "platform": "windows",
+                "technique": "techniques/t", "platforms": ["windows"],
                 "analytic_concept_id": "analytics/a1", "analytic": "AN0001"
             })],
             vec![json!({

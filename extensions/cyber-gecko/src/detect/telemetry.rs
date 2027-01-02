@@ -569,15 +569,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_analytic_row_for_an_unrequested_pair_is_an_error() {
+    async fn an_analytic_row_for_an_unrequested_technique_is_an_error() {
         let graph = ScriptedReader::new(vec![vec![json!({
-            "technique": "attack-pattern/t", "platform": "linux",
+            "technique": "attack-pattern/other", "platforms": ["windows"],
             "analytic": "AN1", "analytic_concept_id": "a/x",
         })]]);
         let err = telemetry(&graph, &[pair()].into(), &[pair().1].into())
             .await
-            .expect_err("a row for another pair");
-        assert!(err.to_string().contains("no requested pair"), "{err}");
+            .expect_err("a row for another technique");
+        assert!(err.to_string().contains("no requested technique"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_analytic_on_an_unrequested_platform_is_ignored() {
+        let graph = ScriptedReader::new(vec![vec![json!({
+            "technique": "attack-pattern/t", "platforms": ["linux"],
+            "analytic": "AN1", "analytic_concept_id": "a/x",
+        })]]);
+        let t = telemetry(&graph, &[pair()].into(), &[pair().1].into())
+            .await
+            .expect("telemetry");
+        assert_eq!(t[&pair()].status, PlatformStatus::Unassessed);
+        assert!(t[&pair()].analytics.is_empty());
     }
 
     #[test]

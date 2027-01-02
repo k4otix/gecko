@@ -1096,14 +1096,14 @@ mod tests {
     #[tokio::test]
     async fn a_claimed_cell_lists_its_platform_statuses() {
         let rows = vec![claim("b1", "logic/a", "t", "llm-synthesis", None)];
-        // The evaluator finds no live analytic for either pair (the scripted
-        // reader answers a batched read once per row).
+        // The evaluator reads analytics once per distinct technique across all declared
+        // platforms, finding no live analytic for `t`.
         let m = run(
             &script(
                 one_column(),
                 rows,
                 vec![platform("Windows"), platform("Linux")],
-                vec![vec![], vec![]],
+                vec![vec![]],
             ),
             &present(),
         )
