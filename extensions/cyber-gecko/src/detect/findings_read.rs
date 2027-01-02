@@ -5,7 +5,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeSet;
 
 use gecko_extension_api::visibility::visible_to_actor;
-use gecko_extension_api::{ActorId, BitemporalPoint, DateTime, GraphReader, GraphValue};
+use gecko_extension_api::{ActorId, BitemporalPoint, DateTime, GraphReader};
 use serde_json::Value;
 
 use super::claim_procedure::{named_procedure, no_procedure};
@@ -43,65 +43,151 @@ const PROCEDURES_OF_HUNT: &str = "given $hid: string; \
      fetch { \"concept_id\": $p.concept-id, \"title\": $p.title, \"status\": $p.okf-status, \
              \"platforms\": [ $p.platform ] };";
 
-/// The findings that `by` selects, or every one without it, that hold at `point` and that
-/// `actor` may see: by procedure, and the latest period first in each.
+/// Which findings to read.
+pub(super) enum Which<'a> {
+    All,
+    By(&'a FindingsBy),
+    /// Those on any of these procedures, by concept id.
+    On(&'a [String]),
+    /// These, by belief id.
+    Beliefs(&'a [String]),
+}
+
+impl Which<'_> {
+    /// The stages that bind what is asked for, from its id `$id`, and the values of that; none
+    /// for all.
+    fn given(&self) -> (&'static str, Option<Vec<&str>>) {
+        const PROCEDURE: &str = "match $pc isa concept-id; $pc == $id; \
+             match $p isa attack-procedure, has $pc;";
+        match self {
+            Which::All => ("", None),
+            Which::By(FindingsBy::Procedure(id)) => (PROCEDURE, Some(vec![id])),
+            Which::On(ids) => (PROCEDURE, Some(ids.iter().map(String::as_str).collect())),
+            Which::By(FindingsBy::Technique(id)) => (
+                "match $sel isa finding-attack-id; $sel == $id; \
+                 match $st isa finding-technique, links (technique-finding: $b), has $sel;",
+                Some(vec![id]),
+            ),
+            Which::By(FindingsBy::Hunt(id)) => (
+                "match $sel isa concept-id; $sel == $id; \
+                 match $sx isa threat-hunt, has $sel; \
+                       $sh isa finding-hunt, links (hunt-finding: $b, searching-hunt: $sx);",
+                Some(vec![id]),
+            ),
+            Which::Beliefs(ids) => (
+                "match $bc isa concept-id; $bc == $id; match $b isa belief, has $bc;",
+                Some(ids.iter().map(String::as_str).collect()),
+            ),
+        }
+    }
+}
+
+/// Reads `fetch` of each finding `$b` on `$p`, by the edge `$f`, that `which` selects, that
+/// holds at `point` and that `actor` may see.
+async fn read_which(
+    graph: &dyn GraphReader,
+    actor: &ActorId,
+    point: &BitemporalPoint,
+    which: Which<'_>,
+    fetch: &str,
+) -> Result<Vec<Value>, DetectError> {
+    let params = Params::new(point, actor);
+    let (given, ids) = which.given();
+    let body = format!(
+        "{given} match $f isa procedure-finding, links (finding: $b, examined-procedure: $p), \
+                       has procedure-hash $ph; {} {} fetch {{ {fetch} }};",
+        holds(point, "$b", "h"),
+        visible_to_actor("$b", "c", "actor"),
+    );
+    match ids {
+        None => params.read(graph, &body).await,
+        Some(ids) => params.read_each(graph, "id", &ids, &body).await,
+    }
+}
+
+/// A finding as far as it takes to tell which are the latest.
+pub(super) struct FindingKey {
+    pub(super) belief_id: String,
+    pub(super) procedure: String,
+    /// The ATT&CK ids of the techniques that it was made on.
+    pub(super) techniques: Vec<String>,
+    pub(super) platform: String,
+    pub(super) outcome: FindingOutcome,
+    from: DateTime,
+    to: DateTime,
+}
+
+/// The findings that `which` selects, as [`read_findings`] has them and in its order.
+pub(super) async fn finding_keys(
+    graph: &dyn GraphReader,
+    actor: &ActorId,
+    point: &BitemporalPoint,
+    which: Which<'_>,
+) -> Result<Vec<FindingKey>, DetectError> {
+    let fetch = "\"belief_id\": $b.concept-id, \"concept_id\": $p.concept-id, \
+         \"outcome\": $f.finding-outcome, \"platform\": $f.platform, \
+         \"from\": $f.searched-from, \"to\": $f.searched-to, \
+         \"techniques\": [ \
+           match $t isa finding-technique, links (technique-finding: $b), \
+                 has finding-attack-id $a; \
+           fetch { \"id\": $a }; ]";
+    let rows = read_which(graph, actor, point, which, fetch).await?;
+    let key = |row: &Value| {
+        let techniques = list(row, "techniques")?.iter().map(|t| field(t, "id"));
+        Ok(FindingKey {
+            belief_id: field(row, "belief_id")?,
+            procedure: field(row, "concept_id")?,
+            techniques: techniques.collect::<Result<_, DetectError>>()?,
+            platform: field(row, "platform")?,
+            outcome: outcome(row)?,
+            from: required_dt(row, "from")?,
+            to: required_dt(row, "to")?,
+        })
+    };
+    let mut keys = rows
+        .iter()
+        .map(key)
+        .collect::<Result<Vec<_>, DetectError>>()?;
+    keys.sort_by(|a, b| {
+        let period = |f: &FindingKey| (Reverse(f.to), Reverse(f.from));
+        (&a.procedure, period(a), &a.belief_id).cmp(&(&b.procedure, period(b), &b.belief_id))
+    });
+    Ok(keys)
+}
+
+/// The findings that `which` selects, that hold at `point` and that `actor` may see: by
+/// procedure, and the latest period first in each.
 pub(super) async fn read_findings(
     graph: &dyn GraphReader,
     actor: &ActorId,
     point: &BitemporalPoint,
-    by: Option<&FindingsBy>,
+    which: Which<'_>,
 ) -> Result<Vec<Finding>, DetectError> {
-    let mut params = Params::new(point, actor);
-    let selected = match by {
-        None => "",
-        Some(FindingsBy::Procedure(_)) => "$p has concept-id $sel; $sel == $id;",
-        Some(FindingsBy::Technique(_)) => {
-            "$st isa finding-technique, links (technique-finding: $b), \
-               has finding-attack-id $sel; $sel == $id;"
-        }
-        Some(FindingsBy::Hunt(_)) => {
-            "$sh isa finding-hunt, links (hunt-finding: $b, searching-hunt: $sx); \
-             $sx has concept-id $sel; $sel == $id;"
-        }
-    };
-    if let Some(FindingsBy::Procedure(id) | FindingsBy::Technique(id) | FindingsBy::Hunt(id)) = by {
-        params.push("id", "string", GraphValue::from(id.as_str()));
-    }
-    let rows = params
-        .read(
-            graph,
-            &format!(
-                "match $f isa procedure-finding, links (finding: $b, examined-procedure: $p), \
-                         has procedure-hash $ph; \
-                       {selected} {} {} \
-                 fetch {{ \
-                   \"belief_id\": $b.concept-id, \"text\": $b.title, \
-                   \"confidence\": $b.confidence, {BELIEF_FETCH}, {}, \
-                   \"concept_id\": $p.concept-id, \"title\": $p.title, \
-                   \"retired_at\": $p.retired-at, \"claimed_hash\": $ph, \
-                   \"definition_hash\": $p.definition-hash, \
-                   \"outcome\": $f.finding-outcome, \"platform\": $f.platform, \
-                   \"from\": $f.searched-from, \"to\": $f.searched-to, \
-                   \"location\": $f.searched-location, \"not_examined\": $f.not-examined, \
-                   \"because\": $f.inconclusive-because, \"check\": $f.sensor-check, \
-                   \"sources\": [ \
-                     match $s isa finding-source, links (sourced-finding: $b), \
-                           has log-source-name $n; \
-                     fetch {{ \"name\": $n }}; ], \
-                   \"techniques\": [ \
-                     match $t isa finding-technique, links (technique-finding: $b), \
-                           has finding-attack-id $a; \
-                     fetch {{ \"id\": $a }}; ], \
-                   \"hunts\": [ \
-                     match $l isa finding-hunt, links (hunt-finding: $b, searching-hunt: $h); \
-                     fetch {{ \"concept_id\": $h.concept-id, \"title\": $h.title, \
-                             \"retired_at\": $h.retired-at }}; ] }};",
-                holds(point, "$b", "h"),
-                visible_to_actor("$b", "c", "actor"),
-                endings_fetch(point),
-            ),
-        )
-        .await?;
+    let fetch = format!(
+        "\"belief_id\": $b.concept-id, \"text\": $b.title, \
+         \"confidence\": $b.confidence, {BELIEF_FETCH}, {}, \
+         \"concept_id\": $p.concept-id, \"title\": $p.title, \
+         \"retired_at\": $p.retired-at, \"claimed_hash\": $ph, \
+         \"definition_hash\": $p.definition-hash, \
+         \"outcome\": $f.finding-outcome, \"platform\": $f.platform, \
+         \"from\": $f.searched-from, \"to\": $f.searched-to, \
+         \"location\": $f.searched-location, \"not_examined\": $f.not-examined, \
+         \"because\": $f.inconclusive-because, \"check\": $f.sensor-check, \
+         \"sources\": [ \
+           match $s isa finding-source, links (sourced-finding: $b), \
+                 has log-source-name $n; \
+           fetch {{ \"name\": $n }}; ], \
+         \"techniques\": [ \
+           match $t isa finding-technique, links (technique-finding: $b), \
+                 has finding-attack-id $a; \
+           fetch {{ \"id\": $a }}; ], \
+         \"hunts\": [ \
+           match $l isa finding-hunt, links (hunt-finding: $b, searching-hunt: $h); \
+           fetch {{ \"concept_id\": $h.concept-id, \"title\": $h.title, \
+                   \"retired_at\": $h.retired-at }}; ]",
+        endings_fetch(point),
+    );
+    let rows = read_which(graph, actor, point, which, &fetch).await?;
     let mut findings = rows
         .iter()
         .map(|row| finding(row, point.valid_at()))
@@ -115,6 +201,15 @@ pub(super) async fn read_findings(
         ))
     });
     Ok(findings)
+}
+
+fn unknown(row: &Value, what: &str, value: &str) -> DetectError {
+    DetectError::Malformed(format!("an unknown {what} `{value}`: {row}"))
+}
+
+fn outcome(row: &Value) -> Result<FindingOutcome, DetectError> {
+    let outcome = field(row, "outcome")?;
+    FindingOutcome::from_str(&outcome).ok_or_else(|| unknown(row, "finding outcome", &outcome))
 }
 
 /// A finding's row, its age as of `at`.
@@ -142,14 +237,8 @@ fn finding(row: &Value, at: DateTime) -> Result<Finding, DetectError> {
             )));
         }
     };
-    let unknown = |what: &str, value: &str| {
-        DetectError::Malformed(format!("an unknown {what} `{value}`: {row}"))
-    };
-    let outcome = field(row, "outcome")?;
-    let outcome =
-        FindingOutcome::from_str(&outcome).ok_or_else(|| unknown("finding outcome", &outcome))?;
     let sensor_check = opt_str(row, "check")
-        .map(|c| SensorCheck::from_str(&c).ok_or_else(|| unknown("sensor check", &c)))
+        .map(|c| SensorCheck::from_str(&c).ok_or_else(|| unknown(row, "sensor check", &c)))
         .transpose()?;
     let to = required_dt(row, "to")?;
     let method = method(row)?;
@@ -159,7 +248,7 @@ fn finding(row: &Value, at: DateTime) -> Result<Finding, DetectError> {
         procedure: named_procedure(row)?,
         techniques: sorted("techniques", "id")?,
         platform: field(row, "platform")?,
-        outcome,
+        outcome: outcome(row)?,
         hunt,
         from: required_dt(row, "from")?,
         to,
@@ -266,7 +355,7 @@ pub async fn findings(
     let mut shown = None;
     let (findings, without_findings) = match &by {
         FindingsBy::Procedure(id) => {
-            let findings = read_findings(graph, actor, point, Some(&by)).await?;
+            let findings = read_findings(graph, actor, point, Which::By(&by)).await?;
             if findings.is_empty() && !is_present(graph, id).await? {
                 return Err(no_procedure(id));
             }
@@ -274,7 +363,7 @@ pub async fn findings(
         }
         FindingsBy::Technique(id) => {
             let (findings, techniques) = tokio::try_join!(
-                read_findings(graph, actor, point, Some(&by)),
+                read_findings(graph, actor, point, Which::By(&by)),
                 techniques_of(graph, id),
             )?;
             if findings.is_empty() && techniques.is_none() {
@@ -298,7 +387,7 @@ pub async fn findings(
         FindingsBy::Hunt(id) => {
             let hunt_ids = [id.as_str()];
             let (findings, hunt_row, proc_rows) = tokio::try_join!(
-                read_findings(graph, actor, point, Some(&by)),
+                read_findings(graph, actor, point, Which::By(&by)),
                 hunt(graph, id),
                 read(graph, PROCEDURES_OF_HUNT, &["hid"], &hunt_ids),
             )?;

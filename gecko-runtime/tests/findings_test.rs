@@ -5,7 +5,9 @@
 mod common;
 
 use chrono::{Days, Utc};
-use common::cyber::{documents, hunt, on, refused, rule, seeded, sync, sync_as, walkthrough};
+use common::cyber::{
+    claim, claimed, documents, hunt, on, refused, rule, seeded, sync, sync_as, walkthrough,
+};
 use common::cyber::{procedure, repo, sync_attack, text_of};
 use gecko_runtime::{
     Audience, ClaimOpts, ConceptListOpts, Database, DetectionOpts, ErrorCode, FindingFields,
@@ -1496,6 +1498,58 @@ async fn an_older_finding_still_ties_its_technique() {
     let latest = &of[0]["latest_findings"];
     assert_eq!(latest.as_array().map(Vec::len), Some(1), "{latest}");
     assert_eq!(latest[0]["belief_id"], ids[1].as_str());
+}
+
+/// catches: a procedure found by one technique without the claims and findings that it has on
+/// another, or one that only its file, a claim or a finding ties to the technique missed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_technique_lists_its_procedures_as_the_whole_list_has_them() {
+    let (db, _cleanup) = seeded("gecko_findings_same", &walkthrough::bundle()).await;
+    let first = |by_claim, by_finding| {
+        [
+            ("d.md", rule()),
+            ("h.md", hunt("[by_file, by_finding]")),
+            ("by_file.md", on("[T1053.005, T1059.001]")),
+            ("by_claim.md", on(by_claim)),
+            ("by_finding.md", on(by_finding)),
+            ("other.md", on("[T1059.001]")),
+        ]
+    };
+    let before = first("[T1053.005]", "[T1053.005]");
+    sync(&db, &before).await.expect("sync");
+    for (technique, procedure) in [
+        ("T1053.005", Some("by_claim")),
+        ("T1059.001", Some("by_file")),
+        ("T1053.005", None),
+        ("T1059.001", None),
+    ] {
+        claimed(&db, "ann", claim("d", technique, procedure)).await;
+    }
+    let ann = common::agent(&db, "ann");
+    for procedure in ["by_file", "by_finding"] {
+        let found = finding(procedure, FindingOutcome::Observed, &[SECURITY]);
+        recorded(&ann, found).await;
+    }
+    let after = first("[T1059.001]", "[T1059.001]");
+    sync(&db, &after).await.expect("two lose the technique");
+
+    let ann = common::as_actor(&db, "ann");
+    let all = procedures(&ann, None).await;
+    let all = all.as_array().expect("a list");
+    for (technique, tied) in [
+        ("T1053.005", &["by_claim", "by_file", "by_finding"][..]),
+        ("T1059.001", &["by_claim", "by_file", "by_finding", "other"]),
+    ] {
+        let whole = all.iter().filter(|row| {
+            let id = row["concept_id"].as_str().expect("an id");
+            tied.contains(&id)
+        });
+        let whole: Vec<&Value> = whole.collect();
+        assert_eq!(whole.len(), tied.len());
+        let one = procedures(&ann, Some(technique)).await;
+        let one: Vec<&Value> = one.as_array().expect("a list").iter().collect();
+        assert_eq!(one, whole, "{technique}");
+    }
 }
 
 /// catches: an existing write or read that needs the types of hunts and findings on a

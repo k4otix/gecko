@@ -112,6 +112,24 @@ impl Params {
             )
             .await?)
     }
+
+    /// Reads `body` once for each of `ids`, each as the string parameter `name`.
+    pub(super) async fn read_each(
+        &self,
+        graph: &dyn GraphReader,
+        name: &str,
+        ids: &[&str],
+        body: &str,
+    ) -> Result<Vec<Value>, DetectError> {
+        if ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let names = [&self.names[..], &[name.to_string()]].concat();
+        let row = |id: &&str| [&self.values[..], &[GraphValue::from(*id)]].concat();
+        let rows: Vec<Vec<GraphValue>> = ids.iter().map(row).collect();
+        let query = format!("given {}, ${name}: string; {body}", self.decls);
+        Ok(graph.read_rows(&query, &names, &rows).await?)
+    }
 }
 
 /// Every detection rule at `point` as `actor` sees it: the plain documents tagged

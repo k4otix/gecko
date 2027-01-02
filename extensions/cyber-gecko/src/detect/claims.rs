@@ -2,9 +2,10 @@
 //! judges claimed techniques, so that they agree on which claims there are.
 
 use gecko_extension_api::visibility::visible_to_actor;
-use gecko_extension_api::{ActorId, BitemporalPoint, GraphReader, GraphValue};
+use gecko_extension_api::{ActorId, BitemporalPoint, GraphReader};
 use serde_json::Value;
 
+use super::detections::Params;
 use super::point::holds;
 use super::{ClaimCell, DetectError, field, method, opt_str};
 
@@ -35,37 +36,62 @@ pub(super) struct PointClaim {
     pub(super) live: bool,
 }
 
+/// Which claims to read.
+pub(super) enum Which<'a> {
+    All,
+    /// Those on any of these techniques, by concept id.
+    Techniques(&'a [&'a str]),
+    /// Those that name any of these procedures, by concept id.
+    Procedures(&'a [&'a str]),
+}
+
 /// Every claim holding at `point` that `actor` may see, one per belief and row.
 pub(super) async fn point_claims(
     graph: &dyn GraphReader,
     actor: &ActorId,
     point: &BitemporalPoint,
 ) -> Result<Vec<PointClaim>, DetectError> {
-    let (mut names, mut values) = point.params();
-    names.push("actor".into());
-    values.push(GraphValue::from(actor.0.as_str()));
-    let rows = graph
-        .read(
-            &format!(
-                "given {}, $actor: string; \
-                 match technique-detection (detecting-logic: $d, detected-technique: $t, \
-                                            detection-claim: $b); \
-                       {} \
-                       {} \
-                 fetch {{ \"belief_id\": $b.concept-id, \"logic_id\": $d.concept-id, \
-                         \"technique_concept_id\": $t.concept-id, \
-                         \"attack_id\": $t.attack-id, \"retired\": $t.retired-attack-id, \
-                         \"revoked\": $t.revoked, \
-                         \"deprecated\": $t.deprecated, \"retired_at\": $t.retired-at, \
-                         \"method\": $b.method, \"confidence\": $b.confidence }};",
-                point.given_decls(),
-                holds(point, "$b", "h"),
-                visible_to_actor("$b", "c", "actor")
-            ),
-            &names,
-            &values,
-        )
-        .await?;
+    claims_of(graph, actor, point, Which::All).await
+}
+
+/// The claims of [`point_claims`] that `which` selects.
+pub(super) async fn claims_of(
+    graph: &dyn GraphReader,
+    actor: &ActorId,
+    point: &BitemporalPoint,
+    which: Which<'_>,
+) -> Result<Vec<PointClaim>, DetectError> {
+    let (given, ids) = match which {
+        Which::All => ("", None),
+        Which::Techniques(ids) => (
+            "match $sel isa concept-id; $sel == $id; match $t isa attack-pattern, has $sel; ",
+            Some(ids),
+        ),
+        Which::Procedures(ids) => (
+            "match $sel isa concept-id; $sel == $id; match $p isa attack-procedure, has $sel; \
+                   $c isa claim-procedure, links (procedure-claim: $b, claimed-procedure: $p); ",
+            Some(ids),
+        ),
+    };
+    let params = Params::new(point, actor);
+    let body = format!(
+        "{given}match technique-detection (detecting-logic: $d, detected-technique: $t, \
+                                          detection-claim: $b); \
+               {} \
+               {} \
+         fetch {{ \"belief_id\": $b.concept-id, \"logic_id\": $d.concept-id, \
+                 \"technique_concept_id\": $t.concept-id, \
+                 \"attack_id\": $t.attack-id, \"retired\": $t.retired-attack-id, \
+                 \"revoked\": $t.revoked, \
+                 \"deprecated\": $t.deprecated, \"retired_at\": $t.retired-at, \
+                 \"method\": $b.method, \"confidence\": $b.confidence }};",
+        holds(point, "$b", "h"),
+        visible_to_actor("$b", "c", "actor")
+    );
+    let rows = match ids {
+        None => params.read(graph, &body).await?,
+        Some(ids) => params.read_each(graph, "id", ids, &body).await?,
+    };
     rows.iter()
         .map(|row| {
             let flag =
