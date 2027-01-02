@@ -582,8 +582,11 @@ table leaves them off. The switch does not affect `run` (gated per playbook by i
   candidate, with its messages, when only the answer to its write was lost; with `candle` the
   belief itself is then found to be `similar`.
 - **A large `ingest` takes seconds.** Each candidate is compared with every embedded belief, five
-  candidates at a time: 20 candidates of 5 messages took 2 s in a memory of 10,000 beliefs,
+  candidates at a time: 20 candidates of 5 messages took 2.5 s in a memory of 10,000 beliefs,
   without the model's own time.
+- **An index rebuild can hide a near duplicate for a moment.** `assert` and `ingest` compare a
+  belief just before they write it. A rebuild does not hold up writes, so an older belief that
+  gets its missing embedding between that comparison and the write is not noticed.
 - **The schema's note on `episode` says that it is always private.** That is so of one written
   by `observe`; one written by `ingest` can be shared. TypeDB refuses to change the note of a
   type that exists.

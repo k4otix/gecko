@@ -404,6 +404,85 @@ async fn a_lost_race_compares_again() {
     .await;
 }
 
+/// catches: a candidate written beside its near duplicate, because that belief got its embedding
+/// after the call began: from a rebuild, in place of none or of another model's, be they few or
+/// many, or from a withdrawn ending.
+#[tokio::test]
+async fn a_belief_embedded_meanwhile_is_compared() {
+    let rebuilt = &["missing", "mismatched"][..];
+    for (case, others, near) in [
+        ("rebuilt", 0, rebuilt),
+        ("many rebuilt", 600, rebuilt),
+        ("withdrawn", 0, &["ended"][..]),
+    ] {
+        let others: Vec<String> = (0..others).map(|i| format!("other{i}")).collect();
+        with_ledger(async |db| {
+            let belief = |id| {
+                Row::Belief(Belief {
+                    id,
+                    ..Belief::default()
+                })
+            };
+            let mut rows: Vec<Row<'_>> = others.iter().map(|id| belief(id.as_str())).collect();
+            rows.extend([
+                belief("missing"),
+                belief("mismatched"),
+                belief("ended"),
+                Row::Ending {
+                    edge: "e1",
+                    by: by("seeder").class(ActorClass::Agent),
+                    ended: "ended",
+                    successor: None,
+                    effective_at: None,
+                    same_claim: false,
+                },
+            ]);
+            db.seed(&rows).await;
+            db.embed("another model", &[("mismatched", 1.0)]).await;
+
+            let known = [
+                ("missing", 0.99),
+                ("mismatched", 0.98),
+                ("ended", 0.97),
+                ("first", -1.0),
+            ];
+            let unlike = others.iter().map(|id| (id.as_str(), 0.0));
+            let embedder = AngleEmbedder::new(known.into_iter().chain(unlike));
+            let other = Arc::new(Ledger::new(db.other_store(), Some(embedder.clone())));
+            let rebuilt = 2 + others.len() as u64;
+            let embedding = rival(move || {
+                let other = Arc::clone(&other);
+                async move {
+                    if case == "withdrawn" {
+                        other.withdraw(&human("rival"), "e1", None).await.unwrap();
+                    } else {
+                        let done = other.rebuild_embeddings(false, at(RUN_TIME)).await;
+                        assert_eq!(done.unwrap().reembedded, rebuilt);
+                    }
+                }
+            });
+            // The rival acts once the first candidate has been compared.
+            let store = RivalStore::new(db.store.clone(), Moment::BeforeBatch, 1, embedding);
+            let ledger = Ledger::new(store, Some(embedder));
+            let candidates = vec![drawn("first", &[0]), drawn(QUERY, &[0])];
+            let ingested = ledger
+                .ingest(&agent("a"), request(&["m"], candidates, Audience::Private))
+                .await
+                .unwrap();
+            let [
+                CandidateOutcome::Written { .. },
+                CandidateOutcome::Similar(duplicates),
+            ] = &ingested.results[..]
+            else {
+                panic!("{case}: {ingested:?}")
+            };
+            let found: Vec<&str> = duplicates.beliefs.iter().map(|d| d.id.as_str()).collect();
+            assert_eq!(found, near, "{case}");
+        })
+        .await;
+    }
+}
+
 /// The time the largest ingest takes in a memory of 10,000 beliefs, without the model's own.
 /// `docs/KNOWN-LIMITATIONS.md` has it. Runs only with `GECKO_LEDGER_LATENCY` set.
 #[tokio::test]

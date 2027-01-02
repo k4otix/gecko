@@ -47,25 +47,13 @@ fetch {{ \"id\": $id, \"similarity\": $s }};"
         ))
 }
 
-/// Reads what [`similar_read`] does of the beliefs created after `since`, however dissimilar.
-pub(crate) fn similar_since_read(query: &Embedding, since: DateTime) -> Read {
-    let floor = slack_below(-1.0);
-    Params::default()
-        .vector("query", query.vector.clone())
-        .string("model", query.model.as_str())
-        .datetime("since", since)
-        .read(&format!(
-            "match
-  $c isa created-at; $c > $since;
-match
-  $b isa belief, has $c, has embedding-model $m; $m == $model;
-match
-  $b has belief-embedding $v;
-  let $v, $s in cosine_similarity_search(belief-embedding, $query, {floor});
-match
-  $b has concept-id $id;
-fetch {{ \"id\": $id, \"similarity\": $s }};"
-        ))
+/// Reads the `id` of every belief that `model` embedded, whoever can see it.
+pub(crate) fn embedded_read(model: &str) -> Read {
+    Params::default().string("model", model).read(
+        "match
+  $b isa belief, has embedding-model $m, has concept-id $id; $m == $model;
+fetch { \"id\": $id };",
+    )
 }
 
 /// Reads what [`similar_read`] does of those of the beliefs `ids` that the model of `query`
