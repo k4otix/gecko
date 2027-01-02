@@ -417,7 +417,17 @@ mod tests {
         ] {
             assert!(!f.guards.contains(value), "inlined {value}: {}", f.guards);
         }
-        assert_eq!(f.guards.matches("not { not {").count(), 7, "{}", f.guards);
+        // Multi-valued and disjunction filters (bundle, tag, q) keep existence guards;
+        // single-valued @card(0..1) filters match directly so TypeDB can use attribute indexes.
+        assert_eq!(f.guards.matches("not { not {").count(), 3, "{}", f.guards);
+        for direct in [
+            "$c has concept-type == $ctype;",
+            "$c has trust-tier == $tier;",
+            "$c has okf-status == $status;",
+            "$c has stale-after $sa; $sa <= $now;",
+        ] {
+            assert!(f.guards.contains(direct), "missing {direct}: {}", f.guards);
+        }
     }
 
     #[test]
