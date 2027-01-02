@@ -224,11 +224,15 @@ impl RuntimeInner {
         .await
         .map_err(|e| RuntimeError::internal("reading the connections and folders", e))?;
         if needed {
+            const MAX_OWNED_PROBLEMS: usize = 256;
             let problems = owned.problems();
             let mut known = self
                 .owned_problems
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if !known.contains_key(&named) && known.len() >= MAX_OWNED_PROBLEMS {
+                known.clear();
+            }
             let last = known.entry(named).or_default();
             if *last != problems {
                 for problem in &problems {
