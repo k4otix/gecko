@@ -345,14 +345,16 @@ pub(crate) enum Comparison {
     Related(Vec<Related>),
 }
 
-/// [`similar`], the most similar first, then by id.
+/// Those of [`similar`] that `actor` can see, the most similar first, then by id.
 async fn closest(
     snapshot: &dyn GraphReader,
     actor: &ActorId,
     query: &Embedding,
     threshold: f64,
 ) -> Result<Vec<(MemId, f64)>> {
-    let mut closest = similar(snapshot, actor, query, threshold).await?;
+    let (mut closest, hidden) =
+        tokio::try_join!(similar(snapshot, query, threshold), hidden(snapshot, actor),)?;
+    closest.retain(|(id, _)| !hidden.contains(id));
     closest.sort_by(|(a, a_similarity), (b, b_similarity)| {
         b_similarity.total_cmp(a_similarity).then_with(|| a.cmp(b))
     });
@@ -485,15 +487,22 @@ fn similarities(docs: &[Value]) -> Result<Vec<(MemId, f64)>> {
         .collect()
 }
 
-/// The beliefs visible to `actor` of the model of `query` that are at least as similar to it
-/// as `threshold`, each with its similarity, in no order.
+/// The beliefs that `actor` cannot see.
+async fn hidden(snapshot: &dyn GraphReader, actor: &ActorId) -> Result<HashSet<MemId>> {
+    let docs = tql::recall::hidden_read(actor).run(snapshot).await?;
+    docs.iter()
+        .map(|doc| Ok(row::string(doc, "id")?.into()))
+        .collect()
+}
+
+/// The beliefs of the model of `query` that are at least as similar to it as `threshold`, each
+/// with its similarity, in no order, whoever can see them.
 async fn similar(
     snapshot: &dyn GraphReader,
-    actor: &ActorId,
     query: &Embedding,
     threshold: f64,
 ) -> Result<Vec<(MemId, f64)>> {
-    let read = tql::recall::similar_read(actor, query, threshold);
+    let read = tql::recall::similar_read(query, threshold);
     let mut found = similarities(&read.run(snapshot).await?)?;
     found.retain(|(_, similarity)| *similarity >= threshold);
     Ok(found)
@@ -511,17 +520,22 @@ async fn present(
     similar_to: Option<(&Embedding, f64)>,
     now: DateTime,
 ) -> Result<(Vec<Candidate>, Terms)> {
-    let holding = tql::recall::holding_read(actor, now);
+    let holding = tql::recall::holding_read(now);
+    let holding = async { matched(text, holding.run(snapshot).await?).await };
     let Some((query, floor)) = similar_to else {
-        let (candidates, terms) = matched(text, holding.run(snapshot).await?).await?;
+        let ((mut candidates, terms), hidden) = tokio::try_join!(holding, hidden(snapshot, actor))?;
+        candidates.retain(|c| !hidden.contains(&c.id));
         return Ok((by_rank(candidates, 0.0, now), terms));
     };
-    let ((mut candidates, terms), similar) = tokio::try_join!(
-        async { matched(text, holding.run(snapshot).await?).await },
-        similar(snapshot, actor, query, floor),
+    let ((mut candidates, terms), similar, hidden) = tokio::try_join!(
+        holding,
+        similar(snapshot, query, floor),
+        hidden(snapshot, actor),
     )?;
     let mut similarity: HashMap<MemId, f64> = similar.into_iter().collect();
-    candidates.retain(|c| similarity.contains_key(&c.id) || c.matched.id_mask != 0);
+    candidates.retain(|c| {
+        (similarity.contains_key(&c.id) || c.matched.id_mask != 0) && !hidden.contains(&c.id)
+    });
 
     let unknown: Vec<&MemId> = candidates
         .iter()

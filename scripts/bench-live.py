@@ -207,6 +207,54 @@ def bench_sync_intel(
     return results
 
 
+def build_okf_bundle(tmp: Path, n: int) -> Path:
+    root = tmp / f"bundle_{n}"
+    root.mkdir()
+    for k in range(n):
+        (root / f"doc-{k:05}.md").write_text(
+            f"---\ntype: note\ntitle: Document {k}\ndescription: About {k}\n"
+            f"tags: [bench, t{k % 20}]\n---\nText of {k}.\n",
+            encoding="utf-8",
+        )
+    return root
+
+
+def bench_sync(
+    binary: Path, config: Path, tmp: Path, sizes: list[int], iterations: int, timeout: float
+) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    for n in sizes:
+        bundle = build_okf_bundle(tmp, n)
+        first: list[float] = []
+        again: list[float] = []
+        for _ in range(iterations):
+            db = f"gecko_bench_{uuid.uuid4().hex[:10]}"
+            try:
+                for samples in (first, again):
+                    samples.append(
+                        run_gecko(binary, config, db, ["sync", str(bundle)], timeout)
+                    )
+            finally:
+                subprocess.run(
+                    [str(binary), "--config", str(config), "drop", db],
+                    capture_output=True,
+                )
+        for label, db_state, samples in [
+            ("sync_okf_first_load", "cold", first),
+            ("sync_okf_resync", "warm", again),
+        ]:
+            results.append(
+                {
+                    "name": label,
+                    "scale": n,
+                    "db_state": db_state,
+                    "iterations": len(samples),
+                    **summarize(samples),
+                }
+            )
+    return results
+
+
 def compare_reports(
     current: dict[str, Any], baseline: dict[str, Any], threshold_pct: float
 ) -> int:
@@ -256,7 +304,7 @@ def main() -> int:
         type=int,
         nargs="+",
         default=[500, 1000, 2000],
-        help="Object counts for sync-intel scaling benchmark",
+        help="Object and document counts of the scaling benchmarks",
     )
     parser.add_argument("--iterations", type=int, default=3, help="Runs per case")
     parser.add_argument("--timeout", type=float, default=120.0, help="Per-command timeout (s)")
@@ -280,9 +328,18 @@ def main() -> int:
 
     sha, dirty = git_info(root)
     with tempfile.TemporaryDirectory(prefix="gecko-bench-") as tmp_dir:
-        cases = bench_sync_intel(
-            args.binary, args.config, Path(tmp_dir), args.sizes, args.iterations, args.timeout
-        )
+        cases = [
+            case
+            for bench in (bench_sync_intel, bench_sync)
+            for case in bench(
+                args.binary,
+                args.config,
+                Path(tmp_dir),
+                args.sizes,
+                args.iterations,
+                args.timeout,
+            )
+        ]
 
     report = {
         "schema_version": 1,

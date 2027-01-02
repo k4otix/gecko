@@ -75,18 +75,17 @@ pub(crate) fn page_read(
         params = with_kind;
         clauses.push_str(&with_edge);
     }
-    if let Some(cited) = query.cites {
-        clauses.push_str(&cites(cited));
-    }
     if let Some(cursor) = &query.cursor {
         params = params.string("cursor", cursor);
         clauses.push_str("$bc < $cursor;\n  ");
     }
+    let citing = query.cites.map(|cited| citing(cited, &params));
     params.read(&format!(
-        "match
+        "{}match
   $b isa belief, has concept-id $bc;
   {clauses}{visible}sort $bc desc; limit {limit};
-fetch {{ \"id\": $bc }};"
+fetch {{ \"id\": $bc }};",
+        citing.unwrap_or_default()
     ))
 }
 
@@ -103,16 +102,18 @@ fn in_state(state: BeliefState) -> String {
     }
 }
 
-/// The match clause requiring belief `$b` to cite an item of kind `cited` that the actor in
-/// parameter `$aid` can see. It holds once however many it cites.
-fn cites(cited: Cited) -> String {
+/// The stages that find each belief `$b` that cites an item of kind `cited` which the actor in
+/// parameter `$aid` can see, once however many it cites. They start from the items: asked of
+/// each belief, an observation that thousands cite is looked at from every one of them.
+fn citing(cited: Cited, params: &Params) -> String {
     let kind = match cited {
         // An observation is a subtype.
         Cited::Episode => "$ci isa! episode;",
     };
     format!(
-        "not {{ not {{ derivation (derived: $b, source: $ci); {kind} {} }}; }};\n  ",
-        visible_to_actor("$ci", "ci")
+        "match\n  {kind} {}  derivation (derived: $b, source: $ci);\n{}",
+        visible_to_actor("$ci", "ci"),
+        params.distinct("$b")
     )
 }
 

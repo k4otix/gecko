@@ -22,31 +22,28 @@ fn slack_below(threshold: f64) -> String {
     format!("{:.4}", ((threshold - SLACK) * 1e4).floor() / 1e4)
 }
 
-/// Reads the `id` and cosine `similarity` to `query` of every belief visible to `actor`
-/// embedded by the same model whose similarity is at least a floor [`SLACK`] or a little more
-/// below `threshold`, in no order. Some can be short of `threshold`, which is for the caller to
-/// apply.
+/// Reads the `id` and cosine `similarity` to `query` of every belief embedded by the same model
+/// whose similarity is at least a floor [`SLACK`] or a little more below `threshold`, in no
+/// order, whoever can see it. Some can be short of `threshold`, which is for the caller to apply.
 ///
-/// A stage of its own binds each visible belief before the search, which then computes the
-/// similarity of that belief's vector. Searched for directly, the index answers with only some
-/// of the matches when there are many, and does not say so. The cost is one comparison for each
-/// visible embedded belief.
-pub(crate) fn similar_read(actor: &ActorId, query: &Embedding, threshold: f64) -> Read {
+/// A stage of its own binds each belief before the search, which then computes the similarity
+/// of that belief's vector. Searched for directly, the index answers with only some of the
+/// matches when there are many, and does not say so. The cost is one comparison for each
+/// embedded belief.
+pub(crate) fn similar_read(query: &Embedding, threshold: f64) -> Read {
     let floor = slack_below(threshold);
     Params::default()
-        .string("aid", actor.as_str())
         .vector("query", query.vector.clone())
         .string("model", query.model.as_str())
         .read(&format!(
             "match
   $b isa belief, has embedding-model $m; $m == $model;
-  {}match
+match
   $b has belief-embedding $v;
   let $v, $s in cosine_similarity_search(belief-embedding, $query, {floor});
 match
   $b has concept-id $id;
-fetch {{ \"id\": $id, \"similarity\": $s }};",
-            visible_to_actor("$b", "b")
+fetch {{ \"id\": $id, \"similarity\": $s }};"
         ))
 }
 
@@ -74,23 +71,33 @@ fetch {{ \"id\": $bc, \"similarity\": $s }};"
         )
 }
 
-/// Reads the `id`, `text`, `created`, `confidence` and `from` of every belief visible to `actor`
-/// that holds at `at`, by all that is recorded now.
-pub(crate) fn holding_read(actor: &ActorId, at: DateTime) -> Read {
-    Params::default()
-        .string("aid", actor.as_str())
-        .datetime("t", at)
-        .read(&format!(
-            "match
+/// Reads the `id` of every belief that `actor` cannot see: another's private one.
+///
+/// It starts from the private items, so that a scan of all beliefs need not ask each who can
+/// see it.
+pub(crate) fn hidden_read(actor: &ActorId) -> Read {
+    Params::default().string("aid", actor.as_str()).read(
+        "match
+  $o isa ownership, has visibility \"private\", links (owned: $b, owner: $a);
+  $a has agent-id $i; $i != $aid;
+  $b isa belief, has concept-id $id;
+fetch { \"id\": $id };",
+    )
+}
+
+/// Reads the `id`, `text`, `created`, `confidence` and `from` of every belief that holds at
+/// `at`, by all that is recorded now, whoever can see it.
+pub(crate) fn holding_read(at: DateTime) -> Read {
+    Params::default().datetime("t", at).read(&format!(
+        "match
   $b isa belief, has concept-id $id, has title $text, has created-at $created,
      has valid-from $from;
-  {}{}fetch {{
+  {}fetch {{
   \"id\": $id, \"text\": $text, \"created\": $created, \"confidence\": $b.confidence,
   \"from\": $from
 }};",
-            holds("$b", "b"),
-            visible_to_actor("$b", "b")
-        ))
+        holds("$b", "b")
+    ))
 }
 
 /// Reads the `id`, `created`, `confidence` and `from` of every belief.

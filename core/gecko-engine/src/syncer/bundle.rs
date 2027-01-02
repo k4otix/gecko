@@ -1119,6 +1119,17 @@ async fn clear_concept_content(tx: &Transaction, ids: &[&str]) -> Result<(), DbE
     Ok(())
 }
 
+/// The stages that find the concept `$c`, of type `type_name`, whose id is parameter `$id`.
+///
+/// The key has a stage of its own. The planner has no statistics of the concepts that this
+/// transaction inserted, and in one stage it looks at every one of them for each id.
+fn concept_by_id(type_name: &str) -> String {
+    format!(
+        "match $cid isa concept-id; $cid == $id; \
+         match $c isa {type_name}, has $cid;"
+    )
+}
+
 /// Inserts the entity and concept-id key for brand-new concepts, as the subtype
 /// each one's `type_hint` names (already checked by [`check_type_hints`]). Their
 /// content is attached separately by [`attach_concept_content`].
@@ -1278,8 +1289,9 @@ async fn attach_typed_attributes(
     for ((type_name, attr), (val_type, rows)) in groups {
         let query = format!(
             "given $id: string, $val: {val_type}; \
-             match $c isa {type_name}, has concept-id $cid; $cid == $id; \
-             insert $c has {attr} == $val;"
+             {} \
+             insert $c has {attr} == $val;",
+            concept_by_id(type_name)
         );
         run_rows(tx, &query, &["id", "val"], rows).await?;
     }
@@ -1307,8 +1319,9 @@ async fn attach_attr(
         .collect();
     let query = format!(
         "given $id: string, $val: string; \
-         match $c isa concept, has concept-id $cid; $cid == $id; \
-         insert $c has {attr} == $val;"
+         {} \
+         insert $c has {attr} == $val;",
+        concept_by_id("concept")
     );
     run_rows(tx, &query, &["id", "val"], rows).await
 }
@@ -1326,8 +1339,9 @@ async fn attach_datetime(
         .collect();
     let query = format!(
         "given $id: string, $val: datetime; \
-         match $c isa concept, has concept-id $cid; $cid == $id; \
-         insert $c has {attr} == $val;"
+         {} \
+         insert $c has {attr} == $val;",
+        concept_by_id("concept")
     );
     run_rows(tx, &query, &["id", "val"], rows).await
 }
@@ -1346,10 +1360,13 @@ async fn attach_verifications(tx: &Transaction, concepts: &[&OkfConcept]) -> Res
         .collect();
     run_rows(
         tx,
-        "given $id: string, $by: string, $at: datetime; \
-         match $c isa concept, has concept-id $cid; $cid == $id; \
-         insert $v isa verification, links (verified-concept: $c), \
-                has verified-by == $by, has verified-at == $at;",
+        &format!(
+            "given $id: string, $by: string, $at: datetime; \
+             {} \
+             insert $v isa verification, links (verified-concept: $c), \
+                    has verified-by == $by, has verified-at == $at;",
+            concept_by_id("concept")
+        ),
         &["id", "by", "at"],
         rows,
     )
@@ -1381,8 +1398,9 @@ async fn attach_integer(
     }
     let query = format!(
         "given $id: string, $val: integer; \
-         match $c isa concept, has concept-id $cid; $cid == $id; \
-         insert $c has {attr} == $val;"
+         {} \
+         insert $c has {attr} == $val;",
+        concept_by_id("concept")
     );
     run_rows(tx, &query, &["id", "val"], rows).await
 }
