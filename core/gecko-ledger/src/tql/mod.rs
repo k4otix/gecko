@@ -79,6 +79,12 @@ impl Params {
         self.add(name, &ty, GraphValue::Vector(value))
     }
 
+    /// A stage that keeps one row of `var` and every parameter, which a `select` would drop.
+    pub(crate) fn distinct(&self, var: &str) -> String {
+        let kept: String = self.names.iter().map(|name| format!(", ${name}")).collect();
+        format!("select {var}{kept};\ndistinct;\n")
+    }
+
     /// The query of `body` behind the declarations of every parameter.
     fn query(&self, body: &str) -> String {
         if self.decls.is_empty() {
@@ -288,6 +294,38 @@ mod tests {
             "{}",
             private_other.query
         );
+    }
+
+    /// catches: a visibility check for each of all beliefs, which costs more than the rest of
+    /// the scan.
+    #[test]
+    fn a_scan_of_all_beliefs_leaves_visibility_to_a_read_of_its_own() {
+        let query = Embedding {
+            vector: vec![0.0; DIM],
+            model: "m".into(),
+        };
+        for scan in [
+            recall::similar_read(&query, 0.5),
+            recall::holding_read(dt("2026-03-01T00:00:00Z")),
+        ] {
+            assert!(!scan.query.contains("ownership"), "{}", scan.query);
+        }
+    }
+
+    /// catches: every belief asked for the messages it cites, and a parameter that the `select`
+    /// drops.
+    #[test]
+    fn a_page_of_citing_beliefs_starts_from_the_messages() {
+        let now = dt("2026-03-01T00:00:00Z");
+        let query = BeliefQuery {
+            cites: Some(crate::reads::Cited::Episode),
+            as_of: Some(now),
+            ..BeliefQuery::default()
+        };
+        let page = reads::list::page_read(&ActorId::new("a"), now, &query, &Method::ALL, 10);
+        let body = page.query.split_once("match\n").expect("a match").1;
+        assert!(body.trim_start().starts_with("$ci isa! episode;"), "{body}");
+        assert!(body.contains("select $b, $aid, $t;\ndistinct;"), "{body}");
     }
 
     #[test]
