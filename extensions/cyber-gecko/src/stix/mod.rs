@@ -1763,11 +1763,27 @@ mod tests {
         analytics.sort();
         assert_eq!(rels.analytics, analytics);
         assert_eq!(rels.strategies, vec![derive_id(STRATEGY)]);
-        let scoped = cyber_post_sync(&rels)
-            .into_iter()
-            .find(|w| w.query.contains("delete $r") && !w.vars.is_empty())
-            .expect("the scoped delete");
-        assert_eq!(scoped.rows.len(), 3);
+        let writes = cyber_post_sync(&rels);
+        let strategy_deletes: Vec<_> = writes
+            .iter()
+            .filter(|w| {
+                w.query.contains("isa detection-strategy")
+                    && w.query.contains("delete $r")
+                    && !w.vars.is_empty()
+            })
+            .collect();
+        let analytic_deletes: Vec<_> = writes
+            .iter()
+            .filter(|w| {
+                w.query.contains("isa analytic,")
+                    && w.query.contains("delete $r")
+                    && !w.vars.is_empty()
+            })
+            .collect();
+        assert_eq!(strategy_deletes.len(), 2);
+        assert_eq!(analytic_deletes.len(), 2);
+        assert!(strategy_deletes.iter().all(|w| w.rows.len() == 1));
+        assert!(analytic_deletes.iter().all(|w| w.rows.len() == 2));
     }
 
     #[test]
