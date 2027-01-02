@@ -1,10 +1,6 @@
-//! Bounded, thread-safe in-process caches with single-flight coalescing, epoch validation,
-//! and zero-dependency atomic metrics.
+//! The in-process cache of what the intelligence sources say, and its counters.
 
-#[cfg(feature = "cyber")]
 use std::collections::HashMap;
-use std::collections::HashSet;
-#[cfg(feature = "cyber")]
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,11 +8,8 @@ use std::time::{Duration, Instant};
 
 use tracing::debug;
 
-#[cfg(feature = "cyber")]
 use cyber_gecko::detect::DetectError;
-#[cfg(feature = "cyber")]
 use cyber_gecko::intel::read::{Access, Intel, IntelEpoch, intel_epoch};
-#[cfg(feature = "cyber")]
 use gecko_extension_api::GraphReader;
 
 /// Snapshot of a cache's cumulative counters.
@@ -66,7 +59,6 @@ impl CacheMetrics {
         }
     }
 
-    #[cfg(feature = "cyber")]
     fn record_coalesced(&self, cache: &'static str) {
         let coalesced = self.coalesced.fetch_add(1, Ordering::Relaxed) + 1;
         let hits = self.hits.fetch_add(1, Ordering::Relaxed) + 1;
@@ -105,84 +97,8 @@ impl CacheMetrics {
     }
 }
 
-/// Short-TTL positive cache of known database names to avoid redundant admin list RPCs on
-/// repeated requests within the same process.
-///
-/// Only positive hits are served from cache; a miss always re-queries the server so a newly
-/// created database is never falsely reported missing. Local creates, drops, and disconnects
-/// invalidate the cache immediately.
-pub(crate) struct DatabaseListCache {
-    ttl: Duration,
-    state: Mutex<Option<DbListEntry>>,
-    metrics: CacheMetrics,
-}
-
-struct DbListEntry {
-    names: HashSet<String>,
-    fetched_at: Instant,
-}
-
-impl DatabaseListCache {
-    pub(crate) fn new(ttl: Duration) -> Self {
-        Self {
-            ttl,
-            state: Mutex::new(None),
-            metrics: CacheMetrics::default(),
-        }
-    }
-
-    /// Returns `true` when `name` is in a non-expired cached snapshot.
-    pub(crate) fn contains_fresh(&self, name: &str) -> bool {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = guard.as_ref() else {
-            return false;
-        };
-        if entry.fetched_at.elapsed() <= self.ttl && entry.names.contains(name) {
-            self.metrics.record_hit("db_list");
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Stores a fresh snapshot returned by `list_databases()`.
-    pub(crate) fn store(&self, names: &[String], load_ns: u64) {
-        self.metrics.record_miss("db_list", load_ns);
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(DbListEntry {
-            names: names.iter().cloned().collect(),
-            fetched_at: Instant::now(),
-        });
-    }
-
-    /// Removes `name` from any cached snapshot.
-    pub(crate) fn invalidate_db(&self, name: &str) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.as_mut()
-            && entry.names.remove(name)
-        {
-            self.metrics.record_eviction("db_list");
-        }
-    }
-
-    /// Clears the cached database list.
-    pub(crate) fn clear(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.take().is_some() {
-            self.metrics.record_eviction("db_list");
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn metrics(&self) -> CacheMetricsSnapshot {
-        self.metrics.snapshot()
-    }
-}
-
-#[cfg(feature = "cyber")]
 type IntelKey = (String, Access);
 
-#[cfg(feature = "cyber")]
 type FlightLock = Arc<tokio::sync::Mutex<()>>;
 
 /// Bounded, epoch-validated, single-flight coalesced cache of [`Intel`] snapshots.
@@ -191,7 +107,6 @@ type FlightLock = Arc<tokio::sync::Mutex<()>>;
 /// [`IntelEpoch`] on the caller's open read transaction so cross-process syncs never return
 /// stale data. Concurrent cold reads for the same `(database, Access)` coalesce behind one
 /// per-key flight lock so `Intel::read` runs once.
-#[cfg(feature = "cyber")]
 pub(crate) struct IntelCache {
     max_entries: usize,
     idle_ttl: Duration,
@@ -200,14 +115,12 @@ pub(crate) struct IntelCache {
     metrics: CacheMetrics,
 }
 
-#[cfg(feature = "cyber")]
 struct IntelEntry {
     epoch: IntelEpoch,
     intel: Arc<Intel>,
     last_used: Instant,
 }
 
-#[cfg(feature = "cyber")]
 impl IntelCache {
     /// Maximum cached `(database, Access)` snapshots kept in memory.
     pub(crate) const DEFAULT_MAX_ENTRIES: usize = 8;
@@ -347,33 +260,6 @@ impl IntelCache {
 mod tests {
     use super::*;
 
-    #[test]
-    fn database_list_cache_serves_fresh_hits_and_invalidates() {
-        let cache = DatabaseListCache::new(Duration::from_secs(60));
-        assert!(!cache.contains_fresh("db1"));
-        cache.store(&["db1".into(), "db2".into()], 1_000);
-        assert!(cache.contains_fresh("db1"));
-        assert!(!cache.contains_fresh("db3"));
-        assert_eq!(cache.metrics().hits, 1);
-        assert_eq!(cache.metrics().misses, 1);
-
-        cache.invalidate_db("db1");
-        assert!(!cache.contains_fresh("db1"));
-        assert!(cache.contains_fresh("db2"));
-
-        cache.clear();
-        assert!(!cache.contains_fresh("db2"));
-    }
-
-    #[test]
-    fn database_list_cache_expires_after_ttl() {
-        let cache = DatabaseListCache::new(Duration::ZERO);
-        cache.store(&["db1".into()], 500);
-        std::thread::sleep(Duration::from_millis(1));
-        assert!(!cache.contains_fresh("db1"));
-    }
-
-    #[cfg(feature = "cyber")]
     mod intel_tests {
         use std::sync::atomic::AtomicUsize;
 

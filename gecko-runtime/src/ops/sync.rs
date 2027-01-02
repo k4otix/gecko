@@ -510,7 +510,6 @@ impl Database {
 
     /// Refuses a database that the server does not have, with `advice` after the message.
     pub(crate) async fn require_database(&self, advice: &str) -> Result<(), RuntimeError> {
-        // Never from the cache: what follows would create a database dropped a moment ago.
         let failed = |e| self.inner.db_error(e, Some("Failed to list databases"));
         let databases = self.inner.router(&self.name).list_databases().await;
         if databases.map_err(failed)?.contains(&self.name) {
