@@ -85,7 +85,7 @@ impl File<'_> {
             .filter(|(id, _)| self.content.records.contains_key(*id))
             .collect();
         // What the steps call the technique behind each reference.
-        let mut called: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+        let mut called: BTreeMap<&str, BTreeSet<Option<String>>> = BTreeMap::new();
         for &(id, obj) in &stored {
             let kind = kind_of(id).unwrap_or_default();
             for &(field, when) in arrows(kind) {
@@ -96,7 +96,7 @@ impl File<'_> {
             match kind {
                 "attack-action" => {
                     if let Some((technique, given)) = self.technique(held, id, obj)? {
-                        called.entry(technique).or_default().extend(given);
+                        called.entry(technique).or_default().insert(given);
                     }
                     for asset in strings(obj, id, "asset_refs")? {
                         self.tie(held, id, &asset, "asset_refs", Some("attack-asset"))?;
@@ -118,7 +118,7 @@ impl File<'_> {
         }
         for (technique, given) in called {
             let mut given = given.into_iter();
-            if let (Some(only), None) = (given.next(), given.next())
+            if let (Some(Some(only)), None) = (given.next(), given.next())
                 && let Some(record) = self.content.records.get_mut(technique)
                 && record.stub
             {
@@ -540,6 +540,44 @@ mod tests {
         assert_eq!(named_by(&got, &step), Vec::<&str>::new());
         let key = "galaxy: mitre-attack-pattern";
         assert_eq!(got.left_out, left_out(&[(key, 1)]));
+    }
+
+    /// catches: a technique that the file lacks given an id that only some of its steps give.
+    #[test]
+    fn an_absent_technique_has_the_id_that_all_its_steps_give() {
+        let technique = id("attack-pattern", 9);
+        let given = |ids: [Value; 2]| {
+            let steps = ids.map(|id| json!({ "technique_ref": technique, "technique_id": id }));
+            let [first, second] = steps;
+            let got = in_flow(&[action(1, first), action(2, second)]);
+            got.records[&technique].attack_id.clone()
+        };
+        assert_eq!(
+            given([json!("T1190"), json!("T1190")]),
+            Some("T1190".into())
+        );
+        assert_eq!(given([json!("T1190"), Value::Null]), None);
+    }
+
+    /// catches: the name that a label gives lost, when a step made the record with its id.
+    #[test]
+    fn a_label_names_the_technique_that_a_step_gives_by_id() {
+        let label = r#"misp-galaxy:mitre-attack-pattern="Exploit It - T1190""#;
+        let report = obj("report", 2, json!({ "labels": [label] }));
+        let by_id = json!({ "technique_id": "T1190" });
+        let technique = id("attack-pattern", 9);
+        let by_reference = json!({ "technique_ref": technique, "technique_id": "T1190" });
+        for (step, key) in [
+            (by_id, "attack-pattern:T1190"),
+            (by_reference, technique.as_str()),
+        ] {
+            let got = in_flow(&[action(1, step), report.clone()]);
+            assert_eq!(
+                got.records[key].title.as_deref(),
+                Some("Exploit It"),
+                "{key}"
+            );
+        }
     }
 
     /// catches: the same, by a relationship or a report.

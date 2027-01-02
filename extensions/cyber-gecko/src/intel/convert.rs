@@ -329,13 +329,21 @@ impl<'a> File<'a> {
                             let record = Record {
                                 kind: kind.to_string(),
                                 attack_id: Some(attack_id),
-                                title: Some(name),
                                 ..Record::default()
                             };
                             self.content.records.insert(key.clone(), record);
                             vec![key]
                         };
-                        with_id.entry(named).or_insert_with(new).clone()
+                        let keys = with_id.entry(named).or_insert_with(new).clone();
+                        for key in &keys {
+                            // An object that the file ships has the name that it has there.
+                            if let Some(record) = self.content.records.get_mut(key)
+                                && (record.stub || record.stix_id.is_none())
+                            {
+                                record.title.get_or_insert_with(|| name.clone());
+                            }
+                        }
+                        keys
                     }
                     Some(Named::Name { kind, galaxy, name }) => {
                         let key = format!("galaxy:{galaxy}:{name}");
