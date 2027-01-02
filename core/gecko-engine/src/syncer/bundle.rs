@@ -34,6 +34,7 @@
 //! ([`retire_concepts`]), keeping the entity and its belief edges.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
@@ -47,9 +48,8 @@ use typedb_driver::given::{GivenRowEntry, GivenRows};
 use gecko_extension_api::{EpistemicError, GraphWrite, SyncHook};
 
 use crate::db::graph_store::{TxReader, run_writes};
-use crate::db::required::required_attributes;
 use crate::db::router::{DbError, TypeDbRouter, classify, query_failed};
-use crate::db::surface::{BeliefTierSurface, belief_tier_fingerprint, belief_tier_surface};
+use crate::db::surface::{BeliefTierSurface, belief_tier_fingerprint};
 use crate::db::validate_schema_label;
 use crate::db::write_stamp::graph_datetime;
 use crate::okf::parser::duplicate_concept_ids;
@@ -225,7 +225,7 @@ pub async fn plan_sync_of(
     let planned = async {
         check_manifest(manifest)?;
         let tx = db.begin_read().await?;
-        let surface = belief_tier_surface(&tx, belief_tier_roots).await?;
+        let (surface, _) = db.belief_tier_surface(&tx, belief_tier_roots).await?;
         plan_in(&tx, manifest, &surface).await
     }
     .await;
@@ -426,6 +426,7 @@ async fn sync_in_one_transaction(
     hook: Option<&dyn SyncHook>,
     belief_tier_roots: &[&str],
 ) -> Result<SyncResult, DbError> {
+    let total_start = Instant::now();
     // One instant stamps the bundle's `synced-at` and any retirement in this sync.
     let now = Utc::now();
     check_manifest(manifest)?;
@@ -433,11 +434,20 @@ async fn sync_in_one_transaction(
     let name = manifest.bundle_name.as_str();
 
     // 1. Fingerprint the belief tier before anything is read or written.
-    let surface = belief_tier_surface(&tx, belief_tier_roots).await?;
+    let phase = Instant::now();
+    let (surface, prefetched_schema) = db.belief_tier_surface(&tx, belief_tier_roots).await?;
+    let surface_ms = phase.elapsed().as_millis() as u64;
+
+    let phase = Instant::now();
     let before = belief_tier_fingerprint(&tx, &surface).await?;
+    let fp_before_ms = phase.elapsed().as_millis() as u64;
 
     // 2. Plan. Returning drops the transaction uncommitted, so a refusal writes nothing.
+    let phase = Instant::now();
     let plan = plan_in(&tx, manifest, &surface).await?;
+    let plan_ms = phase.elapsed().as_millis() as u64;
+
+    let write_start = Instant::now();
     let concepts = |indices: &[usize]| -> Vec<&OkfConcept> {
         indices.iter().map(|&i| &manifest.concepts[i]).collect()
     };
@@ -458,7 +468,7 @@ async fn sync_in_one_transaction(
     if !plan.retire.is_empty() {
         // Only a retirement needs the schema: it keeps the attributes each concept's
         // type requires, including those of extension subtypes.
-        let required = required_attributes(&db.database_schema().await?)?;
+        let required = db.required_attributes(prefetched_schema.as_deref()).await?;
         retire_concepts(&tx, &strs(&plan.retire), &surface, &required, now).await?;
     }
     delete_concepts_gc(&tx, &strs(&plan.delete), &surface).await?;
@@ -500,16 +510,22 @@ async fn sync_in_one_transaction(
             .map_err(|e| e.into_db_error("sync hook write"))?;
     }
     collect_unlinked_external_resources(&tx).await?;
+    let write_ms = write_start.elapsed().as_millis() as u64;
 
     // 9. Refuse to commit any change to the belief tier. Returning drops the
     //    transaction uncommitted.
+    let phase = Instant::now();
     let after = belief_tier_fingerprint(&tx, &surface).await?;
+    let fp_after_ms = phase.elapsed().as_millis() as u64;
     let changes = before.changes_to(&after);
     if !changes.is_empty() {
         return Err(DbError::BeliefTierWrite { changes });
     }
 
+    let phase = Instant::now();
     tx.commit().await?;
+    let commit_ms = phase.elapsed().as_millis() as u64;
+    let total_ms = total_start.elapsed().as_millis() as u64;
 
     let result = SyncResult {
         concepts_inserted: plan.insert.len(),
@@ -532,6 +548,13 @@ async fn sync_in_one_transaction(
         links_attempted = result.links_attempted,
         citations_attempted = result.citations_attempted,
         supersessions_attempted = result.supersessions_attempted,
+        surface_ms,
+        fp_before_ms,
+        plan_ms,
+        write_ms,
+        fp_after_ms,
+        commit_ms,
+        total_ms,
         "Bundle sync complete"
     );
     Ok(result)
@@ -595,71 +618,63 @@ async fn upsert_bundle(
     )
     .await?;
 
-    for (attr, value) in [
-        ("bundle-path", Some(manifest.bundle_path.as_str())),
+    let optional_attrs = [
         ("title", manifest.bundle_title.as_deref()),
         ("description", manifest.bundle_description.as_deref()),
         ("okf-version", manifest.okf_version.as_deref()),
         ("okf-license", manifest.bundle_license.as_deref()),
-    ] {
-        replace_bundle_attr(tx, &manifest.bundle_name, attr, value).await?;
+    ];
+
+    // Replace all present `@card(0..1)` attributes and `synced-at` in one `update`.
+    let mut given_decls = vec![
+        "$name: string".to_string(),
+        "$path: string".to_string(),
+        "$synced: datetime".to_string(),
+    ];
+    let mut update_clauses = vec![
+        "has bundle-path == $path".to_string(),
+        "has synced-at == $synced".to_string(),
+    ];
+    let mut vars = vec!["name", "path", "synced"];
+    let mut row = vec![
+        str_entry(&manifest.bundle_name),
+        str_entry(&manifest.bundle_path),
+        dt_entry(&now),
+    ];
+    let param_names = ["v0", "v1", "v2", "v3"];
+    for ((attr, value), param) in optional_attrs.iter().zip(param_names) {
+        if let Some(value) = value {
+            given_decls.push(format!("${param}: string"));
+            update_clauses.push(format!("has {attr} == ${param}"));
+            vars.push(param);
+            row.push(str_entry(value));
+        }
     }
-
-    run_rows(
-        tx,
-        "given $name: string; \
+    let update_query = format!(
+        "given {}; \
          match $b isa bundle, has bundle-name $bn; $bn == $name; \
-               $b has synced-at $v; \
-         delete has $v of $b;",
-        &["name"],
-        vec![vec![str_entry(&manifest.bundle_name)]],
-    )
-    .await?;
-    run_rows(
-        tx,
-        "given $name: string, $v: datetime; \
-         match $b isa bundle, has bundle-name $bn; $bn == $name; \
-         insert $b has synced-at == $v;",
-        &["name", "v"],
-        vec![vec![str_entry(&manifest.bundle_name), dt_entry(&now)]],
-    )
-    .await?;
-    Ok(())
-}
+         update $b {};",
+        given_decls.join(", "),
+        update_clauses.join(", ")
+    );
+    run_rows(tx, &update_query, &vars, vec![row]).await?;
 
-/// Replaces the bundle `name`'s `attr` with `value`: deletes the stored value, then
-/// inserts `value` when there is one. `attr` is one of [`upsert_bundle`]'s fixed
-/// labels, never input.
-async fn replace_bundle_attr(
-    tx: &Transaction,
-    name: &str,
-    attr: &str,
-    value: Option<&str>,
-) -> Result<(), DbError> {
-    run_rows(
-        tx,
-        &format!(
-            "given $name: string; \
-             match $b isa bundle, has bundle-name $bn; $bn == $name; \
-                   $b has {attr} $v; \
-             delete has $v of $b;"
-        ),
-        &["name"],
-        vec![vec![str_entry(name)]],
-    )
-    .await?;
-    if let Some(value) = value {
-        run_rows(
-            tx,
-            &format!(
-                "given $name: string, $v: string; \
-                 match $b isa bundle, has bundle-name $bn; $bn == $name; \
-                 insert $b has {attr} == $v;"
-            ),
-            &["name", "v"],
-            vec![vec![str_entry(name), str_entry(value)]],
-        )
-        .await?;
+    // Delete optional attributes that are absent from the current manifest.
+    for (attr, value) in optional_attrs {
+        if value.is_none() {
+            run_rows(
+                tx,
+                &format!(
+                    "given $name: string; \
+                     match $b isa bundle, has bundle-name $bn; $bn == $name; \
+                           $b has {attr} $v; \
+                     delete has $v of $b;"
+                ),
+                &["name"],
+                vec![vec![str_entry(&manifest.bundle_name)]],
+            )
+            .await?;
+        }
     }
     Ok(())
 }

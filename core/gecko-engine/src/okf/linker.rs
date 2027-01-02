@@ -3,7 +3,9 @@
 //! Extracts markdown links and code fences from concept bodies, and resolves relative
 //! link paths to concept IDs.
 
-use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
+use std::collections::HashSet;
+
+use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
 
 use super::types::{CitationOrigin, CitationTarget, OkfCitation, OkfLink, ScriptEngine};
 
@@ -15,6 +17,119 @@ const OKF_MARKDOWN: Options = Options::ENABLE_TABLES.union(Options::ENABLE_OLD_F
 /// The Markdown events of a body, each with its source range.
 fn events(body: &str) -> pulldown_cmark::OffsetIter<'_> {
     Parser::new_ext(body, OKF_MARKDOWN).into_offset_iter()
+}
+
+/// Everything extracted from a concept's Markdown body in one event pass.
+#[derive(Debug, Default)]
+pub struct BodyExtract {
+    pub program: Option<String>,
+    pub links: Vec<OkfLink>,
+    pub citations: Vec<OkfCitation>,
+    pub footnote_labels: Vec<String>,
+}
+
+/// Extracts a concept's executable program (when `engine` is `Some`), internal
+/// concept links, external citations, and distinct footnote reference labels (in
+/// first-seen order) in a single pass over the body's Markdown events.
+pub fn extract_body(
+    body: &str,
+    source_concept_id: &str,
+    engine: Option<&ScriptEngine>,
+) -> BodyExtract {
+    let mut program_parts: Vec<String> = Vec::new();
+    let mut open_fence: Option<OpenFence> = None;
+    let mut links = Vec::new();
+    let mut citations = Vec::new();
+    let mut open_link: Option<(String, String)> = None;
+    let mut images = 0usize;
+    let mut footnote_labels = Vec::new();
+    let mut seen_footnotes: HashSet<CowStr<'_>> = HashSet::new();
+
+    for (event, range) in events(body) {
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
+                if let Some(target_engine) = engine {
+                    let lang = fence_lang(&info);
+                    if ScriptEngine::from_lang(lang).as_ref() == Some(target_engine) {
+                        open_fence = OpenFence::new(lang, body, range.start);
+                    }
+                }
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some(fence) = open_fence.take() {
+                    let finished = fence.finish(body, range.end);
+                    if finished.closed && !finished.code.is_empty() {
+                        program_parts.push(finished.code);
+                    }
+                }
+            }
+            Event::Start(Tag::Image { .. }) => images += 1,
+            Event::End(TagEnd::Image) => images = images.saturating_sub(1),
+            Event::Start(Tag::Link {
+                link_type:
+                    LinkType::Inline | LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut,
+                dest_url,
+                ..
+            }) if images == 0 => open_link = Some((dest_url.to_string(), String::new())),
+            Event::Text(t) => {
+                if let Some(fence) = &mut open_fence {
+                    fence.code.push_str(&t);
+                    fence.content_end = fence.content_end.max(range.end);
+                }
+                if let Some((_, text)) = &mut open_link {
+                    text.push_str(&t);
+                }
+            }
+            Event::Code(t) => {
+                if let Some((_, text)) = &mut open_link {
+                    text.push_str(&t);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                if let Some((_, text)) = &mut open_link {
+                    text.push(' ');
+                }
+            }
+            Event::End(TagEnd::Link) if images == 0 => {
+                if let Some((target, text)) = open_link.take() {
+                    classify_link(
+                        target.trim(),
+                        text.trim(),
+                        source_concept_id,
+                        &mut links,
+                        &mut citations,
+                    );
+                }
+            }
+            Event::FootnoteReference(label) => {
+                if seen_footnotes.insert(label.clone()) {
+                    footnote_labels.push(label.into_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let program = if program_parts.is_empty() {
+        None
+    } else {
+        Some(program_parts.join("\n\n"))
+    };
+
+    BodyExtract {
+        program,
+        links,
+        citations,
+        footnote_labels,
+    }
+}
+
+/// The leading word-character language tag of a fenced code block's info string.
+fn fence_lang(info: &str) -> &str {
+    let word = info.split_whitespace().next().unwrap_or("");
+    word.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .next()
+        .unwrap_or("")
 }
 
 /// Extracts internal concept links and external citations from a markdown body, resolving
@@ -114,12 +229,7 @@ pub fn extract_code_fences(body: &str) -> Vec<CodeFence> {
     for (event, range) in events(body) {
         match event {
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
-                let word = info.split_whitespace().next().unwrap_or("");
-                let lang = word
-                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                    .next()
-                    .unwrap_or("");
-                open = OpenFence::new(lang, body, range.start);
+                open = OpenFence::new(fence_lang(&info), body, range.start);
             }
             Event::Text(t) => {
                 if let Some(fence) = &mut open {
@@ -304,11 +414,12 @@ fn decode_segment(raw: &str) -> Option<String> {
 /// label that opens a `[^label]:` definition; a reference in a definition's text is.
 pub fn footnote_labels(body: &str) -> Vec<String> {
     let mut labels: Vec<String> = Vec::new();
+    let mut seen: HashSet<CowStr<'_>> = HashSet::new();
     for (event, _) in events(body) {
         if let Event::FootnoteReference(label) = event
-            && !labels.iter().any(|l| l == &*label)
+            && seen.insert(label.clone())
         {
-            labels.push(label.to_string());
+            labels.push(label.into_string());
         }
     }
     labels
@@ -789,6 +900,29 @@ And [Config](config.md#section)."#;
         let (links, _) = extract_links("[out](../../docs/x.md) [in](../b.md)", "okf/page");
         let targets: Vec<_> = links.iter().map(|l| l.target_id.as_str()).collect();
         assert_eq!(targets, ["b"]);
+    }
+
+    #[test]
+    fn extract_body_agrees_with_individual_extractors() {
+        let body = "See [Orders](../tables/orders.md) and [Docs](https://example.com).[^b][^a][^b]\n\
+                    ![alt [ignored](x.md)](img.png)\n\
+                    ```python\nprint('doc')\n```\n\
+                    ```js\nconst a = 1;\n```\n\
+                    Inline `[^skip]` and [sibling](sibling.md).\n\
+                    ```javascript\nconst b = a + 1;\n```\n";
+        let engine = Some(&ScriptEngine::QuickJs);
+        let got = extract_body(body, "datasets/users", engine);
+        assert_eq!(got.program, extract_program(body, engine));
+        let (links, citations) = extract_links(body, "datasets/users");
+        assert_eq!(got.links, links);
+        assert_eq!(got.citations, citations);
+        assert_eq!(got.footnote_labels, footnote_labels(body));
+
+        let no_engine = extract_body(body, "datasets/users", None);
+        assert_eq!(no_engine.program, None);
+        assert_eq!(no_engine.links, links);
+        assert_eq!(no_engine.citations, citations);
+        assert_eq!(no_engine.footnote_labels, footnote_labels(body));
     }
 }
 

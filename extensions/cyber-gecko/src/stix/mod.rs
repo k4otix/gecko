@@ -1207,14 +1207,8 @@ fn detection_replacement_writes(rels: &StixRelations) -> Vec<GraphWrite> {
         .map(|r| (r.source.as_str(), r.target.as_str()))
         .collect();
 
-    // Every strategy and analytic in the bundle, so that one which lost all its
-    // references also loses its old relations.
-    let scope: BTreeSet<&str> = rels
-        .strategies
-        .iter()
-        .chain(&rels.analytics)
-        .map(String::as_str)
-        .collect();
+    let strategy_rows = id_rows(rels.strategies.iter().map(String::as_str));
+    let analytic_rows = id_rows(rels.analytics.iter().map(String::as_str));
 
     // A requirement is inserted with its first channel; only the further channels
     // (rare) are attached afterwards, since matching a requirement back by its
@@ -1234,15 +1228,46 @@ fn detection_replacement_writes(rels: &StixRelations) -> Vec<GraphWrite> {
     vec![
         GraphWrite {
             query: "given $id: string; \
-                    match $x isa cyber-object, has concept-id $xid; $xid == $id; \
-                          { $r isa strategy-detects, links (strategy: $x); } or \
-                          { $r isa strategy-analytic, links (strategy: $x); } or \
-                          { $r isa strategy-analytic, links (analytic: $x); } or \
-                          { $r isa analytic-requirement, links (analytic: $x); }; \
+                    match $xid isa concept-id; $xid == $id; \
+                    match $x isa detection-strategy, has $xid; \
+                          $r isa strategy-detects, links (strategy: $x); \
                     delete $r;"
                 .to_string(),
             vars: vec!["id".to_string()],
-            rows: id_rows(scope.iter().copied()),
+            rows: strategy_rows.clone(),
+            expect_rows: None,
+        },
+        GraphWrite {
+            query: "given $id: string; \
+                    match $xid isa concept-id; $xid == $id; \
+                    match $x isa detection-strategy, has $xid; \
+                          $r isa strategy-analytic, links (strategy: $x); \
+                    delete $r;"
+                .to_string(),
+            vars: vec!["id".to_string()],
+            rows: strategy_rows,
+            expect_rows: None,
+        },
+        GraphWrite {
+            query: "given $id: string; \
+                    match $xid isa concept-id; $xid == $id; \
+                    match $x isa analytic, has $xid; \
+                          $r isa strategy-analytic, links (analytic: $x); \
+                    delete $r;"
+                .to_string(),
+            vars: vec!["id".to_string()],
+            rows: analytic_rows.clone(),
+            expect_rows: None,
+        },
+        GraphWrite {
+            query: "given $id: string; \
+                    match $xid isa concept-id; $xid == $id; \
+                    match $x isa analytic, has $xid; \
+                          $r isa analytic-requirement, links (analytic: $x); \
+                    delete $r;"
+                .to_string(),
+            vars: vec!["id".to_string()],
+            rows: analytic_rows,
             expect_rows: None,
         },
         GraphWrite {

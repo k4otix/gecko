@@ -340,19 +340,30 @@ fn unrewritten_callers(
     stored: &HashMap<String, FunctionDef>,
 ) -> Vec<SignatureCallers> {
     let pending_names: HashSet<&str> = pending.iter().map(|(f, _)| f.name.as_str()).collect();
-    let mut out: Vec<SignatureCallers> = pending
+    let changed: Vec<&str> = pending
         .iter()
         .filter(|(f, c)| *c == Change::Changed && stored[&f.name].signature() != f.signature())
-        .filter_map(|(f, _)| {
-            let mut callers: Vec<String> = stored
-                .values()
-                .filter(|s| !pending_names.contains(s.name.as_str()))
-                .filter(|s| s.calls().contains(&f.name))
-                .map(|s| s.name.clone())
+        .map(|(f, _)| f.name.as_str())
+        .collect();
+    if changed.is_empty() {
+        return Vec::new();
+    }
+    let stored_calls: Vec<(&str, HashSet<String>)> = stored
+        .values()
+        .filter(|s| !pending_names.contains(s.name.as_str()))
+        .map(|s| (s.name.as_str(), s.calls()))
+        .collect();
+    let mut out: Vec<SignatureCallers> = changed
+        .into_iter()
+        .filter_map(|name| {
+            let mut callers: Vec<String> = stored_calls
+                .iter()
+                .filter(|(_, calls)| calls.contains(name))
+                .map(|(caller, _)| (*caller).to_string())
                 .collect();
             callers.sort();
             (!callers.is_empty()).then(|| SignatureCallers {
-                function: f.name.clone(),
+                function: name.to_string(),
                 callers,
             })
         })

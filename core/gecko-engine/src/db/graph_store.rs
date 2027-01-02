@@ -10,6 +10,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Instant;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -306,6 +307,71 @@ pub async fn run_graph_writes(
     run_writes(tx, ops).await.map_err(GraphOpError::into_error)
 }
 
+/// Threshold above which a graph query emits a warning log.
+const SLOW_QUERY_MS: u64 = 500;
+
+/// The first 48 characters of `query` with newlines and runs of whitespace
+/// collapsed into single spaces, for structured query logs (never carries
+/// parameter values).
+fn query_head(query: &str) -> String {
+    let mut out = String::with_capacity(48);
+    let mut chars = 0usize;
+    let mut prev_space = true;
+    for ch in query.chars() {
+        let c = if ch.is_whitespace() { ' ' } else { ch };
+        if c == ' ' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        out.push(c);
+        chars += 1;
+        if chars >= 48 {
+            break;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Emits structured query timing at `debug`, escalating to `warn` at
+/// [`SLOW_QUERY_MS`]. Only logs static query prefixes, never parameter values.
+fn log_query(
+    kind: &'static str,
+    query: &str,
+    input_rows: usize,
+    output_rows: usize,
+    started: Instant,
+) {
+    let duration_ms = started.elapsed().as_millis() as u64;
+    if duration_ms >= SLOW_QUERY_MS {
+        let query_head = query_head(query);
+        tracing::warn!(
+            kind,
+            input_rows,
+            output_rows,
+            duration_ms,
+            query_head = %query_head,
+            "slow graph query"
+        );
+    } else if tracing::enabled!(tracing::Level::DEBUG) {
+        let query_head = query_head(query);
+        tracing::debug!(
+            kind,
+            input_rows,
+            output_rows,
+            duration_ms,
+            query_head = %query_head,
+            "graph query"
+        );
+    }
+}
+
 /// [`run_graph_writes`], with a driver error kept typed.
 pub(crate) async fn run_writes(
     tx: &typedb_driver::Transaction,
@@ -315,6 +381,8 @@ pub(crate) async fn run_writes(
         if op.rows.is_empty() {
             continue; // no-op, matching the syncer's `run_rows` convention.
         }
+        let started = Instant::now();
+        let input_rows = if op.vars.is_empty() { 0 } else { op.rows.len() };
         let answer = if op.vars.is_empty() {
             // Parameterless write: run the query text as-is.
             tx.query(&op.query).await?
@@ -325,9 +393,14 @@ pub(crate) async fn run_writes(
             }
             tx.query_with_rows(&op.query, given).await?
         };
-        if let Some(per_row) = op.expect_rows {
-            check_row_count(answer, index, per_row * op.rows.len(), &op.query).await?;
-        }
+        let output_rows = if let Some(per_row) = op.expect_rows {
+            let expected = per_row * op.rows.len();
+            check_row_count(answer, index, expected, &op.query).await?;
+            expected
+        } else {
+            0
+        };
+        log_query("write", &op.query, input_rows, output_rows, started);
     }
     Ok(())
 }
@@ -594,6 +667,8 @@ async fn read_tx(
     vars: &[String],
     row: &[GraphValue],
 ) -> Result<Vec<serde_json::Value>, GraphOpError> {
+    let started = Instant::now();
+    let input_rows = usize::from(!vars.is_empty());
     let answer = if vars.is_empty() {
         tx.query(query).await?
     } else {
@@ -601,7 +676,9 @@ async fn read_tx(
         given.push_row(entries(row).map_err(GraphOpError::Refused)?)?;
         tx.query_with_rows(query, given).await?
     };
-    collect_documents(answer).await
+    let docs = collect_documents(answer).await?;
+    log_query("read", query, input_rows, docs.len(), started);
+    Ok(docs)
 }
 
 /// Runs read `query` on `tx` once over every row of `rows`, bound through a `given`
@@ -612,12 +689,15 @@ async fn read_rows_tx(
     vars: &[String],
     rows: &[Vec<GraphValue>],
 ) -> Result<Vec<serde_json::Value>, GraphOpError> {
+    let started = Instant::now();
     let mut given = GivenRows::new(vars.to_vec(), rows.len());
     for row in rows {
         given.push_row(entries(row).map_err(GraphOpError::Refused)?)?;
     }
     let answer = tx.query_with_rows(query, given).await?;
-    collect_documents(answer).await
+    let docs = collect_documents(answer).await?;
+    log_query("read_rows", query, rows.len(), docs.len(), started);
+    Ok(docs)
 }
 
 /// Drains a document-stream answer into JSON values. A read that ends in anything
@@ -633,7 +713,7 @@ async fn collect_documents(answer: QueryAnswer) -> Result<Vec<serde_json::Value>
     let mut stream = answer.into_documents();
     while let Some(item) = stream.next().await {
         let doc = item?;
-        let json: serde_json::Value = serde_json::from_str(&doc.into_json().to_string())
+        let json = serde_json::to_value(doc.into_json())
             .map_err(|e| GraphOpError::Refused(store_err(e)))?;
         out.push(json);
     }
@@ -747,6 +827,17 @@ mod tests {
             .expect_err("nothing listens");
         assert!(matches!(err, EpistemicError::Unreachable(_)), "{err:?}");
         assert!(flag_raised(&store));
+    }
+
+    #[test]
+    fn query_head_collapses_whitespace_and_caps_length() {
+        let head = query_head(
+            "  match\n  $b isa belief,\n\thas concept-id $id;\n  fetch { \"id\": $id };",
+        );
+        assert!(!head.contains('\n'), "{head}");
+        assert!(!head.contains('\t'), "{head}");
+        assert!(head.chars().count() <= 48, "{head}");
+        assert_eq!(head, "match $b isa belief, has concept-id $id; fetch {");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

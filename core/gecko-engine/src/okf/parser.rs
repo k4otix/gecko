@@ -10,9 +10,7 @@ use gecko_extension_api::Scope;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use super::linker::{
-    extract_links, extract_program, footnote_labels, has_uri_scheme, resolve_path,
-};
+use super::linker::{BodyExtract, extract_body, has_uri_scheme, resolve_path};
 use super::provenance::{is_empty_value, take_provenance};
 use super::sources::{ConceptSources, take_sources};
 use super::types::{
@@ -226,13 +224,15 @@ enum Frontmatter<'a> {
 /// one.
 #[derive(Debug)]
 pub(crate) enum ParsedFile {
-    /// A concept with its warnings, and the values only the whole bundle can resolve:
-    /// its string `superseded_by` and its `sources`.
+    /// A concept with its warnings, body-extracted links/citations/footnotes, and the
+    /// values only the whole bundle can resolve: its string `superseded_by` and its
+    /// `sources`.
     Concept {
         concept: Box<OkfConcept>,
         warnings: Vec<String>,
         superseded_by: Option<String>,
         sources: Option<ConceptSources>,
+        extracted: Box<BodyExtract>,
     },
     NotAConcept(Option<String>),
 }
@@ -438,9 +438,10 @@ pub(crate) fn parse_concept_bytes(
     let concept_id = file_to_concept_id(file_path, bundle_root)?;
     let source_path = format!("{concept_id}.md");
 
-    // One program per concept: pull only the fences whose language matches the
-    // declared engine and concatenate them in document order.
-    let program = extract_program(body, engine.as_ref().map(|(e, _)| e));
+    // Extract program, links, citations, and distinct footnote labels in a single
+    // pass over the Markdown body.
+    let mut extracted = extract_body(body, &concept_id, engine.as_ref().map(|(e, _)| e));
+    let program = extracted.program.take();
     if let (Some((_, written)), None) = (&engine, &program) {
         return Err(ParseError::MissingProgram {
             path: file_path.display().to_string(),
@@ -473,6 +474,7 @@ pub(crate) fn parse_concept_bytes(
         warnings,
         superseded_by,
         sources,
+        extracted: Box::new(extracted),
     })
 }
 
@@ -506,6 +508,7 @@ pub fn parse_bundle_with(
     let mut hierarchy = Vec::new();
     let mut superseded = Vec::new();
     let mut sources = Vec::new();
+    let mut concept_footnotes = Vec::new();
     let root_index = read_root_index(&bundle_root, &mut warnings);
 
     // Collect and sort .md files for deterministic output
@@ -529,13 +532,14 @@ pub fn parse_bundle_with(
             }
             _ => parse_concept(file_path, &bundle_root),
         };
-        let (concept, concept_warnings, superseded_by, concept_sources) = match parsed? {
+        let (concept, concept_warnings, superseded_by, concept_sources, extracted) = match parsed? {
             ParsedFile::Concept {
                 concept,
                 warnings,
                 superseded_by,
                 sources,
-            } => (*concept, warnings, superseded_by, sources),
+                extracted,
+            } => (*concept, warnings, superseded_by, sources, *extracted),
             ParsedFile::NotAConcept(w) => {
                 warnings.extend(w);
                 continue;
@@ -544,10 +548,9 @@ pub fn parse_bundle_with(
         warnings.extend(concept_warnings);
 
         // Links, and the body-link citations of a concept without `sources`.
-        let (concept_links, concept_citations) = extract_links(&concept.body, &concept.concept_id);
-        links.extend(concept_links);
+        links.extend(extracted.links);
         if concept_sources.is_none() {
-            citations.extend(concept_citations);
+            citations.extend(extracted.citations);
         }
 
         // A directory's path is its concept ID, so the hierarchy follows the ID.
@@ -556,6 +559,7 @@ pub fn parse_bundle_with(
         concepts.push(concept);
         superseded.push(superseded_by);
         sources.push(concept_sources);
+        concept_footnotes.push(extracted.footnote_labels);
     }
     let duplicates = duplicate_concept_ids(&concepts);
     if !duplicates.is_empty() {
@@ -582,12 +586,16 @@ pub fn parse_bundle_with(
     citations.extend(resolution.citations);
     // A footnote label is the join key into `sources` (OKF §5.1); in a concept whose
     // sources declare no id, footnotes are plain GFM and are not checked.
-    for (concept, declared) in concepts.iter().zip(&resolution.declared_ids) {
+    for ((concept, declared), labels) in concepts
+        .iter()
+        .zip(&resolution.declared_ids)
+        .zip(&concept_footnotes)
+    {
         if declared.is_empty() {
             continue;
         }
-        for label in footnote_labels(&concept.body) {
-            if !declared.contains(&label) {
+        for label in labels {
+            if !declared.contains(label) {
                 warnings.push(format!(
                     "Concept file '{}' cites footnote '[^{label}]', which matches no sources id",
                     bundle_root.join(&concept.source_path).display()
