@@ -31,6 +31,7 @@ pub mod extension;
 pub mod failing;
 pub mod refusal;
 pub mod rival;
+pub mod scattered;
 pub mod seed;
 
 /// A throwaway database.
@@ -78,6 +79,15 @@ pub async fn with_schema(test: impl AsyncFnOnce(&Db)) {
         resume_unwind(panic);
     }
     deleted.unwrap();
+}
+
+/// The database `name`, which has its schemas and its head, and which the caller deletes.
+pub fn existing(name: &str) -> Db {
+    let router = Arc::new(tokio::sync::Mutex::new(router(name)));
+    Db {
+        name: name.to_string(),
+        store: Arc::new(RouterGraphStore::new(router)),
+    }
 }
 
 fn router(database: &str) -> TypeDbRouter {

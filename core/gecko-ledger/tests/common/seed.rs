@@ -54,6 +54,8 @@ impl By<'_> {
 #[derive(Debug, Clone, Copy)]
 pub struct Belief<'a> {
     pub id: &'a str,
+    /// What it says; its id when `None`.
+    pub text: Option<&'a str>,
     pub by: By<'a>,
     pub visibility: Audience,
     pub method: Method,
@@ -67,6 +69,7 @@ impl Default for Belief<'_> {
     fn default() -> Self {
         Self {
             id: "",
+            text: None,
             by: By::default(),
             visibility: Audience::Team,
             method: Method::HumanAssertion,
@@ -259,9 +262,10 @@ fn row_op(row: &Row<'_>) -> GraphWrite {
         Row::Belief(belief) => {
             let mut op = Op::by(&belief.by);
             op.string("method", belief.method.as_str());
+            op.string("text", belief.text.unwrap_or(belief.id));
             op.datetime("from", belief.from);
             let mut attributes =
-                ", has title == $id, has method == $method, has valid-from == $from".to_string();
+                ", has title == $text, has method == $method, has valid-from == $from".to_string();
             if let Some(to) = belief.to {
                 op.datetime("to", to);
                 attributes.push_str(", has valid-to == $to");
