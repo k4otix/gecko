@@ -43,6 +43,10 @@ const NO_FLOOR: f64 = -1.0;
 /// The most texts compared with every belief at once.
 const SCANS_AT_ONCE: usize = 5;
 
+/// The most beliefs looked up one by one to be compared with a text. Among 10,000 beliefs,
+/// comparing it with every one again takes less time than looking up thousands.
+const MAX_LOOKED_UP: usize = 500;
+
 /// The most that confidence and recency add to a similarity, so that they settle only close
 /// matches.
 const MAX_BOOST: f64 = 0.05;
@@ -326,7 +330,6 @@ impl Ledger {
         }
         let snapshot = self.store.snapshot().await?;
         let snapshot = &*snapshot;
-        let at = head::read(snapshot).await?;
         let mut scans = Vec::with_capacity(embeddings.len());
         for embedding in embeddings {
             scans.push(async move {
@@ -340,7 +343,7 @@ impl Ledger {
             .buffered(SCANS_AT_ONCE)
             .try_collect()
             .await?;
-        Ok(Some(Scanned { at, similar }))
+        Ok(Some(Scanned { similar }))
     }
 
     /// Compares text `place` of those `scanned` compared, which `embedding` was computed from,
@@ -353,10 +356,17 @@ impl Ledger {
         scanned: &Scanned,
         place: usize,
     ) -> Result<Comparison> {
-        let since = tql::recall::similar_since_read(embedding, scanned.at);
-        let (since, hidden) = tokio::try_join!(since.run(snapshot), hidden(snapshot, &ctx.actor))?;
         let mut closest = scanned.similar[place].clone();
-        closest.extend(similarities(&since)?);
+        let (unscanned, hidden) = tokio::try_join!(
+            unscanned(snapshot, &embedding.model, &closest),
+            hidden(snapshot, &ctx.actor)
+        )?;
+        if unscanned.len() > MAX_LOOKED_UP {
+            closest = similar(snapshot, embedding, NO_FLOOR).await?;
+        } else if !unscanned.is_empty() {
+            let read = tql::recall::similar_among_read(embedding, &unscanned);
+            closest.extend(similarities(&read.run(snapshot).await?)?);
+        }
         let closest = visible_closest(closest, &hidden);
         let near = closest.partition_point(|(_, s)| *s >= self.thresholds.near_duplicate);
         if let Some(near) = duplicates_among(snapshot, ctx, &closest[..near]).await? {
@@ -372,10 +382,8 @@ impl Ledger {
     }
 }
 
-/// How similar each of some texts is to every belief that there was at one moment. A later belief
-/// has a later `created-at`, since the head was at `at`.
+/// How similar each of some texts is to every belief that had an embedding at one moment.
 pub(crate) struct Scanned {
-    at: DateTime,
     /// One for each text, in no order, whoever can see the beliefs.
     similar: Vec<Vec<(MemId, f64)>>,
 }
@@ -542,6 +550,25 @@ async fn hidden(snapshot: &dyn GraphReader, actor: &ActorId) -> Result<HashSet<M
     docs.iter()
         .map(|doc| Ok(row::string(doc, "id")?.into()))
         .collect()
+}
+
+/// The beliefs that `model` embedded and that are not among the `scanned`. A belief can be older
+/// than the scan and have its embedding since: a rebuild gives it one, and so does a withdrawal.
+async fn unscanned(
+    snapshot: &dyn GraphReader,
+    model: &str,
+    scanned: &[(MemId, f64)],
+) -> Result<Vec<MemId>> {
+    let docs = tql::recall::embedded_read(model).run(snapshot).await?;
+    let scanned: HashSet<&str> = scanned.iter().map(|(id, _)| id.as_str()).collect();
+    let mut unscanned = Vec::new();
+    for doc in &docs {
+        let id = row::string(doc, "id")?;
+        if !scanned.contains(id) {
+            unscanned.push(id.into());
+        }
+    }
+    Ok(unscanned)
 }
 
 /// The beliefs of the model of `query` that are at least as similar to it as `threshold`, each
