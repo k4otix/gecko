@@ -321,29 +321,27 @@ impl Intel {
         }
 
         // Every kind is read and the rest is dropped here: a pattern that names the kinds
-        // costs several times what the whole read does.
+        // costs several times what the whole read does. Each stage matches only its relation
+        // and projects `record-key` in `fetch` so stale statistics cannot produce a key join.
         let records = intel.of_each_source(
             graph,
-            "intel-content (source: $source, record: $r); $r has record-key $k;",
-            "\"key\": $k, \"kind\": $r.stix-kind, \"stix_id\": $r.stix-id, \
+            "match intel-content (source: $source, record: $r);",
+            "\"key\": $r.record-key, \"kind\": $r.stix-kind, \"stix_id\": $r.stix-id, \
              \"attack_id\": $r.attack-id, \"cve_id\": $r.cve-id, \"title\": $r.title, \
              \"names\": [ $r.other-name ]",
         );
         let statements = intel.of_each_source(
             graph,
-            "$x isa intel-statement, \
-                 links (stated-by: $source, subject: $a, object: $b), \
-                 has record-key $k; \
-             $a has record-key $ak; $b has record-key $bk;",
-            "\"key\": $k, \"stix_id\": $x.stix-id, \"verb\": $x.stix-verb, \
-             \"subject\": $ak, \"object\": $bk",
+            "match $x isa intel-statement, \
+                   links (stated-by: $source, subject: $a, object: $b);",
+            "\"key\": $x.record-key, \"stix_id\": $x.stix-id, \"verb\": $x.stix-verb, \
+             \"subject\": $a.record-key, \"object\": $b.record-key",
         );
         let mentions = intel.of_each_source(
             graph,
-            "intel-content (source: $source, record: $a); \
-             intel-mention (naming: $a, named: $b); \
-             $a has record-key $ak; $b has record-key $bk;",
-            "\"naming\": $ak, \"named\": $bk",
+            "match intel-content (source: $source, record: $a); \
+             match intel-mention (naming: $a, named: $b);",
+            "\"naming\": $a.record-key, \"named\": $b.record-key",
         );
         // These are most of what a question costs, and none waits for another.
         let (record_rows, statements, mentions) = tokio::try_join!(records, statements, mentions)?;
@@ -377,9 +375,9 @@ impl Intel {
         if intel.others.values().any(|r| r.kind == FLOW) {
             let scopes = intel.of_each_source(
                 graph,
-                "intel-content (source: $source, record: $r); \
-                 $r has record-key $k, has flow-scope $scope;",
-                "\"key\": $k, \"scope\": $scope",
+                "match intel-content (source: $source, record: $r); \
+                 match $r has flow-scope $scope;",
+                "\"key\": $r.record-key, \"scope\": $scope",
             );
             for row in &scopes.await? {
                 if let Some(flow) = intel.others.get_mut(&field(row, "key")?) {
@@ -640,9 +638,10 @@ impl Intel {
             .filter(|s| keys.contains(s.key.as_str()));
         let rows: Vec<Vec<&str>> = stated.map(|s| vec![&*s.source, &*s.key]).collect();
         let query = "given $s: string, $k: string; \
-                     match $source isa intel-source, has concept-id $id; $id == $s; \
-                           $x isa intel-statement, links (stated-by: $source), has record-key $xk; \
-                           $xk == $k; \
+                     match $id isa concept-id; $id == $s; \
+                           $xk isa record-key; $xk == $k; \
+                     match $source isa intel-source, has $id; \
+                           $x isa intel-statement, links (stated-by: $source), has $xk; \
                      fetch { \"key\": $xk, \"text\": $x.statement-text, \
                              \"confidence\": $x.stix-confidence, \"from\": $x.stated-from, \
                              \"until\": $x.stated-until };";
@@ -668,9 +667,11 @@ impl Intel {
         let records = keys.iter().filter_map(|key| self.record(key));
         let rows: Vec<Vec<&str>> = records.map(|r| vec![&*r.source, &*r.key]).collect();
         let query = "given $s: string, $k: string; \
-                     match $source isa intel-source, has concept-id $id; $id == $s; \
-                           intel-content (source: $source, record: $r); $r has record-key $rk; \
-                           $rk == $k; \
+                     match $id isa concept-id; $id == $s; \
+                           $rk isa record-key; $rk == $k; \
+                     match $source isa intel-source, has $id; \
+                           $r isa intel-record, has $rk; \
+                           intel-content (source: $source, record: $r); \
                      fetch { \"key\": $rk, \"description\": $r.description, \
                              \"author\": $r.report-author, \"published\": $r.published, \
                              \"type\": $r.ioc-type, \"value\": $r.ioc-value, \
@@ -697,8 +698,8 @@ impl Intel {
         // Asking only for the records that have one costs more than reading them all.
         let rows = self.of_each_source(
             graph,
-            "intel-content (source: $source, record: $r); $r has record-key $k;",
-            "\"key\": $k, \"type\": $r.ioc-type, \"value\": $r.ioc-value, \
+            "match intel-content (source: $source, record: $r);",
+            "\"key\": $r.record-key, \"type\": $r.ioc-type, \"value\": $r.ioc-value, \
              \"pattern\": $r.stix-pattern",
         );
         let mut values = BTreeMap::new();
@@ -736,7 +737,8 @@ impl Intel {
         let rows: Vec<Vec<&str>> = self.sources.keys().map(|id| vec![id.as_str()]).collect();
         let query = format!(
             "given $s: string; \
-             match $source isa intel-source, has concept-id $id; $id == $s; {pattern} \
+             match $source isa intel-source, has concept-id $id; $id == $s; \
+             {pattern} \
              fetch {{ \"source\": $id, {fields} }};"
         );
         read_rows(graph, &query, &["s"], &rows).await

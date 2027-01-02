@@ -1390,9 +1390,10 @@ async fn create_containment(
     run_rows(
         tx,
         "given $id: string, $name: string; \
-         match $b isa bundle, has bundle-name $bn; $bn == $name; \
-               $c isa concept, has concept-id $cid; $cid == $id; \
-               not { $x isa containment, links (container: $b, member: $c); }; \
+         match $bn isa bundle-name; $bn == $name; \
+               $cid isa concept-id; $cid == $id; \
+         match $b isa bundle, has $bn; $c isa concept, has $cid; \
+         match not { $x isa containment, links (container: $b, member: $c); }; \
          insert $ct isa containment, links (container: $b, member: $c);",
         &["id", "name"],
         rows,
@@ -1413,9 +1414,10 @@ async fn release_containment(
     run_rows(
         tx,
         "given $id: string, $name: string; \
-         match $b isa bundle, has bundle-name $bn; $bn == $name; \
-               $c isa concept, has concept-id $cid; $cid == $id; \
-               $ct isa containment, links (container: $b, member: $c); \
+         match $bn isa bundle-name; $bn == $name; \
+               $cid isa concept-id; $cid == $id; \
+         match $b isa bundle, has $bn; $c isa concept, has $cid; \
+         match $ct isa containment, links (container: $b, member: $c); \
          delete $ct;",
         &["id", "name"],
         rows,
@@ -1448,9 +1450,10 @@ async fn create_hierarchy(tx: &Transaction, manifest: &OkfBundle) -> Result<(), 
     run_rows(
         tx,
         "given $parent: string, $child: string; \
-         match $p isa concept, has concept-id $pid; $pid == $parent; \
-               $c isa concept, has concept-id $cid; $cid == $child; \
-               not { $h isa hierarchy, links (parent: $p, child: $c); }; \
+         match $pid isa concept-id; $pid == $parent; \
+               $cid isa concept-id; $cid == $child; \
+         match $p isa concept, has $pid; $c isa concept, has $cid; \
+         match not { $h isa hierarchy, links (parent: $p, child: $c); }; \
          insert $nh isa hierarchy, links (parent: $p, child: $c);",
         &["parent", "child"],
         rows,
@@ -1486,9 +1489,10 @@ async fn create_links(tx: &Transaction, manifest: &OkfBundle) -> Result<usize, D
     run_rows(
         tx,
         "given $src: string, $tgt: string, $txt: string; \
-         match $s isa concept, has concept-id $sid; $sid == $src; \
-               $t isa concept, has concept-id $tid; $tid == $tgt; \
-               not { $l isa concept-link, links (source: $s, target: $t); }; \
+         match $sid isa concept-id; $sid == $src; \
+               $tid isa concept-id; $tid == $tgt; \
+         match $s isa concept, has $sid; $t isa concept, has $tid; \
+         match not { $l isa concept-link, links (source: $s, target: $t); }; \
          insert $nl isa concept-link, links (source: $s, target: $t), has link-text == $txt;",
         &["src", "tgt", "txt"],
         rows,
@@ -1515,9 +1519,10 @@ async fn create_supersessions(tx: &Transaction, manifest: &OkfBundle) -> Result<
     run_rows(
         tx,
         "given $old: string, $new: string; \
-         match $o isa concept, has concept-id $oid; $oid == $old; \
-               $n isa concept, has concept-id $nid; $nid == $new; \
-               not { $s isa concept-supersession, \
+         match $oid isa concept-id; $oid == $old; \
+               $nid isa concept-id; $nid == $new; \
+         match $o isa concept, has $oid; $n isa concept, has $nid; \
+         match not { $s isa concept-supersession, \
                      links (superseded-concept: $o, replacing-concept: $n); }; \
          insert concept-supersession (superseded-concept: $o, replacing-concept: $n);",
         &["old", "new"],
@@ -1563,16 +1568,16 @@ async fn create_citations(tx: &Transaction, manifest: &OkfBundle) -> Result<usiz
     )
     .await?;
 
-    let unkeyed_guard = "not { $cit isa citation, links (citing-concept: $s, cited-resource: $t); \
-                               not { $cit has source-id $x; }; };";
+    let unkeyed_guard = "match not { $cit isa citation, links (citing-concept: $s, cited-resource: $t); \
+                                     not { $cit has source-id $x; }; };";
     for concept_target in [true, false] {
-        let target_match = if concept_target {
-            "$t isa concept, has concept-id $tid; $tid == $tgt;"
+        let ends = if concept_target {
+            "match $scid isa concept-id; $scid == $src; $tid isa concept-id; $tid == $tgt; \
+             match $s isa concept, has $scid; $t isa concept, has $tid; "
         } else {
-            "$t isa external-resource, has target-url $tu; $tu == $tgt;"
+            "match $scid isa concept-id; $scid == $src; $tu isa target-url; $tu == $tgt; \
+             match $s isa concept, has $scid; $t isa external-resource, has $tu; "
         };
-        let ends =
-            format!("match $s isa concept, has concept-id $scid; $scid == $src; {target_match} ");
         let of_kind: Vec<&&OkfCitation> = edges
             .iter()
             .filter(|c| target_of(c).0 == concept_target)
@@ -1595,8 +1600,8 @@ async fn create_citations(tx: &Transaction, manifest: &OkfBundle) -> Result<usiz
             tx,
             &format!(
                 "given $src: string, $tgt: string, $sid: string; {ends}\
-                 not {{ $cit isa citation, links (citing-concept: $s, cited-resource: $t), \
-                        has source-id $i; $i == $sid; }}; \
+                 match not {{ $cit isa citation, links (citing-concept: $s, cited-resource: $t), \
+                              has source-id $i; $i == $sid; }}; \
                  insert $nc isa citation, links (citing-concept: $s, cited-resource: $t), \
                         has source-id == $sid;"
             ),
@@ -1646,8 +1651,8 @@ async fn create_citations(tx: &Transaction, manifest: &OkfBundle) -> Result<usiz
                 tx,
                 &format!(
                     "given $src: string, $tgt: string, $sid: string, $val: {value_type}; {ends}\
-                     $cit isa citation, links (citing-concept: $s, cited-resource: $t), \
-                          has source-id $i; $i == $sid; \
+                     match $cit isa citation, links (citing-concept: $s, cited-resource: $t), \
+                           has source-id $i; $i == $sid; \
                      insert $cit has {attr} == $val;"
                 ),
                 &["src", "tgt", "sid", "val"],
@@ -1658,7 +1663,7 @@ async fn create_citations(tx: &Transaction, manifest: &OkfBundle) -> Result<usiz
                 tx,
                 &format!(
                     "given $src: string, $tgt: string, $val: {value_type}; {ends}\
-                     $cit isa citation, links (citing-concept: $s, cited-resource: $t); \
+                     match $cit isa citation, links (citing-concept: $s, cited-resource: $t); \
                      not {{ $cit has source-id $x; }}; \
                      insert $cit has {attr} == $val;"
                 ),

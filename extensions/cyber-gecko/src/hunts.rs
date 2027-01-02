@@ -212,8 +212,10 @@ impl SyncHook for ProcedureLinks {
             },
             GraphWrite {
                 query: "given $hid: string, $pid: string; \
-                        match $h isa threat-hunt, has concept-id $hc; $hc == $hid; \
-                              $p isa attack-procedure, has concept-id $pc; $pc == $pid; \
+                        match $hc isa concept-id; $hc == $hid; \
+                              $pc isa concept-id; $pc == $pid; \
+                        match $h isa threat-hunt, has $hc; \
+                              $p isa attack-procedure, has $pc; \
                         insert $r isa hunt-procedure, links (hunt: $h, hunted-procedure: $p);"
                     .into(),
                 vars: vec!["hid".into(), "pid".into()],
