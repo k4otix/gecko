@@ -1,13 +1,16 @@
 //! `ingest` (SPEC 4.11).
 
+use std::time::Instant;
+
 use async_trait::async_trait;
 use gecko_extension_api::ledger::{
     Candidate, CandidateOutcome, Draft, IngestRequest, Ingested, Method,
 };
 use gecko_extension_api::{GraphReader, MemId, RunContext};
+use tracing::info;
 
 use crate::draft::{self, Checked, NewBelief, Support, Window};
-use crate::embed::{Embedding, embed};
+use crate::embed::{Embedding, embed_many};
 use crate::head::{self, Attempt, Batch};
 use crate::recall::Comparison;
 use crate::{Ledger, Result, mint, tql};
@@ -18,6 +21,16 @@ impl Ledger {
     /// no candidate has been written; after that it is the outcome of the one that failed.
     pub async fn ingest(&self, ctx: &RunContext, req: IngestRequest) -> Result<Ingested> {
         draft::require_writer(ctx)?;
+        let started = Instant::now();
+        let texts: Vec<String> = req
+            .candidates()
+            .iter()
+            .map(|candidate| candidate.text.clone())
+            .collect();
+        let embeddings = embed_many(self.embedder.as_ref(), texts).await;
+        let embed_ms = started.elapsed().as_millis() as u64;
+
+        let commit_started = Instant::now();
         let mut episodes: Vec<Episode> = req
             .messages()
             .iter()
@@ -27,7 +40,8 @@ impl Ledger {
             })
             .collect();
         let mut results = Vec::with_capacity(req.candidates().len());
-        for candidate in req.candidates() {
+        let (mut written, mut similar, mut failed) = (0u64, 0u64, 0u64);
+        for (candidate, embedding) in req.candidates().iter().zip(embeddings) {
             let drawn = Drawn {
                 ledger: self,
                 ctx,
@@ -35,25 +49,43 @@ impl Ledger {
                 candidate,
                 episodes: &episodes,
                 id: mint("mem/bel"),
-                embedding: embed(self.embedder.as_ref(), &candidate.text).await,
+                embedding,
             };
             match head::commit(&*self.store, &drawn).await {
                 Ok(outcome) => {
-                    if matches!(outcome, CandidateOutcome::Written { .. }) {
-                        for &place in &candidate.from {
-                            episodes[place].stored = true;
+                    match &outcome {
+                        CandidateOutcome::Written { .. } => {
+                            written += 1;
+                            for &place in &candidate.from {
+                                episodes[place].stored = true;
+                            }
                         }
+                        CandidateOutcome::Similar(_) => similar += 1,
+                        CandidateOutcome::Failed(_) => failed += 1,
+                        CandidateOutcome::NotTried => {}
                     }
                     results.push(outcome);
                 }
                 Err(e) if !episodes.iter().any(|episode| episode.stored) => return Err(e),
                 Err(e) => {
+                    failed += 1;
                     results.push(CandidateOutcome::Failed(e));
                     results.resize_with(req.candidates().len(), || CandidateOutcome::NotTried);
                     break;
                 }
             }
         }
+        let commit_ms = commit_started.elapsed().as_millis() as u64;
+        info!(
+            candidates = req.candidates().len() as u64,
+            written,
+            similar,
+            failed,
+            embed_ms,
+            commit_ms,
+            total_ms = started.elapsed().as_millis() as u64,
+            "mem.ingest"
+        );
         Ok(Ingested {
             results,
             uncited_messages: req.uncited_messages(),

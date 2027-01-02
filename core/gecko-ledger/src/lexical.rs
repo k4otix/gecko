@@ -32,16 +32,36 @@ fn named(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// One identifier a recall looks for, with its lowercase form and KMP prefix table.
+#[derive(Debug)]
+struct Identifier {
+    name: String,
+    lower: String,
+    borders: Vec<usize>,
+}
+
 /// What a recall looks for in the text of a belief.
 #[derive(Debug)]
 pub(crate) struct Terms {
     /// Each word with its place among them.
     words: HashMap<String, usize>,
-    /// Each identifier as written and in lowercase.
-    identifiers: Vec<(String, String)>,
+    /// Each identifier as written, in lowercase, and with its KMP borders.
+    identifiers: Vec<Identifier>,
+}
+
+/// How much of a recall's text a belief contains, with matched identifiers packed in a bitmask.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct MatchedMask {
+    /// The share of the words, 0 when there are none.
+    pub(crate) words: f64,
+    /// Bit `i` is set when the `i`-th recall identifier occurs in the belief's text.
+    pub(crate) id_mask: u64,
+    /// The share of the identifiers, 0 when there are none.
+    pub(crate) identifier_share: f64,
 }
 
 /// How much of a recall's text a belief contains.
+#[cfg(test)]
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Matched {
     /// The share of the words, 0 when there are none.
@@ -63,32 +83,75 @@ impl Terms {
             let place = found.len();
             found.entry(word.to_owned()).or_insert(place);
         }
+        let identifiers = named(text)
+            .into_iter()
+            .map(|(name, lower)| {
+                let borders = kmp_borders(lower.as_bytes());
+                Identifier {
+                    name,
+                    lower,
+                    borders,
+                }
+            })
+            .collect();
         Self {
             words: found,
-            identifiers: named(text),
+            identifiers,
         }
     }
 
-    /// Which of these terms `text` contains.
-    pub(crate) fn matched(&self, text: &str) -> Matched {
+    /// Which of these terms `text` contains, with matched identifiers packed into a bitmask.
+    pub(crate) fn matched_mask(&self, text: &str) -> MatchedMask {
+        if self.words.is_empty() && self.identifiers.is_empty() {
+            return MatchedMask::default();
+        }
         let text = lowercase(text);
-        let mut present = vec![false; self.words.len()];
-        // What is not a word is none of these either.
-        for word in tokens(&text) {
-            if let Some(&place) = self.words.get(word) {
-                present[place] = true;
+        let mut word_mask: u64 = 0;
+        if !self.words.is_empty() {
+            // What is not a word is none of these either.
+            for word in tokens(&text) {
+                if let Some(&place) = self.words.get(word) {
+                    word_mask |= 1u64 << place;
+                }
             }
         }
-        let identifiers: Vec<String> = self
-            .identifiers
-            .iter()
-            .filter(|(_, lower)| contains(&text, lower))
-            .map(|(name, _)| name.clone())
-            .collect();
+        let mut id_mask: u64 = 0;
+        for (i, id) in self.identifiers.iter().enumerate() {
+            if contains(&text, &id.lower, &id.borders) {
+                id_mask |= 1u64 << i;
+            }
+        }
+        MatchedMask {
+            words: share(word_mask.count_ones() as usize, self.words.len()),
+            id_mask,
+            identifier_share: share(id_mask.count_ones() as usize, self.identifiers.len()),
+        }
+    }
+
+    /// The identifiers named by `mask`, as the recall writes them, in its order.
+    pub(crate) fn expand_identifiers(&self, mut mask: u64) -> Vec<String> {
+        if mask == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(mask.count_ones() as usize);
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            if let Some(id) = self.identifiers.get(i) {
+                out.push(id.name.clone());
+            }
+            mask &= mask - 1;
+        }
+        out
+    }
+
+    /// Which of these terms `text` contains.
+    #[cfg(test)]
+    pub(crate) fn matched(&self, text: &str) -> Matched {
+        let mask = self.matched_mask(text);
         Matched {
-            words: share(present.iter().filter(|p| **p).count(), present.len()),
-            identifier_share: share(identifiers.len(), self.identifiers.len()),
-            identifiers,
+            words: mask.words,
+            identifiers: self.expand_identifiers(mask.id_mask),
+            identifier_share: mask.identifier_share,
         }
     }
 }
@@ -105,30 +168,65 @@ fn share(count: usize, all: usize) -> f64 {
 /// `text` in lowercase, each character by itself and with one lowercase sigma, so that what is
 /// cut out of a text reads the same as it does within it.
 fn lowercase(text: &str) -> String {
-    text.chars()
-        .flat_map(char::to_lowercase)
-        .map(|c| if c == 'ς' { 'σ' } else { c })
-        .collect()
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_ascii() {
+            out.push(c.to_ascii_lowercase());
+        } else {
+            for lower in c.to_lowercase() {
+                out.push(if lower == 'ς' { 'σ' } else { lower });
+            }
+        }
+    }
+    out
 }
 
 /// The parts of `text` between whitespace, quotes, brackets and list punctuation, without the
 /// relative start of a path or the punctuation of a sentence around them.
 fn pieces(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c: char| c.is_whitespace() || "`'\"()[]{}<>,;|‘’“”".contains(c))
-        .map(|piece| {
-            let mut piece = piece;
-            while let Some(rest) = piece.strip_prefix("./").or(piece.strip_prefix("../")) {
-                piece = rest;
-            }
-            piece.trim_matches(['.', ':', '!', '?', '*'])
-        })
-        .filter(|piece| piece.contains(char::is_alphanumeric))
+    text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '`' | '\''
+                    | '"'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | ','
+                    | ';'
+                    | '|'
+                    | '‘'
+                    | '’'
+                    | '“'
+                    | '”'
+            )
+    })
+    .map(|piece| {
+        let mut piece = piece;
+        while let Some(rest) = piece.strip_prefix("./").or(piece.strip_prefix("../")) {
+            piece = rest;
+        }
+        piece.trim_matches(['.', ':', '!', '?', '*'])
+    })
+    .filter(|piece| piece.contains(char::is_alphanumeric))
 }
 
 /// Each piece of `text`, then the parts of that piece between characters no word has.
 fn tokens(text: &str) -> impl Iterator<Item = &str> {
-    pieces(text)
-        .flat_map(|piece| std::iter::once(piece).chain(piece.split(|c| !is_word_character(c))))
+    pieces(text).flat_map(|piece| {
+        let mut parts = piece.split(|c| !is_word_character(c));
+        let first = parts.next().filter(|first| first.len() != piece.len());
+        std::iter::once(piece).chain(first).chain(parts)
+    })
 }
 
 /// The words of `lower`, a text in lowercase.
@@ -164,7 +262,7 @@ fn is_joined(piece: &str) -> bool {
         if in_run && word {
             return true;
         }
-        in_run = "_/#:.@\\".contains(c) && (in_run || after_word);
+        in_run = matches!(c, '_' | '/' | '#' | ':' | '.' | '@' | '\\') && (in_run || after_word);
         after_word = word;
     }
     false
@@ -178,8 +276,9 @@ fn has_inner_capital(piece: &str) -> bool {
 }
 
 /// Whether `name` occurs in `text`, both in lowercase, and is not part of a longer name there:
-/// no ASCII letter, digit or `_` adjoins an end of `name` that is itself one.
-fn contains(text: &str, name: &str) -> bool {
+/// no ASCII letter, digit or `_` adjoins an end of `name` that is itself one. `borders` is
+/// [`kmp_borders`] of `name`.
+fn contains(text: &str, name: &str, borders: &[usize]) -> bool {
     let Some(first) = text.find(name) else {
         return false;
     };
@@ -190,13 +289,13 @@ fn contains(text: &str, name: &str) -> bool {
         !(word(before) && word(name.first()))
             && !(word(name.last()) && word(text.get(at + name.len())))
     };
-    stands_alone(first) || places(&text[first + 1..], name).any(|at| stands_alone(first + 1 + at))
+    stands_alone(first)
+        || places(&text[first + 1..], name, borders).any(|at| stands_alone(first + 1 + at))
 }
 
-/// Every place of `name`, which is not empty, in `text`, those that overlap included, in time
-/// linear in both (Knuth, Morris and Pratt).
-fn places(text: &[u8], name: &[u8]) -> impl Iterator<Item = usize> {
-    // For each start of `name`, the length of the longest shorter start that also ends it.
+/// For each prefix of `name`, the length of the longest proper prefix that is also a suffix
+/// (Knuth, Morris and Pratt).
+fn kmp_borders(name: &[u8]) -> Vec<usize> {
     let mut borders = vec![0; name.len()];
     let mut matched = 0;
     for at in 1..name.len() {
@@ -206,6 +305,16 @@ fn places(text: &[u8], name: &[u8]) -> impl Iterator<Item = usize> {
         matched += usize::from(name[at] == name[matched]);
         borders[at] = matched;
     }
+    borders
+}
+
+/// Every place of `name`, which is not empty, in `text`, those that overlap included, in time
+/// linear in both (Knuth, Morris and Pratt), using its precomputed `borders`.
+fn places<'a>(
+    text: &'a [u8],
+    name: &'a [u8],
+    borders: &'a [usize],
+) -> impl Iterator<Item = usize> + 'a {
     let mut matched = 0;
     text.iter().enumerate().filter_map(move |(at, byte)| {
         while matched > 0 && (matched == name.len() || *byte != name[matched]) {
@@ -324,7 +433,8 @@ mod tests {
             (period.repeat(60_000), period.repeat(30_000) + "a"),
         ] {
             let began = std::time::Instant::now();
-            assert!(!contains(&text, &name));
+            let borders = kmp_borders(name.as_bytes());
+            assert!(!contains(&text, &name, &borders));
             let took = began.elapsed();
             // Seconds more than a linear search takes, and seconds less than the other.
             assert!(took < std::time::Duration::from_secs(2), "{took:?}");
@@ -344,16 +454,43 @@ mod tests {
                 })
             })
         };
-        let names: Vec<Vec<u8>> = texts(6).collect();
+        let names: Vec<(Vec<u8>, Vec<usize>)> = texts(6)
+            .map(|name| {
+                let borders = kmp_borders(&name);
+                (name, borders)
+            })
+            .collect();
         for text in texts(10) {
-            for name in &names {
-                let found: Vec<usize> = places(&text, name).collect();
+            for (name, borders) in &names {
+                let found: Vec<usize> = places(&text, name, borders).collect();
                 let expected: Vec<usize> = (0..text.len())
                     .filter(|at| text[*at..].starts_with(name))
                     .collect();
                 assert_eq!(found, expected, "{name:?} in {text:?}");
             }
         }
+    }
+
+    /// catches: plain words emitted twice by `tokens`, or compound words losing their parts.
+    #[test]
+    fn tokens_do_not_duplicate_plain_words() {
+        let plain: Vec<&str> = tokens("alpha beta_1").collect();
+        assert_eq!(plain, ["alpha", "beta_1"]);
+        let compound: Vec<&str> = tokens("gecko-ledger").collect();
+        assert_eq!(compound, ["gecko-ledger", "gecko", "ledger"]);
+    }
+
+    /// catches: bitmask matching and identifier expansion drifting from `matched`.
+    #[test]
+    fn matched_mask_expands_in_recall_order() {
+        let terms = Terms::of("check CVE-2031-1234 and detect/mod.rs for REP44");
+        let mask = terms.matched_mask("REP44 touched detect/mod.rs");
+        assert_eq!(mask.id_mask, 0b110);
+        assert_eq!(
+            terms.expand_identifiers(mask.id_mask),
+            ["detect/mod.rs", "REP44"]
+        );
+        assert_eq!(terms.expand_identifiers(0), Vec::<String>::new());
     }
 
     proptest! {

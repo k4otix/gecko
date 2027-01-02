@@ -155,9 +155,7 @@ pub(crate) fn belief_ops(ctx: &RunContext, belief: &NewBelief<'_>) -> Vec<GraphW
         .map(|observation| tql::items::observation_op(ctx, observation))
         .collect();
     ops.push(tql::items::belief_op(ctx, belief));
-    if !evidence.is_empty() {
-        ops.push(tql::items::derivation_op(id, evidence));
-    }
+    ops.extend(tql::items::derivation_ops(id, evidence));
     ops.extend(
         ctx.matched_retrievals(evidence)
             .iter()

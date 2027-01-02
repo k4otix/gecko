@@ -7,11 +7,12 @@ use crate::reads::DiffPoint;
 use crate::tql::{Params, Read, visible_to_actor};
 
 /// Reads the `id` of each belief `actor` can see that held at the point `at` and that can
-/// have changed between `before` and `after`. An id can come more than once.
+/// have changed between `before` and `after`.
 ///
 /// Such a belief was written, ended or restored in the recorded time between the two, or
 /// has a bound of its window or of its ending in the world time between them. The first
-/// stage finds those, so that the read never starts from all beliefs.
+/// stage finds and deduplicates those before checking holding and visibility, so that the
+/// read never starts from all beliefs or evaluates a belief once per branch.
 pub(crate) fn held_read(
     actor: &ActorId,
     before: &DiffPoint,
@@ -58,16 +59,18 @@ pub(crate) fn held_read(
             ),
         ]);
     }
-    let holding = match at.recorded {
+    let (holding, select_vars) = match at.recorded {
         Some(c) => {
             params = params.datetime("c", c);
-            held("$b", "b")
+            (held("$b", "b"), "$b, $aid, $t, $c")
         }
-        None => holds("$b", "b"),
+        None => (holds("$b", "b"), "$b, $aid, $t"),
     };
     params.read(&format!(
         "match
   {{ {} }};
+select {select_vars};
+distinct;
 match
   $b has concept-id $id;
   {holding}{}fetch {{ \"id\": $id }};",

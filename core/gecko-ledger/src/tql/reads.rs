@@ -41,8 +41,20 @@ pub(crate) fn shows_every_item(var: &str, tag: &str) -> String {
 /// `params`, with the match clause requiring belief `$b` to have come about by one of
 /// `methods`; no clause when these are all there are.
 pub(crate) fn by_method(mut params: Params, methods: &[Method]) -> (Params, String) {
-    if methods.len() == Method::ALL.len() {
+    let excluded: Vec<Method> = Method::ALL
+        .into_iter()
+        .filter(|method| !methods.contains(method))
+        .collect();
+    if excluded.is_empty() {
         return (params, String::new());
+    }
+    if let [only] = excluded.as_slice() {
+        params = params.string("method0", only.as_str());
+        return (params, "not { $b has method == $method0; };\n  ".to_owned());
+    }
+    if let [only] = methods {
+        params = params.string("method0", only.as_str());
+        return (params, "$b has method == $method0;\n  ".to_owned());
     }
     let mut branches = Vec::new();
     for (i, method) in methods.iter().enumerate() {

@@ -1,7 +1,9 @@
 //! Items: which ones an actor can see, and how each kind is written.
 
 use gecko_extension_api::ledger::{Audience, CallOutcome};
-use gecko_extension_api::{ActorId, DateTime, GraphWrite, MemId, PendingObservation, RunContext};
+use gecko_extension_api::{
+    ActorId, DateTime, GraphValue, GraphWrite, MemId, PendingObservation, RunContext,
+};
 
 use super::{Params, Read, run, visible_to_actor};
 use crate::draft::{NewBelief, Window};
@@ -138,24 +140,49 @@ pub(crate) fn belief_op(ctx: &RunContext, belief: &NewBelief<'_>) -> GraphWrite 
         .expecting(1)
 }
 
-/// Writes the derivation of belief `id` from `evidence`, which holds at least one id.
-pub(crate) fn derivation_op(id: &MemId, evidence: &[MemId]) -> GraphWrite {
-    let mut params = Params::default().string("id", id.as_str());
-    let mut matches = String::from("match\n  $x isa belief, has concept-id == $id;\n");
-    let mut sources = String::new();
-    for (i, source) in evidence.iter().enumerate() {
-        params = params.string(&format!("e{i}"), source.as_str());
-        matches.push_str(&format!(
-            "  $s{i} has concept-id == $e{i}; {}\n",
-            is_a(&format!("$s{i}"), Kind::SUPPORT)
-        ));
-        sources.push_str(&format!(", source: $s{i}"));
-    }
-    params
+/// Writes the derivation of belief `id` from `evidence`, creating the relation with the first
+/// source and linking any remaining sources in a second batched op.
+pub(crate) fn derivation_ops(id: &MemId, evidence: &[MemId]) -> Vec<GraphWrite> {
+    let Some((first, rest)) = evidence.split_first() else {
+        return Vec::new();
+    };
+    let support = is_a("$s", Kind::SUPPORT);
+    let create = Params::default()
+        .string("id", id.as_str())
+        .string("e", first.as_str())
         .write(&format!(
-            "{matches}insert derivation (derived: $x{sources});"
+            "match
+  $x isa belief, has concept-id == $id;
+match
+  $s has concept-id == $e; {support}
+insert derivation (derived: $x, source: $s);"
         ))
-        .expecting(1)
+        .expecting(1);
+    if rest.is_empty() {
+        return vec![create];
+    }
+    let rows: Vec<Vec<GraphValue>> = rest
+        .iter()
+        .map(|source| {
+            vec![
+                GraphValue::from(id.as_str()),
+                GraphValue::from(source.as_str()),
+            ]
+        })
+        .collect();
+    let op = Params::default()
+        .string("id", "")
+        .string("e", "")
+        .write(&format!(
+            "match
+  $x isa belief, has concept-id == $id;
+  $d isa derivation, links (derived: $x);
+match
+  $s has concept-id == $e; {support}
+insert $d links (source: $s);"
+        ));
+    let extend = GraphWrite { rows, ..op }.expecting(1);
+    vec![create, extend]
 }
 
 /// Links belief `id` to `retrieval`, a recall that returned something it cites.

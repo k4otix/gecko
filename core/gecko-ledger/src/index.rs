@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use gecko_extension_api::{DateTime, Embedder, EpistemicError, GraphWrite, MemId, validate_vector};
+use gecko_extension_api::{DateTime, Embedder, EpistemicError, MemId, validate_vector};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::warn;
@@ -126,12 +126,10 @@ impl Ledger {
             probe = false;
             done.failures += (size - embedded.len()) as u64;
             if !embedded.is_empty() {
-                let ops: Vec<GraphWrite> = embedded
-                    .iter()
-                    .map(|(id, embedding)| tql::index::embed_op(id, embedding, now))
-                    .collect();
-                head::commit_beside(&*self.store, &ops).await?;
-                done.reembedded += embedded.len() as u64;
+                let count = embedded.len() as u64;
+                let op = tql::index::embed_op(embedded, now);
+                head::commit_beside(&*self.store, &[op]).await?;
+                done.reembedded += count;
             }
             if size < BATCH {
                 return Ok(());
@@ -149,13 +147,15 @@ impl Ledger {
                 return Ok(());
             };
             after = row::string(last, "id")?.to_owned();
-            let ops: Vec<GraphWrite> = docs
+            let ids: Vec<MemId> = docs
                 .iter()
-                .map(|doc| Ok(tql::index::prune_op(&row::string(doc, "id")?.into(), now)))
+                .map(|doc| row::string(doc, "id").map(MemId::from))
                 .collect::<Result<_>>()?;
-            head::commit_beside(&*self.store, &ops).await?;
-            done.pruned += ops.len() as u64;
-            if ops.len() < BATCH {
+            let count = ids.len();
+            let op = tql::index::prune_op(&ids, now);
+            head::commit_beside(&*self.store, &[op]).await?;
+            done.pruned += count as u64;
+            if count < BATCH {
                 return Ok(());
             }
         }

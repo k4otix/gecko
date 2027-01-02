@@ -34,7 +34,7 @@ pub(crate) trait Attempt: Sync {
 /// the attempt read is still so. A refusal by the attempt, and any failure other than a
 /// lost race, is returned at once.
 pub(crate) async fn commit<A: Attempt>(store: &dyn Store, attempt: &A) -> Result<A::Reply> {
-    for _ in 0..ATTEMPTS {
+    for attempt_num in 1..=ATTEMPTS {
         let snapshot = store.snapshot().await?;
         let head = read(&*snapshot).await?;
         let Batch { ops, reply } = attempt.prepare(&*snapshot).await?;
@@ -46,10 +46,13 @@ pub(crate) async fn commit<A: Attempt>(store: &dyn Store, attempt: &A) -> Result
             .chain(ops)
             .collect();
         match store.write_above(&batch, head).await {
-            Err(e) if lost(&e) => {}
+            Err(e) if lost(&e) => {
+                tracing::debug!(attempt = attempt_num, "ledger.head_contended");
+            }
             written => return written.map(|_| reply),
         }
     }
+    tracing::warn!(attempts = ATTEMPTS, "ledger.head_exhausted");
     Err(never_won())
 }
 
@@ -67,13 +70,16 @@ fn never_won() -> EpistemicError {
 /// Commits `ops`, a stamped batch that leaves the head alone. Two of them conflict only
 /// when both write the first item of one actor or run, and the later one is tried again.
 pub(crate) async fn commit_beside(store: &dyn Store, ops: &[GraphWrite]) -> Result<()> {
-    for _ in 0..ATTEMPTS {
+    for attempt in 1..=ATTEMPTS {
         // The epoch is below every clock, so it sets no floor.
         match store.write_above(ops, DateTime::UNIX_EPOCH).await {
-            Err(EpistemicError::Contended(_)) => {}
+            Err(EpistemicError::Contended(_)) => {
+                tracing::debug!(attempt, "ledger.head_contended");
+            }
             written => return written.map(drop),
         }
     }
+    tracing::warn!(attempts = ATTEMPTS, "ledger.head_exhausted");
     Err(never_won())
 }
 

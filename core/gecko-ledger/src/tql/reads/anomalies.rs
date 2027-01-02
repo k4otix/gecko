@@ -102,20 +102,14 @@ pub(crate) fn page_read(
     if let Some(status) = query.status {
         clauses.push_str(&Clauses::new(dated).status(status));
     }
-    if !out_of_scope.is_empty() {
-        let mut branches = Vec::new();
-        for (i, label) in out_of_scope.iter().enumerate() {
-            params = params.string(&format!("label{i}"), label);
-            branches.push(format!("{{ $ol == $label{i}; }}"));
-        }
+    for (i, label) in out_of_scope.iter().enumerate() {
         clauses.push_str(&format!(
             "not {{
-    $k links (claim: $o);
-    $oe links ($o); $oe isa! $ot; let $ol = label($ot); {};
+    $k links (claim: $o{i});
+    $oe{i} isa! {label}, links ($o{i});
     {} }};
   ",
-            branches.join(" or "),
-            shows_every_item("$oe", "o")
+            shows_every_item(&format!("$oe{i}"), &format!("o{i}"))
         ));
     }
     params.read(&format!(

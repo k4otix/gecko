@@ -106,10 +106,11 @@ pub(crate) async fn rows(
     ids: &[MemId],
     known_at: Option<DateTime>,
 ) -> Result<Vec<BeliefRow>> {
-    let docs = tql::reads::rows::rows_read(ids, scope.now)
-        .run(scope.snapshot)
-        .await?;
-    let contested = contested(scope, ids, known_at).await?;
+    let rows_read = tql::reads::rows::rows_read(ids, scope.now);
+    let (docs, contested) = tokio::try_join!(
+        rows_read.run(scope.snapshot),
+        contested(scope, ids, known_at),
+    )?;
     let mut by_id = HashMap::new();
     for doc in &docs {
         by_id.insert(row::string(doc, "id")?, doc);
@@ -130,9 +131,11 @@ pub(crate) async fn list_rows(
     ids: &[MemId],
     known_at: Option<DateTime>,
 ) -> Result<Vec<BeliefListRow>> {
-    let rows = rows(scope, ids, known_at).await?;
-    let supported = supported(scope, ids).await?;
-    let undermined = undermined(scope, ids).await?;
+    let (rows, supported, undermined) = tokio::try_join!(
+        rows(scope, ids, known_at),
+        supported(scope, ids),
+        undermined(scope, ids),
+    )?;
     Ok(rows
         .into_iter()
         .map(|row| BeliefListRow {

@@ -73,9 +73,30 @@ pub(crate) async fn domain_edges_many(
         return Ok(HashMap::new());
     }
     let types = Types::read(scope).await?;
-    let mut edges = HashMap::new();
+    let mut ids_by_kind: BTreeMap<PlayerKind, BTreeSet<MemId>> = BTreeMap::new();
+    for (id, instances) in &by_belief {
+        for instance in instances.values() {
+            for (role, ty) in instance.counts.keys() {
+                ids_by_kind
+                    .entry((
+                        instance.relation.clone(),
+                        instance.belief_role.clone(),
+                        role.clone(),
+                        ty.clone(),
+                    ))
+                    .or_default()
+                    .insert(id.clone());
+            }
+        }
+    }
+    let mut players: HashMap<PlayerKind, PlayersByInstance> = HashMap::new();
+    for (kind, belief_ids) in ids_by_kind {
+        let found = visible_players(scope, &belief_ids, &kind, &types).await?;
+        players.insert(kind, found);
+    }
+    let mut edges = HashMap::with_capacity(by_belief.len());
     for (id, instances) in by_belief {
-        let found = edges_of(scope, &id, instances, &types).await?;
+        let found = assemble_edges(&id, instances, &mut players);
         edges.insert(id, found);
     }
     Ok(edges)
@@ -89,16 +110,20 @@ struct Types {
 
 impl Types {
     async fn read(scope: &ReadScope<'_>) -> Result<Self> {
+        let owned_read = owned_attributes_read();
+        let memory_read = memory_types_read();
+        let (owned_docs, memory_docs) = tokio::try_join!(
+            owned_read.run(scope.snapshot),
+            memory_read.run(scope.snapshot),
+        )?;
         let mut owned: HashMap<String, HashSet<String>> = HashMap::new();
-        for doc in owned_attributes_read().run(scope.snapshot).await? {
+        for doc in owned_docs {
             owned
                 .entry(row::string(&doc, "type")?.to_owned())
                 .or_default()
                 .insert(row::string(&doc, "attribute")?.to_owned());
         }
-        let memory_items = memory_types_read()
-            .run(scope.snapshot)
-            .await?
+        let memory_items = memory_docs
             .iter()
             .map(|doc| row::string(doc, "type").map(str::to_owned))
             .collect::<Result<_>>()?;
@@ -178,32 +203,16 @@ fn is_self(doc: &Value) -> Result<bool> {
 /// The kinds of player to read: relation, belief role, player role and player type.
 type PlayerKind = (String, String, String, String);
 
-/// The edges of belief `id` that hide nothing from the reader, from its `instances`.
-async fn edges_of(
-    scope: &ReadScope<'_>,
+/// Visible players of one [`PlayerKind`], keyed by `(belief_id, relation_iid)`.
+type PlayersByInstance = HashMap<(MemId, String), Vec<DomainEdgePlayer>>;
+
+/// The edges of belief `id` that hide nothing from the reader, assembled from its `instances`
+/// and the batched `players`.
+fn assemble_edges(
     id: &MemId,
     instances: Instances,
-    types: &Types,
-) -> Result<Vec<DomainEdge>> {
-    let kinds: BTreeSet<PlayerKind> = instances
-        .values()
-        .flat_map(|instance| {
-            instance.counts.keys().map(|(role, ty)| {
-                (
-                    instance.relation.clone(),
-                    instance.belief_role.clone(),
-                    role.clone(),
-                    ty.clone(),
-                )
-            })
-        })
-        .collect();
-    let mut players = HashMap::new();
-    for kind in kinds {
-        let found = visible_players(scope, id, &kind, types).await?;
-        players.insert(kind, found);
-    }
-
+    players: &mut HashMap<PlayerKind, PlayersByInstance>,
+) -> Vec<DomainEdge> {
     let mut edges = Vec::new();
     'edge: for ((rel, _), instance) in instances {
         let mut by_role: BTreeMap<String, Vec<DomainEdgePlayer>> = BTreeMap::new();
@@ -216,7 +225,7 @@ async fn edges_of(
             );
             let seen = players
                 .get_mut(&kind)
-                .and_then(|by_instance| by_instance.remove(&rel))
+                .and_then(|by_instance| by_instance.remove(&(id.clone(), rel.clone())))
                 .unwrap_or_default();
             if seen.len() < count {
                 // A player is hidden from the reader.
@@ -225,7 +234,11 @@ async fn edges_of(
             by_role.entry(role).or_default().extend(seen);
         }
         for list in by_role.values_mut() {
-            list.sort_by_cached_key(|p| (p.type_label.clone(), text(&p.fields)));
+            list.sort_by(|a, b| {
+                a.type_label
+                    .cmp(&b.type_label)
+                    .then_with(|| text(&a.fields).cmp(&text(&b.fields)))
+            });
         }
         edges.push(DomainEdge {
             relation: instance.relation,
@@ -234,15 +247,13 @@ async fn edges_of(
             players: by_role,
         });
     }
-    edges.sort_by_cached_key(|e| {
-        (
-            e.relation.clone(),
-            e.belief_role.clone(),
-            text(&e.players),
-            text(&e.attrs),
-        )
+    edges.sort_by(|a, b| {
+        (&a.relation, &a.belief_role)
+            .cmp(&(&b.relation, &b.belief_role))
+            .then_with(|| text(&a.players).cmp(&text(&b.players)))
+            .then_with(|| text(&a.attrs).cmp(&text(&b.attrs)))
     });
-    Ok(edges)
+    edges
 }
 
 /// `value` as text to sort by.
@@ -250,14 +261,14 @@ fn text(value: &impl Serialize) -> String {
     serde_json::to_string(value).unwrap_or_default()
 }
 
-/// The players of `kind` around belief `id` that the reader can see, by instance iid. One
-/// value of a field is shown bare, several as a list.
+/// The players of `kind` around each belief in `ids` that the reader can see, keyed by
+/// `(belief_id, instance_iid)`. One value of a field is shown bare, several as a list.
 async fn visible_players(
     scope: &ReadScope<'_>,
-    id: &MemId,
+    ids: &BTreeSet<MemId>,
     (relation, belief_role, role, ty): &PlayerKind,
     types: &Types,
-) -> Result<HashMap<String, Vec<DomainEdgePlayer>>> {
+) -> Result<PlayersByInstance> {
     let keys = scope
         .key_hints
         .iter()
@@ -272,7 +283,7 @@ async fn visible_players(
     let fields = Vec::from_iter(fields);
     let read = players_read(
         scope.actor,
-        id,
+        ids,
         &Players {
             relation,
             belief_role,
@@ -282,7 +293,7 @@ async fn visible_players(
             memory_item: types.memory_items.contains(ty),
         },
     );
-    let mut found: HashMap<String, Vec<DomainEdgePlayer>> = HashMap::new();
+    let mut found: PlayersByInstance = HashMap::new();
     for doc in read.run(scope.snapshot).await? {
         if is_self(&doc)? {
             continue;
@@ -299,8 +310,10 @@ async fn visible_players(
                 }
             }
         }
+        let belief_id = MemId::from(row::string(&doc, "id")?);
+        let rel = row::string(&doc, "rel")?.to_owned();
         found
-            .entry(row::string(&doc, "rel")?.to_owned())
+            .entry((belief_id, rel))
             .or_default()
             .push(DomainEdgePlayer {
                 type_label: ty.clone(),

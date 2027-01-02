@@ -1,11 +1,11 @@
 //! The embedding pairs a rebuild restores and prunes. A belief should have one while it holds
 //! or may hold later, and when a person retracted it, so that who says it again can be told.
 
-use gecko_extension_api::{DateTime, GraphWrite, MemId};
+use gecko_extension_api::{DateTime, GraphValue, GraphWrite, MemId};
 
 use super::reads::{not_over, retracted_by_person};
 use super::{Params, Read};
-use crate::embed::Embedding;
+use crate::embed::{DIM, Embedding};
 
 /// Binds the batch's write stamp, which the store asks of every batch beside the head. No
 /// rule of a rebuild goes by it.
@@ -98,13 +98,14 @@ fetch {{ \"id\": $id }};",
         ))
 }
 
-/// Gives belief `id` the pair `embedding`, in place of the one it has, if any, if it
+/// Gives each belief in `batch` its embedding pair, in place of the one it has, if any, if it
 /// should have one at `now`, by what is recorded when the batch commits.
-pub(crate) fn embed_op(id: &MemId, embedding: &Embedding, now: DateTime) -> GraphWrite {
-    Params::default()
-        .string("id", id.as_str())
-        .vector("embedding", embedding.vector.clone())
-        .string("model", embedding.model.as_str())
+pub(crate) fn embed_op(batch: Vec<(MemId, Embedding)>, now: DateTime) -> GraphWrite {
+    let dim = batch.first().map_or(DIM, |(_, e)| e.vector.len());
+    let op = Params::default()
+        .string("id", "")
+        .vector("embedding", vec![0.0; dim])
+        .string("model", "")
         .datetime("t", now)
         .stamp("stamp")
         .write(&format!(
@@ -112,14 +113,27 @@ pub(crate) fn embed_op(id: &MemId, embedding: &Embedding, now: DateTime) -> Grap
   $b isa belief, has concept-id $bc; $bc == $id;
   {STAMPED}{}update $b has belief-embedding == $embedding, has embedding-model == $model;",
             wanted()
-        ))
+        ));
+    let rows = batch
+        .into_iter()
+        .map(|(id, embedding)| {
+            vec![
+                GraphValue::String(id.0),
+                GraphValue::Vector(embedding.vector),
+                GraphValue::String(embedding.model),
+                GraphValue::Datetime(now),
+                GraphValue::WriteStamp,
+            ]
+        })
+        .collect();
+    GraphWrite { rows, ..op }
 }
 
-/// Takes the pair of belief `id`, if it has one and should have none at `now`, by what is
-/// recorded when the batch commits.
-pub(crate) fn prune_op(id: &MemId, now: DateTime) -> GraphWrite {
-    Params::default()
-        .string("id", id.as_str())
+/// Takes the pair of each belief in `ids`, if it has one and should have none at `now`, by what
+/// is recorded when the batch commits.
+pub(crate) fn prune_op(ids: &[MemId], now: DateTime) -> GraphWrite {
+    let op = Params::default()
+        .string("id", "")
         .datetime("t", now)
         .stamp("stamp")
         .write(&format!(
@@ -128,5 +142,16 @@ pub(crate) fn prune_op(id: &MemId, now: DateTime) -> GraphWrite {
   {STAMPED}{}
 delete has $v of $b; has $m of $b;",
             unwanted()
-        ))
+        ));
+    let rows = ids
+        .iter()
+        .map(|id| {
+            vec![
+                GraphValue::String(id.0.clone()),
+                GraphValue::Datetime(now),
+                GraphValue::WriteStamp,
+            ]
+        })
+        .collect();
+    GraphWrite { rows, ..op }
 }
