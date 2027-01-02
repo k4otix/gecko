@@ -5,8 +5,7 @@
 //! closures. The **fingerprint** counts, for every surface label, its instances,
 //! its owned attributes and (for relations) its role players, so two
 //! fingerprints of one surface show whether anything in the belief tier changed.
-//! A fingerprint is at most three grouped reads, one per measure, whatever the
-//! surface's size. Every query here is a read.
+//! A fingerprint is one read per label and measure. Every query here is a read.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -233,61 +232,40 @@ async fn sub_closure(tx: &Transaction, root: &str) -> Result<BTreeSet<String>, D
     Ok(labels)
 }
 
-/// Counts `measure` for every label in `labels` with one grouped read, adding a
-/// count per label to `counts`. A label with nothing to count has no group in
-/// the answer and is recorded as 0. `pattern` constrains `$x`, which `isa $s`
-/// binds to every instance of the label `$s` or of a subtype of it.
-async fn count_grouped<'a>(
+/// Counts `measure` for every label in `labels`, adding a count per label to `counts`.
+/// `pattern` constrains `$x`, an instance of the label or of a subtype of it.
+///
+/// Each label has a read of its own: one read grouped by type looks at the instances of
+/// every label for each of them.
+async fn count_each<'a>(
     tx: &Transaction,
     labels: impl IntoIterator<Item = &'a String>,
     pattern: &str,
     measure: BeliefTierMeasure,
     counts: &mut BTreeMap<(String, BeliefTierMeasure), u64>,
 ) -> Result<(), DbError> {
-    let mut branches = Vec::new();
     for label in labels {
         validate_schema_label(label)?;
-        counts.insert((label.clone(), measure), 0);
-        branches.push(format!("{{ $s label {label}; }}"));
-    }
-    if branches.is_empty() {
-        return Ok(());
-    }
-    let what = format!("belief-tier fingerprint {measure}");
-    let query = format!(
-        "match {}; $x isa $s{pattern}; reduce $n = count groupby $s;",
-        branches.join(" or ")
-    );
-    let answer = tx.query(query).await.map_err(query_failed(&what))?;
-    if !answer.is_row_stream() {
-        return Err(DbError::Query(format!("{what}: expected a row stream")));
-    }
-    let mut rows = answer.into_rows();
-    let mut seen = HashSet::new();
-    while let Some(item) = rows.next().await {
-        let row = item.map_err(query_failed(&what))?;
-        let label = row
-            .get("s")
-            .map_err(|e| DbError::Query(format!("{what}: column `s`: {e}")))?
-            .and_then(|c| c.try_get_label())
-            .ok_or_else(|| DbError::Query(format!("{what}: column `s` is not a bound type")))?
-            .to_string();
-        if !seen.insert(label.clone()) {
-            return Err(DbError::Query(format!(
-                "{what}: duplicate group for `{label}`"
-            )));
+        let what = format!("belief-tier fingerprint {measure} of `{label}`");
+        let query = format!("match $x isa {label}{pattern}; reduce $n = count;");
+        let answer = tx.query(query).await.map_err(query_failed(&what))?;
+        if !answer.is_row_stream() {
+            return Err(DbError::Query(format!("{what}: expected a row stream")));
         }
+        let row = answer
+            .into_rows()
+            .next()
+            .await
+            .ok_or_else(|| DbError::Query(format!("{what}: no count")))?
+            .map_err(query_failed(&what))?;
         let n = row
             .get("n")
             .map_err(|e| DbError::Query(format!("{what}: column `n`: {e}")))?
             .and_then(|c| c.try_get_integer())
             .ok_or_else(|| DbError::Query(format!("{what}: column `n` is not a bound integer")))?;
-        let n = u64::try_from(n)
-            .map_err(|_| DbError::Query(format!("{what}: `{label}` negative count {n}")))?;
-        let slot = counts.get_mut(&(label.clone(), measure)).ok_or_else(|| {
-            DbError::Query(format!("{what}: count for `{label}`, which was not asked"))
-        })?;
-        *slot = n;
+        let n =
+            u64::try_from(n).map_err(|_| DbError::Query(format!("{what}: negative count {n}")))?;
+        counts.insert((label.clone(), measure), n);
     }
     Ok(())
 }
@@ -314,7 +292,7 @@ async fn attribute_owners(tx: &Transaction) -> Result<HashSet<String>, DbError> 
 }
 
 /// Counts every surface label's instances and attributes, and each relation's
-/// role players, as `tx` sees them, in one grouped read per measure. `isa`
+/// role players, as `tx` sees them, in one read per label and measure. `isa`
 /// includes subtypes, so a supertype counts its subtypes' instances. An empty
 /// surface is a schema error, since its fingerprint would inspect nothing.
 pub async fn belief_tier_fingerprint(
@@ -329,14 +307,13 @@ pub async fn belief_tier_fingerprint(
     }
     let all = || surface.entities.union(&surface.relations);
     let mut counts = BTreeMap::new();
-    count_grouped(tx, all(), "", BeliefTierMeasure::Instances, &mut counts).await?;
-    // A label that cannot own an attribute is left out of the read, which would
-    // fail type inference if every label in it were such a label, and keeps its
-    // count of 0.
+    count_each(tx, all(), "", BeliefTierMeasure::Instances, &mut counts).await?;
+    // A label that cannot own an attribute has a count of 0 without a read, which
+    // would fail type inference.
     for label in all().filter(|l| !surface.attribute_owners.contains(*l)) {
         counts.insert((label.clone(), BeliefTierMeasure::Attributes), 0);
     }
-    count_grouped(
+    count_each(
         tx,
         &surface.attribute_owners,
         ", has $a",
@@ -344,7 +321,7 @@ pub async fn belief_tier_fingerprint(
         &mut counts,
     )
     .await?;
-    count_grouped(
+    count_each(
         tx,
         &surface.relations,
         ", links ($p)",
