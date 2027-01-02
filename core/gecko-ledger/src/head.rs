@@ -106,7 +106,7 @@ pub async fn require_head(snapshot: &dyn GraphReader) -> Result<()> {
 }
 
 /// The stamp the head is at. A database without a head is one [`init`] never ran on.
-async fn read(snapshot: &dyn GraphReader) -> Result<DateTime> {
+pub(crate) async fn read(snapshot: &dyn GraphReader) -> Result<DateTime> {
     stamp(snapshot)
         .await?
         .ok_or_else(|| EpistemicError::SchemaMismatch {

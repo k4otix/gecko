@@ -12,7 +12,7 @@ use tracing::info;
 use crate::draft::{self, Checked, NewBelief, Support, Window};
 use crate::embed::{Embedding, embed_many};
 use crate::head::{self, Attempt, Batch};
-use crate::recall::Comparison;
+use crate::recall::{Comparison, Scanned};
 use crate::{Ledger, Result, mint, tql};
 
 impl Ledger {
@@ -30,6 +30,10 @@ impl Ledger {
         let embeddings = embed_many(self.embedder.as_ref(), texts).await;
         let embed_ms = started.elapsed().as_millis() as u64;
 
+        let compare_started = Instant::now();
+        let scanned = self.compare_all(&embeddings).await?;
+        let compare_ms = compare_started.elapsed().as_millis() as u64;
+
         let commit_started = Instant::now();
         let mut episodes: Vec<Episode> = req
             .messages()
@@ -41,12 +45,14 @@ impl Ledger {
             .collect();
         let mut results = Vec::with_capacity(req.candidates().len());
         let (mut written, mut similar, mut failed) = (0u64, 0u64, 0u64);
-        for (candidate, embedding) in req.candidates().iter().zip(embeddings) {
+        for (place, (candidate, embedding)) in req.candidates().iter().zip(embeddings).enumerate() {
             let drawn = Drawn {
                 ledger: self,
                 ctx,
                 req: &req,
                 candidate,
+                place,
+                scanned: scanned.as_ref(),
                 episodes: &episodes,
                 id: mint("mem/bel"),
                 embedding,
@@ -82,6 +88,7 @@ impl Ledger {
             similar,
             failed,
             embed_ms,
+            compare_ms,
             commit_ms,
             total_ms = started.elapsed().as_millis() as u64,
             "mem.ingest"
@@ -106,6 +113,10 @@ struct Drawn<'a> {
     ctx: &'a RunContext,
     req: &'a IngestRequest,
     candidate: &'a Candidate,
+    /// Its place among the candidates.
+    place: usize,
+    /// What the candidates are like, of the beliefs there were before the first was written.
+    scanned: Option<&'a Scanned>,
     /// One for each message.
     episodes: &'a [Episode],
     id: MemId,
@@ -117,9 +128,13 @@ impl Attempt for Drawn<'_> {
     type Reply = CandidateOutcome;
 
     async fn prepare(&self, snapshot: &dyn GraphReader) -> Result<Batch<CandidateOutcome>> {
-        let comparison = match &self.embedding {
-            Some(embedding) => self.ledger.compare(snapshot, self.ctx, embedding).await?,
-            None => None,
+        let comparison = match (&self.embedding, self.scanned) {
+            (Some(embedding), Some(scanned)) => Some(
+                self.ledger
+                    .compare(snapshot, self.ctx, embedding, scanned, self.place)
+                    .await?,
+            ),
+            _ => None,
         };
         let related = match comparison {
             Some(Comparison::Near(duplicates)) => {

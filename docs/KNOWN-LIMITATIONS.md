@@ -581,9 +581,9 @@ table leaves them off. The switch does not affect `run` (gated per playbook by i
   written candidate cites too is stored again with the candidates sent anew. So is a `failed`
   candidate, with its messages, when only the answer to its write was lost; with `candle` the
   belief itself is then found to be `similar`.
-- **A large `ingest` takes seconds.** Each candidate is compared with every embedded belief: 20
-  candidates of 5 messages took 6 s in a memory of 10,000 beliefs, without the model's own
-  time.
+- **A large `ingest` takes seconds.** Each candidate is compared with every embedded belief, five
+  candidates at a time: 20 candidates of 5 messages took 2 s in a memory of 10,000 beliefs,
+  without the model's own time.
 - **The schema's note on `episode` says that it is always private.** That is so of one written
   by `observe`; one written by `ingest` can be shared. TypeDB refuses to change the note of a
   type that exists.

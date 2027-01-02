@@ -9,6 +9,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
+use futures_util::stream::{self, StreamExt, TryStreamExt};
 use gecko_extension_api::ledger::{
     ActorClass, Method, NearDuplicate, NearDuplicates, RecallRequest, Related, Retraction,
 };
@@ -38,6 +39,9 @@ const MAX_RELATED: usize = 5;
 
 /// The least cosine similarity there is.
 const NO_FLOOR: f64 = -1.0;
+
+/// The most texts compared with every belief at once.
+const SCANS_AT_ONCE: usize = 5;
 
 /// The most that confidence and recency add to a similarity, so that they settle only close
 /// matches.
@@ -310,21 +314,53 @@ impl Ledger {
         self.embedder.as_ref().is_some_and(|e| e.is_semantic())
     }
 
-    /// Compares the text `embedding` was computed from with the beliefs the actor of `ctx` can
-    /// see, in one scan. `None` when the embedder's similarities say nothing about meaning.
+    /// The similarity of every belief there is now to each of `embeddings`, of which one that is
+    /// `None` is compared with nothing. `None` when the embedder's similarities say nothing about
+    /// meaning.
+    pub(crate) async fn compare_all(
+        &self,
+        embeddings: &[Option<Embedding>],
+    ) -> Result<Option<Scanned>> {
+        if !self.compares() {
+            return Ok(None);
+        }
+        let snapshot = self.store.snapshot().await?;
+        let snapshot = &*snapshot;
+        let at = head::read(snapshot).await?;
+        let mut scans = Vec::with_capacity(embeddings.len());
+        for embedding in embeddings {
+            scans.push(async move {
+                match embedding {
+                    Some(query) => similar(snapshot, query, NO_FLOOR).await,
+                    None => Ok(Vec::new()),
+                }
+            });
+        }
+        let similar = stream::iter(scans)
+            .buffered(SCANS_AT_ONCE)
+            .try_collect()
+            .await?;
+        Ok(Some(Scanned { at, similar }))
+    }
+
+    /// Compares text `place` of those `scanned` compared, which `embedding` was computed from,
+    /// with the beliefs in `snapshot` that the actor of `ctx` can see.
     pub(crate) async fn compare(
         &self,
         snapshot: &dyn GraphReader,
         ctx: &RunContext,
         embedding: &Embedding,
-    ) -> Result<Option<Comparison>> {
-        if !self.compares() {
-            return Ok(None);
-        }
-        let closest = closest(snapshot, &ctx.actor, embedding, NO_FLOOR).await?;
+        scanned: &Scanned,
+        place: usize,
+    ) -> Result<Comparison> {
+        let since = tql::recall::similar_since_read(embedding, scanned.at);
+        let (since, hidden) = tokio::try_join!(since.run(snapshot), hidden(snapshot, &ctx.actor))?;
+        let mut closest = scanned.similar[place].clone();
+        closest.extend(similarities(&since)?);
+        let closest = visible_closest(closest, &hidden);
         let near = closest.partition_point(|(_, s)| *s >= self.thresholds.near_duplicate);
         if let Some(near) = duplicates_among(snapshot, ctx, &closest[..near]).await? {
-            return Ok(Some(Comparison::Near(near)));
+            return Ok(Comparison::Near(near));
         }
         let related = first_holding(snapshot, ctx, &closest, MAX_RELATED).await?;
         let related = related.into_iter().map(|(id, text, similarity)| Related {
@@ -332,8 +368,16 @@ impl Ledger {
             text,
             similarity,
         });
-        Ok(Some(Comparison::Related(related.collect())))
+        Ok(Comparison::Related(related.collect()))
     }
+}
+
+/// How similar each of some texts is to every belief that there was at one moment. A later belief
+/// has a later `created-at`, since the head was at `at`.
+pub(crate) struct Scanned {
+    at: DateTime,
+    /// One for each text, in no order, whoever can see the beliefs.
+    similar: Vec<Vec<(MemId, f64)>>,
 }
 
 /// What a new text is like.
@@ -352,13 +396,18 @@ async fn closest(
     query: &Embedding,
     threshold: f64,
 ) -> Result<Vec<(MemId, f64)>> {
-    let (mut closest, hidden) =
-        tokio::try_join!(similar(snapshot, query, threshold), hidden(snapshot, actor),)?;
-    closest.retain(|(id, _)| !hidden.contains(id));
-    closest.sort_by(|(a, a_similarity), (b, b_similarity)| {
+    let (similar, hidden) =
+        tokio::try_join!(similar(snapshot, query, threshold), hidden(snapshot, actor))?;
+    Ok(visible_closest(similar, &hidden))
+}
+
+/// Those of `similar` that are not `hidden`, the most similar first.
+fn visible_closest(mut similar: Vec<(MemId, f64)>, hidden: &HashSet<MemId>) -> Vec<(MemId, f64)> {
+    similar.retain(|(id, _)| !hidden.contains(id));
+    similar.sort_by(|(a, a_similarity), (b, b_similarity)| {
         b_similarity.total_cmp(a_similarity).then_with(|| a.cmp(b))
     });
-    Ok(closest)
+    similar
 }
 
 /// The first `wanted` beliefs of `closest` that hold and the actor of `ctx` can see, each with
