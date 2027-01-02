@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap};
 
 use gecko_extension_api::GraphReader;
 
@@ -31,6 +31,15 @@ pub async fn reports(
     req: &ReportsRequest,
 ) -> Result<SourceReports, DetectError> {
     let intel = Intel::read(graph, access).await?;
+    reports_with(graph, req, &intel).await
+}
+
+/// [`reports`] over an already-loaded [`Intel`] snapshot.
+pub async fn reports_with(
+    graph: &dyn GraphReader,
+    req: &ReportsRequest,
+    intel: &Intel,
+) -> Result<SourceReports, DetectError> {
     let search = match &req.q {
         Some(q) => Some(Search::new(q, intel.values(graph).await?)),
         None => None,
@@ -39,7 +48,7 @@ pub async fn reports(
     for (id, source) in &intel.sources {
         let matched = match &search {
             None => None,
-            Some(search) => match search.find(&intel, id) {
+            Some(search) => match search.find(intel, id) {
                 None => continue,
                 matched => matched,
             },
@@ -64,7 +73,7 @@ pub async fn reports(
                 .map(|t| cut_chars(t, MAX_NAME_CHARS))
                 .collect(),
             flow_scope: intel.flow_of(id).and_then(scope_of),
-            counts: counts(&intel, id),
+            counts: counts(intel, id),
             matched: matched.map(|m| Matched {
                 kind: m.kind,
                 text: match m.kind {
@@ -140,8 +149,15 @@ pub(super) fn parts<'a>(
 pub(super) fn counts(intel: &Intel, source: &str) -> SourceCounts {
     let parts = parts(intel, source);
     let of = |part: Part| parts.get(&part).map_or(0, BTreeMap::len);
-    let stated = intel.statements_of(source);
-    let (of_steps, statements): (Vec<_>, Vec<_>) = stated.partition(|s| intel.is_of_a_step(s));
+    let mut statements = 0usize;
+    let mut step_statements = 0usize;
+    for s in intel.statements_of(source) {
+        if intel.is_of_a_step(s) {
+            step_statements += 1;
+        } else {
+            statements += 1;
+        }
+    }
     SourceCounts {
         reports: of(Part::Report),
         threats: of(Part::Threat),
@@ -151,9 +167,9 @@ pub(super) fn counts(intel: &Intel, source: &str) -> SourceCounts {
         vulnerabilities: of(Part::Vulnerability),
         indicators: of(Part::Indicator),
         others: of(Part::Other),
-        statements: statements.len(),
+        statements,
         steps: intel.records_of(source).filter(|r| r.is_step()).count(),
-        step_statements: of_steps.len(),
+        step_statements,
     }
 }
 
@@ -165,11 +181,62 @@ struct Found<'a> {
     text: Cow<'a, str>,
 }
 
+/// The IOC types whose `normalize_ioc` form can differ from the untyped form.
+const TYPED_IOCS: [&str; 8] = [
+    "domain",
+    "ipv4",
+    "ipv6",
+    "url",
+    "email-addr",
+    "file-sha256",
+    "file-sha1",
+    "file-md5",
+];
+
+/// Precomputed normalized forms of the query string for IOC comparison.
+struct QueryForms {
+    generic: String,
+    by_type: HashMap<&'static str, String>,
+}
+
+impl QueryForms {
+    fn new(q: &str) -> QueryForms {
+        // In lower case first, since a defanged scheme is written in either.
+        let lower = q.to_ascii_lowercase();
+        let generic = normalize_ioc("", &lower);
+        let mut by_type = HashMap::new();
+        for ty in TYPED_IOCS {
+            let norm = normalize_ioc(ty, &lower);
+            if norm != generic {
+                by_type.insert(ty, norm);
+            }
+        }
+        QueryForms { generic, by_type }
+    }
+
+    fn matches(&self, ioc_type: Option<&str>, text: &str) -> bool {
+        let lower = text.to_ascii_lowercase();
+        let typed_wanted = ioc_type
+            .and_then(|t| self.by_type.get(t))
+            .map(String::as_str);
+        let cand_generic = normalize_ioc("", &lower);
+        if cand_generic == self.generic || typed_wanted.is_some_and(|w| cand_generic == w) {
+            return true;
+        }
+        if let Some(t) = ioc_type {
+            let cand_typed = normalize_ioc(t, &lower);
+            if cand_typed == self.generic || typed_wanted.is_some_and(|w| cand_typed == w) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// A search of the sources.
 struct Search {
-    /// As the caller wrote it.
-    q: String,
     lower: String,
+    forms: QueryForms,
     /// By record key.
     values: BTreeMap<String, IndicatorValue>,
 }
@@ -177,8 +244,8 @@ struct Search {
 impl Search {
     fn new(q: &str, values: BTreeMap<String, IndicatorValue>) -> Search {
         Search {
-            q: q.to_string(),
             lower: q.to_lowercase(),
+            forms: QueryForms::new(q),
             values,
         }
     }
@@ -186,8 +253,13 @@ impl Search {
     /// The best match in `source`: an exact one before a part, then in the order of
     /// [`MatchedKind`], then the first by record key.
     fn find<'a>(&'a self, intel: &'a Intel, source: &'a str) -> Option<Found<'a>> {
-        let mut found: Vec<Found> = Vec::new();
-        found.extend(self.named(source));
+        let mut best: Option<Found<'a>> = self.named(source);
+        let mut consider = |cand: Found<'a>| {
+            let rank = (cand.is_part, cand.kind);
+            if best.as_ref().is_none_or(|b| rank < (b.is_part, b.kind)) {
+                best = Some(cand);
+            }
+        };
         for record in intel.records_of(source) {
             // An operator's title is `AND` or `OR`, which names nothing.
             let titles = record
@@ -200,16 +272,22 @@ impl Search {
             let ids = record.attack_ids().map(|id| (MatchedKind::AttackId, id));
             let cve_ids = record.cve_id.iter();
             let cve_ids = cve_ids.map(|id| (MatchedKind::CveId, id.as_str()));
-            let texts = titles.chain(names).chain(ids).chain(cve_ids);
-            found.extend(texts.filter_map(|(kind, text)| self.matches(kind, text)));
-            let value = self.values.get(&record.key);
-            found.extend(value.and_then(|v| value_of(v, &self.q)).map(|text| Found {
-                is_part: false,
-                kind: MatchedKind::Value,
-                text,
-            }));
+            for (kind, text) in titles.chain(names).chain(ids).chain(cve_ids) {
+                if let Some(found) = self.matches(kind, text) {
+                    consider(found);
+                }
+            }
+            if let Some(value) = self.values.get(&record.key)
+                && let Some(text) = value_with_forms(value, &self.forms)
+            {
+                consider(Found {
+                    is_part: false,
+                    kind: MatchedKind::Value,
+                    text,
+                });
+            }
         }
-        found.into_iter().min_by_key(|f| (f.is_part, f.kind))
+        best
     }
 
     /// `source` by its own name, without the prefix that every source's id has. A search that has
@@ -241,21 +319,23 @@ impl Search {
     }
 }
 
-/// The value of `value`, or the literal of its pattern, that `q` is as a whole, either of them
-/// defanged or not and in any case.
-fn value_of<'a>(value: &'a IndicatorValue, q: &str) -> Option<Cow<'a, str>> {
-    let forms = |text: &str| {
-        // In lower case first, since a defanged scheme is written in either.
-        let text = text.to_ascii_lowercase();
-        let known = value.ioc_type.as_deref().map(|t| normalize_ioc(t, &text));
-        BTreeSet::from_iter(known.into_iter().chain([normalize_ioc("", &text)]))
-    };
-    let wanted = forms(q);
-    let is_it = |text: &str| !forms(text).is_disjoint(&wanted);
-    if let Some(stored) = value.value.as_deref().filter(|v| is_it(v)) {
+/// The value of `value`, or the literal of its pattern, that `forms` matches as a whole, either
+/// of them defanged or not and in any case.
+fn value_with_forms<'a>(value: &'a IndicatorValue, forms: &QueryForms) -> Option<Cow<'a, str>> {
+    let ioc_type = value.ioc_type.as_deref();
+    if let Some(stored) = value
+        .value
+        .as_deref()
+        .filter(|v| forms.matches(ioc_type, v))
+    {
         return Some(stored.into());
     }
-    literals(value.pattern.as_deref()?).find(|literal| is_it(literal))
+    literals(value.pattern.as_deref()?).find(|literal| forms.matches(ioc_type, literal))
+}
+
+#[cfg(test)]
+fn value_of<'a>(value: &'a IndicatorValue, q: &str) -> Option<Cow<'a, str>> {
+    value_with_forms(value, &QueryForms::new(q))
 }
 
 /// The quoted values of a STIX pattern, their escapes read. A quoted part of a path, as in

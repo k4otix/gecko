@@ -12,7 +12,7 @@
 //! sensor file declares, a pair and every requirement of its analytics are
 //! unassessed, whatever a sensor claims to collect there.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use gecko_extension_api::GraphReader;
 use serde_json::Value;
@@ -151,47 +151,57 @@ pub(crate) async fn telemetry_with_titles(
     pairs: &BTreeSet<Pair>,
     declared: &BTreeSet<String>,
 ) -> Result<SensorTelemetry, DetectError> {
-    let pair_rows: Vec<Vec<&str>> = pairs
-        .iter()
-        .map(|(technique, platform)| vec![technique.as_str(), platform.as_str()])
-        .collect();
+    if pairs.is_empty() {
+        return Ok((BTreeMap::new(), BTreeMap::new()));
+    }
+    let mut wanted_platforms: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+    for (technique, platform) in pairs {
+        wanted_platforms
+            .entry(technique.as_str())
+            .or_default()
+            .insert(platform.as_str());
+    }
+    let technique_ids: BTreeSet<&str> = wanted_platforms.keys().copied().collect();
+    let technique_rows: Vec<Vec<&str>> = technique_ids.iter().map(|t| vec![*t]).collect();
     let analytic_rows = read_rows(
         graph,
         &format!(
-            "given $tid: string, $plat: string; \
-             match $t isa attack-pattern, has concept-id $tc; $tc == $tid; {} \
+            "given $tid: string; \
+             match $tc isa concept-id; $tc == $tid; \
+             match $t isa attack-pattern, has $tc; {} \
                    strategy-detects (strategy: $st, technique: $t); {} \
                    strategy-analytic (strategy: $st, analytic: $a); {} \
-                   $a has platform $ap; $ap == $plat; $a has concept-id $ac; \
-             fetch {{ \"technique\": $tc, \"platform\": $ap, \
-                     \"analytic_concept_id\": $ac, \"analytic\": $a.attack-id }};",
+             fetch {{ \"technique\": $tc, \"platforms\": [ $a.platform ], \
+                     \"analytic_concept_id\": $a.concept-id, \"analytic\": $a.attack-id }};",
             live("t"),
             live("st"),
             live("a")
         ),
-        &["tid", "plat"],
-        &pair_rows,
+        &["tid"],
+        &technique_rows,
     )
     .await?;
     let mut analytics: BTreeMap<Pair, Vec<(Option<String>, String)>> = BTreeMap::new();
     for row in &analytic_rows {
-        let pair = (row_str(row, "technique"), row_str(row, "platform"));
-        let pair = (
-            pair.0.map_err(DetectError::Malformed)?,
-            pair.1.map_err(DetectError::Malformed)?,
-        );
-        if !pairs.contains(&pair) {
+        let technique = row_str(row, "technique").map_err(DetectError::Malformed)?;
+        let Some(requested_platforms) = wanted_platforms.get(technique.as_str()) else {
             return Err(DetectError::Malformed(format!(
-                "an analytic row matched no requested pair: {row}"
+                "an analytic row matched no requested technique: {row}"
             )));
-        }
+        };
+        let platforms = strings(row, "platforms").map_err(DetectError::Malformed)?;
         let entry = (
             opt_str(row, "analytic"),
             row_str(row, "analytic_concept_id").map_err(DetectError::Malformed)?,
         );
-        let listed = analytics.entry(pair).or_default();
-        if !listed.contains(&entry) {
-            listed.push(entry);
+        for platform in platforms {
+            if !requested_platforms.contains(platform.as_str()) {
+                continue;
+            }
+            let listed = analytics.entry((technique.clone(), platform)).or_default();
+            if !listed.contains(&entry) {
+                listed.push(entry.clone());
+            }
         }
     }
 
@@ -207,23 +217,21 @@ pub(crate) async fn telemetry_with_titles(
         ));
     }
     let id_rows: Vec<Vec<&str>> = analytic_ids.iter().map(|id| vec![*id]).collect();
-    let requirement_rows = read_rows(
-        graph,
-        &format!(
-            "given $aid: string; \
-             match $a isa analytic, has concept-id $ac; $ac == $aid; \
-                   $r isa analytic-requirement, links (analytic: $a, component: $c); {} \
-                   $c has concept-id $cc; \
-             fetch {{ \"analytic_concept_id\": $ac, \"name\": $r.log-source-name, \
-                     \"key\": $r.log-source-key, \"channels\": [ $r.log-source-channel ], \
-                     \"component_concept_id\": $cc, \"component\": $c.title, \
-                     \"component_key\": $c.component-key }};",
-            live("c")
-        ),
-        &["aid"],
-        &id_rows,
-    )
-    .await?;
+    let requirement_query = format!(
+        "given $aid: string; \
+         match $ac isa concept-id; $ac == $aid; \
+         match $a isa analytic, has $ac; \
+               $r isa analytic-requirement, links (analytic: $a, component: $c); {} \
+         fetch {{ \"analytic_concept_id\": $ac, \"name\": $r.log-source-name, \
+                 \"key\": $r.log-source-key, \"channels\": [ $r.log-source-channel ], \
+                 \"component_concept_id\": $c.concept-id, \"component\": $c.title, \
+                 \"component_key\": $c.component-key }};",
+        live("c")
+    );
+    let (requirement_rows, sensors) = tokio::try_join!(
+        read_rows(graph, &requirement_query, &["aid"], &id_rows),
+        live_sensors(graph),
+    )?;
     let mut requirements: BTreeMap<String, Vec<RequirementRow>> = BTreeMap::new();
     for row in &requirement_rows {
         let analytic = row_str(row, "analytic_concept_id").map_err(DetectError::Malformed)?;
@@ -233,7 +241,6 @@ pub(crate) async fn telemetry_with_titles(
             .push(requirement_row(row).map_err(DetectError::Malformed)?);
     }
 
-    let sensors = live_sensors(graph).await?;
     let titles = sensors
         .iter()
         .map(|s| (s.concept_id.clone(), s.title.clone()))

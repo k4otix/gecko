@@ -37,8 +37,15 @@ fun analytic-gaps($a: analytic, $p: string) -> { analytic-requirement } @doc("Th
         not { $c has revoked true; };
         not { $c has deprecated true; };
         not { $c has retired-at $cra; };
-        let $covered = requirement-covered($r, $p);
-        $covered == false;
+        not {
+            $s isa sensor, has platform $sp;
+            $sp == $p;
+            not { $s has revoked true; };
+            not { $s has deprecated true; };
+            not { $s has retired-at $sra; };
+            { $r has log-source-key $k; $s has log-source-key $k; }
+            or { $c has component-key $ck; $s has covered-component-key $sk; $sk == $ck; };
+        };
     return { $r };
 
 fun live-analytic($t: attack-pattern, $p: string) -> { analytic } @doc("The live analytics on platform $p of a live detection strategy for the live technique $t."):
@@ -77,12 +84,26 @@ fun claim-platforms($now: datetime) -> { concept, attack-pattern, string, string
         let $pv = $p;
         {
             let $a1 in live-analytic($t, $pv);
-            { not { true == has-live-requirement($a1); }; }
+            {
+                not {
+                    $r1 isa analytic-requirement, links (analytic: $a1, component: $c1);
+                    not { $c1 has revoked true; };
+                    not { $c1 has deprecated true; };
+                    not { $c1 has retired-at $cra1; };
+                };
+            }
             or { let $g1 in analytic-gaps($a1, $pv); };
             let $s = "blind";
         } or {
             let $a2 in live-analytic($t, $pv);
-            true == has-live-requirement($a2);
+            not {
+                not {
+                    $r2 isa analytic-requirement, links (analytic: $a2, component: $c2);
+                    not { $c2 has revoked true; };
+                    not { $c2 has deprecated true; };
+                    not { $c2 has retired-at $cra2; };
+                };
+            };
             not { let $g2 in analytic-gaps($a2, $pv); };
             let $s = "covered";
         } or {

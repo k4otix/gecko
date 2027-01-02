@@ -416,10 +416,10 @@ pub(super) async fn live_sub_techniques(
     read_all(
         graph,
         format!(
-            "match $s isa attack-pattern, has concept-id $sc; {} \
-                   $p isa attack-pattern, has concept-id $pc; {} \
+            "match $s isa attack-pattern; {} \
+                   $p isa attack-pattern; {} \
                    subtechnique-of (subtechnique: $s, parent: $p); \
-             fetch {{ \"sub\": $sc, \"parent\": $pc }};",
+             fetch {{ \"sub\": $s.concept-id, \"parent\": $p.concept-id }};",
             live("s"),
             live("p")
         ),
@@ -445,32 +445,35 @@ pub(crate) async fn skeleton(
     graph: &dyn GraphReader,
     platform: Option<&str>,
 ) -> Result<Skeleton, DetectError> {
-    let matrix_rows = stored_objects(graph, "x-mitre-matrix").await?;
-    let collection_rows = stored_objects(graph, "x-mitre-collection").await?;
-    let tactic_rows = read_all(
-        graph,
-        format!(
-            "match $x isa tactic, has concept-id $c; {} \
-             fetch {{ \"concept_id\": $c, \"stix_id\": $x.stix-id, \"attack_id\": $x.attack-id, \
-                     \"shortname\": $x.tactic-shortname, \"name\": $x.title }};",
-            live("x")
-        ),
-    )
-    .await?;
-    let techniques = live_techniques(graph).await?;
-    let technique_tactic_rows = read_all(
-        graph,
-        format!(
-            "match $t isa attack-pattern, has concept-id $tc; {} \
-                   $x isa tactic, has concept-id $xc; {} \
-                   technique-tactic (technique: $t, tactic: $x); \
-             fetch {{ \"technique\": $tc, \"tactic\": $xc }};",
-            live("t"),
-            live("x")
-        ),
-    )
-    .await?;
-    let sub_techniques = live_sub_techniques(graph).await?;
+    let tactic_query = format!(
+        "match $x isa tactic, has concept-id $c; {} \
+         fetch {{ \"concept_id\": $c, \"stix_id\": $x.stix-id, \"attack_id\": $x.attack-id, \
+                 \"shortname\": $x.tactic-shortname, \"name\": $x.title }};",
+        live("x")
+    );
+    let tt_query = format!(
+        "match $t isa attack-pattern; {} \
+               $x isa tactic; {} \
+               technique-tactic (technique: $t, tactic: $x); \
+         fetch {{ \"technique\": $t.concept-id, \"tactic\": $x.concept-id }};",
+        live("t"),
+        live("x")
+    );
+    let (
+        matrix_rows,
+        collection_rows,
+        tactic_rows,
+        techniques,
+        technique_tactic_rows,
+        sub_techniques,
+    ) = tokio::try_join!(
+        stored_objects(graph, "x-mitre-matrix"),
+        stored_objects(graph, "x-mitre-collection"),
+        read_all(graph, tactic_query),
+        live_techniques(graph),
+        read_all(graph, tt_query),
+        live_sub_techniques(graph),
+    )?;
 
     // Matrices by external id, then concept id.
     let mut matrices = Vec::new();

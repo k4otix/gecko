@@ -289,12 +289,17 @@ pub struct Intel {
     thing_of: HashMap<String, (String, usize)>,
     /// What each record names, by key.
     named: BTreeMap<String, BTreeSet<String>>,
+    /// The keys of the records that name each thing, by the thing's id, in ascending key order.
+    named_by_thing: HashMap<String, Vec<String>>,
+    /// The index of each statement in `statements`, by its key.
+    statement_idx: HashMap<String, usize>,
 }
 
 impl Intel {
     /// What the sources that `access` allows say. A database whose schema has no sources has
     /// none.
     pub async fn read(graph: &dyn GraphReader, access: Access) -> Result<Intel, DetectError> {
+        let started = std::time::Instant::now();
         let mut intel = Intel::default();
         let query = "match $s isa intel-source, has concept-id $c; \
                            not { $s has retired-at $gone; }; \
@@ -397,8 +402,15 @@ impl Intel {
             });
         }
         // `statements_of` finds a source's own by this order.
-        let order = |s: &StatementRow| (s.source.clone(), s.stix_id.clone());
-        intel.statements.sort_by_cached_key(order);
+        intel
+            .statements
+            .sort_by(|a, b| (&a.source, &a.stix_id).cmp(&(&b.source, &b.stix_id)));
+        intel.statement_idx = intel
+            .statements
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.key.clone(), i))
+            .collect();
 
         for row in &mentions {
             let named = intel.named.entry(field(row, "naming")?).or_default();
@@ -433,6 +445,24 @@ impl Intel {
                 intel.thing_of.insert(record.key.clone(), place);
             }
         }
+        for (naming_key, named_keys) in &intel.named {
+            for named_key in named_keys {
+                if let Some((thing_id, _)) = intel.thing_of.get(named_key) {
+                    let list = intel.named_by_thing.entry(thing_id.clone()).or_default();
+                    if list.last().map(String::as_str) != Some(naming_key.as_str()) {
+                        list.push(naming_key.clone());
+                    }
+                }
+            }
+        }
+        tracing::debug!(
+            sources = intel.sources.len(),
+            records = record_rows.len(),
+            statements = intel.statements.len(),
+            mentions = mentions.len(),
+            duration_ms = started.elapsed().as_millis() as u64,
+            "cyber.intel_read"
+        );
         Ok(intel)
     }
 
@@ -568,15 +598,11 @@ impl Intel {
 
     /// The records that name the thing `id`, by key.
     pub fn naming(&self, id: &str) -> Vec<&RecordRow> {
-        let names = |named: &BTreeSet<String>| {
-            named
-                .iter()
-                .any(|key| self.thing_of.get(key).is_some_and(|(thing, _)| thing == id))
-        };
-        self.named
-            .iter()
-            .filter(|(_, named)| names(named))
-            .filter_map(|(key, _)| self.record(key))
+        self.named_by_thing
+            .get(id)
+            .into_iter()
+            .flatten()
+            .filter_map(|key| self.record(key))
             .collect()
     }
 
@@ -607,7 +633,6 @@ impl Intel {
     /// record of each source: a report, grouping or flow before any other, then the first by id.
     pub fn named_with(&self, id: &str) -> BTreeMap<&str, Vec<&RecordRow>> {
         let mut together: BTreeMap<&str, BTreeMap<&str, &RecordRow>> = BTreeMap::new();
-        let rank = |r: &RecordRow| (!r.is_report(), r.id().to_string());
         for record in self.naming(id) {
             for key in &self.named[&record.key] {
                 let Some((thing, _)) = self.thing_of.get(key).filter(|(t, _)| t != id) else {
@@ -615,7 +640,7 @@ impl Intel {
                 };
                 let by_source = together.entry(thing).or_default();
                 let best = by_source.entry(&record.source).or_insert(record);
-                if rank(record) < rank(best) {
+                if (!record.is_report(), record.id()) < (!best.is_report(), best.id()) {
                     *best = record;
                 }
             }
@@ -632,11 +657,11 @@ impl Intel {
         graph: &dyn GraphReader,
         keys: &BTreeSet<&str>,
     ) -> Result<BTreeMap<String, StatementDetails>, DetectError> {
-        let stated = self
-            .statements
+        let rows: Vec<Vec<&str>> = keys
             .iter()
-            .filter(|s| keys.contains(s.key.as_str()));
-        let rows: Vec<Vec<&str>> = stated.map(|s| vec![&*s.source, &*s.key]).collect();
+            .filter_map(|key| self.statement_idx.get(*key).map(|&i| &self.statements[i]))
+            .map(|s| vec![&*s.source, &*s.key])
+            .collect();
         let query = "given $s: string, $k: string; \
                      match $id isa concept-id; $id == $s; \
                            $xk isa record-key; $xk == $k; \
@@ -750,12 +775,18 @@ impl Intel {
 /// are joined where they share a STIX id, an ATT&CK id and kind, or a CVE id, and never by
 /// name.
 fn group(records: Vec<RecordRow>) -> BTreeMap<String, Thing> {
-    /// The root of `n`'s tree.
-    fn root(parents: &[usize], mut n: usize) -> usize {
-        while parents[n] != n {
-            n = parents[n];
+    /// The root of `n`'s tree, compressing the path as it goes.
+    fn root(parents: &mut [usize], mut n: usize) -> usize {
+        let mut r = n;
+        while parents[r] != r {
+            r = parents[r];
         }
-        n
+        while parents[n] != r {
+            let next = parents[n];
+            parents[n] = r;
+            n = next;
+        }
+        r
     }
     #[derive(PartialEq, Eq, Hash)]
     enum Id<'a> {
@@ -766,6 +797,7 @@ fn group(records: Vec<RecordRow>) -> BTreeMap<String, Thing> {
     }
 
     let mut parents: Vec<usize> = (0..records.len()).collect();
+    let mut sizes: Vec<usize> = vec![1; records.len()];
     let mut first: HashMap<Id, usize> = HashMap::new();
     for (n, record) in records.iter().enumerate() {
         let ids = match record.concept_id() {
@@ -781,13 +813,19 @@ fn group(records: Vec<RecordRow>) -> BTreeMap<String, Thing> {
         };
         for id in ids.into_iter().flatten() {
             let other = *first.entry(id).or_insert(n);
-            let (a, b) = (root(&parents, n), root(&parents, other));
-            parents[a] = b;
+            let (mut a, mut b) = (root(&mut parents, n), root(&mut parents, other));
+            if a != b {
+                if sizes[a] < sizes[b] {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                parents[b] = a;
+                sizes[a] += sizes[b];
+            }
         }
     }
 
     let mut groups: BTreeMap<usize, Vec<RecordRow>> = BTreeMap::new();
-    let roots: Vec<usize> = (0..records.len()).map(|n| root(&parents, n)).collect();
+    let roots: Vec<usize> = (0..records.len()).map(|n| root(&mut parents, n)).collect();
     for (root, record) in roots.into_iter().zip(records) {
         groups.entry(root).or_default().push(record);
     }

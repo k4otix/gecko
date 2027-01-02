@@ -114,8 +114,19 @@ pub async fn flow(
     req: &ReportRequest,
 ) -> Result<FlowReport, DetectError> {
     let intel = Intel::read(graph, access).await?;
+    flow_with(graph, actor, point, req, &intel).await
+}
+
+/// [`flow`] over an already-loaded [`Intel`] snapshot.
+pub async fn flow_with(
+    graph: &dyn GraphReader,
+    actor: &ActorId,
+    point: &BitemporalPoint,
+    req: &ReportRequest,
+    intel: &Intel,
+) -> Result<FlowReport, DetectError> {
     let source = req.source.as_str();
-    check_readable(&intel, source)?;
+    check_readable(intel, source)?;
     let whole = intel.flow_of(source).ok_or_else(|| DetectError::NotFound {
         resource: "attack flow".into(),
         id: source.into(),
@@ -124,20 +135,26 @@ pub async fn flow(
                  again"
         ),
     })?;
-    let graphed = Graphed::read(graph, &intel, source, whole).await?;
-    let mut described = intel
-        .described(graph, &BTreeSet::from([whole.key.as_str()]))
-        .await?;
+    let (techniques, other_techniques) = done(intel, source);
+    let retired: Vec<String> = other_techniques
+        .keys()
+        .filter(|id| {
+            let thing = intel.things.get(**id);
+            thing.is_some_and(|t| t.concept_id.is_some())
+        })
+        .map(ToString::to_string)
+        .collect();
+    let whole_keys = BTreeSet::from([whole.key.as_str()]);
+    let empty_known = BTreeMap::new();
+    let (graphed, mut described, references, family, attack) = tokio::try_join!(
+        Graphed::read(graph, intel, source, whole),
+        intel.described(graph, &whole_keys),
+        references(graph, intel, &empty_known, retired.iter()),
+        Family::read(graph),
+        attack_source(graph),
+    )?;
     let described = described.remove(&whole.key).unwrap_or_default();
-    let (techniques, other_techniques) = done(&intel, source);
-    let retired = other_techniques.keys().filter(|id| {
-        let thing = intel.things.get(**id);
-        thing.is_some_and(|t| t.concept_id.is_some())
-    });
-    let retired: Vec<String> = retired.map(ToString::to_string).collect();
-    let references = references(graph, &intel, &BTreeMap::new(), retired.iter()).await?;
 
-    let family = Family::read(graph).await?;
     let ids = techniques.keys().map(ToString::to_string).collect();
     let held = Held::read(graph, actor, point, &family, &ids).await?;
     let mut listed = Vec::new();
@@ -153,17 +170,25 @@ pub async fn flow(
             related_techniques: related,
         });
     }
-    listed.sort_by_cached_key(|t| {
-        let id = t.held.attack_id.clone();
-        (id.is_none(), id, t.held.concept_id.clone())
+    listed.sort_by(|a, b| {
+        (
+            a.held.attack_id.is_none(),
+            a.held.attack_id.as_deref(),
+            a.held.concept_id.as_str(),
+        )
+            .cmp(&(
+                b.held.attack_id.is_none(),
+                b.held.attack_id.as_deref(),
+                b.held.concept_id.as_str(),
+            ))
     });
     let mut others = other_techniques
         .iter()
-        .map(|(id, records)| reference(&intel, &references, (id, records)))
+        .map(|(id, records)| reference(intel, &references, (id, records)))
         .collect::<Result<Vec<_>, _>>()?;
     others.sort_by(by_id);
 
-    let steps = graphed.steps(&intel, &visible_on(&listed));
+    let steps = graphed.steps(intel, &visible_on(&listed));
     let visible: Vec<bool> = graphed
         .numbers
         .iter()
@@ -213,7 +238,7 @@ pub async fn flow(
         },
         withheld_sources: intel.withheld,
         source: source.into(),
-        sources: reply_sources(&sources, &intel, attack_source(graph).await?),
+        sources: reply_sources(&sources, intel, attack),
         flow: FlowHead {
             id: whole.id().into(),
             title: name(whole.title.as_deref()),
@@ -318,7 +343,9 @@ impl<'a> Graphed<'a> {
         };
         let mut starts = BTreeSet::new();
         let mut arrows = vec![BTreeSet::new(); records.len()];
-        for arrow in intel.arrows(graph, source).await? {
+        let (arrow_rows, details) =
+            tokio::try_join!(intel.arrows(graph, source), intel.steps(graph, source))?;
+        for arrow in arrow_rows {
             let after = place(&arrow.after)?;
             if arrow.before == whole.key {
                 starts.insert(after);
@@ -328,7 +355,7 @@ impl<'a> Graphed<'a> {
         }
         let mut read = Graphed {
             source,
-            details: intel.steps(graph, source).await?,
+            details,
             records,
             starts: starts.into_iter().collect(),
             arrows,

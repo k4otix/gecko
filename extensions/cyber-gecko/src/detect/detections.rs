@@ -126,43 +126,58 @@ pub async fn detections(
 ) -> Result<Detections, DetectError> {
     let cut = window.cutoff(point.valid_at())?;
     let params = Params::new(point, actor);
-    let mut members: BTreeSet<String> = graph
-        .read(TAGGED_RULES, &[], &[])
-        .await?
+    let existing_claims_query = format!(
+        "match technique-detection (detecting-logic: $d, detected-technique: $t, \
+                                    detection-claim: $b); {} {} \
+               $d has concept-id $lid; \
+         select $lid; distinct; \
+         fetch {{ \"logic_id\": $lid }};",
+        exists(point, "$b", "e"),
+        visible_to_actor("$b", "c", "actor")
+    );
+    let holding_query = format!(
+        "match technique-detection (detecting-logic: $d, detected-technique: $t, \
+                                    detection-claim: $b); {} {} \
+         fetch {{ \"logic_id\": $d.concept-id, \"belief_id\": $b.concept-id, {}, \
+                 \"method\": $b.method, \"confidence\": $b.confidence }};",
+        holds(point, "$b", "h"),
+        visible_to_actor("$b", "c", "actor"),
+        TECHNIQUE_FETCH
+    );
+    let existing_verdicts_query = format!(
+        "match alert-disposition (dispositioned-logic: $d, disposition-belief: $b); \
+               {} {} \
+               $d has concept-id $lid; \
+         select $lid; distinct; \
+         fetch {{ \"logic_id\": $lid }};",
+        exists(point, "$b", "e"),
+        visible_to_actor("$b", "c", "actor")
+    );
+    let attack_query = attack_probe();
+    let (
+        tagged_rows,
+        existing_claims,
+        holding,
+        existing_verdicts,
+        verdicts,
+        attack_rows,
+        platforms,
+    ) = tokio::try_join!(
+        async { Ok::<_, DetectError>(graph.read(TAGGED_RULES, &[], &[]).await?) },
+        params.read(graph, &existing_claims_query),
+        params.read(graph, &holding_query),
+        params.read(graph, &existing_verdicts_query),
+        window_verdicts(graph, actor, point, cut),
+        async { Ok::<_, DetectError>(graph.read(&attack_query, &[], &[]).await?) },
+        telemetry::declared_platforms(graph),
+    )?;
+    let mut members: BTreeSet<String> = tagged_rows
         .iter()
         .map(|row| field(row, "id"))
         .collect::<Result<_, _>>()?;
-    let existing_claims = params
-        .read(
-            graph,
-            &format!(
-                "match technique-detection (detecting-logic: $d, detected-technique: $t, \
-                                            detection-claim: $b); {} {} \
-                       $d has concept-id $lid; \
-                 select $lid; distinct; \
-                 fetch {{ \"logic_id\": $lid }};",
-                exists(point, "$b", "e"),
-                visible_to_actor("$b", "c", "actor")
-            ),
-        )
-        .await?;
     for row in &existing_claims {
         members.insert(field(row, "logic_id")?);
     }
-    let holding = params
-        .read(
-            graph,
-            &format!(
-                "match technique-detection (detecting-logic: $d, detected-technique: $t, \
-                                            detection-claim: $b); {} {} \
-                 fetch {{ \"logic_id\": $d.concept-id, \"belief_id\": $b.concept-id, {}, \
-                         \"method\": $b.method, \"confidence\": $b.confidence }};",
-                holds(point, "$b", "h"),
-                visible_to_actor("$b", "c", "actor"),
-                TECHNIQUE_FETCH
-            ),
-        )
-        .await?;
     let mut claims: BTreeMap<String, BTreeMap<String, HoldingClaim>> = BTreeMap::new();
     for row in &holding {
         let c = HoldingClaim::parse(row)?;
@@ -171,26 +186,10 @@ pub async fn detections(
             .or_default()
             .insert(c.cell.belief_id.clone(), c);
     }
-    let existing_verdicts = params
-        .read(
-            graph,
-            &format!(
-                "match alert-disposition (dispositioned-logic: $d, disposition-belief: $b); \
-                       {} {} \
-                       $d has concept-id $lid; \
-                 select $lid; distinct; \
-                 fetch {{ \"logic_id\": $lid }};",
-                exists(point, "$b", "e"),
-                visible_to_actor("$b", "c", "actor")
-            ),
-        )
-        .await?;
     for row in &existing_verdicts {
         members.insert(field(row, "logic_id")?);
     }
-    let verdicts = window_verdicts(graph, actor, point, cut).await?;
-    let attack = !graph.read(&attack_probe(), &[], &[]).await?.is_empty();
-    let platforms = telemetry::declared_platforms(graph).await?;
+    let attack = !attack_rows.is_empty();
     let declared: Vec<String> = platforms.iter().cloned().collect();
     let pairs = live_pairs(claims.values().flat_map(|c| c.values()), &declared);
     let evaluated = telemetry::telemetry(graph, &pairs, &platforms).await?;
@@ -276,40 +275,34 @@ pub async fn detection(
     let on_logic = "match $d isa concept, has concept-id $dcid; $dcid == $l; \
                     technique-detection (detecting-logic: $d, detected-technique: $t, \
                                          detection-claim: $b);";
-    let active_rows = params
-        .read(
-            graph,
-            &format!(
-                "{on_logic} {} {} \
-                 fetch {{ \"belief_id\": $b.concept-id, \"valid_from\": $b.valid-from, {}, \
-                         \"confidence\": $b.confidence, {}, {}, {} }};",
-                holds(point, "$b", "h"),
-                visible_to_actor("$b", "c", "actor"),
-                TECHNIQUE_FETCH,
-                BELIEF_FETCH,
-                endings_fetch(point),
-                PROCEDURE_FETCH
-            ),
-        )
-        .await?;
-    let ended_rows = params
-        .read(
-            graph,
-            &format!(
-                "{on_logic} {} not {{ {} }}; {} \
-                 fetch {{ \"belief_id\": $b.concept-id, {}, \
-                         \"confidence\": $b.confidence, {}, \
-                         \"valid_from\": $b.valid-from, \"valid_to\": $b.valid-to, {}, {} }};",
-                exists(point, "$b", "e"),
-                holds(point, "$b", "h"),
-                visible_to_actor("$b", "c", "actor"),
-                TECHNIQUE_FETCH,
-                BELIEF_FETCH,
-                endings_fetch(point),
-                PROCEDURE_FETCH
-            ),
-        )
-        .await?;
+    let active_query = format!(
+        "{on_logic} {} {} \
+         fetch {{ \"belief_id\": $b.concept-id, \"valid_from\": $b.valid-from, {}, \
+                 \"confidence\": $b.confidence, {}, {}, {} }};",
+        holds(point, "$b", "h"),
+        visible_to_actor("$b", "c", "actor"),
+        TECHNIQUE_FETCH,
+        BELIEF_FETCH,
+        endings_fetch(point),
+        PROCEDURE_FETCH
+    );
+    let ended_query = format!(
+        "{on_logic} {} not {{ {} }}; {} \
+         fetch {{ \"belief_id\": $b.concept-id, {}, \
+                 \"confidence\": $b.confidence, {}, \
+                 \"valid_from\": $b.valid-from, \"valid_to\": $b.valid-to, {}, {} }};",
+        exists(point, "$b", "e"),
+        holds(point, "$b", "h"),
+        visible_to_actor("$b", "c", "actor"),
+        TECHNIQUE_FETCH,
+        BELIEF_FETCH,
+        endings_fetch(point),
+        PROCEDURE_FETCH
+    );
+    let (active_rows, ended_rows) = tokio::try_join!(
+        params.read(graph, &active_query),
+        params.read(graph, &ended_query),
+    )?;
 
     let mut active: BTreeMap<String, ActiveClaim> = BTreeMap::new();
     for row in &active_rows {
@@ -329,11 +322,18 @@ pub async fn detection(
         .filter(|t| !t.live)
         .map(|t| t.concept_id.clone())
         .collect();
-    let replacements = if dead.is_empty() {
-        BTreeMap::new()
-    } else {
-        live_replacements(graph, &dead, "attack-pattern").await?
-    };
+    let attack_query = attack_probe();
+    let (replacements, attack_rows, platforms) = tokio::try_join!(
+        async {
+            if dead.is_empty() {
+                Ok(BTreeMap::new())
+            } else {
+                live_replacements(graph, &dead, "attack-pattern").await
+            }
+        },
+        async { Ok::<_, DetectError>(graph.read(&attack_query, &[], &[]).await?) },
+        telemetry::declared_platforms(graph),
+    )?;
     for t in active
         .values_mut()
         .map(|c| &mut c.technique)
@@ -342,8 +342,7 @@ pub async fn detection(
         t.replaced_by = replacements.get(&t.concept_id).cloned();
     }
 
-    let attack = !graph.read(&attack_probe(), &[], &[]).await?.is_empty();
-    let platforms = telemetry::declared_platforms(graph).await?;
+    let attack = !attack_rows.is_empty();
     let declared: Vec<String> = platforms.iter().cloned().collect();
     let live_techniques: BTreeSet<String> = active
         .values()
@@ -354,7 +353,24 @@ pub async fn detection(
         .iter()
         .flat_map(|t| declared.iter().map(move |p| (t.clone(), p.clone())))
         .collect();
-    let (evaluated, titles) = telemetry::telemetry_with_titles(graph, &pairs, &platforms).await?;
+    let mut windowed = Params::new(point, actor);
+    windowed.push("l", "string", GraphValue::from(logic_id));
+    windowed.push("cut", "datetime", GraphValue::Datetime(cut));
+    let step1_query = format!(
+        "match $d isa concept, has concept-id $dcid; $dcid == $l; \
+               $dl isa alert-disposition, \
+                 links (dispositioned-logic: $d, disposition-belief: $b), \
+                 has detection-verdict $v; \
+               $b has valid-from $since; $since >= $cut; {} {} \
+         fetch {{ \"belief_id\": $b.concept-id, \"verdict\": $v, \"at\": $since, \
+                 \"method\": $b.method }};",
+        holds(point, "$b", "h"),
+        visible_to_actor("$b", "c", "actor")
+    );
+    let ((evaluated, titles), step1) = tokio::try_join!(
+        telemetry::telemetry_with_titles(graph, &pairs, &platforms),
+        windowed.read(graph, &step1_query),
+    )?;
     let checklists = live_techniques
         .iter()
         .map(|t| TechniqueTelemetry {
@@ -393,26 +409,6 @@ pub async fn detection(
     });
     let ended_claims_total = ended.len() as u64;
     ended.truncate(MAX_ENDED_CLAIMS);
-
-    let mut windowed = Params::new(point, actor);
-    windowed.push("l", "string", GraphValue::from(logic_id));
-    windowed.push("cut", "datetime", GraphValue::Datetime(cut));
-    let step1 = windowed
-        .read(
-            graph,
-            &format!(
-                "match $d isa concept, has concept-id $dcid; $dcid == $l; \
-                       $dl isa alert-disposition, \
-                         links (dispositioned-logic: $d, disposition-belief: $b), \
-                         has detection-verdict $v; \
-                       $b has valid-from $since; $since >= $cut; {} {} \
-                 fetch {{ \"belief_id\": $b.concept-id, \"verdict\": $v, \"at\": $since, \
-                         \"method\": $b.method }};",
-                holds(point, "$b", "h"),
-                visible_to_actor("$b", "c", "actor")
-            ),
-        )
-        .await?;
     let mut held: BTreeMap<String, (DetectionVerdict, Tier, DateTime)> = BTreeMap::new();
     for row in &step1 {
         held.insert(

@@ -53,9 +53,20 @@ pub async fn report(
     req: &ReportRequest,
 ) -> Result<SourceReport, DetectError> {
     let intel = Intel::read(graph, access).await?;
+    report_with(graph, actor, point, req, &intel).await
+}
+
+/// [`report`] over an already-loaded [`Intel`] snapshot.
+pub async fn report_with(
+    graph: &dyn GraphReader,
+    actor: &ActorId,
+    point: &BitemporalPoint,
+    req: &ReportRequest,
+    intel: &Intel,
+) -> Result<SourceReport, DetectError> {
     let source = req.source.as_str();
-    check_readable(&intel, source)?;
-    let mut parts = parts(&intel, source);
+    check_readable(intel, source)?;
+    let mut parts = parts(intel, source);
     let mut part = |part: Part| parts.remove(&part).unwrap_or_default();
     let (reports, threats, software) =
         (part(Part::Report), part(Part::Threat), part(Part::Software));
@@ -63,11 +74,11 @@ pub async fn report(
     let (vulnerabilities, others) = (part(Part::Vulnerability), part(Part::Other));
     let mut indicators: Vec<Entry> = part(Part::Indicator).into_iter().collect();
     // Chosen before their values are read.
-    let order = |(id, records): &Entry| {
-        let kind = kind_of(records);
-        (kind != "indicator", kind.to_string(), id.to_string())
-    };
-    indicators.sort_by_cached_key(order);
+    indicators.sort_by(|(a_id, a_records), (b_id, b_records)| {
+        let ak = kind_of(a_records);
+        let bk = kind_of(b_records);
+        (ak != "indicator", ak, *a_id).cmp(&(bk != "indicator", bk, *b_id))
+    });
     let held_indicators = indicators.len();
     indicators.truncate(MAX_INDICATORS);
 
@@ -82,22 +93,33 @@ pub async fn report(
         })
         .map(ToString::to_string)
         .collect();
-    let described = reports.values().chain(vulnerabilities.values());
-    let described = described.chain(indicators.iter().map(|(_, records)| records));
-    let described = described.flatten().map(|r| r.key.as_str()).collect();
-    let stated = stated_in(&intel, source).map(|s| s.key.as_str());
+    let described: BTreeSet<&str> = reports
+        .values()
+        .chain(vulnerabilities.values())
+        .chain(indicators.iter().map(|(_, records)| records))
+        .flatten()
+        .map(|r| r.key.as_str())
+        .collect();
+    let stated: BTreeSet<&str> = stated_in(intel, source).map(|s| s.key.as_str()).collect();
+    let empty_known = BTreeMap::new();
+    let (references, described, said, family, attack) = tokio::try_join!(
+        references(graph, intel, &empty_known, in_attack.iter()),
+        intel.described(graph, &described),
+        intel.said(graph, &stated),
+        Family::read(graph),
+        attack_source(graph),
+    )?;
     let rows = Rows {
-        intel: &intel,
+        intel,
         source,
         named: intel.named_in(source),
-        used: used(&intel, source),
+        used: used(intel, source),
         done: intel.done_in(source),
-        references: references(graph, &intel, &BTreeMap::new(), in_attack.iter()).await?,
-        described: intel.described(graph, &described).await?,
-        said: intel.said(graph, &stated.collect()).await?,
+        references,
+        described,
+        said,
     };
 
-    let family = Family::read(graph).await?;
     let ids = techniques.keys().map(ToString::to_string).collect();
     let held = Held::read(graph, actor, point, &family, &ids).await?;
     let mut by_status = StatusCounts::default();
@@ -126,10 +148,19 @@ pub async fn report(
             related_techniques: related,
         });
     }
-    listed.sort_by_cached_key(|t| {
-        let id = t.held.attack_id.clone();
-        let is_only_named = t.used_by.is_empty() && !t.in_flow;
-        (is_only_named, id.is_none(), id, t.held.concept_id.clone())
+    listed.sort_by(|a, b| {
+        (
+            a.used_by.is_empty() && !a.in_flow,
+            a.held.attack_id.is_none(),
+            a.held.attack_id.as_deref(),
+            a.held.concept_id.as_str(),
+        )
+            .cmp(&(
+                b.used_by.is_empty() && !b.in_flow,
+                b.held.attack_id.is_none(),
+                b.held.attack_id.as_deref(),
+                b.held.concept_id.as_str(),
+            ))
     });
     let shown: Vec<&HeldTechnique> = listed.iter().map(|t| &t.held).collect();
     let rules = held.rules(&shown)?;
@@ -208,12 +239,11 @@ pub async fn report(
         procedures,
         counts: ReportCounts {
             techniques: by_status,
-            held: counts(&intel, source),
+            held: counts(intel, source),
         },
         notes,
     };
-    let attack = attack_source(graph).await?;
-    report.sources = reply_sources(&sources_in(&report), &intel, attack);
+    report.sources = reply_sources(&sources_in(&report), intel, attack);
     Ok(report)
 }
 
@@ -276,9 +306,15 @@ impl Rows<'_> {
 
     /// The other intelligence sources that hold or name the thing `id`.
     fn also_in_sources(&self, id: &str) -> Vec<String> {
-        let mut sources = self.also_in(id);
-        sources.retain(|source| source != ATTACK);
-        sources
+        let Some(thing) = self.intel.things.get(id) else {
+            return vec![];
+        };
+        thing
+            .sources()
+            .into_iter()
+            .filter(|s| *s != self.source)
+            .map(String::from)
+            .collect()
     }
 
     fn used_by(&self, id: &str) -> Vec<Via> {
@@ -386,7 +422,13 @@ impl Rows<'_> {
                 also_in: self.also_in(id),
             })
             .collect();
-        all.sort_by_cached_key(|v| (v.cve_id.is_none(), v.cve_id.clone(), v.id.clone()));
+        all.sort_by(|a, b| {
+            (a.cve_id.is_none(), a.cve_id.as_deref(), a.id.as_str()).cmp(&(
+                b.cve_id.is_none(),
+                b.cve_id.as_deref(),
+                b.id.as_str(),
+            ))
+        });
         all
     }
 

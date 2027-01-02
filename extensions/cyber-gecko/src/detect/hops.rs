@@ -101,7 +101,11 @@ impl<'a> Hops<'a> {
         intel: &'a Intel,
         id: &str,
     ) -> Result<(), DetectError> {
-        for (is_campaign, other) in attributed(graph, "attributee", "actor", id).await? {
+        let (from_rows, to_rows) = tokio::try_join!(
+            attributed(graph, "attributee", "actor", id),
+            attributed(graph, "actor", "attributee", id),
+        )?;
+        for (is_campaign, other) in from_rows {
             let from = match is_campaign {
                 true => &mut self.campaigns,
                 false => &mut self.attributed_from,
@@ -109,7 +113,7 @@ impl<'a> Hops<'a> {
             from.entry(other.id.clone()).or_default().attack = true;
             self.known.insert(other.id.clone(), other);
         }
-        for (_, other) in attributed(graph, "actor", "attributee", id).await? {
+        for (_, other) in to_rows {
             let to = self.attributed_to.entry(other.id.clone()).or_default();
             to.attack = true;
             self.known.insert(other.id.clone(), other);
