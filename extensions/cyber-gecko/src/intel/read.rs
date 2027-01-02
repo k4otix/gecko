@@ -20,7 +20,7 @@ use super::{FLOW, Marking, Record, When, is_step};
 use crate::detect::{DetectError, datetime, field, opt_str, read, read_rows, strings};
 
 /// Whether a reader may see restricted sources. It has no default: each surface says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Access {
     All,
     Unrestricted,
@@ -268,6 +268,28 @@ pub struct StepDetails {
     pub confidence: Option<i64>,
     pub began: Option<DateTime<Utc>>,
     pub ended: Option<DateTime<Utc>>,
+}
+
+/// When each bundle was last synced, by name: what an [`Intel`] was read from is unchanged while
+/// this is. Each sync stamps its own bundle, and a source is a bundle.
+///
+/// The latest stamp alone would not do. A sync is stamped when it begins, so of two that overlap
+/// the last to commit can have the earlier stamp.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IntelEpoch(BTreeMap<String, Option<String>>);
+
+/// Reads the [`IntelEpoch`]. A database without a schema has no bundles.
+pub async fn intel_epoch(graph: &dyn GraphReader) -> Result<IntelEpoch, DetectError> {
+    let query = "match $b isa bundle, has bundle-name $n; \
+                 fetch { \"name\": $n, \"synced_at\": $b.synced-at };";
+    let rows = match read(graph, query, &[], &[]).await {
+        Err(DetectError::Epistemic(EpistemicError::SchemaMismatch { .. })) => Vec::new(),
+        rows => rows?,
+    };
+    let stamps = rows
+        .iter()
+        .map(|row| Ok((field(row, "name")?, opt_str(row, "synced_at"))));
+    Ok(IntelEpoch(stamps.collect::<Result<_, DetectError>>()?))
 }
 
 /// What every source that a reader may see says.

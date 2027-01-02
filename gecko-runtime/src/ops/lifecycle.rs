@@ -388,12 +388,26 @@ impl GeckoRuntime {
     /// Lists the databases on the server.
     pub async fn databases(&self) -> Result<DatabasesOutcome, RuntimeError> {
         let inner = &self.inner;
+        let started = std::time::Instant::now();
         let databases = inner
             .router("")
             .list_databases()
             .await
             .map_err(|e| inner.db_error(e, Some("Failed to list databases")))?;
+        let load_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        inner.db_list_cache.store(&databases, load_ns);
         Ok(DatabasesOutcome { databases })
+    }
+
+    /// Whether `name` exists on the server, serving recent positive hits from the bounded
+    /// in-process cache and re-querying on every miss so newly created databases are seen
+    /// immediately.
+    pub async fn database_exists(&self, name: &str) -> Result<bool, RuntimeError> {
+        if self.inner.db_list_cache.contains_fresh(name) {
+            return Ok(true);
+        }
+        let listed = self.databases().await?;
+        Ok(listed.databases.iter().any(|d| d == name))
     }
 
     /// Deletes `database` (a no-op when it does not exist; the reserved `gecko`
@@ -407,6 +421,7 @@ impl GeckoRuntime {
             .map_err(|e| {
                 inner.db_error(e, Some(&format!("Failed to delete database '{database}'")))
             })?;
+        inner.invalidate_database_caches(database);
         self.observer.event(RuntimeEvent::DatabaseDropped {
             database: database.to_string(),
         });
@@ -507,6 +522,7 @@ impl Database {
         apply_all_schemas(&mut db, &extensions, custom_schema)
             .await
             .map_err(|e| self.inner.with_mode(e))?;
+        self.inner.invalidate_database_caches(&self.name);
         Ok(SchemaInitOutcome {
             database: self.name.clone(),
             extensions: extensions.iter().map(|e| e.name().to_string()).collect(),

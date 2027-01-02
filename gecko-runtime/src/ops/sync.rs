@@ -257,6 +257,7 @@ impl Database {
         #[cfg(feature = "cyber")]
         let result = result.map_err(|e| name_disabled_cyber(e, &extensions));
         let result = result?;
+        self.inner.invalidate_database_caches(&self.name);
         self.observer.event(RuntimeEvent::SyncCompleted {
             result: result.clone(),
         });
@@ -378,6 +379,7 @@ impl Database {
         )
         .await
         .map_err(|e| stix_collision_guidance(self.inner.with_mode(e)))?;
+        self.inner.invalidate_database_caches(&self.name);
         self.observer.event(RuntimeEvent::SyncCompleted {
             result: result.clone(),
         });
@@ -484,6 +486,7 @@ impl Database {
         let result = sync_bundle_applied(&mut db, &manifest, &[], None)
             .await
             .map_err(|e| inner.with_mode(e))?;
+        self.inner.invalidate_database_caches(&self.name);
         self.observer.event(RuntimeEvent::SyncCompleted {
             result: result.clone(),
         });
@@ -507,6 +510,7 @@ impl Database {
 
     /// Refuses a database that the server does not have, with `advice` after the message.
     pub(crate) async fn require_database(&self, advice: &str) -> Result<(), RuntimeError> {
+        // Never from the cache: what follows would create a database dropped a moment ago.
         let failed = |e| self.inner.db_error(e, Some("Failed to list databases"));
         let databases = self.inner.router(&self.name).list_databases().await;
         if databases.map_err(failed)?.contains(&self.name) {

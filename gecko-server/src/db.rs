@@ -32,8 +32,7 @@ async fn database_name(parts: &mut Parts, state: &AppState) -> Result<String, Ap
 
 /// `name`'s existence on the server, or `404 DATABASE_NOT_FOUND`.
 async fn existing(state: &AppState, name: &str) -> Result<(), ApiError> {
-    let listed = state.rt.databases().await?;
-    if listed.databases.iter().any(|d| d == name) {
+    if state.rt.database_exists(name).await? {
         Ok(())
     } else {
         Err(

@@ -1049,7 +1049,14 @@ impl Database {
         )
         .map_err(|e| self.detect_error(e, doing))?;
         let reader = self.snapshot(doing).await?;
-        let threats = detect::threats(&reader, self.intel_access(surface), &req)
+        let access = self.intel_access(surface);
+        let intel = self
+            .inner
+            .intel_cache
+            .get_or_load(&self.name, access, &reader)
+            .await
+            .map_err(|e| self.detect_read_error(e, doing))?;
+        let threats = detect::threats_with(&reader, &req, &intel)
             .await
             .map_err(|e| self.detect_read_error(e, doing))?;
         Ok(ThreatsOutcome {
@@ -1078,7 +1085,14 @@ impl Database {
         let point = BitemporalPoint::resolve(opts.as_of, opts.known_at, Utc::now());
         let actor = ActorId::new(self.actor.as_str());
         let reader = self.snapshot(doing).await?;
-        let threat = detect::threat(&reader, self.intel_access(surface), &actor, &point, &req)
+        let access = self.intel_access(surface);
+        let intel = self
+            .inner
+            .intel_cache
+            .get_or_load(&self.name, access, &reader)
+            .await
+            .map_err(|e| self.detect_read_error(e, doing))?;
+        let threat = detect::threat_with(&reader, &actor, &point, &req, &intel)
             .await
             .map_err(|e| self.detect_read_error(e, doing))?;
         Ok(ThreatOutcome {
@@ -1103,7 +1117,14 @@ impl Database {
         let req = ReportsRequest::new(opts.q.as_deref(), opts.limit)
             .map_err(|e| self.detect_error(e, doing))?;
         let reader = self.snapshot(doing).await?;
-        let reports = detect::reports(&reader, self.intel_access(surface), &req)
+        let access = self.intel_access(surface);
+        let intel = self
+            .inner
+            .intel_cache
+            .get_or_load(&self.name, access, &reader)
+            .await
+            .map_err(|e| self.detect_read_error(e, doing))?;
+        let reports = detect::reports_with(&reader, &req, &intel)
             .await
             .map_err(|e| self.detect_read_error(e, doing))?;
         Ok(ReportsOutcome {
@@ -1126,7 +1147,14 @@ impl Database {
         let point = BitemporalPoint::resolve(opts.as_of, opts.known_at, Utc::now());
         let actor = ActorId::new(self.actor.as_str());
         let reader = self.snapshot(doing).await?;
-        let report = detect::report(&reader, self.intel_access(surface), &actor, &point, &req)
+        let access = self.intel_access(surface);
+        let intel = self
+            .inner
+            .intel_cache
+            .get_or_load(&self.name, access, &reader)
+            .await
+            .map_err(|e| self.detect_read_error(e, doing))?;
+        let report = detect::report_with(&reader, &actor, &point, &req, &intel)
             .await
             .map_err(|e| self.detect_read_error(e, doing))?;
         Ok(ReportOutcome {
@@ -1152,7 +1180,14 @@ impl Database {
         let point = BitemporalPoint::resolve(opts.as_of, opts.known_at, Utc::now());
         let actor = ActorId::new(self.actor.as_str());
         let reader = self.snapshot(doing).await?;
-        let flow = detect::flow(&reader, self.intel_access(surface), &actor, &point, &req)
+        let access = self.intel_access(surface);
+        let intel = self
+            .inner
+            .intel_cache
+            .get_or_load(&self.name, access, &reader)
+            .await
+            .map_err(|e| self.detect_read_error(e, doing))?;
+        let flow = detect::flow_with(&reader, &actor, &point, &req, &intel)
             .await
             .map_err(|e| self.detect_read_error(e, doing))?;
         Ok(FlowOutcome {

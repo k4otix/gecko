@@ -14,6 +14,7 @@ use gecko_extension_api::GeckoExtension;
 
 pub mod bounded;
 pub(crate) mod builder;
+pub(crate) mod cache;
 pub mod check;
 pub mod config;
 pub mod doctor;
@@ -243,9 +244,27 @@ pub(crate) struct RuntimeInner {
         std::sync::Mutex<std::collections::BTreeMap<Vec<String>, Vec<String>>>,
     /// The key list cursors are sealed with, drawn on first use.
     cursor_seal: OnceLock<ops::cursor::CursorSeal>,
+    /// Short-TTL positive cache of known database names to avoid redundant admin list RPCs.
+    pub(crate) db_list_cache: cache::DatabaseListCache,
+    /// Bounded, epoch-validated, single-flight cache of intelligence snapshots.
+    #[cfg(feature = "cyber")]
+    pub(crate) intel_cache: cache::IntelCache,
 }
 
 impl RuntimeInner {
+    /// Evicts cached state associated with `database` after a local mutation or drop.
+    pub(crate) fn invalidate_database_caches(&self, database: &str) {
+        self.db_list_cache.invalidate_db(database);
+        #[cfg(feature = "cyber")]
+        self.intel_cache.invalidate_db(database);
+    }
+
+    /// Clears all in-process caches (e.g. on disconnect).
+    pub(crate) fn clear_caches(&self) {
+        self.db_list_cache.clear();
+        #[cfg(feature = "cyber")]
+        self.intel_cache.clear();
+    }
     /// The seal for list cursors, keyed on first use.
     pub(crate) fn cursor_seal(&self) -> Result<&ops::cursor::CursorSeal, RuntimeError> {
         if let Some(seal) = self.cursor_seal.get() {
@@ -583,6 +602,9 @@ impl GeckoRuntime {
                 own_port,
                 owned_problems: Default::default(),
                 cursor_seal: OnceLock::new(),
+                db_list_cache: cache::DatabaseListCache::new(std::time::Duration::from_secs(2)),
+                #[cfg(feature = "cyber")]
+                intel_cache: cache::IntelCache::default_bounded(),
             }),
             observer: Arc::new(NoopObserver),
         }
@@ -624,6 +646,7 @@ impl GeckoRuntime {
     /// finds the server unreachable discards it too, and so does `down`, or `up`
     /// when it starts a server.
     pub fn disconnect(&self) {
+        self.inner.clear_caches();
         self.inner.connection.disconnect();
     }
 
