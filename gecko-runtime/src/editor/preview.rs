@@ -168,8 +168,15 @@ impl Database {
             .collect();
 
         // The parser goes by the path, so the path must lead to the directory that was opened,
-        // before and after.
+        // before and after. When the edited text matches the file already on disk, parse once
+        // instead of scanning the entire bundle twice.
         let extensions = self.inner.extensions()?;
+        let (held, edited) = (Arc::clone(&dir), edit.clone());
+        let disk_matches_edit = blocking("disk text check", move || {
+            let on_disk = held.read(&edited.concept_id);
+            on_disk.is_ok_and(|file| file.text == edited.text)
+        })
+        .await?;
         let read = |in_place| {
             let (dir, extensions) = (Arc::clone(&dir), Arc::clone(&extensions));
             let path = PathBuf::from(&path);
@@ -178,14 +185,28 @@ impl Database {
             })
         };
         let text = (id.to_string(), edit.text.clone());
-        let (with, without) = tokio::try_join!(read(Some(text)), read(None))?;
+        let (with, without) = if disk_matches_edit {
+            (read(Some(text)).await?, None)
+        } else {
+            let (w, wo) = tokio::try_join!(read(Some(text)), read(None))?;
+            (w, Some(wo))
+        };
         after_parse();
         let (held, at) = (Arc::clone(&dir), PathBuf::from(&path));
         let still = blocking("bundle path check", move || held.is_at(&at)).await?;
-        let (true, Some(Looked(with)), Some(Looked(without))) = (still, with, without) else {
+        let (true, Some(Looked(with))) = (still, with) else {
             let moved = "its directory was replaced while it was read; try again";
             let moved = EditError::Bundle(moved.to_string());
             return Err(edit_error(moved, &edit.bundle, id));
+        };
+        let without = match without {
+            None => None,
+            Some(Some(Looked(wo))) => Some(wo),
+            Some(None) => {
+                let moved = "its directory was replaced while it was read; try again";
+                let moved = EditError::Bundle(moved.to_string());
+                return Err(edit_error(moved, &edit.bundle, id));
+            }
         };
 
         let mut router = self.inner.router(&self.name);
@@ -194,7 +215,8 @@ impl Database {
         let schema = schema.map_err(|e| self.inner.db_error(e, Some(doing)))?;
         let reader = self.graph_store("reading what is synced").await?;
 
-        let file_synced = match (&with, &without) {
+        let disk_view = without.as_ref().unwrap_or(&with);
+        let file_synced = match (&with, disk_view) {
             (Err(_), _) => None,
             (Ok(_), Err(_)) => Some(false),
             (Ok(_), Ok((on_disk, _))) => {
