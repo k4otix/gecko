@@ -2229,6 +2229,7 @@ fn report_fixtures(
         replaced_ids: strings(&["G0099"]),
         named: named.clone(),
         also_in: also_in.clone(),
+        also_in_more: 2,
     };
     let bare_threat = ReportThreat {
         threat: ThreatRef {
@@ -2240,6 +2241,7 @@ fn report_fixtures(
         live: false,
         replaced_ids: vec![],
         also_in: vec![],
+        also_in_more: 2,
         ..threat.clone()
     };
     let related = technique.related_techniques.iter();
@@ -2247,6 +2249,7 @@ fn report_fixtures(
         .map(|related| ReportRelatedTechnique {
             related: related.clone(),
             also_in: strings(&["intel/other"]),
+            also_in_more: 2,
         })
         .collect();
     let technique = ReportTechnique {
@@ -2256,6 +2259,7 @@ fn report_fixtures(
         in_flow: true,
         named: named.clone(),
         also_in: also_in.clone(),
+        also_in_more: 2,
         related_techniques: related.clone(),
     };
     let bare_technique = ReportTechnique {
@@ -2272,6 +2276,7 @@ fn report_fixtures(
         in_flow: true,
         named: named.clone(),
         also_in: also_in.clone(),
+        also_in_more: 2,
     };
     let bare_other_technique = ReportOtherTechnique {
         attack_id: None,
@@ -2287,6 +2292,7 @@ fn report_fixtures(
         quote: Some("It is exploited.".into()),
         named: named.clone(),
         also_in,
+        also_in_more: 2,
     };
     let bare_hole = ReportVulnerability {
         cve_id: None,

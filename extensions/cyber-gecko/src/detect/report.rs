@@ -2083,8 +2083,10 @@ pub struct ReportThreat {
     pub replaced_ids: Vec<String>,
     #[serde(flatten)]
     pub named: NamedBy,
-    /// The other sources that hold or name it, `attack` first.
+    /// The other sources that hold or name it, `attack` first; at most 10.
     pub also_in: Vec<String>,
+    /// How many were left out of `also_in`.
+    pub also_in_more: usize,
 }
 
 /// A live technique that a source holds or names.
@@ -2104,8 +2106,10 @@ pub struct ReportTechnique {
     pub in_flow: bool,
     #[serde(flatten)]
     pub named: NamedBy,
-    /// The other sources that hold or name it, `attack` first.
+    /// The other sources that hold or name it, `attack` first; at most 10.
     pub also_in: Vec<String>,
+    /// How many were left out of `also_in`.
+    pub also_in_more: usize,
     /// Its parent and its sub-techniques, each with a rule, a procedure or another source that
     /// has it. None of it counts for this technique. Absent when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2125,8 +2129,10 @@ impl RelatedTechnique {
 pub struct ReportRelatedTechnique {
     #[serde(flatten)]
     pub related: RelatedTechnique,
-    /// The other intelligence sources that hold or name it. ATT&CK has it too.
+    /// The other intelligence sources that hold or name it; at most 10. ATT&CK has it too.
     pub also_in: Vec<String>,
+    /// How many were left out of `also_in`.
+    pub also_in_more: usize,
 }
 
 /// A technique of a source that ATT&CK does not have, or has retired and not replaced.
@@ -2147,8 +2153,10 @@ pub struct ReportOtherTechnique {
     pub in_flow: bool,
     #[serde(flatten)]
     pub named: NamedBy,
-    /// The other sources that hold or name it, `attack` first.
+    /// The other sources that hold or name it, `attack` first; at most 10.
     pub also_in: Vec<String>,
+    /// How many were left out of `also_in`.
+    pub also_in_more: usize,
 }
 
 /// A vulnerability that a source holds.
@@ -2164,8 +2172,10 @@ pub struct ReportVulnerability {
     pub quote: Option<String>,
     #[serde(flatten)]
     pub named: NamedBy,
-    /// The other sources that hold or name it.
+    /// The other sources that hold or name it; at most 10.
     pub also_in: Vec<String>,
+    /// How many were left out of `also_in`.
+    pub also_in_more: usize,
 }
 
 /// An indicator or an observable of a source. It is listed, and compared with nothing.
